@@ -89,6 +89,27 @@ config lives in `~/.config/spindle/config.toml`; repo config in
 if the user wants it shared). Keeping state inside the workspace keeps it
 writable in sandboxed harnesses (Codex default sandbox).
 
+- The ledger is `ledger.jsonl`, one JSON event per line (time, kind, step,
+  task, text); `spindle ledger --md` renders it for people and the PR body.
+- Agent reports are markdown with TOML front matter between `+++` lines.
+  Writers give `status`, `files_changed`, `tests`, `concerns`; reviewers
+  give `status` and `[[finding]]` entries (`severity` critical | important
+  | minor, `path`, optional `line`, `summary`). `spindle done` reads the
+  status from the report and rejects a missing or invalid front matter.
+- Each run keeps a copy of its plan at start and after each replan, and
+  `RunState` stores the plan's sha256. A changed hash re-runs validation,
+  size check and plan review, and logs a ledger event.
+- Run history (`metrics.jsonl` and a per-run summary written at finish)
+  lives in the main checkout's `.spindle/history/`, so it survives worktree
+  removal.
+- Plan-mode spec and plan live in Spec Kit-style per-change folders,
+  date-prefixed: `<artifacts.dir>/<YYYY-MM-DD>-<type>-<slug>/` (`-2` on a
+  collision). In `commit` mode `spindle start` commits them as the run's
+  first commit; in `local` mode they live in `.spindle/artifacts/` and are
+  never committed. Quick mode keeps its one-task plan in the run directory
+  only. The branch is `<type>/<slug>`, and engine commits start with
+  `<type>: `.
+
 ### 3.3 Step graph
 
 The run is a dependency graph of steps. Each step type declares its inputs,
@@ -202,6 +223,14 @@ after every step; output shows percent of estimated work, an ETA range and
 cost so far / to go. Cold start uses built-in defaults until about three runs
 of history exist.
 
+Per-step metrics use OpenTelemetry GenAI semantic-convention names where
+they apply (`gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`,
+`gen_ai.request.model`, `gen_ai.agent.name` for the role), plus a total for
+harnesses that report only a total. The controller passes the counts with
+`spindle done --input-tokens/--output-tokens` (or `--tokens`). Cost uses
+per-model input and output prices; a total-only count is priced at the
+input price and flagged as estimated.
+
 ### 3.10 Speed without lowering the bar
 
 - Scoped code check before any strongest-tier review.
@@ -231,6 +260,11 @@ exist" stays a judgment, and brainstorming asks the human about it.
 
 writing-plans emits a task tree (depth ≤ 3, ≤ ~7 children per node, a leaf
 cap). Each node declares `files`, `produces` and `consumes` (by symbol).
+Prose stays markdown; each task's data is one fenced `spindle-task` TOML
+block (`id`, `files`, `produces`, `consumes`, `test`, `integration_test`,
+`open_questions`), and the preamble has one `spindle-run` block (`type`, a
+Conventional Commits type; `slug`, kebab-case, at most 5 words). Siblings,
+including top-level tasks, own disjoint files.
 Rules checked by code: leaf criteria (§4.1), unique producer per symbol
 across the whole tree (catches duplication between distant subtrees), no
 cycles, file ownership disjoint among siblings, budgets. Parents fix shared
@@ -392,7 +426,17 @@ task_reviewer = "pro"
 [[models.override]]
 paths = ["src/payments/**"]
 implementer = { model = "sonnet" }
+
+[artifacts]
+mode = "commit"                      # or "local": never committed
+dir  = "docs/spindle"
+
+[prices]                             # USD per million tokens; no built-in values
+# "model-name" = { input = 0.0, output = 0.0 }
 ```
+
+`[artifacts]` and `[prices]` layer like every other key, so a repo file
+overrides the user file.
 
 Benchmark note (Artificial Analysis, 2026-12): Haiku 5.5 index 37, $1.87 per
 task; Opus 5.5 index 59; gpt-6.1-terra index 51 (38 at medium effort), $0.96
@@ -424,6 +468,8 @@ resolve), merge state, issue → branch. Adapters: GitHub (API / `gh`), GitLab
 (API / `glab`), Forgejo/Gitea/Codeberg (API / `tea`), `none` (local merge;
 CI = local gates). Detected from the remote at init. Jujutsu colocated repos
 work through their git backend. Tested in CI: GitHub, GitLab, Forgejo.
+Review findings export to SARIF 2.1.0 for forge code scanning (a forge
+step).
 
 ## 9. Distribution and install
 
@@ -519,7 +565,7 @@ task fails.
 ## 11. Repository and development
 
 - Repo: `github.com/stanlrt/spindle` (public). Layout (initial):
-  `cmd/spindle/`, `internal/{engine,state,graph,steps,jobs,forge,harness,config,estimate,review}/`,
+  `cmd/spindle/`, `internal/{engine,state,graph,steps,jobs,forge,harness,config,estimate,review,report,metrics,workspace}/`,
   `skills/`, `templates/`, `docs/`, `install/`.
 - Go stdlib-first; minimal dependencies.
 - Tests: table tests for every state transition; recorded-state regression
@@ -566,6 +612,9 @@ task fails.
     tokens. A weak manager adds nothing.
   - Gap: no study varies code in the plan with the executor held fixed, and
     none uses Haiku-class executors on repo tasks.
+- Standards: there is no workflow-format standard. Spindle follows
+  AGENTS.md, Agent Skills, Spec Kit-style per-change folders, date-prefixed,
+  OpenTelemetry GenAI field names and SARIF export.
 
 ## 13. Open items
 
