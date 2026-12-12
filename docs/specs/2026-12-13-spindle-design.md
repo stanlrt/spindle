@@ -76,7 +76,8 @@ transport. Models plan, implement, review, fix, and talk to the human.
 | `spindle models` | Effective model per role and the config layer that set it. |
 | `spindle bench` | Run the same plan under two configurations and compare tokens, cost, fix rounds, wall time (§13.1). |
 | `spindle handoff-out` / `spindle integrate <task>` | Implementer side / controller side of the handoff contract (§7). |
-| `spindle install` | Wire every detected harness (§9). |
+| `spindle install` | Wire every detected harness and remove legacy installs with consent (§9). |
+| `spindle doctor` | Report broken or conflicting installs, including active legacy installs (§9). |
 
 ### 3.2 State
 
@@ -444,6 +445,19 @@ work through their git backend. Tested in CI: GitHub, GitLab, Forgejo.
   project's `AGENTS.md`.
 - The installer adds one permission allow rule for `spindle *` per harness,
   with consent.
+- Legacy removal: `spindle install` finds every install of
+  `superpowers-custom` and of the official `superpowers`, by every route:
+  plugin marketplace entries (`extraKnownMarketplaces`), enabled-plugin keys,
+  plugin cache and marketplace clones, symlinks in any harness skills or
+  agents directory that point into a superpowers checkout, copied skill
+  directories, hook entries, and instruction-file blocks. It scans every
+  harness config root, not only the default one: `CLAUDE_CONFIG_DIR` and
+  similar variables, profile or alternate config directories that symlink
+  into the default root, and every `installPath` in `installed_plugins.json`
+  (an alternate profile can hold an older cached version). It lists each find
+  with its path and removes it only with consent. A symlink is removed as a
+  link; its target checkout is never deleted. The same check runs in
+  `spindle doctor` and warns when a legacy install is still active.
 - License: MIT, crediting obra/superpowers. Install design credited to
   caveman in the README; no caveman code is copied.
 
@@ -516,6 +530,11 @@ task fails.
   whole-project checks with `flock /tmp/spindle-<kind>.lock`; cap test
   workers while iterating; no lingering watchers or dev servers; check only
   changed files while iterating.
+- Go builds use RAM and disk heavily, and other projects on the machine run
+  Go too. Every Go compile, test or lint run executes as
+  `flock /tmp/go-heavy.lock <cmd>` with `GOFLAGS=-p=1` and `GOMAXPROCS=2`
+  while iterating. This lock is machine-wide, so other projects that
+  build Go can opt in to the same file. No gopls daemons or watchers are left running.
 - Diagrams in D2 with the TALA layout pinned in the file.
 
 ## 12. Research notes behind the design
