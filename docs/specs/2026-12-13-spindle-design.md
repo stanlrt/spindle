@@ -1,0 +1,583 @@
+# Spindle design
+
+Status: approved design, 2026-12-13.
+Diagram: `docs/diagrams/spindle-flow.d2` (render: `d2 docs/diagrams/spindle-flow.d2 out.svg`).
+Upstream input: `docs/specs/upstream-analysis-2026-12.json` (obra/superpowers v6.0.3 → v7.1.0, item by item).
+
+## 1. Purpose
+
+Spindle is a workflow engine plus a small skill set for coding agents. It
+replaces the `superpowers-custom` fork (a fork of obra/superpowers) with a
+standalone project, written from scratch and porting only what makes sense.
+
+Spindle's core idea: **code makes every mechanical decision; models only
+judge.** A Go engine (`spindle`) owns state, ordering, batching, model
+choice, escalation, which checks run, job control, CI watching and
+transport. Models plan, implement, review, fix, and talk to the human.
+
+### 1.1 Principles
+
+1. **No mechanical choice in skill text.** If a decision can be computed from
+   facts (files, diff paths, counts, config, harness capabilities), the
+   engine computes it. Skill text has one path and no branching rules.
+2. **State on disk.** The engine keeps all run state in files, so it survives
+   compaction, crashes and resumed sessions.
+3. **One controller commits.** Implementers and fixers never commit; the
+   controller commits after review. Reviews diff git trees.
+4. **Evidence is stamped.** Every review verdict, gate result and CI result
+   records the git tree SHA it checked. A changed tree makes it stale.
+5. **Never idle while work is ready.** The engine never says "wait" while a
+   step is ready, and a stop hook blocks idle turn ends where the harness has
+   one.
+6. **Plan recursively, execute flat.** Planning may split work into a tree;
+   execution is one dependency graph of leaves (research: §12).
+7. **Ask the human only real decisions.** Everything else is a ruling by a
+   code-checked rule, written to the ledger and the PR body.
+8. **Stack-, forge- and harness-agnostic text.** Skill text names no
+   framework, forge or harness. Harness and forge specifics live in engine
+   adapters and capability detection.
+9. **Defaults, not lock-in.** Models per role, thresholds, gates, path
+   classes and escalation ladders are configuration with sensible defaults.
+
+## 2. Decision log
+
+| # | Decision |
+|---|---|
+| D1 | Standalone project named **spindle**, new public repo `github.com/stanlrt/spindle`. The old repo `stanlrt/cc-superpowers-parallelised` is archived with a large README banner pointing here. No fixes go into the old repo. |
+| D2 | Full rewrite from scratch; port only what makes sense. Upstream (obra/superpowers) is an optional idea source, not a merge target. |
+| D3 | Engine language: **Go** (typed; trivial cross-compiling; light builds on a shared 4-core VPS). No Python. State-machine `switch` statements use the `exhaustive` linter. |
+| D4 | Architecture: a `spindle next` / `spindle done` state machine (§3). |
+| D5 | Executors: shared tree, worktree per implementer, and remote VM, all three, via one handoff contract (§7). |
+| D6 | Harness tiers: tested in CI — Claude Code, Codex, Antigravity CLI (agy), GitHub Copilot CLI. Best effort — Cursor, OpenCode. Others: skills only via `npx skills add`. Gemini CLI is dropped (dead for consumers since 2026-06). |
+| D7 | Install like caveman (JuliusBrussee/caveman): one installer, then each agent's native route. Written from facts, not copied code (§9). |
+| D8 | Forge-agnostic: GitHub, GitLab, Forgejo/Gitea/Codeberg adapters plus `none` (§8). |
+| D9 | Models per role are configurable; built-in defaults below (§6). |
+| D10 | Fix rounds resume the same implementer for rounds 1–2 on the same tier; round 3 or any escalation starts a fresh agent with a summary; hard cap of 5 rounds (§4.6). |
+| D11 | Rulings follow a code-checked rule; anything outside it asks the human (§4.7). |
+| D12 | Subagents: implementers and reviewers may spawn read-only search subagents only; never writers or reviewers. Where the harness cannot nest, the controller searches before dispatch (§10.3). |
+| D13 | Visual design uses the harness's artifact system, or a plain HTML file. Wireframes (layout, information architecture, flows) are cheap; accurate previews (animation, redesign) get browser review loops. The legacy visual-companion server is dropped. |
+| D14 | Worktree is removed only after its PR merges, or after a local merge; a sweep removes merged worktrees before a new one is created. |
+| D15 | Process rules: kill only by recorded PID; long commands run in the background; no lingering shells at report time — enforced by `spindle run` (§3.5). |
+| D16 | The browser is a detected capability, never bundled (§5.5). |
+
+## 3. Engine
+
+### 3.1 Commands (initial set)
+
+| Command | Purpose |
+|---|---|
+| `spindle init` | Detect harness, forge, browser, capabilities, path classes and gates; write config; ask the human only what it cannot detect. |
+| `spindle next` | Print every ready step, fully specified (step id, role, model, effort, template, brief path, return channel). Prints `wait` only when nothing is ready, naming the jobs or agents waited on. |
+| `spindle done <step-id> <status> [--file report.md]` | Record a step result. Refuses while jobs the step started are still alive. |
+| `spindle run -- <cmd>` | Launch a background job; record PID, start time, tree SHA, deadline. |
+| `spindle jobs` / `spindle stop <job>` | List jobs; stop one by its recorded PID. |
+| `spindle check` | Stop-hook entry point: non-zero with the ready steps if the agent must not end its turn. |
+| `spindle status` | Progress by estimated work, ETA range, cost, critical path (§3.9). |
+| `spindle models` | Effective model per role and the config layer that set it. |
+| `spindle bench` | Run the same plan under two configurations and compare tokens, cost, fix rounds, wall time (§13.1). |
+| `spindle handoff-out` / `spindle integrate <task>` | Implementer side / controller side of the handoff contract (§7). |
+| `spindle install` | Wire every detected harness (§9). |
+
+### 3.2 State
+
+All run state lives under `.spindle/` in the repository root (git-ignored),
+one directory per run: plan pointer, task tree, `deps`, ledger, per-step
+records, job table, escalation tiers, stamped results, estimates. User-level
+config lives in `~/.config/spindle/config.toml`; repo config in
+`.spindle/spindle.toml` (committable copy at `spindle.toml` in the repo root
+if the user wants it shared). Keeping state inside the workspace keeps it
+writable in sandboxed harnesses (Codex default sandbox).
+
+### 3.3 Step graph
+
+The run is a dependency graph of steps. Each step type declares its inputs,
+an activation condition, and its stamping rule. The engine marks a step ready
+when its inputs are satisfied and its condition holds.
+
+Main path (plan mode):
+
+1. **Size check** (code) — §4.1.
+2. **Plan review** (strongest tier) — checks the plan against the codebase
+   for duplication of existing code, duplication across tasks, defects the
+   plan mandates, wrong boundaries, gaps.
+3. **Batches** (code) — computed from declared files and real
+   produce/consume edges (port of `plan-batches`): file-disjoint and
+   symbol-independent tasks run in parallel; phantom "related" edges are
+   rejected.
+4. **Per task:** pre-review code check (scoped tests, lint, typecheck on the
+   task's files) → implement (fast tier, returns a patch) → task review
+   (strongest tier; spec compliance + quality; plus a per-task UI check if
+   the task's acceptance is visual) → fix rounds → controller commit.
+   **Parent check** (code): when the last child of a parent node commits,
+   run the parent's integration test.
+5. **Final checks, in parallel on the same tree:** correctness review;
+   refactor review (code diffs only); UI tier 0 (if UI paths); migration
+   up/down (if schema paths); config lint / dry run (if infra paths).
+6. **Fix wave:** all findings at once; then re-run only the checks the fix
+   made stale.
+7. **UI tiers 1–2** (if UI paths), after the fix waves converge (§5.4).
+8. **Full gates** once, on the final tree, scoped by path class.
+9. **Finishing:** open the change request from the repo template, watch CI by
+   head SHA, handle review comments, merge when green and allowed, sweep the
+   worktree after merge.
+
+Quick mode is the same graph with one task, no batching, and no separate
+final correctness review (the task review covers the same diff). The refactor
+review still runs.
+
+### 3.4 Stamping and staleness
+
+Every result records the tree SHA it ran on. When the tree changes, results
+whose stamped tree differs become stale, and the engine re-schedules exactly
+the checks whose inputs changed: a UI re-check only if the fix touched UI
+paths; a review re-run only if the fix touched files it cited. The finishing
+step requires a passing, current-SHA result for every configured gate and
+check. "Gates ran on old code" cannot happen by construction.
+
+### 3.5 Jobs and processes
+
+- Long commands run through `spindle run`, never as bare background shells.
+- The engine stops jobs only by recorded PID; it never pattern-kills.
+- A job whose tree SHA went stale appears in `next` as "stop job N (stale)".
+- `spindle done` refuses while jobs started by that step are alive.
+- Every job and every subagent dispatch has a deadline; a missed deadline
+  becomes a "chase" step, never a silent hang.
+
+### 3.6 Anti-stall invariants
+
+1. `next` never returns `wait` while any step is ready.
+2. Full gates are never ready while a review or UI finding is open.
+3. A UI check, with its fix loop, runs before gates, never after.
+4. A result is never trusted for a tree it did not run on.
+5. The stop hook (`spindle check`) blocks a turn end while a step is ready,
+   on harnesses that support a blocking stop hook.
+6. Every reported stall becomes a regression test: a recorded state plus the
+   expected `next` output.
+
+Known legacy failures that become tests: gates launched before a re-review
+found more fixes, then the controller idled; a CI poll that slept forever on
+"no checks reported"; a repo-specific gate (`icons:check`) skipped; review
+and checks run strictly in sequence while CI waited.
+
+### 3.7 Path classes and conditional steps
+
+`spindle.toml` maps path globs to classes: `ui`, `backend`, `schema`,
+`infra`, `docs`, `tests`. `spindle init` proposes globs from the repo layout;
+the human confirms once. Classification runs per task (declared files) and
+per branch (actual diff, recomputed on every tree change).
+
+| Step | Runs when |
+|---|---|
+| Plan review, implement, task review, commit, final correctness review | always |
+| Refactor review | any code class (not docs-only) |
+| UI checks | `ui` in the diff |
+| Migration up/down/reapply | `schema` in the diff (also forces plan mode) |
+| Config lint / dry run | `infra` in the diff |
+| Full gates | always, scoped by class |
+
+### 3.8 Gates and CI
+
+- Gates are configuration: `[gates]` per path class, proposed at init from
+  what CI actually runs (workflow files) plus package scripts, so local gates
+  match CI. A configured gate cannot be skipped: finishing needs its
+  current-SHA pass.
+- Implementers run only tests covering their files; the full suite runs once
+  on the final tree (shared-machine rule).
+- CI is watched by head SHA through the forge adapter, with hard timeouts:
+  no run within N minutes → check whether CI exists for the branch → report
+  "no CI" or "CI did not start" as a finding. A run that never finishes hits
+  a cap. Never an endless sleep.
+- Independent tail steps (real-app check, dev migration) run while CI runs;
+  merge waits for every stamped pass.
+
+### 3.9 Progress, estimates, cost
+
+Each step is sized from plan facts (declared files and their size, brief
+steps, produced/consumed symbols, path classes) and priced from this repo's
+logged history (median of similar steps by type, size, module), plus
+expected fix rounds from first-pass review rates. Remaining time follows the
+critical path of the step graph, not the sum. The estimate is re-computed
+after every step; output shows percent of estimated work, an ETA range and
+cost so far / to go. Cold start uses built-in defaults until about three runs
+of history exist.
+
+### 3.10 Speed without lowering the bar
+
+- Scoped code check before any strongest-tier review.
+- Re-reviews read only the fix diff against open findings.
+- Minor findings collect for the final fix wave; they never cost a per-task
+  round.
+- Parallel fixers produce one combined re-review.
+- First-pass review rate is logged per tier and module; finishing suggests
+  raising the implementer tier where it is low. The engine never changes
+  config itself.
+
+## 4. Planning and control rules
+
+### 4.1 Task size (no model judgment)
+
+Every task starts as a one-task plan (quick mode). The size check sends it to
+plan mode (writing-plans) if any holds: more than 3 files declared; more than
+one module/package root; a new public interface, schema or migration
+(declared in `produces`); an `Open question:` line; no test command; brief
+over N lines. While running, the engine promotes a task (re-splits that node,
+keeping finished work) if the implementer touches undeclared files, the diff
+passes ~300 changed lines, it reports BLOCKED for a design reason, or it fails
+review twice. All thresholds live in `spindle.toml`. Only "two valid designs
+exist" stays a judgment, and brainstorming asks the human about it.
+
+### 4.2 Recursive plans
+
+writing-plans emits a task tree (depth ≤ 3, ≤ ~7 children per node, a leaf
+cap). Each node declares `files`, `produces` and `consumes` (by symbol).
+Rules checked by code: leaf criteria (§4.1), unique producer per symbol
+across the whole tree (catches duplication between distant subtrees), no
+cycles, file ownership disjoint among siblings, budgets. Parents fix shared
+interfaces before splitting; a child that wants to change one escalates.
+Parents become integration-check steps. Splitting is adaptive (ADaPT-style):
+split only on failed leaf criteria or executor failure, never "as much as
+possible".
+
+### 4.3 Plan review
+
+Strongest tier, before any implementer, in both modes. Template is a port of
+the fork's `plan-reviewer-prompt.md`. Evidence-backed plan fixes are applied
+to the plan by the controller and logged; questions that need the human join
+the single batched pre-flight question.
+
+### 4.4 Branch guard
+
+Before the first edit, if the current branch is main/master, the engine
+creates a branch or worktree. "Go ahead" is not consent to commit on main.
+
+### 4.5 Escalation
+
+Only writer roles (implementer, fixer) escalate, through a configured ladder.
+Default ladder: `advisor → sonnet → opus`. The `advisor` rung retries on the
+same model with the harness advisor on; it is used only if `spindle init`
+confirmed a working advisor (a real call returned an answer). Later rungs
+must be strictly stronger (validated against the harness model list).
+Triggers: two failed reviews on the same work item → next rung; BLOCKED for a
+reasoning reason → next rung; BLOCKED for a design reason → plan consultant
+immediately; last rung fails → plan consultant, then `needs-human`.
+Reviewers never escalate. Tier is stored per work item, survives compaction,
+resets when the item commits. Escalations are reported at finish.
+
+### 4.6 Fix rounds
+
+Rounds 1–2 resume the implementer on the same tier (it keeps its files and
+reasoning; cheaper, cache-friendly). Round 3, or any escalation, starts a
+fresh agent with a short summary of what was tried (breaks anchoring on its
+own mistake). Hard cap: 5 rounds, then plan consultant / `needs-human`.
+Resume uses each harness's mechanism (Codex `followup_task`; Claude Code
+messaging a running agent; capability-detected elsewhere).
+
+### 4.7 Rulings
+
+The engine classifies each plan conflict by what the ruling would change:
+
+- **Ruling allowed:** names or file placement inside the task's declared
+  files; an internal helper not exported and not in `produces`; which
+  existing utility to reuse; making the plan match a fact in the code ("plan
+  says `foo()`, the code has `fooBar()`"). Logged to the ledger and the PR
+  body.
+- **Human required:** anything in `produces`/`consumes`, a public interface,
+  a schema or migration, user-visible behaviour, an acceptance criterion or
+  spec line, a new dependency, a file outside the task.
+
+Unclassifiable → ask.
+
+### 4.8 Review rules
+
+- Reviewers judge unspecified behaviour by what a reasonable user would
+  expect (a crash on an unnamed input is not Minor).
+- Reviewers list what they declined to judge, with a reason; the controller
+  rules on each.
+- Reviewers re-read evidence they cannot read instead of re-running tests.
+- Reviews and briefs carry the AGENTS.md / CLAUDE.md files governing the
+  changed files, as binding rules; hunks are widened to their enclosing
+  function (port of the fork's review-context scripts).
+- Final fix wave clears every severity.
+
+## 5. Workflow skills (judgment)
+
+### 5.1 Skill set
+
+| Skill | Fate |
+|---|---|
+| using-spindle (bootstrap) | rewrite, ~200 words; no "1% chance / MUST" shouting |
+| brainstorming | rewrite: upstream 7.x question rules (read the project first, ask only questions that change what gets built, one-reply design approval), builder-check subagent, visual guidance (D13). Every build path goes to the engine (quick mode). |
+| writing-plans | rewrite: task tree, `Spec:` pointer, Review Focus (≤5 implied edge cases, each pinned by a test), path-only file names, no "commit" step, proportion check (plan much longer than spec = warning). Code detail per §13.1. |
+| spindle (the loop) | new: the `next`/`done` loop, the implementer contract, file handoffs. Replaces subagent-driven-development. |
+| finishing | rewrite on top of the forge layer and engine; keeps the PR-template body via file, CI and comment handling, refactor-report triage. |
+| systematic-debugging | port, trimmed; the fix runs as a quick-mode task; upstream fixes (no secret echo, working find-polluter, scenario files removed). |
+| test-driven-development | port trimmed + upstream writing-good-tests rules; implementers run scoped tests only. |
+| requesting / receiving code review | fold into the engine's review templates; receiving keeps "verify before changing, push back with evidence, thread replies". |
+| using-git-worktrees | absorbed into the engine (detection, creation keeping local commits, issue→branch, sweep). |
+| executing-plans, dispatching-parallel-agents, verification-before-completion, writing-skills | dropped (all supported harnesses dispatch subagents; the engine enforces verification; `skill-creator` covers skill authoring). |
+
+Skill files stay under ~500 words where possible (compaction re-attaches only
+the first 20 KB of a skill); detail lives in templates the engine points to.
+A CI lint rejects `$<digit>` in skill text (harnesses substitute skill
+arguments).
+
+### 5.2 Implementer contract
+
+No git writes; own files only; scoped tests only; ask, don't guess; escalate
+with a status (DONE / DONE_WITH_CONCERNS / BLOCKED(reason: context |
+reasoning | design) / NEEDS_CONTEXT); report to a file, return a short form;
+self-review; long commands via `spindle run`; kill only by recorded PID; no
+lingering jobs at report time; read-only search subagents only; advisor only
+when stuck.
+
+### 5.3 Visual work in brainstorming
+
+Two loops before any code: a **UI mock** (wireframe; artifact or HTML; the
+human comments, the agent revises) and a **visual preview** (accurate:
+animation, redesign; browser check, then human comments, then revise). The
+approved mock or preview goes back into the design.
+
+### 5.4 UI checks after code
+
+Ladders, cheapest first; tokens only where scripts cannot judge:
+
+| Tier | What | When |
+|---|---|---|
+| 0 scripted | page loads, console clean, no failed requests, key selectors present, pixel diff vs base | every UI diff; runs with the final checks |
+| 1 text | accessibility-tree snapshot read by the fast tier against acceptance | UI diff with behavioural acceptance |
+| 2 vision | cropped, downscaled screenshots of affected views, strongest tier | visual-accuracy tasks, or pixel changes outside the expected area |
+
+Tiers 1–2 run once after fix waves converge; re-checks are scoped to views
+mapped from the files a fix touched; tier-2 rounds capped at 3; a per-run UI
+token budget in config (exceeded → `needs-human`).
+
+### 5.5 Browser
+
+Detected at init, recorded in config: harness browser tool → chrome-devtools-axi
+→ Chrome DevTools MCP → Playwright → none. The installer offers to install
+axi (needs Node and Chrome) with consent. Without any browser, accurate
+previews and UI checks fall back to human-in-the-loop confirmation; never
+silently skipped.
+
+## 6. Models and configuration
+
+Config layers, last wins: built-in defaults → user file → repo file →
+per-module path overrides → run flag. `spindle init` validates every model
+against the harness model list; `spindle models` shows effective values.
+
+Built-in defaults:
+
+```toml
+[models.claude-code]
+implementer       = { model = "haiku", escalate_to = ["advisor", "sonnet", "opus"] }
+fixer             = { model = "haiku", escalate_to = ["advisor", "sonnet", "opus"] }
+plan_reviewer     = "opus"
+task_reviewer     = "opus"
+final_reviewer    = "opus"
+refactor_reviewer = "opus"
+ui_text           = "haiku"
+ui_vision         = "opus"
+plan_consultant   = "opus"
+
+[models.codex]                       # Artificial Analysis, 2026-12
+implementer   = { model = "gpt-6.1-terra", effort = "high" }   # gpt-6-luna codes below Haiku
+task_reviewer = { model = "gpt-6.2-sol",   effort = "max" }    # gpt-6.3-astra: stronger, 2x Opus price
+# … same pattern for other roles
+
+[models.agy]                         # agent files accept only flash | pro | inherit
+implementer   = "flash"
+task_reviewer = "pro"
+
+[[models.override]]
+paths = ["src/payments/**"]
+implementer = { model = "sonnet" }
+```
+
+Benchmark note (Artificial Analysis, 2026-12): Haiku 5.5 index 37, $1.87 per
+task; Opus 5.5 index 59; gpt-6.1-terra index 51 (38 at medium effort), $0.96
+per task; gpt-6.2-sol index 57, $1.01 per task; gpt-6-luna index 28.
+
+## 7. Executors and handoff contract
+
+One contract for every executor:
+
+- **Input:** a base commit (pushed to a scratch ref, or a `git bundle`) and the
+  brief.
+- **Output:** a patch against the base (`git diff --binary`) plus the report,
+  returned via file, scratch branch (`spindle/<run>/task-N`), or bundle.
+- **Controller:** `spindle integrate` applies with `git apply --3way`,
+  snapshots, builds the review package, reviews, commits.
+
+Executors (config value, all three in scope now): **shared tree** (today's
+model, cheapest); **worktree per implementer** (no collisions; per-worktree
+install cost); **remote VM** (no CPU contention; setup cost, secrets, needs a
+pushed base; per-harness dispatch). Implementers never commit to the feature
+branch; scratch commits on scratch refs are allowed as transport.
+
+## 8. Forge layer
+
+The core is plain git. A Go `forge` interface covers: create change request
+from the repo's template (`.github/`, `.gitlab/merge_request_templates/`,
+`.gitea/`, fallback body), CI status by SHA, review comments (list, reply,
+resolve), merge state, issue → branch. Adapters: GitHub (API / `gh`), GitLab
+(API / `glab`), Forgejo/Gitea/Codeberg (API / `tea`), `none` (local merge;
+CI = local gates). Detected from the remote at init. Jujutsu colocated repos
+work through their git backend. Tested in CI: GitHub, GitLab, Forgejo.
+
+## 9. Distribution and install
+
+- Go binaries for darwin/linux amd64+arm64 and windows amd64 (arm64 later),
+  built in CI and attached to a GitHub release with `checksums.txt` and a
+  signature checked by a key built into the binary.
+- `install.sh` / `install.ps1` download the binary at install time (outside
+  any agent sandbox), verify, then run `spindle install`, which wires each
+  detected harness through its native route (plugin marketplace, plugin,
+  agent files, hooks) and shows every change before applying.
+- `npx skills add stanlrt/spindle -g` gets the skills into 30+ agents.
+- Native plugin installs (e.g. `/plugin install spindle@spindle`) work; the
+  shim `bin/spindle` (+ `bin/spindle.cmd`) fetches the binary on first call
+  when missing (fine on Claude Code; Codex users are pointed to the
+  installer because of the sandbox).
+- Pickup: skill descriptions (all harnesses with skills); session-start
+  bootstrap via hooks where supported (Claude Code; Codex hook trusted once
+  via `/hooks`; Cursor; OpenCode plugin); opt-in marker-fenced block in the
+  project's `AGENTS.md`.
+- The installer adds one permission allow rule for `spindle *` per harness,
+  with consent.
+- License: MIT, crediting obra/superpowers. Install design credited to
+  caveman in the README; no caveman code is copied.
+
+## 10. Harness layer
+
+### 10.1 Capability table (filled by `spindle init`)
+
+| Capability | Fallback when missing |
+|---|---|
+| model per dispatch | role-named agent files; else inherit and tell the human once |
+| available models | next tier from the model list |
+| non-blocking subagents | one blocking parallel call per batch |
+| concurrency / turn / time limits | cap batch size; adjust deadlines; split long tasks |
+| nested subagents | controller pre-search (§10.3) |
+| blocking stop hook | invariant 1 plus skill text |
+| session-start injection | skill descriptions + AGENTS.md block |
+| sandbox / network | state in `.spindle/`; network steps emitted as "needs approval" with the exact command |
+| permission prompts | one `spindle *` allow rule |
+| harness-owned worktree / detached HEAD | no branch creation; hand branch/PR to the harness UI |
+| artifacts | plain HTML file |
+| browser | §5.5 ladder |
+| advisor | rung skipped |
+| resume a running subagent | fresh agent each round |
+
+Engine-owned regardless of harness: background jobs, state, instruction-file
+injection into briefs, shell (single binary), todo tracking.
+
+### 10.2 Known per-harness facts (to verify in CI smoke tests)
+
+- Claude Code: per-dispatch `model`; nested subagents up to 3 layers
+  (`CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH`); advisor (`advisorModel`, must be
+  ≥ main model; works in subagents: UNVERIFIED); SessionStart and blocking
+  Stop hooks.
+- Codex: `spawn_agent` with `model` and `reasoning_effort`, `fork_turns:
+  "none"`; role files in `.codex/agents/*.toml`; `[agents]`
+  `default_subagent_model`, `max_threads` (default 6), `max_depth` (default
+  1: children cannot spawn — installer offers `2` with consent);
+  `followup_task` to resume; `wait_agent` in 5–10 minute stretches; default
+  sandbox blocks network.
+- agy: `invoke_subagent`; custom agents in `.agents/agents/<name>.md`
+  (global `~/.gemini/config/agents/`), frontmatter `model: inherit|flash|pro`;
+  nesting up to 10 levels (grant mechanism UNVERIFIED); artifacts built in.
+- Copilot CLI: custom agents in `.github/agents` / `~/.copilot/agents`;
+  `/fleet`; nesting undocumented; Copilot Free includes the CLI but only auto
+  model selection — testing model-per-role needs Copilot Pro.
+- Cursor: nesting main → L1 → L2 (staff forum reply).
+- OpenCode: children denied the `task` tool by default (UNVERIFIED, conflicting
+  reports); plugin can inject system prompt.
+
+### 10.3 Nested search
+
+`nested_search` per harness in config. True (Claude Code, agy, Cursor; Codex
+with `max_depth = 2`): implementers and reviewers keep the subagent tool for
+read-only search returning `file:line` findings. False (OpenCode, Copilot,
+Codex default): the controller searches before dispatch and puts findings in
+the brief's context slot. Everywhere: a step that changed files outside its
+task fails.
+
+## 11. Repository and development
+
+- Repo: `github.com/stanlrt/spindle` (public). Layout (initial):
+  `cmd/spindle/`, `internal/{engine,state,graph,steps,jobs,forge,harness,config,estimate,review}/`,
+  `skills/`, `templates/`, `docs/`, `install/`.
+- Go stdlib-first; minimal dependencies.
+- Tests: table tests for every state transition; recorded-state regression
+  tests for every stall report (§3.6); golden tests for `next` output; review
+  package and brief scripts ported with their existing test cases; CI smoke
+  test per tested harness and forge.
+- Shared-machine rules for development (4 cores, 7.6 GB): serialize e2e and
+  whole-project checks with `flock /tmp/spindle-<kind>.lock`; cap test
+  workers while iterating; no lingering watchers or dev servers; check only
+  changed files while iterating.
+- Diagrams in D2 with the TALA layout pinned in the file.
+
+## 12. Research notes behind the design
+
+- Anthropic multi-agent research system: agents ~4× chat tokens, multi-agent
+  ~15×; coding is less parallelizable than research.
+- Kim et al. 2025 (Google/MIT, arXiv 2512.08296): multi-agent −39–70% on
+  sequential tasks, up to +81% on decomposable ones; independent agents
+  amplify errors 17.2×; centralized coordination limits it.
+- Cemri et al. (NeurIPS 2025): failures cluster in spec/design, inter-agent
+  misalignment, verification.
+- Cognition: parallel writers make conflicting decisions; single-threaded
+  writes work.
+- ADaPT (NAACL Findings 2024): decompose as needed, on executor failure.
+- Plan detail vs cheap executors (2026-12 survey):
+  - Aider architect/editor (2024-09): prose plans from a strong architect plus
+    a cheaper editor beat the editor alone (o1-preview + Sonnet 82.7% vs Sonnet
+    alone 77.4%).
+  - Anthropic advisor strategy (2026-04): Haiku with an Opus advisor scored
+    41.2% vs 19.7% for Haiku alone on BrowseComp; advice is short plans of
+    400-700 tokens.
+  - obra/superpowers v6.4.2: decision-only plans took about 1/4 of the time
+    and 1/3 of the tokens to write, and executed 9/9 on planted-defect probes on
+    Sonnet 5, the same as full-code plans.
+  - arXiv 2611.04320 (2026-11): prose plans with code excluded lifted small
+    coders; 61% of cross-model pairs matched or beat same-model pairs.
+  - arXiv 2603.26458 (2026-03): strong manager plus weak worker resolved 62%
+    vs 60% for a strong single agent, using a fraction of the strong-model
+    tokens. A weak manager adds nothing.
+  - Gap: no study varies code in the plan with the executor held fixed, and
+    none uses Haiku-class executors on repo tasks.
+
+## 13. Open items
+
+1. **Plan code detail — decided: B, measured early.** Plans record decisions
+   (files, signatures, values, Review Focus); code bodies appear only for
+   algorithms the signature, spec values and tests do not determine. Evidence
+   (§12) supports strong-planner prose plans for cheaper coders; none supports
+   full-code plans; no study tests Haiku-class executors on multi-file agentic
+   work, and none decomposes total cost. So `spindle bench` is built early
+   (order of work, step 2b) to compare B against A (full code for non-trivial
+   logic) on Haiku on real repos, measuring pass rate, fix rounds, escalations,
+   total tokens, cost and wall time. The escalation ladder (§4.5) and
+   per-module tier overrides (§6) are the safety net if Haiku struggles under B.
+2. Copilot Pro subscription needed to test model-per-role on Copilot CLI.
+3. UNVERIFIED harness facts in §10.2, settled by CI smoke tests.
+
+## 14. Order of work
+
+1. This spec (done).
+2. Go engine core: config, state, step graph, `next`/`done`, `run`/jobs,
+   stamping, path classes, size check; ports of `plan-batches`, snapshot,
+   review-package, task-brief, instruction-files.
+   2b. Token/cost/time logging per step and a minimal `spindle bench`
+   (§13.1), early enough to measure plan styles before the skills harden.
+3. Skills rewritten on the engine (using-spindle, brainstorming,
+   writing-plans, spindle loop, finishing, debugging, TDD) and templates
+   (implementer, plan reviewer, task reviewer, final reviewer, refactor
+   reviewer, UI checks).
+4. Executors: shared tree, worktree, remote VM; handoff contract.
+5. Forge adapters: GitHub, GitLab, Forgejo, none.
+6. Harness layer: capability detection, adapters, installer, release
+   pipeline, CI smoke tests per tested harness.
+7. Estimates, the full stall-regression suite, and the rest of `spindle bench`.
+8. Archive the old repo with a banner.

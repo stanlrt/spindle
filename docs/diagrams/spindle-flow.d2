@@ -1,0 +1,102 @@
+vars: {d2-config: {layout-engine: tala; pad: 10}}
+
+direction: down
+
+classes: {
+  model: {style: {stroke: "#c8371e"; stroke-width: 2; fill: "#ffffff"; font-color: "#111111"}}
+  code: {style: {fill: "#111111"; font-color: "#ffffff"; stroke: "#111111"}}
+  cond: {style: {stroke: "#c8371e"; stroke-width: 2; stroke-dash: 4; fill: "#ffffff"; font-color: "#111111"}}
+  condcode: {style: {fill: "#444444"; font-color: "#ffffff"; stroke: "#111111"; stroke-dash: 4}}
+  frame: {style: {fill: "#f4f2ef"; stroke: "#111111"; stroke-dash: 3; font-color: "#111111"}}
+}
+
+skills: Judgment skills {
+  direction: right
+  class: frame
+  brainstorm: "brainstorming\ndesign, you approve" {class: model}
+  plans: "writing-plans\ntask tree, depth ≤ 3\nfiles + produces per node" {class: model}
+  debug: "systematic-debugging\nroot cause + failing test" {class: model}
+  brainstorm -> visual: "visual question"
+  visual -> brainstorm: "approved"
+  visual: "Visual question" {
+    class: frame
+    direction: right
+    mock: "UI mock: wireframe\nartifact or HTML" {class: model}
+    preview: "Visual preview: accurate\nanimation, redesign" {class: model}
+    mock -> mock: "you comment,\nagent revises"
+    preview -> preview: "browser check,\nyou comment, revise"
+  }
+}
+
+engine: "spindle engine (Go): every step comes from spindle next" {
+  direction: right
+  class: frame
+
+  size: "size check\nfiles, modules, interfaces,\nopen questions" {class: code}
+  review_plan: "plan review\nOpus" {class: model}
+  batches: "batches\nplan-batches" {class: code}
+
+  task: Per task {
+    direction: right
+    class: frame
+    implement: "implement\nHaiku, returns patch" {class: model}
+    treview: "task review, Opus\n+ UI check if visual task" {class: model}
+    commit: "commit\ncontroller" {class: code}
+    parent: "parent check\nintegration test when\nlast child commits" {class: code}
+    commit -> parent: "last child\nof a parent"
+    implement -> treview
+    treview -> implement: "fix; tier up\nafter 2 fails"
+    treview -> commit: "clean"
+  }
+
+  final: "Final checks (parallel, same tree)" {
+    grid-columns: 3
+    grid-gap: 10
+    class: frame
+    correct: "correctness review\nOpus" {class: model}
+    refactor: "refactor review\nOpus · code diffs only" {class: cond}
+    ui0: "UI tier 0: pixel diff,\nload, console, selectors\nif ui paths" {class: condcode}
+    schema: "migration up/down\nif schema paths" {class: condcode}
+    infra: "config lint, dry run\nif infra paths" {class: condcode}
+  }
+
+  fixes: "fix wave\nHaiku, all findings at once" {class: model}
+
+  uicheck: "UI tiers 1-2, if ui paths\n1: text snapshot, Haiku (behaviour)\n2: screenshots, Opus (looks; visual task\nor unexpected pixels)" {class: cond}
+
+  gates: "full gates\nonce, scoped by class,\nstamped with tree SHA" {class: code}
+  finish: "finishing\nPR, CI, merge" {class: model}
+
+  size -> review_plan -> batches -> task.implement
+  task.commit -> final: "all tasks"
+  final -> fixes: "findings"
+  fixes -> final: "re-run stale checks only"
+  final -> uicheck: "clean"
+  uicheck -> fixes: "findings (max 3 rounds)"
+  uicheck -> gates: "clean or not ui"
+  final -> gates: "clean, no ui"
+  gates -> finish
+}
+
+infra: Engine infrastructure {
+  grid-columns: 4
+  grid-gap: 10
+  class: frame
+  loop: "next / done\nnever idle" {class: code}
+  run: "spindle run\njobs: PID + tree SHA" {class: code}
+  state: "state on disk\nledger, tiers, config" {class: code}
+  hook: "stop hook\nblocks idle turn end" {class: code}
+}
+
+sweep: "worktree sweep\nafter merge" {class: code}
+
+skills.brainstorm -> engine.size: "one-task plan"
+skills.plans -> engine.size: "plan"
+engine.size -> skills.plans: "too big"
+engine.task.implement -> skills.plans: "outgrew task:\nre-split this node" {style.stroke-dash: 3}
+skills.debug -> engine.size: "fix as one-task plan"
+engine.finish -> sweep: "merged"
+
+legend: |md
+  **Black** = code decides · **Red outline** = model judges · **Dashed** = runs only when its condition holds
+| {near: bottom-center}
