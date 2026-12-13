@@ -37,7 +37,7 @@ func TestLegacyTier(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := legacyTier(tt.tiers, tt.model, tt.effort)
+			got, err := legacyTier("h", tt.tiers, tt.model, tt.effort)
 			if err != nil {
 				t.Fatalf("legacyTier: %v", err)
 			}
@@ -46,8 +46,8 @@ func TestLegacyTier(t *testing.T) {
 			}
 		})
 	}
-	_, err := legacyTier(cc, "gpt-x", "")
-	want := `model "gpt-x" is in no tier (known: fast=haiku, mid=sonnet, strong=opus); add it to [harnesses.<h>.tiers] or use a tier name`
+	_, err := legacyTier("h", cc, "gpt-x", "")
+	want := `model "gpt-x" is in no tier (known: fast=haiku, mid=sonnet, strong=opus); add it to [harnesses.h.tiers] or use a tier name`
 	if err == nil || err.Error() != want {
 		t.Errorf("error = %v, want %q", err, want)
 	}
@@ -79,7 +79,7 @@ func TestMigrateChoice(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := migrateChoice(tt.tiers, tt.in)
+			got, err := migrateChoice("h", tt.tiers, tt.in)
 			if err != nil {
 				t.Fatalf("migrateChoice: %v", err)
 			}
@@ -88,10 +88,10 @@ func TestMigrateChoice(t *testing.T) {
 			}
 		})
 	}
-	if _, err := migrateChoice(cc, legacyChoice{Model: "haiku", EscalateTo: []string{"gpt-x"}}); err == nil {
+	if _, err := migrateChoice("h", cc, legacyChoice{Model: "haiku", EscalateTo: []string{"gpt-x"}}); err == nil {
 		t.Error("unknown rung model: want error")
 	}
-	if _, err := migrateChoice(cc, legacyChoice{Model: "gpt-x"}); err == nil {
+	if _, err := migrateChoice("h", cc, legacyChoice{Model: "gpt-x"}); err == nil {
 		t.Error("unknown model: want error")
 	}
 }
@@ -99,7 +99,7 @@ func TestMigrateChoice(t *testing.T) {
 func TestMigrateRungAndContain(t *testing.T) {
 	cc, _ := migrateFixtures()
 	for in, want := range map[string]string{"advisor": "advisor", "mid": "mid", "opus": "strong"} {
-		got, err := migrateRung(cc, in)
+		got, err := migrateRung("h", cc, in)
 		if err != nil || got != want {
 			t.Errorf("migrateRung(%q) = %q, %v; want %q", in, got, err, want)
 		}

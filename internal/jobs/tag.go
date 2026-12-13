@@ -27,20 +27,20 @@ const (
 	envParent = "SPINDLE_PARENT_JOB"
 )
 
-// ownerMu guards ownerVars and sharedHelpers.
-var ownerMu sync.RWMutex
+// registryMu guards ownerVars and sharedHelpers.
+var registryMu sync.RWMutex
 
 // ownerVars lists the harness owner variables: each names the pid of the
 // harness process that owns the jobs started under it. Harness adapters
-// register theirs with RegisterOwnerEnv. It starts empty. Guarded by ownerMu.
+// register theirs with RegisterOwnerEnv. It starts empty. Guarded by registryMu.
 var ownerVars []string
 
 // RegisterOwnerEnv adds harness owner variables: each names the pid of the
 // harness process that owns jobs started under it. Harness adapters call it
 // at init. Empty names and repeats are ignored. Safe for concurrent use.
 func RegisterOwnerEnv(names ...string) {
-	ownerMu.Lock()
-	defer ownerMu.Unlock()
+	registryMu.Lock()
+	defer registryMu.Unlock()
 	for _, n := range names {
 		if n != "" && !slices.Contains(ownerVars, n) {
 			ownerVars = append(ownerVars, n)
@@ -50,9 +50,9 @@ func RegisterOwnerEnv(names ...string) {
 
 // OwnerEnv returns a copy of the registered owner variables, sorted.
 func OwnerEnv() []string {
-	ownerMu.RLock()
+	registryMu.RLock()
 	out := slices.Clone(ownerVars)
-	ownerMu.RUnlock()
+	registryMu.RUnlock()
 	slices.Sort(out)
 	return out
 }
@@ -65,9 +65,9 @@ func SetSharedHelpers(list []SharedHelper) {
 	for i, h := range list {
 		cp[i] = SharedHelper{Helper: h.Helper, Users: slices.Clone(h.Users)}
 	}
-	ownerMu.Lock()
+	registryMu.Lock()
 	sharedHelpers = cp
-	ownerMu.Unlock()
+	registryMu.Unlock()
 }
 
 // sweepGrace is how long the sweep waits after SIGTERM before SIGKILL.
@@ -151,7 +151,7 @@ type SharedHelper struct {
 }
 
 // sharedHelpers is the registered helper table. It starts empty and is
-// replaced whole by SetSharedHelpers; readers copy under ownerMu.
+// replaced whole by SetSharedHelpers; readers copy under registryMu.
 var sharedHelpers []SharedHelper
 
 // RunToken returns the run token for the worktree root: "run-<runID>-<h>", or
@@ -661,8 +661,8 @@ func helperOf(p TagProc) *SharedHelper {
 	if p.Exe == "" {
 		return nil
 	}
-	ownerMu.RLock()
-	defer ownerMu.RUnlock()
+	registryMu.RLock()
+	defer registryMu.RUnlock()
 	for _, h := range sharedHelpers {
 		if h.Helper == base {
 			return &SharedHelper{Helper: h.Helper, Users: slices.Clone(h.Users)}

@@ -162,7 +162,7 @@ func derive(pl *plan.Plan, cfg *config.Config) {
 		if slices.Contains(t.Risk, model.RiskDataMigration) {
 			continue
 		}
-		if len(pathclass.InClasses(pathclass.Classify(cfg.Classes, t.Files), cfg.TraitClasses(pathclass.Schema))) > 0 {
+		if len(cfg.SchemaPaths(t.Files)) > 0 {
 			t.Risk = append(slices.Clone(t.Risk), model.RiskDataMigration)
 		}
 	}
@@ -592,7 +592,7 @@ func (p *pass) metric(rec *state.StepRecord) {
 func sharedOf(cfg *config.Config) []jobs.SharedHelper {
 	out := make([]jobs.SharedHelper, len(cfg.Processes.Shared))
 	for i, h := range cfg.Processes.Shared {
-		out[i] = jobs.SharedHelper{Helper: h.Helper, Users: slices.Clone(h.Users)}
+		out[i] = jobs.SharedHelper{Helper: h.Helper, Users: h.Users}
 	}
 	return out
 }

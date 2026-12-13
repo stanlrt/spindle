@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/stanlrt/spindle/internal/flock"
+	"github.com/stanlrt/spindle/internal/state"
 	"github.com/stanlrt/spindle/internal/workspace"
 )
 
@@ -32,10 +33,12 @@ var exclusivePoll = 2 * time.Second
 var exclusiveName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 
 // ValidExclusive reports whether arg is a name (1-64 characters of
-// [a-z0-9._-] starting with a letter or digit) or an absolute, clean path.
+// [a-z0-9._-] starting with a letter or digit) or an absolute, clean path
+// without a comma. SPINDLE_EXCLUSIVE splits on commas, so a comma would
+// hide the path from a nested job.
 func ValidExclusive(arg string) bool {
 	if filepath.IsAbs(arg) {
-		return filepath.Clean(arg) == arg
+		return filepath.Clean(arg) == arg && !strings.Contains(arg, ",")
 	}
 	return exclusiveName.MatchString(arg)
 }
@@ -152,27 +155,13 @@ func holderPath(arg, lock string) (string, error) {
 	return filepath.Join(dir, hex.EncodeToString(sum[:])[:16]+".holder"), nil
 }
 
-// writeHolder writes the note atomically: a temp file, then rename.
+// writeHolder writes the note atomically, through a temp file and a rename.
 func writeHolder(path string, n holderNote) error {
 	b, err := json.Marshal(n)
 	if err != nil {
 		return fmt.Errorf("jobs: encode holder note: %w", err)
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".holder-*")
-	if err != nil {
-		return fmt.Errorf("jobs: write holder note: %w", err)
-	}
-	tmp := f.Name()
-	_, werr := f.Write(append(b, '\n'))
-	if err := f.Close(); werr == nil {
-		werr = err
-	}
-	if werr != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("jobs: write holder note: %w", werr)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
+	if err := state.WriteFileAtomicMode(filepath.Dir(path), filepath.Base(path), append(b, '\n'), 0o600); err != nil {
 		return fmt.Errorf("jobs: write holder note: %w", err)
 	}
 	return nil
@@ -267,15 +256,10 @@ func takeExclusive(ctx context.Context, jobsDir string, job Job, log *os.File) (
 				}
 			}
 			if !idle && after > 0 && now.Sub(waitStart) >= after {
-				st := &IdleState{Since: waitStart, WaitsOn: reason}
-				if err := update(jobsDir, job.ID, func(j *Job) { j.Idle = st }); err == nil {
-					idle = true
-				}
+				idle = w.markIdle(waitStart, reason)
 			}
-			if idle && w.hook != nil && !w.busy() {
-				if j, err := Get(jobsDir, job.ID); err == nil && j.Idle != nil {
-					w.inflight = callHookAsync("OnIdle", w.hook, j)
-				}
+			if idle {
+				w.fireIdle()
 			}
 			select {
 			case <-ctx.Done():

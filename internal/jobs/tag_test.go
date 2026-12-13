@@ -1312,9 +1312,9 @@ func useCrashpadHelper(t *testing.T) {
 
 func TestRegisterOwnerEnvIgnoresEmptyAndRepeats(t *testing.T) {
 	t.Cleanup(func() {
-		ownerMu.Lock()
+		registryMu.Lock()
 		ownerVars = nil
-		ownerMu.Unlock()
+		registryMu.Unlock()
 	})
 	RegisterOwnerEnv("", "B_PID", "A_PID", "A_PID")
 	if got := OwnerEnv(); !slices.Equal(got, []string{"A_PID", "B_PID"}) {
@@ -1324,9 +1324,9 @@ func TestRegisterOwnerEnvIgnoresEmptyAndRepeats(t *testing.T) {
 
 func TestOwnerEnvConcurrent(t *testing.T) {
 	t.Cleanup(func() {
-		ownerMu.Lock()
+		registryMu.Lock()
 		ownerVars = nil
-		ownerMu.Unlock()
+		registryMu.Unlock()
 	})
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {

@@ -15,47 +15,58 @@ func (b Branch) Render(typ, slug string) string {
 	return RenderTemplate(b.Name, map[string]string{"type": typ, "slug": slug})
 }
 
-// RenderTemplate replaces each {name} in tmpl with vars[name].
-func RenderTemplate(tmpl string, vars map[string]string) string {
-	var sb strings.Builder
-	for {
-		open := strings.IndexByte(tmpl, '{')
+// placeholderSpan is one closed {name} in a template: the name, and the byte
+// range [start, end) of the whole {name}, braces included.
+type placeholderSpan struct {
+	name       string
+	start, end int
+}
+
+// scanPlaceholders returns each closed {...} in tmpl, in order. A "{" without
+// a closing "}" is literal text.
+func scanPlaceholders(tmpl string) []placeholderSpan {
+	var spans []placeholderSpan
+	for at := 0; ; {
+		open := strings.IndexByte(tmpl[at:], '{')
 		if open < 0 {
-			break
+			return spans
 		}
+		open += at
 		end := strings.IndexByte(tmpl[open:], '}')
 		if end < 0 {
-			break
+			return spans
 		}
 		end += open
-		sb.WriteString(tmpl[:open])
-		if v, ok := vars[tmpl[open+1:end]]; ok {
+		spans = append(spans, placeholderSpan{name: tmpl[open+1 : end], start: open, end: end + 1})
+		at = end + 1
+	}
+}
+
+// RenderTemplate replaces each {name} in tmpl with vars[name]. A name missing
+// from vars stays as written.
+func RenderTemplate(tmpl string, vars map[string]string) string {
+	var sb strings.Builder
+	last := 0
+	for _, p := range scanPlaceholders(tmpl) {
+		sb.WriteString(tmpl[last:p.start])
+		if v, ok := vars[p.name]; ok {
 			sb.WriteString(v)
 		} else {
-			sb.WriteString(tmpl[open : end+1])
+			sb.WriteString(tmpl[p.start:p.end])
 		}
-		tmpl = tmpl[end+1:]
+		last = p.end
 	}
-	sb.WriteString(tmpl)
+	sb.WriteString(tmpl[last:])
 	return sb.String()
 }
 
-// placeholders returns the names inside each closed {...} in tmpl. A "{"
-// without a closing "}" is literal text.
+// placeholders returns the names inside each closed {...} in tmpl.
 func placeholders(tmpl string) []string {
 	var names []string
-	for {
-		open := strings.IndexByte(tmpl, '{')
-		if open < 0 {
-			return names
-		}
-		end := strings.IndexByte(tmpl[open:], '}')
-		if end < 0 {
-			return names
-		}
-		names = append(names, tmpl[open+1:open+end])
-		tmpl = tmpl[open+end+1:]
+	for _, p := range scanPlaceholders(tmpl) {
+		names = append(names, p.name)
 	}
+	return names
 }
 
 // CheckTemplate checks that tmpl is not empty, uses only allowed
@@ -89,7 +100,7 @@ func CheckRoleChoice(role string, rc RoleChoice, override bool) error {
 		return fmt.Errorf("unknown role %q", role)
 	}
 	if TierRank(rc.Tier) < 0 && !(override && rc.Tier == "") {
-		return fmt.Errorf("roles.%s: tier %q is not one of fast, mid, strong", role, rc.Tier)
+		return fmt.Errorf("roles.%s: tier %q is not one of %s", role, rc.Tier, strings.Join(Tiers(), ", "))
 	}
 	for _, rung := range rc.EscalateTo {
 		if TierRank(rung) < 0 && rung != AdvisorRung {
@@ -109,7 +120,7 @@ func CheckTiers(harness string, tiers map[string]TierModel) error {
 	}
 	for _, name := range slices.Sorted(maps.Keys(tiers)) {
 		if TierRank(name) < 0 {
-			return fmt.Errorf("harnesses.%s.tiers: %q is not one of fast, mid, strong", harness, name)
+			return fmt.Errorf("harnesses.%s.tiers: %q is not one of %s", harness, name, strings.Join(Tiers(), ", "))
 		}
 		if tiers[name].Model == "" {
 			return fmt.Errorf("harnesses.%s.tiers.%s: model is empty", harness, name)
@@ -136,9 +147,10 @@ func CheckSharedHelper(i int, h SharedHelper) error {
 
 // CheckTraits checks the traits of one path class.
 func CheckTraits(class string, traits []string) error {
+	allowed := []string{pathclass.Docs, pathclass.Schema}
 	for _, t := range traits {
-		if t != pathclass.Docs && t != pathclass.Schema {
-			return fmt.Errorf("classes.%s: unknown trait %q (allowed: docs, schema)", class, t)
+		if !slices.Contains(allowed, t) {
+			return fmt.Errorf("classes.%s: unknown trait %q (allowed: %s)", class, t, strings.Join(allowed, ", "))
 		}
 	}
 	return nil

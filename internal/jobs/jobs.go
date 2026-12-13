@@ -328,7 +328,13 @@ func supervise(ctx context.Context, jobsDir, id string) (int, error) {
 	var mode string
 	if Admit != nil {
 		now := time.Now()
-		if err := update(jobsDir, id, func(j *Job) { j.QueuedAt = &now }); err != nil {
+		// An exclusive wait already set QueuedAt; keep it so the queue cap
+		// counts the whole wait.
+		if err := update(jobsDir, id, func(j *Job) {
+			if j.QueuedAt == nil {
+				j.QueuedAt = &now
+			}
+		}); err != nil {
 			return 1, err
 		}
 		snapshot, err := Get(jobsDir, id)

@@ -2,6 +2,7 @@ package shellcheck
 
 import (
 	"errors"
+	"regexp"
 	"strings"
 )
 
@@ -9,6 +10,18 @@ import (
 const maxDepth = 8
 
 var errUnbalanced = errors.New("unbalanced quote or substitution")
+
+// heredocWord matches a word that opens a here-doc: "<<WORD", "<<-WORD" or a
+// bare "<<" or "<<-" whose delimiter is the next word. Group 1 is the "-"
+// flag and group 2 the delimiter, empty for a bare operator. A "<<<" here-
+// string does not match: its group 2 starts with "<".
+var heredocWord = regexp.MustCompile(`^[0-9]*<<(-?)([^<].*|)$`)
+
+// heredoc is a here-doc whose body starts on the line after the current one.
+type heredoc struct {
+	delim string
+	strip bool // <<- : leading tabs are ignored on the delimiter line
+}
 
 // lex splits s into simple commands, each a list of words. Command and
 // backtick substitutions are lexed recursively and their commands join the
@@ -18,17 +31,48 @@ func lex(s string, depth int) ([][]string, error) {
 		return nil, nil
 	}
 	var (
-		cmds   [][]string
-		cur    []string
-		word   strings.Builder
-		inWord bool
+		cmds     [][]string
+		cur      []string
+		word     strings.Builder
+		inWord   bool
+		heredocs []heredoc // here-docs opened on this line, bodies still unread
+		pending  *heredoc  // a bare << or <<- was read; the next word is its delimiter
+		quoteAt  = -1      // byte offset in word where quoting began, -1 if none
+		inArith  bool      // inside (( ... )), where << is a shift
+		arithEnd int       // offset of the "))" that closes the arithmetic
 	)
-	endWord := func() {
-		if inWord {
-			cur = append(cur, word.String())
-			word.Reset()
-			inWord = false
+	markQuote := func() {
+		if quoteAt < 0 {
+			quoteAt = word.Len()
 		}
+	}
+	endWord := func() {
+		if !inWord {
+			return
+		}
+		w := word.String()
+		switch {
+		case pending != nil:
+			pending.delim = w
+			heredocs = append(heredocs, *pending)
+			pending = nil
+		case !inArith:
+			// A quoted or escaped << is data, not an operator. The check is
+			// on where quoting began, so a quoted delimiter after << still counts.
+			m := heredocWord.FindStringSubmatch(w)
+			if m != nil && (quoteAt < 0 || quoteAt >= strings.Index(w, "<<")+2) {
+				h := heredoc{delim: m[2], strip: m[1] == "-"}
+				if h.delim == "" {
+					pending = &h
+				} else {
+					heredocs = append(heredocs, h)
+				}
+			}
+		}
+		cur = append(cur, w)
+		word.Reset()
+		inWord = false
+		quoteAt = -1
 	}
 	endCmd := func() {
 		endWord()
@@ -49,12 +93,24 @@ func lex(s string, depth int) ([][]string, error) {
 		return nil
 	}
 	for i := 0; i < len(s); i++ {
+		if inArith && i > arithEnd {
+			inArith = false
+		}
 		c := s[i]
+		if c == '(' && !inWord && !inArith && i+1 < len(s) && s[i+1] == '(' {
+			if k := strings.Index(s[i+2:], "))"); k >= 0 {
+				inArith, arithEnd = true, i+2+k
+			}
+		}
 		switch {
 		case c == ' ' || c == '\t' || c == '\r':
 			endWord()
 		case c == '\n' || c == ';' || c == '|' || c == '(' || c == ')':
 			endCmd()
+			if c == '\n' && len(heredocs) > 0 {
+				i = skipHeredocs(s, i, heredocs)
+				heredocs = nil
+			}
 		case c == '&':
 			if inWord && (strings.HasSuffix(word.String(), ">") || strings.HasSuffix(word.String(), "<")) {
 				word.WriteByte(c)
@@ -70,6 +126,7 @@ func lex(s string, depth int) ([][]string, error) {
 			if i+1 < len(s) {
 				i++
 				if s[i] != '\n' {
+					markQuote()
 					word.WriteByte(s[i])
 					inWord = true
 				}
@@ -79,10 +136,12 @@ func lex(s string, depth int) ([][]string, error) {
 			if end < 0 {
 				return nil, errUnbalanced
 			}
+			markQuote()
 			word.WriteString(s[i+1 : i+1+end])
 			inWord = true
 			i += end + 1
 		case c == '"':
+			markQuote()
 			j := i + 1
 			closed := false
 			for ; j < len(s); j++ {
@@ -93,21 +152,9 @@ func lex(s string, depth int) ([][]string, error) {
 				} else if d == '"' {
 					closed = true
 					break
-				} else if d == '$' && j+1 < len(s) && s[j+1] == '(' {
-					end, err := matchParen(s, j+1)
+				} else if d == '`' || (d == '$' && j+1 < len(s) && s[j+1] == '(') {
+					end, err := substAt(s, j, subst)
 					if err != nil {
-						return nil, err
-					}
-					if err := subst(s[j+2 : end]); err != nil {
-						return nil, err
-					}
-					j = end
-				} else if d == '`' {
-					end, err := matchBacktick(s, j)
-					if err != nil {
-						return nil, err
-					}
-					if err := subst(unescapeBacktick(s[j+1 : end])); err != nil {
 						return nil, err
 					}
 					j = end
@@ -120,21 +167,9 @@ func lex(s string, depth int) ([][]string, error) {
 			}
 			inWord = true
 			i = j
-		case c == '$' && i+1 < len(s) && s[i+1] == '(':
-			end, err := matchParen(s, i+1)
+		case c == '`' || (c == '$' && i+1 < len(s) && s[i+1] == '('):
+			end, err := substAt(s, i, subst)
 			if err != nil {
-				return nil, err
-			}
-			if err := subst(s[i+2 : end]); err != nil {
-				return nil, err
-			}
-			i = end
-		case c == '`':
-			end, err := matchBacktick(s, i)
-			if err != nil {
-				return nil, err
-			}
-			if err := subst(unescapeBacktick(s[i+1 : end])); err != nil {
 				return nil, err
 			}
 			i = end
@@ -145,6 +180,48 @@ func lex(s string, depth int) ([][]string, error) {
 	}
 	endCmd()
 	return cmds, nil
+}
+
+// skipHeredocs returns the index of the byte before the body of the last
+// here-doc in docs. Bodies follow the newline at s[nl] in order; each ends at
+// its delimiter line, or at the end of s. Body lines are data, not commands,
+// so the lexer does not read them.
+func skipHeredocs(s string, nl int, docs []heredoc) int {
+	pos := nl + 1
+	for _, d := range docs {
+		for pos < len(s) {
+			end := strings.IndexByte(s[pos:], '\n')
+			line, next := s[pos:], len(s)
+			if end >= 0 {
+				line, next = s[pos:pos+end], pos+end+1
+			}
+			if d.strip {
+				line = strings.TrimLeft(line, "\t")
+			}
+			pos = next
+			if line == d.delim {
+				break
+			}
+		}
+	}
+	return pos - 1
+}
+
+// substAt runs subst on the command substitution that opens at s[k], either
+// "$(" or a backtick, and returns the index of its closing byte.
+func substAt(s string, k int, subst func(string) error) (int, error) {
+	if s[k] == '`' {
+		end, err := matchBacktick(s, k)
+		if err != nil {
+			return 0, err
+		}
+		return end, subst(unescapeBacktick(s[k+1 : end]))
+	}
+	end, err := matchParen(s, k+1)
+	if err != nil {
+		return 0, err
+	}
+	return end, subst(s[k+2 : end])
 }
 
 // matchParen returns the index of the ")" that closes the "(" at s[open].

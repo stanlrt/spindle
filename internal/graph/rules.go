@@ -1016,7 +1016,7 @@ func (w *walker) finalStage() {
 	if !w.quick {
 		reviews = append(reviews, finalReview)
 	}
-	if pathclass.CodeChanged(w.in.BranchClasses, w.in.Cfg.TraitClasses(pathclass.Docs)) {
+	if pathclass.CodeChanged(w.in.BranchClasses, w.in.Cfg.DocsClasses()) {
 		reviews = append(reviews, finalRefactor)
 	}
 	pending := false
@@ -1191,7 +1191,7 @@ func (w *walker) progress() Progress {
 	if !w.quick {
 		unit(w.unitDone(finalReview, passedStatuses))
 	}
-	if pathclass.CodeChanged(w.in.BranchClasses, w.in.Cfg.TraitClasses(pathclass.Docs)) {
+	if pathclass.CodeChanged(w.in.BranchClasses, w.in.Cfg.DocsClasses()) {
 		unit(w.unitDone(finalRefactor, passedStatuses))
 	}
 	for _, g := range w.gates() {
@@ -1249,7 +1249,7 @@ func (w *walker) reviewsPassed() bool {
 	if !w.quick && !w.unitDone(finalReview, passedStatuses) {
 		return false
 	}
-	return !pathclass.CodeChanged(w.in.BranchClasses, w.in.Cfg.TraitClasses(pathclass.Docs)) || w.unitDone(finalRefactor, passedStatuses)
+	return !pathclass.CodeChanged(w.in.BranchClasses, w.in.Cfg.DocsClasses()) || w.unitDone(finalRefactor, passedStatuses)
 }
 
 // scheduleLeaves is rule 6: it visits the uncommitted leaves longest

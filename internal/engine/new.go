@@ -95,7 +95,8 @@ func newMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	dir, planPath, err := NewArtifact(root, typ, slug, *quick, Options{})
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle new: %v\n", err)
-		if errors.Is(err, errBadType) {
+		var bt badTypeError
+		if errors.As(err, &bt) {
 			return 2
 		}
 		return 1
@@ -119,13 +120,9 @@ func writeJSON(w io.Writer, v any) {
 }
 
 // badTypeError is a change type outside [commit] types; `new` exits 2 on it.
-type badTypeError string
+type badTypeError struct{ msg string }
 
-func (e badTypeError) Error() string { return string(e) }
-
-var errBadType = badTypeError("")
-
-func (badTypeError) Is(target error) bool { _, ok := target.(badTypeError); return ok }
+func (e badTypeError) Error() string { return e.msg }
 
 // NewArtifact computes (and creates) the change folder of a new change and
 // returns it with the plan path. In quick mode it creates nothing and dir is
@@ -136,7 +133,7 @@ func NewArtifact(root string, typ model.ChangeType, slug string, quick bool, o O
 		return "", "", err
 	}
 	if !slices.Contains(cfg.Commit.Types, string(typ)) {
-		return "", "", badTypeError(fmt.Sprintf("type %q is not in [commit] types (allowed: %s)", string(typ), strings.Join(cfg.Commit.Types, ", ")))
+		return "", "", badTypeError{plan.TypeMsg(string(typ), cfg.Commit.Types)}
 	}
 	if quick {
 		scratch, err := workspace.Scratch(root)

@@ -358,9 +358,9 @@ func (ld *loader) apply(idx int, name string, l *layer, md *toml.MetaData) error
 	pick(md, &c.Machine.MaxCPUPressure, l.Machine.MaxCPUPressure, "machine", "max_cpu_pressure")
 	if md.IsDefined("machine", "contain") {
 		switch l.Machine.Contain {
-		case "auto", "on", "off":
+		case ContainAuto, ContainOn, ContainOff:
 		default:
-			return fmt.Errorf("machine.contain must be auto, on or off, got %q", l.Machine.Contain)
+			return fmt.Errorf("machine.contain must be %s, %s or %s, got %q", ContainAuto, ContainOn, ContainOff, l.Machine.Contain)
 		}
 		c.Machine.Contain = l.Machine.Contain
 		ld.mark("machine.contain", idx)
@@ -603,46 +603,44 @@ func (ld *loader) collectLegacy(idx int, name string, l *layer, md *toml.MetaDat
 	return nil
 }
 
+// decodeNameOrTable reads a value given either as a bare name or as an inline
+// table. fromName builds the value from a name; the table decodes into T.
+// hint names both forms in the error for a value that is neither.
+func decodeNameOrTable[T any](md *toml.MetaData, prim toml.Primitive, fromName func(string) T, hint string) (T, error) {
+	var name string
+	if err := md.PrimitiveDecode(prim, &name); err == nil {
+		return fromName(name), nil
+	}
+	var v T
+	if err := md.PrimitiveDecode(prim, &v); err != nil {
+		var zero T
+		return zero, fmt.Errorf("want %s: %w", hint, err)
+	}
+	return v, nil
+}
+
 // decodeChoice reads a role choice given either as a bare tier name or as an
 // inline table with tier, effort and escalate_to.
 func decodeChoice(md *toml.MetaData, prim toml.Primitive) (RoleChoice, error) {
-	var name string
-	if err := md.PrimitiveDecode(prim, &name); err == nil {
-		return RoleChoice{Tier: name}, nil
-	}
-	var choice RoleChoice
-	if err := md.PrimitiveDecode(prim, &choice); err != nil {
-		return RoleChoice{}, fmt.Errorf("want a tier name or { tier, effort, escalate_to } table: %w", err)
-	}
-	return choice, nil
+	return decodeNameOrTable(md, prim, func(name string) RoleChoice {
+		return RoleChoice{Tier: name}
+	}, "a tier name or { tier, effort, escalate_to } table")
 }
 
 // decodeLegacyChoice reads an old model choice given either as a bare model
 // name or as an inline table with model, effort and escalate_to.
 func decodeLegacyChoice(md *toml.MetaData, prim toml.Primitive) (legacyChoice, error) {
-	var name string
-	if err := md.PrimitiveDecode(prim, &name); err == nil {
-		return legacyChoice{Model: name}, nil
-	}
-	var choice legacyChoice
-	if err := md.PrimitiveDecode(prim, &choice); err != nil {
-		return legacyChoice{}, fmt.Errorf("want a model name or { model, effort, escalate_to } table: %w", err)
-	}
-	return choice, nil
+	return decodeNameOrTable(md, prim, func(name string) legacyChoice {
+		return legacyChoice{Model: name}
+	}, "a model name or { model, effort, escalate_to } table")
 }
 
 // decodeTier reads a tier mapping given either as a bare model name or as an
 // inline table with model and effort.
 func decodeTier(md *toml.MetaData, prim toml.Primitive) (TierModel, error) {
-	var name string
-	if err := md.PrimitiveDecode(prim, &name); err == nil {
-		return TierModel{Model: name}, nil
-	}
-	var tm TierModel
-	if err := md.PrimitiveDecode(prim, &tm); err != nil {
-		return TierModel{}, fmt.Errorf("want a model name or { model, effort } table: %w", err)
-	}
-	return tm, nil
+	return decodeNameOrTable(md, prim, func(name string) TierModel {
+		return TierModel{Model: name}
+	}, "a model name or { model, effort } table")
 }
 
 // rawOverride is one override table: paths and one choice per role.
@@ -700,11 +698,6 @@ func (ld *loader) warn(file, old, use string, same bool) {
 	ld.c.Warnings = append(ld.c.Warnings, msg)
 }
 
-// fillHarness names the active harness in a legacyTier error.
-func fillHarness(err error, harness string) error {
-	return errors.New(strings.ReplaceAll(err.Error(), "<h>", harness))
-}
-
 // finalize runs after the last layer. It checks the active harness, translates
 // the legacy keys for it, checks escalation.start and sets Capabilities.
 // Errors name the file that set the key.
@@ -736,7 +729,7 @@ func (ld *loader) finalize() error {
 			continue
 		}
 		file := c.Escalation.layers[tag]
-		tier, err := migrateRung(tiers, value)
+		tier, err := migrateRung(h, tiers, value)
 		if err != nil {
 			return fmt.Errorf("%s: escalation.start.%s: %q is not a tier or advisor", file, tag, value)
 		}
@@ -765,9 +758,9 @@ func (ld *loader) applyLegacy(lg legacyLayer, h string, tiers map[string]TierMod
 			if ld.last(key) >= lg.idx {
 				continue
 			}
-			rc, err := migrateChoice(tiers, roles[role])
+			rc, err := migrateChoice(h, tiers, roles[role])
 			if err != nil {
-				return nil, fmt.Errorf("models.%s.%s: %w", other, role, fillHarness(err, h))
+				return nil, fmt.Errorf("models.%s.%s: %w", other, role, err)
 			}
 			if err := CheckRoleChoice(role, rc, false); err != nil {
 				return nil, fmt.Errorf("models.%s.%s: %w", other, role, err)
@@ -783,9 +776,9 @@ func (ld *loader) applyLegacy(lg legacyLayer, h string, tiers map[string]TierMod
 	for i, t := range lg.overrides {
 		o := RoleOverride{Paths: t.Paths, Roles: map[string]RoleChoice{}}
 		for _, role := range slices.Sorted(maps.Keys(t.Roles)) {
-			rc, err := migrateChoice(tiers, t.Roles[role])
+			rc, err := migrateChoice(h, tiers, t.Roles[role])
 			if err != nil {
-				return nil, fmt.Errorf("models.override: override %d: %s: %w", i+1, role, fillHarness(err, h))
+				return nil, fmt.Errorf("models.override: override %d: %s: %w", i+1, role, err)
 			}
 			if err := CheckRoleChoice(role, rc, true); err != nil {
 				return nil, fmt.Errorf("models.override: override %d: %w", i+1, err)
@@ -875,6 +868,15 @@ func (c *Config) validate() error {
 	for _, t := range thresholds {
 		if t.value <= 0 {
 			return fmt.Errorf("thresholds.%s must be positive, got %d", t.key, t.value)
+		}
+	}
+
+	if len(c.Commit.Types) == 0 {
+		return errors.New("commit.types is empty: every plan would fail")
+	}
+	for _, t := range c.Commit.Types {
+		if !model.ValidTagName(t) {
+			return fmt.Errorf("commit.types: %q is not a kebab-case tag", t)
 		}
 	}
 

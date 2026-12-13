@@ -33,6 +33,11 @@ func VagueSymbol(s string) bool {
 	return true
 }
 
+// TypeMsg is the message for a change type outside the allowed [commit] types.
+func TypeMsg(typ string, allowed []string) string {
+	return fmt.Sprintf("type %q is not in [commit] types (allowed: %s)", typ, strings.Join(allowed, ", "))
+}
+
 // Validate checks the whole tree against l and returns every problem found.
 func (p *Plan) Validate(l Limits) []error {
 	var errs []error
@@ -41,7 +46,7 @@ func (p *Plan) Validate(l Limits) []error {
 	}
 
 	if l.Vocab != nil && !slices.Contains(l.Vocab.Types, string(p.Type)) {
-		add(nil, "spindle-run: type %q is not in [commit] types (allowed: %s)", string(p.Type), strings.Join(l.Vocab.Types, ", "))
+		add(nil, "spindle-run: %s", TypeMsg(string(p.Type), l.Vocab.Types))
 	}
 
 	for _, id := range p.Order {

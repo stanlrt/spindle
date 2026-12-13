@@ -7,6 +7,7 @@ import (
 
 	"github.com/stanlrt/spindle/internal/glob"
 	"github.com/stanlrt/spindle/internal/model"
+	"github.com/stanlrt/spindle/internal/pathclass"
 	"github.com/stanlrt/spindle/internal/workspace"
 )
 
@@ -121,6 +122,14 @@ type Deadlines struct {
 	// running job counts as idle. 0 disables the check.
 	IdleMinutes int `toml:"idle_minutes"`
 }
+
+// Values of [machine] contain: auto probes at job start, on requires
+// containment, off skips it.
+const (
+	ContainAuto = "auto"
+	ContainOn   = "on"
+	ContainOff  = "off"
+)
 
 // Machine holds the host limits that admission checks before starting work. A
 // nil field means the layers did not set it.
@@ -324,6 +333,16 @@ func startIndex(ladder []string, name string) int {
 		}
 	}
 	return len(ladder) - 1
+}
+
+// DocsClasses returns the classes that carry the docs trait (TraitClasses).
+func (c *Config) DocsClasses() []string {
+	return c.TraitClasses(pathclass.Docs)
+}
+
+// SchemaPaths returns the paths in files that fall in a schema-trait class.
+func (c *Config) SchemaPaths(files []string) []string {
+	return pathclass.InClasses(pathclass.Classify(c.Classes, files), c.TraitClasses(pathclass.Schema))
 }
 
 // TraitClasses returns the sorted names of the classes that carry trait: those

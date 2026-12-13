@@ -582,10 +582,10 @@ func memoryCapKB(s Sample, c *Cost, l Limits) int64 {
 // scopeMode maps [machine] contain to the jobs scope mode: "on" and "off"
 // pass through, anything else is "auto".
 func scopeMode(contain string) string {
-	if contain == "on" || contain == "off" {
+	if contain == config.ContainOn || contain == config.ContainOff {
 		return contain
 	}
-	return "auto"
+	return config.ContainAuto
 }
 
 // insideAliveJob reports whether j was started inside the process tree of an
