@@ -13,6 +13,10 @@ direction: right
 "needs-human"
 "committed"
 
+"pending" -> "implementing": "dispatch: Decide emits the implement step" {style: {stroke-dash: 4}}
+"implementing" -> "needs-human": "context rounds over the cap: Decide emits human/context" {style: {stroke-dash: 4}}
+"fixing" -> "needs-human": "cap hit again after guidance: Decide emits human/consultant" {style: {stroke-dash: 4}}
+
 "implementing" -> "checking": "writer-done\n/ record writer"
 "implementing" -> "implementing": "writer-blocked-context\n/ context rounds++"
 "implementing" -> "implementing": "writer-blocked-reasoning\n[rung left]\n/ escalate"
@@ -31,7 +35,7 @@ direction: right
 "reviewing" -> "fixing": "review-fail\n[fix round remains]\n/ rounds++, failed++, record minor findings, escalate after 2 failed reviews"
 "reviewing" -> "consulting": "review-fail\n/ rounds++, failed++, record minor findings, escalate after 2 failed reviews"
 "consulting" -> "replanning": "consult-replan\n/ replan"
-"consulting" -> "implementing": "consult-guidance\n/ log guidance"
+"consulting" -> "implementing": "consult-guidance\n/ reset rounds, clamp tier"
 "consulting" -> "needs-human": "consult-needs-human\n/ log needs-human"
 "committing" -> "committed": "commit\n/ reset counters, committed"
 "pending" -> "replanning": "promote\n/ set replan reason"
@@ -43,4 +47,4 @@ direction: right
 "consulting" -> "replanning": "promote\n/ set replan reason"
 "needs-human" -> "replanning": "promote\n/ set replan reason"
 "replanning" -> "pending": "replanned\n/ clear replan"
-"needs-human" -> "pending": "human-answered"
+"needs-human" -> "pending": "human-answered\n/ answer acts as guidance"
