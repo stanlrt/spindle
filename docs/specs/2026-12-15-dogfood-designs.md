@@ -412,6 +412,17 @@ harness wakes a session only for its own events.
   ended.
 - `next`'s `WAIT` line says which applies (`the harness wakes you` or
   `start spindle wait in the background`).
+- Core knows only the `async-wake` capability and `spindle wait`. Each
+  adapter wires its own mechanism (all UNVERIFIED in detail until the
+  adapter's smoke test):
+
+| Harness | Wake mechanism |
+|---|---|
+| Claude Code | async rewake mode of the Stop hook (exit 2 wakes the idle session) |
+| OpenCode | plugin on the session-idle event runs `spindle wait`, then appends a synthetic message |
+| Codex, agy, Copilot CLI | the blocking stop hook runs `spindle wait` up to its hook timeout, then continues the turn with `run spindle next` (Codex/Copilot `block`, agy `continue`) |
+| Cursor | stop hook `followup_message` after a bounded `spindle wait` |
+| any other | the fallback above; with no background shells, a foreground `spindle wait` loop under the shell's time bound |
 
 ### S6.6 Loop skill
 
