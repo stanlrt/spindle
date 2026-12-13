@@ -92,7 +92,7 @@ func startIdleWatch(jobsDir, id string, self int, logPath string) (stop func()) 
 				return true
 			}
 			if !idle && now.Sub(quietStart) >= after {
-				st := &IdleState{Since: quietStart, WaitsOn: WaitsOn(pids)}
+				st := &IdleState{Since: quietStart, WaitsOn: idleWaitsOn(pids, &job)}
 				if err := update(jobsDir, id, func(j *Job) { j.Idle = st }); err == nil {
 					idle = true
 				}
@@ -222,4 +222,22 @@ func joinPIDs(pids []int) string {
 		parts[i] = strconv.Itoa(p)
 	}
 	return strings.Join(parts, ",")
+}
+
+// idleWaitsOn is WaitsOn(pids) plus a note naming the exclusive locks the
+// job holds.
+func idleWaitsOn(pids []int, job *Job) string {
+	w := WaitsOn(pids)
+	if len(job.Exclusive) == 0 {
+		return w
+	}
+	quoted := make([]string, len(job.Exclusive))
+	for i, n := range job.Exclusive {
+		quoted[i] = strconv.Quote(n)
+	}
+	note := "holds exclusive " + strings.Join(quoted, ", ")
+	if w == "" {
+		return note
+	}
+	return w + "; " + note
 }
