@@ -14,6 +14,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -431,17 +432,61 @@ func parseArgs(fs *flag.FlagSet, args []string) ([]string, error) {
 	}
 }
 
-// openHere opens the git repository that contains the working directory.
+var (
+	runRootMu sync.Mutex
+	runRoot   func(cwd string) (string, bool, error)
+)
+
+// RegisterRunRoot stores f as the process-wide finder of the bound run's
+// root, replacing any earlier one. f gets the working directory and returns
+// the root of the run bound to it; ok is false when none is bound. A nil f
+// removes the finder. The jobs commands use the found root, so a run line
+// typed in another checkout reaches the run's worktree.
+func RegisterRunRoot(f func(cwd string) (string, bool, error)) {
+	runRootMu.Lock()
+	defer runRootMu.Unlock()
+	runRoot = f
+}
+
+// openHere opens the repository of the bound run, if the registered finder
+// finds one, else the git repository that contains the working directory.
+// The returned directory is where a job starts: the working directory when it
+// lies inside the repository, else the bound run's root. A finder error, or a
+// found root that does not open, falls back to the working directory.
 func openHere() (*gitx.Repo, string, error) {
 	wd, err := os.Getwd()
 	if err != nil {
 		return nil, "", err
+	}
+	runRootMu.Lock()
+	find := runRoot
+	runRootMu.Unlock()
+	if find != nil {
+		if root, ok, err := find(wd); err == nil && ok {
+			if repo, err := gitx.Open(root); err == nil {
+				if !within(repo.Root, wd) {
+					wd = repo.Root
+				}
+				return repo, wd, nil
+			}
+		}
 	}
 	repo, err := gitx.Open(wd)
 	if err != nil {
 		return nil, "", err
 	}
 	return repo, wd, nil
+}
+
+// within reports whether dir is root or lies below it. dir is resolved
+// through symlinks first, since root comes from git with symlinks resolved
+// while os.Getwd may keep them.
+func within(root, dir string) bool {
+	if real, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = real
+	}
+	rel, err := filepath.Rel(root, dir)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // jobDirs lists the job directories of a repository. The first entry is where
