@@ -1,0 +1,1100 @@
+// Package engine wires every spindle package into the run commands: start,
+// next, done, check, ask, check-ask, new and plan check. All I/O of a run
+// happens here; the decisions come from internal/graph.
+package engine
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/stanlrt/spindle/internal/admit"
+	"github.com/stanlrt/spindle/internal/config"
+	"github.com/stanlrt/spindle/internal/flock"
+	"github.com/stanlrt/spindle/internal/gitx"
+	"github.com/stanlrt/spindle/internal/glob"
+	"github.com/stanlrt/spindle/internal/graph"
+	"github.com/stanlrt/spindle/internal/jobs"
+	"github.com/stanlrt/spindle/internal/metrics"
+	"github.com/stanlrt/spindle/internal/model"
+	"github.com/stanlrt/spindle/internal/pathclass"
+	"github.com/stanlrt/spindle/internal/plan"
+	"github.com/stanlrt/spindle/internal/report"
+	"github.com/stanlrt/spindle/internal/sizecheck"
+	"github.com/stanlrt/spindle/internal/stamp"
+	"github.com/stanlrt/spindle/internal/state"
+	"github.com/stanlrt/spindle/internal/workspace"
+)
+
+const (
+	engineLock   = "engine.lock"
+	lockTimeout  = 10 * time.Minute
+	maxAutoLoops = 20
+)
+
+// ErrNoRun means the workspace has no active run.
+var ErrNoRun = state.ErrNoRun
+
+// Options carries the clock. A nil Now means time.Now.
+type Options struct {
+	Now func() time.Time
+}
+
+func (o Options) now() time.Time {
+	if o.Now == nil {
+		return time.Now().UTC()
+	}
+	return o.Now().UTC()
+}
+
+// hostSample samples the host for the workers line. Tests replace it.
+var hostSample = admit.Host
+
+// pass is one engine pass over the active run. With mark false it is a pure
+// in-memory computation: save, ledger and metrics do nothing.
+type pass struct {
+	ctx    context.Context
+	root   string
+	o      Options
+	mark   bool
+	repo   *gitx.Repo
+	store  *state.Store
+	cfg    *config.Config
+	rs     *state.RunState
+	plan   *plan.Plan
+	errs   []error
+	now    time.Time
+	last   time.Time
+	tree   string
+	unlock func()
+
+	sha         string
+	buffering   bool
+	pendEvents  []state.LedgerEvent
+	pendMetrics []*state.StepRecord
+	workers     int
+	workersN    bool
+}
+
+// openPass opens the active run. With mark it takes the engine lock before
+// it loads anything.
+func openPass(ctx context.Context, root string, o Options, mark bool) (*pass, error) {
+	repo, err := gitx.Open(root)
+	if err != nil {
+		return nil, err
+	}
+	store, err := state.Active(repo.Root)
+	if err != nil {
+		return nil, err
+	}
+	p := &pass{ctx: ctx, root: repo.Root, o: o, mark: mark, repo: repo, store: store, now: o.now()}
+	if mark {
+		unlock, err := flock.Lock(filepath.Join(store.Dir, engineLock), lockTimeout)
+		if err != nil {
+			return nil, err
+		}
+		p.unlock = unlock
+	}
+	if err := p.load(); err != nil {
+		p.close()
+		return nil, err
+	}
+	return p, nil
+}
+
+func (p *pass) close() {
+	if p.unlock != nil {
+		p.unlock()
+		p.unlock = nil
+	}
+}
+
+func (p *pass) load() error {
+	rs, err := p.store.Load()
+	if err != nil {
+		return err
+	}
+	cfg, _, err := config.Load(p.root)
+	if err != nil {
+		return err
+	}
+	p.rs, p.cfg = rs, cfg
+	p.loadPlan()
+	return nil
+}
+
+// loadPlan parses and validates the live plan file. Problems go to p.errs and
+// the plan stays nil on a parse error.
+func (p *pass) loadPlan() {
+	p.plan, p.errs = nil, nil
+	pl, err := plan.ParseFile(p.rs.PlanPath)
+	if err != nil {
+		p.errs = []error{err}
+		return
+	}
+	for _, e := range pl.Validate(p.cfg.Thresholds.PlanLimits()) {
+		p.errs = append(p.errs, e)
+	}
+	derive(pl, p.cfg)
+	p.plan = pl
+}
+
+// derive adds the data-migration risk tag to a leaf that declares a schema
+// file (spec 4.5). The plan file is not changed.
+func derive(pl *plan.Plan, cfg *config.Config) {
+	for _, id := range pl.Leaves() {
+		t := pl.Tasks[id]
+		if slices.Contains(t.Risk, model.RiskDataMigration) {
+			continue
+		}
+		if len(pathclass.Classify(cfg.Classes, t.Files)[pathclass.Schema]) > 0 {
+			t.Risk = append(slices.Clone(t.Risk), model.RiskDataMigration)
+		}
+	}
+}
+
+// stamp returns a time that is never before an earlier one of this pass, so
+// records written in one pass keep their order.
+func (p *pass) stamp() time.Time {
+	t := p.o.now()
+	if !t.After(p.last) {
+		t = p.last.Add(time.Microsecond)
+	}
+	p.last = t
+	return t
+}
+
+func (p *pass) save() error {
+	if !p.mark {
+		return nil
+	}
+	return p.store.Update(func(cur *state.RunState) error {
+		v := cur.Version
+		*cur = *p.rs
+		cur.Version = v
+		return nil
+	})
+}
+
+func (p *pass) ledger(ev state.LedgerEvent) {
+	if ev.Time.IsZero() {
+		ev.Time = p.stamp()
+	}
+	if !p.mark {
+		return
+	}
+	if p.buffering {
+		p.pendEvents = append(p.pendEvents, ev)
+		return
+	}
+	if err := p.store.AppendLedger(ev); err != nil {
+		fmt.Fprintf(os.Stderr, "spindle: ledger: %v\n", err)
+	}
+}
+
+func (p *pass) ledgers(evs []state.LedgerEvent) {
+	for _, ev := range evs {
+		p.ledger(ev)
+	}
+}
+
+func (p *pass) note(step string, task model.TaskID, format string, args ...any) {
+	p.ledger(state.LedgerEvent{Kind: state.KindNote, Step: step, Task: task, Text: fmt.Sprintf(format, args...)})
+}
+
+func (p *pass) snapshot() (string, error) {
+	if p.tree != "" {
+		return p.tree, nil
+	}
+	t, err := p.repo.Snapshot(p.ctx)
+	if err != nil {
+		return "", err
+	}
+	p.tree = t
+	return t, nil
+}
+
+func lit(paths []string) []string {
+	out := make([]string, len(paths))
+	for i, f := range paths {
+		out[i] = glob.LiteralPathspec(f)
+	}
+	return out
+}
+
+// planHash is the hex sha256 of the plan with every checked box unchecked.
+var checkboxRE = regexp.MustCompile(`(?m)^(\s*[-*+] )\[[xX]\]`)
+
+func planHash(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	b = checkboxRE.ReplaceAll(b, []byte("${1}[ ]"))
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// leaf returns the plan task of a task id, or nil.
+func (p *pass) leaf(id model.TaskID) *plan.Task {
+	if p.plan == nil {
+		return nil
+	}
+	return p.plan.Tasks[id]
+}
+
+// leafFiles returns the files of every leaf under t, sorted and unique.
+func leafFiles(pl *plan.Plan, t *plan.Task) []string {
+	if len(t.Children) == 0 {
+		return slices.Clone(t.Files)
+	}
+	var out []string
+	for _, c := range t.Children {
+		if ct := pl.Tasks[c]; ct != nil {
+			out = append(out, leafFiles(pl, ct)...)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// stepTask returns the plan task id a step id names: task-<id>/..., or
+// parent-<id>/...
+func stepTask(id string) model.TaskID {
+	for _, pre := range []string{"task-", "parent-"} {
+		if rest, ok := strings.CutPrefix(id, pre); ok {
+			if t, _, found := strings.Cut(rest, "/"); found {
+				return model.TaskID(t)
+			}
+		}
+	}
+	return ""
+}
+
+// isCommandStep reports ids whose result the engine records from a job.
+func isCommandStep(id string) bool {
+	switch {
+	case strings.HasPrefix(id, "gate/"):
+		return true
+	case strings.HasPrefix(id, "task-") && strings.HasSuffix(id, "/code-check"):
+		return true
+	case strings.HasPrefix(id, "parent-") && strings.HasSuffix(id, "/check"):
+		return true
+	}
+	return false
+}
+
+func baseKey(key string) string {
+	if i := strings.Index(key, state.ArchiveMarker); i >= 0 {
+		return key[:i]
+	}
+	return key
+}
+
+// scopeOf is the stamp scope of a finished step.
+func (p *pass) scopeOf(rec *state.StepRecord, rep *report.Report) ([]string, error) {
+	id := rec.ID
+	declared := func() []string {
+		if t := p.leaf(stepTask(id)); t != nil && strings.HasPrefix(id, "task-") {
+			return lit(t.Files)
+		}
+		return nil
+	}
+	switch {
+	case strings.HasPrefix(id, "task-") && strings.HasSuffix(id, "/review"):
+		if rep != nil && len(rep.Findings) > 0 {
+			if sc, ok, err := p.citedScope(rep.CitedPaths(), rec.Tree, p.rs.BaseCommit); err != nil || ok {
+				return sc, err
+			}
+		}
+		return declared(), nil
+	case id == "final/review" || id == "final/refactor":
+		if rep != nil && len(rep.Findings) > 0 {
+			if sc, ok, err := p.citedScope(rep.CitedPaths(), rec.Tree, p.rs.BaseCommit); err != nil || ok {
+				return sc, err
+			}
+		}
+		names, err := p.repo.DiffNames(p.ctx, p.rs.BaseCommit, rec.Tree)
+		if err != nil {
+			return nil, err
+		}
+		return lit(names), nil
+	case strings.HasPrefix(id, "parent-"):
+		if t := p.leaf(stepTask(id)); t != nil {
+			return lit(leafFiles(p.plan, t)), nil
+		}
+	case strings.HasPrefix(id, "gate/"):
+		return p.gateScope(strings.TrimPrefix(id, "gate/")), nil
+	case strings.HasPrefix(id, "task-"):
+		return declared(), nil
+	}
+	return nil, nil
+}
+
+// citedScope turns the paths a report cites into a stamp scope. A path the
+// reviewer typed (with a line suffix, another case, absolute or outside the
+// repo) would name no file and never go stale, or break the comparison. So
+// the scope is the cited paths only when each one is clean, repo-relative and
+// an entry of one of trees; otherwise ok is false and the caller uses its
+// declared scope.
+func (p *pass) citedScope(cited []string, trees ...string) (scope []string, ok bool, err error) {
+	known := map[string]bool{}
+	for _, t := range trees {
+		out, err := p.repo.Git(p.ctx, "ls-tree", "-r", "--name-only", "-z", t)
+		if err != nil {
+			return nil, false, err
+		}
+		for _, n := range strings.Split(out, "\x00") {
+			if n != "" {
+				known[n] = true
+			}
+		}
+	}
+	for _, c := range cited {
+		if c == "" || path.Clean(c) != c || filepath.IsAbs(c) || strings.HasPrefix(c, "../") || !known[c] {
+			return nil, false, nil
+		}
+	}
+	return lit(cited), true, nil
+}
+
+// stampScope is the scope a stamp comparison uses. The live plan file is
+// left out: a checkbox tick must not make a recorded result stale (a real
+// plan change is drift, which planHash sees).
+func (p *pass) stampScope(scope []string) []string {
+	if p.rs.Mode == "quick" {
+		return scope
+	}
+	rel, err := filepath.Rel(p.root, p.rs.PlanPath)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		return scope
+	}
+	rel = filepath.ToSlash(rel)
+	if len(scope) == 0 {
+		return []string{":(exclude,literal)" + rel}
+	}
+	rest := slices.DeleteFunc(slices.Clone(scope), func(sp string) bool { return sp == glob.LiteralPathspec(rel) })
+	if len(rest) == 0 {
+		return scope
+	}
+	// A class glob may match the plan file too: exclude it explicitly.
+	return append(rest, ":(exclude,literal)"+rel)
+}
+
+// gateScope is the class globs of the gate's class; the always class and an
+// unknown gate cover the whole tree (empty scope).
+func (p *pass) gateScope(name string) []string {
+	if slices.ContainsFunc(p.cfg.Gates["always"], func(g config.Gate) bool { return g.Name == name }) {
+		return nil
+	}
+	classes := make([]string, 0, len(p.cfg.Gates))
+	for c := range p.cfg.Gates {
+		classes = append(classes, c)
+	}
+	sort.Strings(classes)
+	for _, c := range classes {
+		if slices.ContainsFunc(p.cfg.Gates[c], func(g config.Gate) bool { return g.Name == name }) {
+			return slices.Clone(p.cfg.Classes[c])
+		}
+	}
+	return nil
+}
+
+// refreshTiers recomputes the start tier of every leaf that has not started
+// writing (no BaseTree, no live writer record, not committed): a plan change
+// may have altered its risk tags or files. Items are created at the first
+// implement emission, not here.
+func (p *pass) refreshTiers() {
+	if p.plan == nil {
+		return
+	}
+	for _, id := range p.plan.Leaves() {
+		it := p.rs.Items[id]
+		if it == nil || it.Committed || it.BaseTree != "" || it.Rounds != 0 {
+			continue
+		}
+		started := false
+		for key := range p.rs.Steps {
+			if strings.HasPrefix(key, "task-"+string(id)+"/implement") || strings.HasPrefix(key, "task-"+string(id)+"/fix-") {
+				started = true
+			}
+		}
+		if !started {
+			it.Tier = graph.StartTier(p.cfg, p.plan.Tasks[id])
+		}
+	}
+}
+
+// jobFinished reports a job that has ended or whose processes are gone.
+func jobFinished(j jobs.Job, now time.Time) bool {
+	return j.Ended != nil || jobs.State(j, now) == jobs.StateLost
+}
+
+// jobInfraExit reports a finished job that ended without a result of its own
+// (see jobs.InfraExit).
+func jobInfraExit(j jobs.Job, now time.Time) bool {
+	return jobFinished(j, now) && jobs.InfraExit(&j)
+}
+
+// jobResult reports a finished job whose exit is a result. A job the engine
+// stopped itself is neither a result nor an infrastructure exit.
+func jobResult(j jobs.Job, now time.Time) bool {
+	return jobFinished(j, now) && !j.Stopped && !jobs.InfraExit(&j)
+}
+
+// jobIndex returns the position of job id in js, or -1.
+func jobIndex(js []jobs.Job, id string) int {
+	return slices.IndexFunc(js, func(j jobs.Job) bool { return j.ID == id })
+}
+
+// collectedIdx is the position of the last job of step whose result (or
+// human answer) the run already holds.
+func (p *pass) collectedIdx(js []jobs.Job, step string) int {
+	best := -1
+	for key, r := range p.rs.Steps {
+		if r.JobID == "" {
+			continue
+		}
+		if baseKey(key) == step || key == "human/job-"+step {
+			best = max(best, jobIndex(js, r.JobID))
+		}
+	}
+	return best
+}
+
+// jobsByStep groups command-step jobs, keeping list order.
+func jobsByStep(all []jobs.Job) map[string][]jobs.Job {
+	m := map[string][]jobs.Job{}
+	for _, j := range all {
+		if isCommandStep(j.Step) {
+			m[j.Step] = append(m[j.Step], j)
+		}
+	}
+	return m
+}
+
+// collect turns finished command jobs into step records.
+func (p *pass) collect(all []jobs.Job) error {
+	by := jobsByStep(all)
+	steps := make([]string, 0, len(by))
+	for s := range by {
+		steps = append(steps, s)
+	}
+	sort.Strings(steps)
+	for _, s := range steps {
+		js := by[s]
+		if slices.ContainsFunc(js, jobs.Alive) {
+			continue
+		}
+		after := p.collectedIdx(js, s)
+		var res *jobs.Job
+		for i := after + 1; i < len(js); i++ {
+			if jobResult(js[i], p.now) {
+				res = &js[i]
+			}
+		}
+		if res == nil {
+			continue
+		}
+		rec := &state.StepRecord{
+			ID: s, Kind: model.StepKindCommand, Task: stepTask(s), State: state.StepDone,
+			Tree: res.Tree, JobID: res.ID, Started: res.Started.UTC(), Ended: p.stamp(),
+		}
+		if prev := p.rs.Steps[s]; prev != nil {
+			rec.Attempt = prev.Attempt
+		}
+		rec.Attempt++
+		if *res.ExitCode == 0 {
+			rec.Status = model.StatusPass
+		} else {
+			rec.Status = model.StatusFail
+			rec.Inputs = []string{res.Log}
+		}
+		sc, err := p.scopeOf(rec, nil)
+		if err != nil {
+			return err
+		}
+		rec.Scope = sc
+		p.finishRecord(rec, nil)
+	}
+	return nil
+}
+
+// finishRecord stores a finished record, applies it to the item state and
+// records its metrics.
+func (p *pass) finishRecord(rec *state.StepRecord, rep *report.Report) {
+	p.rs.Steps[rec.ID] = rec
+	var files []string
+	if strings.HasPrefix(rec.ID, "task-") {
+		if t := p.leaf(rec.Task); t != nil {
+			files = t.Files
+		}
+	}
+	p.ledgers(graph.Apply(p.rs, rec, rep, p.cfg, files))
+	p.metric(rec)
+}
+
+// flush writes the ledger events and metrics a buffering pass held back. A
+// pass buffers until its state is saved, so a failed pass writes neither and
+// a retry never duplicates a line.
+func (p *pass) flush() {
+	p.buffering = false
+	for _, ev := range p.pendEvents {
+		p.ledger(ev)
+	}
+	for _, rec := range p.pendMetrics {
+		p.metric(rec)
+	}
+	p.pendEvents, p.pendMetrics = nil, nil
+}
+
+func (p *pass) metric(rec *state.StepRecord) {
+	if !p.mark {
+		return
+	}
+	if p.buffering {
+		c := *rec
+		p.pendMetrics = append(p.pendMetrics, &c)
+		return
+	}
+	e := metrics.Entry{
+		Run: p.rs.ID, Label: p.rs.Label, Mode: p.rs.Mode, Step: rec.ID, Kind: rec.Kind,
+		Role: rec.Role, Task: rec.Task, Model: rec.Model, Tier: rec.Tier, Round: rec.Round,
+		Status: rec.Status, InputTokens: rec.InputTokens, OutputTokens: rec.OutputTokens,
+		TotalTokens: rec.Tokens, Started: rec.Started, Ended: rec.Ended,
+	}
+	if t := p.leaf(rec.Task); t != nil && strings.HasPrefix(rec.ID, "task-") {
+		for _, r := range t.Risk {
+			e.Risk = append(e.Risk, string(r))
+		}
+	}
+	if err := metrics.Record(p.root, e, p.cfg.Prices); err != nil {
+		fmt.Fprintf(os.Stderr, "spindle: metrics: %v\n", err)
+	}
+}
+
+// sparesOf converts the configured spare entries.
+func sparesOf(cfg *config.Config) []jobs.Spare {
+	out := make([]jobs.Spare, len(cfg.Processes.Spare))
+	for i, s := range cfg.Processes.Spare {
+		out[i] = jobs.Spare{Exe: s.Exe, Arg: s.Arg}
+	}
+	return out
+}
+
+// sweep kills the leftovers of steps that ended.
+func (p *pass) sweep() {
+	steps := map[string]jobs.StepEnd{}
+	for key, r := range p.rs.Steps {
+		id := baseKey(key)
+		cur, seen := steps[id]
+		switch {
+		case key == id:
+			steps[id] = jobs.StepEnd{Running: r.State == state.StepRunning, Ended: r.Ended}
+		case !seen:
+			steps[id] = jobs.StepEnd{Ended: r.Ended}
+		case !cur.Running && r.Ended.After(cur.Ended) && p.rs.Steps[id] == nil:
+			steps[id] = jobs.StepEnd{Ended: r.Ended}
+		}
+	}
+	killed, err := jobs.SweepTagged(p.store.JobsDir(), jobs.RunToken(p.root, p.rs.ID), steps, p.rs.Finished != nil, sparesOf(p.cfg))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "spindle: sweep: %v\n", err)
+		return
+	}
+	ids := make([]string, 0, len(killed))
+	for s := range killed {
+		ids = append(ids, s)
+	}
+	sort.Strings(ids)
+	for _, s := range ids {
+		name := s
+		if name == "" {
+			name = "(no step)"
+		}
+		p.note(s, stepTask(s), "killed %d leftover processes of %s", killed[s], name)
+	}
+}
+
+// facts builds the Decide input.
+func (p *pass) facts() (graph.Input, error) {
+	tree, err := p.snapshot()
+	if err != nil {
+		return graph.Input{}, err
+	}
+	in := graph.Input{Run: p.rs, Plan: p.plan, Cfg: p.cfg, Now: p.now, PlanErrors: p.errs,
+		Stale: map[string]bool{}, JobAlive: map[string]bool{}, JobStale: map[string]bool{},
+		JobState: map[string]string{}, InfraExits: map[string]int{}}
+	for id, r := range p.rs.Steps {
+		if r.State != state.StepDone || r.Tree == "" || state.Archived(id) || !stampedStep(id) {
+			continue
+		}
+		s, err := stamp.Stale(p.ctx, p.repo, stamp.Stamp{Tree: r.Tree, Scope: p.stampScope(r.Scope)}, tree)
+		if err != nil {
+			return in, err
+		}
+		in.Stale[id] = s
+	}
+	names, err := p.repo.DiffNames(p.ctx, p.rs.BaseCommit, tree)
+	if err != nil {
+		return in, err
+	}
+	in.BranchClasses = pathclass.Classify(p.cfg.Classes, names)
+	head, err := p.repo.HeadTree(p.ctx)
+	if err != nil {
+		return in, err
+	}
+	dirty, err := p.repo.DiffNames(p.ctx, head, tree)
+	if err != nil {
+		return in, err
+	}
+	for _, d := range dirty {
+		if !slices.Contains(p.rs.StartDirty, d) && !p.isPlanFile(d) {
+			in.DirtyPaths = append(in.DirtyPaths, d)
+		}
+	}
+	all, err := jobs.List(p.store.JobsDir())
+	if err != nil {
+		return in, err
+	}
+	in.Jobs = all
+	for _, j := range all {
+		in.JobState[j.ID] = jobs.State(j, p.now)
+		if jobs.Alive(j) {
+			in.JobAlive[j.ID] = true
+			if j.Tree != "" {
+				sc, _ := p.scopeOf(&state.StepRecord{ID: j.Step, Task: stepTask(j.Step)}, nil)
+				s, err := stamp.Stale(p.ctx, p.repo, stamp.Stamp{Tree: j.Tree, Scope: p.stampScope(sc)}, tree)
+				if err != nil {
+					return in, err
+				}
+				in.JobStale[j.ID] = s
+			}
+		}
+	}
+	for step, js := range jobsByStep(all) {
+		after := p.collectedIdx(js, step)
+		n := 0
+		for i := after + 1; i < len(js); i++ {
+			if jobInfraExit(js[i], p.now) {
+				n++
+			}
+		}
+		in.InfraExits[step] = n
+	}
+	if p.plan != nil {
+		in.LeafChecks = map[model.TaskID]sizecheck.Verdict{}
+		if p.rs.Mode == "quick" {
+			if ls := p.plan.Leaves(); len(ls) == 1 {
+				v := sizecheck.Quick(p.root, p.plan.Tasks[ls[0]], p.cfg)
+				in.QuickCheck = &v
+			}
+		} else {
+			for _, id := range p.plan.Leaves() {
+				in.LeafChecks[id] = sizecheck.Leaf(p.root, p.plan.Tasks[id], p.cfg)
+			}
+		}
+	}
+	return in, nil
+}
+
+// stampedStep lists the records whose staleness Decide reads.
+func stampedStep(id string) bool {
+	switch {
+	case strings.HasPrefix(id, "task-"):
+		return strings.HasSuffix(id, "/code-check") || strings.HasSuffix(id, "/review")
+	case strings.HasPrefix(id, "parent-"):
+		return strings.HasSuffix(id, "/check")
+	}
+	return id == "final/review" || id == "final/refactor" || strings.HasPrefix(id, "gate/")
+}
+
+// isPlanFile reports the live plan file when only checkbox marks changed.
+func (p *pass) isPlanFile(rel string) bool {
+	if p.rs.Mode == "quick" {
+		return false
+	}
+	abs := filepath.Join(p.root, rel)
+	if abs != p.rs.PlanPath {
+		return false
+	}
+	h, err := planHash(abs)
+	return err == nil && h == p.rs.PlanHash
+}
+
+// drift detects a plan changed outside the engine.
+func (p *pass) drift() error {
+	h, err := planHash(p.rs.PlanPath)
+	if err != nil || h == p.rs.PlanHash {
+		return nil
+	}
+	if err := p.adoptPlan(h); err != nil {
+		return err
+	}
+	delete(p.rs.Steps, "size-check")
+	// A running plan review stays: the controller edits the plan before it
+	// reports "fixed".
+	if r := p.rs.Steps["plan-review"]; r == nil || r.State != state.StepRunning {
+		delete(p.rs.Steps, "plan-review")
+	}
+	delete(p.rs.Steps, "batches")
+	p.rs.Batches = nil
+	p.ledger(state.LedgerEvent{Kind: state.KindPlanDrift, Text: fmt.Sprintf("plan changed; now version %d", p.rs.PlanVersion)})
+	p.loadPlan()
+	return p.save()
+}
+
+// adoptPlan records a new plan version: it copies the file, updates the hash,
+// hands the uncommitted work of tasks the plan no longer has as leaves to
+// PendingBases and, in commit mode, commits the change folder. With mark
+// false it only updates the in-memory state.
+func (p *pass) adoptPlan(hash string) error {
+	p.rs.PlanHash = hash
+	p.rs.PlanVersion++
+	if !p.mark {
+		return nil
+	}
+	b, err := os.ReadFile(p.rs.PlanPath)
+	if err != nil {
+		return err
+	}
+	dst := p.store.PlanCopyPath(p.rs.PlanVersion)
+	if err := os.WriteFile(dst, b, 0o644); err != nil {
+		return err
+	}
+	pl, err := plan.ParseFile(p.rs.PlanPath)
+	if err != nil {
+		return nil
+	}
+	if err := p.releaseOrphans(pl); err != nil {
+		return err
+	}
+	return p.commitPlanFolderOrAsk(pl)
+}
+
+func errJoin(errs []error) error {
+	if len(errs) == 0 {
+		return nil
+	}
+	return errors.Join(errs...)
+}
+
+// Next runs one pass and returns the ready steps. Ready agent, human, control
+// and finish steps are marked running; ready auto actions have been run.
+func Next(ctx context.Context, repoRoot string, o Options) (graph.Decision, error) {
+	return runPass(ctx, repoRoot, o, true)
+}
+
+// Check computes the same decision as Next without taking the lock or
+// writing anything. Ready auto actions are reported, not run.
+func Check(ctx context.Context, repoRoot string, o Options) (graph.Decision, error) {
+	return runPass(ctx, repoRoot, o, false)
+}
+
+func runPass(ctx context.Context, root string, o Options, mark bool) (graph.Decision, error) {
+	p, err := openPass(ctx, root, o, mark)
+	if err != nil {
+		return graph.Decision{}, err
+	}
+	defer p.close()
+	if p.rs.Finished != nil {
+		return graph.Decision{Done: true, Phase: graph.RunFinished}, nil
+	}
+	if err := p.drift(); err != nil {
+		return graph.Decision{}, err
+	}
+	if p.mark {
+		p.sweep()
+	}
+	all, err := jobs.List(p.store.JobsDir())
+	if err != nil {
+		return graph.Decision{}, err
+	}
+	if err := p.collect(all); err != nil {
+		return graph.Decision{}, err
+	}
+	p.refreshTiers()
+	if err := p.save(); err != nil {
+		return graph.Decision{}, err
+	}
+	var d graph.Decision
+	for i := 0; ; i++ {
+		in, err := p.facts()
+		if err != nil {
+			return graph.Decision{}, err
+		}
+		d = graph.Decide(in)
+		if !p.mark {
+			break
+		}
+		var autos []graph.Action
+		for _, a := range d.Ready {
+			if a.Step.Kind == model.StepKindAuto {
+				autos = append(autos, a)
+			}
+		}
+		if len(autos) == 0 {
+			break
+		}
+		if i >= maxAutoLoops {
+			return graph.Decision{}, fmt.Errorf("engine: auto actions did not settle after %d loops", maxAutoLoops)
+		}
+		for _, a := range autos {
+			if err := p.runAuto(a); err != nil {
+				// A failing auto action never stalls the run: Decide turns
+				// it into human/auto-<step> with the error.
+				if p.rs.AutoFailures == nil {
+					p.rs.AutoFailures = map[string]string{}
+				}
+				p.rs.AutoFailures[a.Step.ID] = err.Error()
+				p.note(a.Step.ID, a.Step.Task, "auto action failed: %v", err)
+				if err := p.save(); err != nil {
+					return graph.Decision{}, err
+				}
+			} else if _, failed := p.rs.AutoFailures[a.Step.ID]; failed {
+				delete(p.rs.AutoFailures, a.Step.ID)
+			}
+		}
+	}
+	if p.mark {
+		if err := p.markRunning(&d); err != nil {
+			return graph.Decision{}, err
+		}
+		p.writeStatus(&d, p.liveSteps(all))
+	}
+	return d, nil
+}
+
+// liveSteps lists the command steps that have an alive job.
+func (p *pass) liveSteps(all []jobs.Job) []string {
+	var out []string
+	for _, j := range all {
+		if j.Step != "" && isCommandStep(j.Step) && jobs.Alive(j) && !slices.Contains(out, j.Step) {
+			out = append(out, j.Step)
+		}
+	}
+	return out
+}
+
+// checkFolderName rejects a plan inside an artifacts change folder whose
+// spindle-run type or slug differs from the folder name.
+func checkFolderName(base, planPath string, pl *plan.Plan) error {
+	rel, err := filepath.Rel(base, filepath.Dir(planPath))
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || strings.Contains(rel, string(filepath.Separator)) {
+		return nil
+	}
+	stem := fmt.Sprintf("%s-%s", pl.Type, pl.Slug)
+	re := regexp.MustCompile(`^\d{4}-\d{2}-\d{2}-` + regexp.QuoteMeta(stem) + `(-\d+)?$`)
+	if !re.MatchString(rel) {
+		return fmt.Errorf("plan is in change folder %s but its spindle-run block says %s", rel, stem)
+	}
+	return nil
+}
+
+// artifactBase returns the directory that holds change folders.
+func artifactBase(root string, cfg *config.Config) (string, error) {
+	if cfg.Artifacts.Mode == "local" {
+		hist, err := workspacePath(root)
+		return hist, err
+	}
+	return filepath.Join(root, cfg.Artifacts.Dir), nil
+}
+
+// Start begins a run for the plan at planPath.
+func Start(ctx context.Context, repoRoot, planPath string, quick bool, label string, replace bool, o Options) (*state.Store, error) {
+	repo, err := gitx.Open(repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	root := repo.Root
+	abs, err := filepath.Abs(planPath)
+	if err != nil {
+		return nil, err
+	}
+	cfg, _, err := config.Load(root)
+	if err != nil {
+		return nil, err
+	}
+	pl, err := plan.ParseFile(abs)
+	if err != nil {
+		return nil, err
+	}
+	if errs := pl.Validate(cfg.Thresholds.PlanLimits()); len(errs) > 0 {
+		return nil, errJoin(errs)
+	}
+	if quick && len(pl.Tasks) != 1 {
+		return nil, fmt.Errorf("quick mode needs a one-task plan; %s has %d tasks", planPath, len(pl.Tasks))
+	}
+	if !quick {
+		if base, err := artifactBase(root, cfg); err == nil {
+			if err := checkFolderName(base, abs, pl); err != nil {
+				return nil, err
+			}
+		}
+	}
+	now := o.now()
+
+	// Two starts at once would both read the old run and both replace it.
+	wsDir, err := workspace.Ensure(root)
+	if err != nil {
+		return nil, err
+	}
+	unlockStart, err := flock.Lock(filepath.Join(wsDir, "start.lock"), lockTimeout)
+	if err != nil {
+		return nil, err
+	}
+	defer unlockStart()
+
+	// An unfinished active run is replaced or refused; it is abandoned only
+	// once every step that can fail has passed.
+	abandonOld := false
+	if old, err := state.Active(root); err == nil {
+		if ors, err := old.Load(); err == nil && ors.Finished == nil {
+			if !replace {
+				return nil, fmt.Errorf("run %s is active and unfinished (use --new to abandon it)", ors.ID)
+			}
+			abandonOld = true
+		}
+	}
+
+	branch, err := repo.CurrentBranch(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if branch == "" || branch == "main" || branch == "master" {
+		name := fmt.Sprintf("%s/%s", pl.Type, pl.Slug)
+		for n := 2; ; n++ {
+			if _, err := repo.Git(ctx, "rev-parse", "--verify", "--quiet", "refs/heads/"+name); err != nil {
+				break
+			}
+			name = fmt.Sprintf("%s/%s-%d", pl.Type, pl.Slug, n)
+		}
+		if _, err := repo.Git(ctx, "switch", "-c", name); err != nil {
+			return nil, err
+		}
+		branch = name
+	}
+
+	boot := &pass{ctx: ctx, root: root, o: o, mark: true, repo: repo, cfg: cfg, now: now}
+	if !quick && cfg.Artifacts.Mode == "commit" {
+		if folder, ok := changeFolder(root, cfg.Artifacts.Dir, abs); ok {
+			var paths []string
+			for _, f := range []string{"spec.md", "plan.md"} {
+				if _, err := os.Stat(filepath.Join(root, folder, f)); err == nil {
+					paths = append(paths, folder+"/"+f)
+				}
+			}
+			sub := fmt.Sprintf("%s: spec and plan for %s", pl.Type, pl.Slug)
+			if _, _, err := commitPaths(boot, paths, boot.message(sub, "")); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	tree, err := repo.Snapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	head, err := repo.HeadTree(ctx)
+	if err != nil {
+		return nil, err
+	}
+	dirty, err := repo.DiffNames(ctx, head, tree)
+	if err != nil {
+		return nil, err
+	}
+	baseCommit, err := repo.Git(ctx, "rev-parse", "HEAD")
+	if err != nil {
+		return nil, err
+	}
+	hash, err := planHash(abs)
+	if err != nil {
+		return nil, err
+	}
+	id := now.UTC().Format("20060102-150405") + "-" + pl.Slug
+	for n := 2; ; n++ {
+		if _, err := os.Stat(state.Open(root, id).Dir); err != nil {
+			break
+		}
+		id = fmt.Sprintf("%s-%s-%d", now.UTC().Format("20060102-150405"), pl.Slug, n)
+	}
+	store := state.Open(root, id)
+	mode := "plan"
+	planRef := abs
+	if quick {
+		mode = "quick"
+		planRef = store.PlanCopyPath(1)
+	}
+	rs := &state.RunState{ID: id, PlanPath: planRef, Mode: mode, Label: label, BaseCommit: baseCommit,
+		Branch: branch, Created: now.UTC(), StartDirty: dirty, PlanHash: hash, PlanVersion: 1}
+	if abandonOld {
+		if err := abandon(ctx, root, o); err != nil {
+			return nil, err
+		}
+	}
+	// The run becomes current only after its plan copy and directories
+	// exist, so a concurrent pass never sees it half made.
+	store, err = state.CreateRun(root, rs)
+	if err != nil {
+		return nil, err
+	}
+	unlock, err := flock.Lock(filepath.Join(store.Dir, engineLock), lockTimeout)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	b, err := os.ReadFile(abs)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(store.PlanCopyPath(1), b, 0o644); err != nil {
+		return nil, err
+	}
+	for _, d := range []string{"questions", "answers"} {
+		if err := os.MkdirAll(filepath.Join(store.Dir, d), 0o755); err != nil {
+			return nil, err
+		}
+	}
+	if err := store.MakeCurrent(); err != nil {
+		return nil, err
+	}
+	if scratch, err := workspaceScratch(root); err == nil {
+		spare := sparesOf(cfg)
+		if _, err := jobs.SweepTagged(filepath.Join(scratch, "jobs"), jobs.RunToken(root, ""), nil, false, spare); err != nil {
+			fmt.Fprintf(os.Stderr, "spindle: sweep scratch jobs: %v\n", err)
+		}
+	}
+	p := &pass{ctx: ctx, root: root, o: o, mark: true, repo: repo, store: store, cfg: cfg, now: now}
+	if p.rs, err = store.Load(); err != nil {
+		return nil, err
+	}
+	p.writeStatus(nil, nil)
+	return store, nil
+}
+
+// abandon marks the active run abandoned: summary, jobs stopped, sweep.
+func abandon(ctx context.Context, root string, o Options) error {
+	p, err := openPass(ctx, root, o, true)
+	if err != nil {
+		return err
+	}
+	defer p.close()
+	all, err := jobs.List(p.store.JobsDir())
+	if err != nil {
+		return err
+	}
+	if err := p.finishRun(string(model.StatusAbandoned), all); err != nil {
+		return err
+	}
+	return p.save()
+}

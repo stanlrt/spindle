@@ -1,0 +1,6 @@
+STEP task-1/code-check
+kind: command
+run: spindle run --step task-1/code-check -- sh -c 'true'
+workers: 4
+done: automatic: the engine records the result when the job ends
+statuses: pass fail

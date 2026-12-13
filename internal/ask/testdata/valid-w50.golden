@@ -1,0 +1,26 @@
+Question storage-choice: Where should run
+   artifacts be stored?
+
+Artifacts grow about 2 GB per week. The disk has
+40 GB free. Both choices keep the run history.
+
+1. Local disk (recommended)
+   Keep artifacts on this machine. Nothing leaves
+   the host.
+   Why: The data is rebuilt from source, so loss
+        is cheap.
+   Pros: Fast reads; No network needed
+   Cons: Lost if the disk fails
+   User experience: Artifacts open at once.
+   Security: Data stays on this host.
+   Performance: Reads run at disk speed.
+   Maintenance: No extra service to run.
+   Reversibility: Easy to move later.
+
+2. Object storage
+   Send artifacts to a bucket. Each run uploads
+   its files.
+   Pros: Survives disk loss
+   Cons: Adds a monthly bill; Needs credentials
+   Security: Credentials must be rotated.
+   Cost: About 5 USD a month.

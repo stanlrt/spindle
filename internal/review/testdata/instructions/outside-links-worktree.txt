@@ -1,0 +1,15 @@
+## Instruction files (binding)
+
+These files govern the files in scope. Their rules are binding constraints.
+Cite a rule as path:line.
+
+- AGENTS.md
+- d/CLAUDE.md
+- e/CLAUDE.md
+
+### AGENTS.md
+     1  IN_RULE: inside.
+
+### d/CLAUDE.md — symlink outside the repository (not read)
+
+### e/CLAUDE.md — symlink outside the repository (not read)

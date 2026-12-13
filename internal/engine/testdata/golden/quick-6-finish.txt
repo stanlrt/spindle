@@ -1,0 +1,4 @@
+STEP finish
+kind: finish
+done: spindle done finish <status>
+statuses: merged abandoned

@@ -1,0 +1,10 @@
+BATCH PLAN — 3 task(s), 2 batch(es), 1 parallel batch(es)
+source: collide-cross-layer.deps.txt
+
+batch 1 (parallel): 1.1, 1.2
+    1.1 -> files: x.go
+    1.2 -> files: y.go
+batch 2 (single): 2.1
+    2.1 -> files: x.go
+
+Each batch above is mutually independent AND file-disjoint: dispatch its tasks concurrently in the background, review each against only its own files, then commit each. Run batches in order.

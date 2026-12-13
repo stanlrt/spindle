@@ -1,0 +1,21 @@
+## Instruction files (binding)
+
+These files govern the files in scope. Their rules are binding constraints.
+Cite a rule as path:line.
+
+- AGENTS.md
+- pkg/sub/AGENTS.md
+- pkg/sub/CLAUDE.md
+
+### AGENTS.md
+     1  # Root rules
+     2  ROOT_RULE: keep functions small.
+
+### pkg/sub/AGENTS.md
+     1  # Sub rules
+     2  NESTED_RULE: never read a whole collection in one call.
+     3  UNCOMMITTED_RULE: working tree only.
+
+### pkg/sub/CLAUDE.md
+     1  # Sub rules
+     2  NESTED_RULE: never read a whole collection in one call.

@@ -1,0 +1,9 @@
+task: 1.1
+files: x.go
+
+task: 1.2
+files: y.go
+
+task: 2.1
+files: x.go
+needs: 1.1 consumes=pkg.X

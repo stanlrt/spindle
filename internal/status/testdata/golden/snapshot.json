@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "run": "engine-core",
+  "active": true,
+  "updated": "2026-12-13T10:00:00Z",
+  "phase": "tasks",
+  "alert": {
+    "kind": "needs-you",
+    "step": "human/approve-plan",
+    "reason": "approve the plan"
+  },
+  "percent": 42,
+  "done": 21,
+  "total": 50,
+  "batch": "2/4",
+  "running": [
+    "task-7/implement",
+    "task-8/review"
+  ],
+  "next": [
+    "task-9/implement",
+    "task-10/implement"
+  ],
+  "cost_usd": 3.5,
+  "cost_estimated": false,
+  "cost_partial": false
+}

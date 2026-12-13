@@ -1,0 +1,12 @@
+BATCH PLAN — 4 task(s), 3 batch(es), 1 parallel batch(es)
+source: diamond.deps.txt
+
+batch 1 (single): 1.1
+    1.1 -> files: a.go
+batch 2 (parallel): 1.2, 2.1
+    1.2 -> files: b.go
+    2.1 -> files: c.go
+batch 3 (single): 2.2
+    2.2 -> files: d.go
+
+Each batch above is mutually independent AND file-disjoint: dispatch its tasks concurrently in the background, review each against only its own files, then commit each. Run batches in order.
