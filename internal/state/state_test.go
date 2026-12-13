@@ -615,11 +615,18 @@ func TestQuestionAnswerPaths(t *testing.T) {
 	if got, want := s.QuestionPath("q-7"), filepath.Join(s.Dir, "questions", "q-7.toml"); got != want {
 		t.Errorf("QuestionPath = %s, want %s", got, want)
 	}
-	if got, want := s.AnswerPath("task-a/implement"), filepath.Join(s.Dir, "answers", "task-a__implement.md"); got != want {
-		t.Errorf("AnswerPath = %s, want %s", got, want)
+	if got, want := s.AnswerPath("task-a/implement", 1), filepath.Join(s.Dir, "answers", "task-a__implement.md"); got != want {
+		t.Errorf("AnswerPath(attempt 1) = %s, want %s", got, want)
+	}
+	if got, want := s.AnswerPath("task-a/implement", 2), filepath.Join(s.Dir, "answers", "task-a__implement__a2.md"); got != want {
+		t.Errorf("AnswerPath(attempt 2) = %s, want %s", got, want)
+	}
+	if s.AnswerPath("task-a/implement", 1) == s.AnswerPath("task-a/implement", 2) {
+		t.Errorf("AnswerPath gives the same path for attempts 1 and 2")
 	}
 	s.QuestionPath("q-7")
-	s.AnswerPath("task-a/implement")
+	s.AnswerPath("task-a/implement", 1)
+	s.AnswerPath("task-a/implement", 2)
 	for _, dir := range []string{"questions", "answers"} {
 		if _, err := os.Stat(filepath.Join(s.Dir, dir)); !os.IsNotExist(err) {
 			t.Errorf("path helper created %s: %v", dir, err)

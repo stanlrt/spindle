@@ -225,10 +225,10 @@ func (s *Store) QuestionPath(id string) string {
 	return filepath.Join(s.Dir, "questions", id+".toml")
 }
 
-// AnswerPath is answers/<step>.md, with "/" in the step mapped as FileName
-// does. It creates nothing.
-func (s *Store) AnswerPath(step string) string {
-	return filepath.Join(s.Dir, "answers", FileName(step, 1)+".md")
+// AnswerPath is answers/<step>.md for the given attempt, named as FileName
+// does, so a re-emitted human step keeps its earlier answer. It creates nothing.
+func (s *Store) AnswerPath(step string, attempt int) string {
+	return filepath.Join(s.Dir, "answers", FileName(step, attempt)+".md")
 }
 
 // BriefPath is briefs/<step>.md for the given attempt.
