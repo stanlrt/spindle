@@ -187,23 +187,37 @@ func writeNextStep(w io.Writer, s model.Step, f NextFormat) {
 func controlNext(id string, st model.Status) string {
 	switch {
 	case strings.HasPrefix(id, "job-") && strings.HasSuffix(id, "/chase"):
-		switch st {
-		case model.StatusAnswered:
-			return "the job stays queued and its queue clock restarts"
-		case model.StatusStopped:
-			return "the job stops; its step runs again later as an infrastructure exit"
-		}
+		return chaseText(st,
+			"the job stays queued and its queue clock restarts",
+			"the job stops; its step runs again later as an infrastructure exit")
 	case strings.HasPrefix(id, "job-") && strings.HasSuffix(id, "/stop"):
 		if st == model.StatusStopped {
 			return "the job stops; the engine records it"
 		}
 	case strings.HasPrefix(id, "chase/"):
-		switch st {
-		case model.StatusAnswered:
-			return "the agent keeps its step and gets a new deadline"
-		case model.StatusStopped:
-			return "the step is archived and emitted again"
-		}
+		return chaseText(st,
+			"the agent keeps its step and gets a new deadline",
+			"the step is archived and emitted again")
+	}
+	return ""
+}
+
+// chaseText returns the answered or stopped line for a chase step's status;
+// every other status has no line and returns empty.
+func chaseText(st model.Status, answered, stopped string) string {
+	switch st {
+	case model.StatusAnswered:
+		return answered
+	case model.StatusStopped:
+		return stopped
+	case model.StatusDone, model.StatusDoneWithConcerns,
+		model.StatusBlockedContext, model.StatusBlockedReasoning,
+		model.StatusBlockedDesign, model.StatusNeedsContext,
+		model.StatusPass, model.StatusPassMinor, model.StatusFail,
+		model.StatusFixed, model.StatusNeedsHuman,
+		model.StatusReplan, model.StatusGuidance, model.StatusReplanned,
+		model.StatusMerged, model.StatusAbandoned:
+		// No line for these statuses.
 	}
 	return ""
 }
