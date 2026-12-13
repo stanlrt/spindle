@@ -1,0 +1,299 @@
+// Package state owns a run's persisted state under .spindle/runs/<id>/:
+// state.json, the lock that guards it, and the ledger.
+package state
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/stanlrt/spindle/internal/model"
+	"github.com/stanlrt/spindle/internal/workspace"
+)
+
+// ErrNoRun means the workspace has no current run.
+var ErrNoRun = errors.New("state: no active run")
+
+const (
+	stateFile = "state.json"
+	runsDir   = "runs"
+)
+
+// RunState is the content of state.json.
+type RunState struct {
+	ID            string                      `json:"id"`
+	PlanPath      string                      `json:"plan_path"`
+	Mode          string                      `json:"mode"`
+	Label         string                      `json:"label"`
+	BaseCommit    string                      `json:"base_commit"`
+	Branch        string                      `json:"branch"`
+	Created       time.Time                   `json:"created"`
+	Finished      *time.Time                  `json:"finished,omitempty"`
+	Outcome       string                      `json:"outcome"`
+	Steps         map[string]*StepRecord      `json:"steps"`
+	Items         map[model.TaskID]*ItemState `json:"items"`
+	Batches       [][]model.TaskID            `json:"batches"`
+	CurrentBatch  int                         `json:"current_batch"`
+	Jobs          []string                    `json:"jobs"`
+	FixWaves      int                         `json:"fix_waves"`
+	PlanReviews   int                         `json:"plan_reviews"`
+	MinorFindings []string                    `json:"minor_findings"`
+	// StartDirty lists paths dirty when the run started; the clean-tree
+	// check at finish excludes them.
+	StartDirty  []string          `json:"start_dirty"`
+	PlanHash    string            `json:"plan_hash"`
+	PlanVersion int               `json:"plan_version"`
+	Answers     map[string]string `json:"answers"`
+	// Version counts successful Update calls. The engine compares it to
+	// detect changes made while it worked unlocked.
+	Version int64 `json:"version"`
+}
+
+// StepRecord is one step's record. A finished record with Tree and Scope is
+// the stamped result.
+type StepRecord struct {
+	ID       string         `json:"id"`
+	Kind     model.StepKind `json:"kind"`
+	Role     model.Role     `json:"role"`
+	Task     model.TaskID   `json:"task"`
+	State    string         `json:"state"` // running | done | stale
+	Status   model.Status   `json:"status"`
+	Statuses []model.Status `json:"statuses"`
+	Model    string         `json:"model"`
+	Tier     int            `json:"tier"`
+	Round    int            `json:"round"`
+	Attempt  int            `json:"attempt"`
+	AgentID  string         `json:"agent_id"`
+	BaseTree string         `json:"base_tree"`
+	Tree     string         `json:"tree"`
+	Scope    []string       `json:"scope"`
+	// Inputs are the report and log paths the step was given.
+	Inputs       []string  `json:"inputs"`
+	Started      time.Time `json:"started"`
+	Ended        time.Time `json:"ended"`
+	Deadline     time.Time `json:"deadline"`
+	Report       string    `json:"report"`
+	InputTokens  *int      `json:"input_tokens,omitempty"`
+	OutputTokens *int      `json:"output_tokens,omitempty"`
+	Tokens       *int      `json:"tokens,omitempty"`
+	JobID        string    `json:"job_id"`
+}
+
+// ItemState tracks one plan task through tiers, rounds and commit.
+type ItemState struct {
+	Tier           int    `json:"tier"`
+	FailedAtTier   int    `json:"failed_at_tier"`
+	Rounds         int    `json:"rounds"`
+	ContextRounds  int    `json:"context_rounds"`
+	Committed      bool   `json:"committed"`
+	CommitSHA      string `json:"commit_sha"`
+	LastWriter     string `json:"last_writer"`
+	LastWriterTier int    `json:"last_writer_tier"`
+	// BaseTree is set when the first implement step is emitted and cleared on commit.
+	BaseTree string `json:"base_tree"`
+	// Replan is the reason for a replan; empty means none.
+	Replan string `json:"replan"`
+}
+
+// Store addresses one run. Root is the repository root; Dir is the run
+// directory.
+type Store struct {
+	Root string
+	Dir  string
+}
+
+// Open returns the store for runID under repoRoot. It creates nothing.
+func Open(repoRoot, runID string) *Store {
+	root := absOr(repoRoot)
+	return &Store{Root: root, Dir: filepath.Join(root, workspace.Dir, runsDir, runID)}
+}
+
+// Active returns the store of the current run under repoRoot, or ErrNoRun.
+func Active(repoRoot string) (*Store, error) {
+	dir, ok, err := workspace.CurrentRunDir(repoRoot)
+	if err != nil {
+		return nil, fmt.Errorf("state: active run: %w", err)
+	}
+	if !ok {
+		return nil, ErrNoRun
+	}
+	return &Store{Root: absOr(repoRoot), Dir: dir}, nil
+}
+
+// NewRun creates the run directory tree under repoRoot, writes state.json
+// and makes rs.ID the current run. The run id must not exist yet.
+func NewRun(repoRoot string, rs *RunState) (*Store, error) {
+	if !validRunID(rs.ID) {
+		return nil, fmt.Errorf("state: invalid run id %q", rs.ID)
+	}
+	wsDir, err := workspace.Ensure(repoRoot)
+	if err != nil {
+		return nil, fmt.Errorf("state: %w", err)
+	}
+	s := Open(repoRoot, rs.ID)
+	if err := os.MkdirAll(filepath.Join(wsDir, runsDir), 0o755); err != nil {
+		return nil, fmt.Errorf("state: create runs dir: %w", err)
+	}
+	if err := os.Mkdir(s.Dir, 0o755); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return nil, fmt.Errorf("state: run %s already exists", rs.ID)
+		}
+		return nil, fmt.Errorf("state: create run dir: %w", err)
+	}
+	for _, sub := range []string{"plans", "briefs", "reports", "packages", "jobs"} {
+		if err := os.Mkdir(filepath.Join(s.Dir, sub), 0o755); err != nil {
+			return nil, fmt.Errorf("state: create %s: %w", sub, err)
+		}
+	}
+	initMaps(rs)
+	if err := s.save(rs); err != nil {
+		return nil, err
+	}
+	if err := writeAtomic(wsDir, workspace.CurrentFile, []byte(rs.ID+"\n")); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// Load reads state.json. It does not take the lock: writes are atomic renames.
+func (s *Store) Load() (*RunState, error) {
+	b, err := os.ReadFile(filepath.Join(s.Dir, stateFile))
+	if err != nil {
+		return nil, fmt.Errorf("state: load: %w", err)
+	}
+	var rs RunState
+	if err := json.Unmarshal(b, &rs); err != nil {
+		return nil, fmt.Errorf("state: parse %s: %w", stateFile, err)
+	}
+	initMaps(&rs)
+	return &rs, nil
+}
+
+// Update locks the run, loads its state, calls fn and writes the result
+// atomically. When fn returns an error nothing is written.
+func (s *Store) Update(fn func(*RunState) error) error {
+	unlock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	rs, err := s.Load()
+	if err != nil {
+		return err
+	}
+	if err := fn(rs); err != nil {
+		return err
+	}
+	rs.Version++
+	return s.save(rs)
+}
+
+func (s *Store) save(rs *RunState) error {
+	b, err := json.MarshalIndent(rs, "", "  ")
+	if err != nil {
+		return fmt.Errorf("state: encode: %w", err)
+	}
+	return writeAtomic(s.Dir, stateFile, append(b, '\n'))
+}
+
+// FileName maps a step id to a file name stem: "/" becomes "__", and
+// attempt 2 and later add "__a<n>". Callers add the extension.
+func FileName(step string, attempt int) string {
+	name := strings.ReplaceAll(step, "/", "__")
+	if attempt >= 2 {
+		name += fmt.Sprintf("__a%d", attempt)
+	}
+	return name
+}
+
+// BriefPath is briefs/<step>.md for the given attempt.
+func (s *Store) BriefPath(step string, attempt int) string {
+	return filepath.Join(s.Dir, "briefs", FileName(step, attempt)+".md")
+}
+
+// ReportPath is reports/<step>.md for the given attempt.
+func (s *Store) ReportPath(step string, attempt int) string {
+	return filepath.Join(s.Dir, "reports", FileName(step, attempt)+".md")
+}
+
+// PackagePath is packages/<step>.md for the given attempt.
+func (s *Store) PackagePath(step string, attempt int) string {
+	return filepath.Join(s.Dir, "packages", FileName(step, attempt)+".md")
+}
+
+// PlanCopyPath is plans/plan-<n>.md.
+func (s *Store) PlanCopyPath(n int) string {
+	return filepath.Join(s.Dir, "plans", fmt.Sprintf("plan-%d.md", n))
+}
+
+// JobsDir is the job record and log directory.
+func (s *Store) JobsDir() string {
+	return filepath.Join(s.Dir, "jobs")
+}
+
+func initMaps(rs *RunState) {
+	if rs.Steps == nil {
+		rs.Steps = map[string]*StepRecord{}
+	}
+	if rs.Items == nil {
+		rs.Items = map[model.TaskID]*ItemState{}
+	}
+	if rs.Answers == nil {
+		rs.Answers = map[string]string{}
+	}
+}
+
+// validRunID accepts one path element that is not "." or "..".
+func validRunID(id string) bool {
+	return id != "" && id != "." && id != ".." && filepath.Base(id) == id && !strings.ContainsAny(id, `/\`)
+}
+
+func absOr(p string) string {
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs
+	}
+	return p
+}
+
+// writeAtomic writes data to dir/name through a temp file in the same
+// directory and a rename.
+func writeAtomic(dir, name string, data []byte) error {
+	tmp, err := os.CreateTemp(dir, name+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("state: write %s: %w", name, err)
+	}
+	tmpName := tmp.Name()
+	fail := func(err error) error {
+		tmp.Close()
+		os.Remove(tmpName)
+		return fmt.Errorf("state: write %s: %w", name, err)
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		return fail(err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return fmt.Errorf("state: write %s: %w", name, err)
+	}
+	if err := os.Rename(tmpName, filepath.Join(dir, name)); err != nil {
+		os.Remove(tmpName)
+		return fmt.Errorf("state: write %s: %w", name, err)
+	}
+	// Best effort: persist the rename. Directories cannot be synced on every platform.
+	if d, err := os.Open(dir); err == nil {
+		d.Sync()
+		d.Close()
+	}
+	return nil
+}
