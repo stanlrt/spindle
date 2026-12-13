@@ -15,9 +15,10 @@ import (
 // command and the statusline refresh interval. exe is resolved through
 // filepath.EvalSymlinks, as install does, before the statusline is compared.
 // hasWrapped reports whether the user file stores a wrapped statusline for a
-// settings path; nil skips that check. cmd/spindle supplies it, so this
-// package does not read spindle's config layout.
-func DoctorChecks(getenv func(string) string, home, exe string, hasWrapped func(settings string) bool) doctor.Check {
+// settings path; nil skips that check. embedded reports whether the user's own
+// statusline command embeds the spindle segment; nil means false. cmd/spindle
+// supplies both, so this package does not read spindle's config layout.
+func DoctorChecks(getenv func(string) string, home, exe string, hasWrapped func(settings string) bool, embedded func() bool) doctor.Check {
 	return func(repoRoot string) []doctor.Finding {
 		var out []doctor.Finding
 		files := SettingsFiles(getenv, home, repoRoot)
@@ -72,22 +73,33 @@ func DoctorChecks(getenv func(string) string, home, exe string, hasWrapped func(
 		}
 		bin, rest, ok := user.SpindleStatusline(self)
 		if !ok {
-			return append(out, doctor.Finding{Warn: true, Text: "the statusline does not show spindle; run spindle install"})
+			if embedded == nil || !embedded() || !userStatuslineCommand(user) {
+				return append(out, doctor.Finding{Warn: true, Text: "the statusline does not show spindle; run spindle install"})
+			}
+			out = append(out, doctor.Finding{Text: "statusline shows spindle (embedded in your own statusline command)"})
+		} else {
+			if w := statuslineBinaryWarning(bin, self); w != "" {
+				return append(out, doctor.Finding{Warn: true, Text: w})
+			}
+			if settings, ok := wrappedSettings(rest); ok && hasWrapped != nil && !hasWrapped(settings) {
+				return append(out, doctor.Finding{Warn: true, Text: "the statusline wraps a stored command for " + settings +
+					", but the spindle user config has no [[statusline.wrapped]] entry for it; your own statusline is not shown"})
+			}
+			out = append(out, doctor.Finding{Text: "statusline shows spindle"})
 		}
-		if w := statuslineBinaryWarning(bin, self); w != "" {
-			return append(out, doctor.Finding{Warn: true, Text: w})
-		}
-		if settings, ok := wrappedSettings(rest); ok && hasWrapped != nil && !hasWrapped(settings) {
-			return append(out, doctor.Finding{Warn: true, Text: "the statusline wraps a stored command for " + settings +
-				", but the spindle user config has no [[statusline.wrapped]] entry for it; your own statusline is not shown"})
-		}
-		out = append(out, doctor.Finding{Text: "statusline shows spindle"})
 		if n, ok := user.StatusLineRefresh(); ok && n == DefaultRefreshSeconds {
 			out = append(out, doctor.Finding{Text: fmt.Sprintf(
 				"statusline re-runs every %d s (set by spindle install; undo: spindle doctor --fix statusline-refresh)", n)})
 		}
 		return out
 	}
+}
+
+// userStatuslineCommand reports whether the user statusline is a non-empty
+// command, the kind install wraps or embeds, as install decides.
+func userStatuslineCommand(s *Settings) bool {
+	typ, cmd, has := s.StatusLine()
+	return has && (typ == "command" || typ == "") && cmd != ""
 }
 
 // statuslineBinaryWarning is the warning for a statusline binary that is

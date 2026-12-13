@@ -13,8 +13,15 @@ func init() {
 	home, _ := os.UserHomeDir()
 	exe, _ := os.Executable()
 	cli.Register(doctor.DoctorCommand(
-		[]doctor.Check{claudecode.DoctorChecks(os.Getenv, home, exe, hasWrappedStatusline)},
+		[]doctor.Check{claudecode.DoctorChecks(os.Getenv, home, exe, hasWrappedStatusline, statuslineEmbedded)},
 		[]doctor.Fix{claudecode.RefreshFix(os.Getenv, home)}))
+}
+
+// statuslineEmbedded reports statusline.embedded from the user config. An
+// unreadable user file counts as not embedded.
+func statuslineEmbedded() bool {
+	embedded, err := config.StatuslineEmbedded()
+	return err == nil && embedded
 }
 
 // hasWrappedStatusline reports whether the spindle user config stores a
