@@ -75,14 +75,15 @@ transport. Models plan, implement, review, fix, and talk to the human.
 | `spindle jobs` / `spindle stop <job>` | List jobs; stop one by its recorded PID. |
 | `spindle check` | Stop-hook entry point: non-zero with the ready steps if the agent must not end its turn. Reports only: writes nothing and runs no step. |
 | `spindle status [--line \| --brief]` | Progress as percent of weighted steps, running and next steps, the most urgent alert, cost so far; one line or a digest (§3.9). |
-| `spindle statusline [--wrapped]` | Statusline renderer, or the wrapper around the user's own command statusline (§3.9). |
+| `spindle statusline [--wrapped --settings <path>]` | Statusline renderer, or the wrapper around the user's own command statusline for that settings file (§3.9). |
+| `spindle template <name>` | Print an agent prompt template embedded in the binary. |
 | `spindle ask <question.toml> [--step human/<topic>] [--blocks <ids>]` | Check and render a question to the human and record it as a `human/*` step; never blocks (§5.6). |
 | `spindle check-ask` | Pre-tool-hook entry point: non-zero with the step ids while the run can progress without the human (a step ready, an agent or control step running, or a job alive), so the harness's blocking question tool is refused (§3.6). Writes nothing; fails open. |
 | `spindle models` | Effective model per role and the config layer that set it. |
 | `spindle bench` | Run the same plan under two configurations and compare tokens, cost, fix rounds, wall time (§13.1). |
 | `spindle handoff-out` / `spindle integrate <task>` | Implementer side / controller side of the handoff contract (§7). |
 | `spindle install` | Wire every detected harness and remove legacy installs with consent (§9). |
-| `spindle doctor` | Report broken or conflicting installs, including active legacy installs (§9), and weaker enforcement where a hook capability is missing (§10.1). |
+| `spindle doctor [--fix <name>]` | Report broken or conflicting installs, including active legacy installs (§9), and weaker enforcement where a hook capability is missing (§10.1). `--fix` runs a named repair that a harness adapter offers. |
 
 ### 3.2 State
 
@@ -394,12 +395,14 @@ human's return, never by a timer:
   `schema`, `run`, `active`, `outcome`, `updated`, `phase`, `alert`,
   `percent`, `done`, `total`, `batch`, `running`, `next` and `cost_usd`.
   `phase` is the run's top-level state; `alert` is the most urgent nested
-  state (needs-you, then a late step, then a queued job). The step graph
+  state (needs-you, then an idle job, then a late step, then a queued job). The step graph
   computes both, so renderers hold no logic. `total` may grow as the
   branch's classes become known (refactor review, gates), so `percent` can
-  drop; it never shows 100 before finish. `check`, `status` and job
-  supervisors never write the file, so a job that ended since the last pass
-  may still show as running. A failed write never fails the pass. After a
+  drop; it never shows 100 before finish. `check` and `status` never write
+  the file. A job supervisor patches only `alert`, for an idle job, under the
+  status lock with a 500 ms bound. The job record is the source of truth, and
+  every pass derives the same alert from it, so a job that ended since the
+  last pass may still show as running. A failed write never fails the pass. After a
   finish or a replaced run the file keeps the last state with `active`
   false; a crash leaves it as it was until the next pass. The file is a
   public contract: `schema` changes only when a key is renamed or removed;
@@ -414,14 +417,18 @@ human's return, never by a timer:
   command, it offers to wrap it: the installer stores the original command
   in the user config (`[[statusline.wrapped]]`, keyed by the settings file
   path) and sets the statusline to `<absolute spindle binary> statusline
-  --wrapped`. The wrapper reads stdin to EOF (cap 1 MB, 500 ms), runs the
+  --wrapped --settings <settings path>`. The wrapper reads stdin to EOF (cap 1 MB, 500 ms), runs the
   stored command through the harness's shell with those bytes, in its own
   process group and with `SPINDLE_STATUS_WRAPPED=1` in its environment,
   prints its output unchanged, and appends the spindle segment to the last
   line after an ANSI reset, only inside a run. On its timeout, or when the
   harness stops it, it stops the child's process group by the recorded PID.
   It exits 0 whenever it printed anything. A reinstall that finds the
-  wrapper does nothing; uninstall restores the stored command only while
+  wrapper does nothing. The wrapper uses the last stored entry for its
+  settings path and reads only the user file. Where the harness statusline
+  re-renders only on events, the installer sets a refresh interval when the
+  user has none (default 15 s), and says so. `spindle doctor --fix
+  statusline-refresh` removes it. Uninstall restores the stored command only while
   the setting still holds the wrapper, else it warns and drops the stored
   entry. The installer never points a statusline at the download shim. A
   statusline that reads `status.json` itself (the harness adapter keeps a
@@ -463,18 +470,24 @@ Statusline layout (`spindle status --line`), width from `COLUMNS`
 - medium (80-119): `⟳ 63% · b4/5 · ▶3 · next: review 11`
 - narrow (< 80): `⟳ 63% ▶3`
 - Alerts replace the normal line at every width, highest first:
-  needs-you `⚠ spindle needs you: <reason>` / `⚠ needs you`; late
+  needs-you `⚠ spindle needs you: <reason>` / `⚠ needs you`; idle
+  `⌛ idle: <reason>` / `⌛ idle`; late
   `⌛ chase: <reason>` / `⌛ late`; queued `⏸ queued: <reason>` / `⏸ <short>`;
   done `✓ spindle done` / `✓ done`.
 - Drop order as width shrinks: cost, next-step detail, batch; percent,
   running count and the alert always stay. Reasons collapse to one line.
 - ASCII fallback (`SPINDLE_ASCII=1`, or `TERM` is `linux` or `dumb`):
-  `*` running, `>` count, `!` needs you, `~` late, `=` queued, `+` done.
-- Colour only on alerts (yellow late/queued, red needs-you).
+  `*` running, `>` count, `!` needs you, `~` idle or late, `=` queued, `+` done.
+- Colour only on alerts (yellow idle/late/queued, red needs-you).
   `--color=auto|always|never` (default auto: colour only when stdout is a
   terminal); statusline wiring passes `always`, because harness
   statuslines render ANSI colour through a pipe. `NO_COLOR` always wins.
   Outside a run: no output.
+
+Idle (`alert` kind `idle`): an idle job uses no CPU time and prints no
+output for `[deadlines] idle_minutes` (default 10, 0 off; Linux only). Its
+reason names what the job waits on: a lock wait and its holder (inside or
+outside the job), or each leaf's kernel wait channel.
 
 The digest reads run state, not the agent's memory.
 
@@ -755,6 +768,12 @@ dir  = "docs/spindle"
 
 [status]
 return_minutes = 10                  # return digest threshold (§3.9)
+
+[deadlines]
+idle_minutes = 10                    # idle alert; 0 off; Linux only (§3.9)
+
+[capabilities]
+nested_search = true                 # read through one accessor; per-harness tables later
 
 [notify]                             # user file or SPINDLE_WEBHOOK_URL only
 webhook = ""
