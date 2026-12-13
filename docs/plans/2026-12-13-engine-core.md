@@ -47,7 +47,9 @@ Every task's requirements include this section.
 - **Commands:** a command's logic (flag parsing, output, exit codes) lives in
   its owning internal package as `func <Name>Command() cli.Command` and is
   tested there. `cmd/spindle/cmd_<name>.go` contains only
-  `func init() { cli.Register(<pkg>.<Name>Command()) }`. Implementers do not
+  `func init() { cli.Register(<pkg>.<Name>Command()) }`. The one exception is
+  `cmd/spindle/cmd_admit.go`, which contains only
+  `func init() { admit.Install() }` (Task 18). Implementers do not
   build or test `./cmd/spindle/` (other tasks add files to it in parallel);
   after each batch the controller runs `go build ./cmd/spindle/` under the Go
   load rule. Exceptions: Task 1 and Task 14 each run alone and build or test
@@ -87,6 +89,12 @@ Every task's requirements include this section.
 
 ## Out of scope for this plan
 
+Order-of-work-3 notes (templates are out of scope here, recorded so they
+are not lost): the plan-reviewer template checks every leaf's `risk` tags
+against the task (a missing tag where the work touches one of the six
+areas, or a tag the task does not justify, is a plan finding with the
+corrected list); the writing-plans skill emits `risk` on every leaf.
+
 UI checks, CI watching, forge adapters, executors other than the shared tree,
 harness detection (`spindle init`), installer, templates and skills (order of
 work 3–6), rulings classification (§4.7, needs structured reports from step
@@ -124,7 +132,14 @@ These settle points the spec leaves open. Code follows them.
 5. **Command results are automatic.** Command steps (code check, parent
    check, gates) run through `spindle run --step <id>`. The engine records the
    result from the job's exit code; nobody calls `done` for them. A stopped or
-   lost job records no result; its step is emitted again.
+   lost job records no result; its step is emitted again. Infrastructure exits
+   also record no result: exit 125 (admission error) and a signal exit with
+   `Stopped` false (128+9 or 128+15, for example the kernel or earlyoom
+   killing the job). Their step is emitted again. After 2 infrastructure
+   exits on the same step since its last result, the engine emits
+   `human/job-<step id>` (statuses `answered`, reason names the job log)
+   instead. Exit 127 (command not found) records a `fail` with the log in
+   `Inputs`, as any other non-zero exit.
 6. **Commits are engine work, for every writer.** Commit steps are auto
    steps. The engine commits exactly the changed paths with
    `git add -A -- <paths>` then `git commit -m <msg> -- <paths>`, after
@@ -143,9 +158,17 @@ These settle points the spec leaves open. Code follows them.
    OpenTelemetry GenAI semantic conventions where they apply.
 8. **Minimal bench** compares recorded runs; it does not dispatch models.
    Runs are tagged with `spindle start --label`. Full bench is order of work 7.
-9. **Plan review re-runs once after `fixed`.** A `fixed` result makes the
-   engine re-parse the plan, re-run the size check and emit the plan review
-   once more. The second plan review's `fixed` counts as passing.
+9. **Plan review re-runs once after `fixed`.** The controller applies the
+   reviewer's evidence-backed fixes to the plan file before it runs
+   `spindle done plan-review` (spec §4.3). `Done` for `plan-review` with
+   status `fixed` re-hashes the plan; when the hash changed it copies the plan
+   to `plans/plan-<PlanVersion+1>.md`, updates `PlanHash` and `PlanVersion`,
+   commits the plan in commit mode (reading 12), drops the `size-check` and
+   `batches` records, and appends a `replan` ledger event with text
+   `plan review fixes`. It keeps the `plan-review` record and `PlanReviews`.
+   The engine then re-runs the size check and emits the plan review once more.
+   The second plan review's `fixed` counts as passing. Only `replanned`
+   resets `PlanReviews`; plan drift (reading 11) never does.
 10. **Reports carry the result.** Agent reports are markdown with TOML front
     matter (Task 17). `spindle done` reads the step's report; the status
     argument is optional and, when given, must match the front matter. A
@@ -154,11 +177,17 @@ These settle points the spec leaves open. Code follows them.
     take the status argument. A review's stamp scope is the set of paths its
     findings cite; a review with no findings is scoped to the task's files
     (spec §3.4).
-11. **Plan drift is detected.** `RunState.PlanHash` is the sha256 of the plan
-    file. The engine copies the plan to `runs/<id>/plans/plan-<n>.md` at
-    start and after each replan. When `next` sees a different hash, it
-    copies the plan again, logs a `plan-drift` ledger event, and re-runs
-    validation, size check and plan review (committed items are kept).
+11. **Plan drift is detected.** `RunState.PlanHash` is the hex sha256 of the
+    plan file's bytes after every `- [x]` / `- [X]` checkbox mark is
+    normalized to `- [ ]` (so ticking a box is not drift). The engine copies
+    the plan to `runs/<id>/plans/plan-<n>.md` at start and after each
+    replan. When `next` sees a different hash (and the change did not come
+    through `done`), it copies the plan again, commits it in commit mode
+    (reading 12), logs a `plan-drift` ledger event, and re-runs validation,
+    size check and plan review (committed items are kept; `PlanReviews` is
+    kept). Records of steps that are running stay running; when one finishes,
+    its result is applied only if its task still exists with the same
+    declared files, else the result is logged as a `note` and dropped.
 12. **Artifacts and names.** Every plan's preamble has a `spindle-run` block
     with `type` (a Conventional Commits type: feat, fix, refactor, perf,
     docs, test, chore) and `slug` (kebab-case, at most 5 words). The branch
@@ -170,10 +199,20 @@ These settle points the spec leaves open. Code follows them.
     gets `-2`. In commit mode `spindle start` commits the change's
     uncommitted spec and plan as the run's first commit. In local mode the
     folder is `.spindle/artifacts/<YYYY-MM-DD>-<type>-<slug>/` and is never
-    committed. Quick mode never writes artifacts: `spindle start --quick`
-    copies the one-task plan to `runs/<id>/plans/plan-1.md` and runs from
-    that copy, never committed (finishing puts it in the PR body later, out
-    of scope).
+    committed. Local mode resolves `.spindle/artifacts/` in the **main
+    checkout** (like `HistoryDir`), so local artifacts survive worktree
+    removal. Quick mode never writes artifacts: `spindle new --quick <type>
+    <slug>` prints the path for the one-task plan
+    (`<scratch>/quick-<type>-<slug>.md`), and `spindle start --quick` copies
+    it to `runs/<id>/plans/plan-1.md` and runs from that copy, never
+    committed (finishing puts it in the PR body later, out of scope). In
+    commit mode, whenever the engine copies the plan to a new
+    `plans/plan-<n>.md` (plan-review `fixed`, `replanned`, drift), it also
+    commits the change folder's changed files with `git add -A -- <folder>` /
+    `git commit -m "<type>: update plan for <slug>" -- <folder>` plus
+    trailers, so the plan never sits in `DirtyPaths`. Task and wave commits
+    never include the change folder. Every `git add` / `git commit` the
+    engine runs with explicit paths sets `GIT_LITERAL_PATHSPECS=1`.
 
 ## Plan file format (parsed by Task 4)
 
@@ -200,6 +239,10 @@ emit it. Prose stays markdown; each task's machine data is one TOML block.
   - `test` (string): the task's scoped test command.
   - `integration_test` (string): parents only.
   - `open_questions` (string array).
+  - `risk` (string array, leaves only; F9): tags from the fixed vocabulary
+    `concurrency`, `process-control`, `security`, `parsing-semantics`,
+    `cross-module-invariant`, `data-migration` (spec §4.5). They set the
+    writer's start rung (Task 13).
   Unknown keys are errors. Every error names `file:line` (for TOML errors,
   the block's first content line plus the decoder's line offset).
   Example:
@@ -228,9 +271,10 @@ emit it. Prose stays markdown; each task's machine data is one TOML block.
   .gitignore            contains "*" (self-ignoring)
   current               the active run id, one line
   scratch/              review packages, briefs, temp indexes and jobs made outside a run
-  artifacts/<date>-<type>-<slug>/  spec.md and plan.md (plan mode, [artifacts] mode = "local")
   runs/<run-id>/
     state.json          RunState (below), written atomically
+    state.lock          kernel lock for each state write (Task 10)
+    engine.lock         kernel lock held for a whole start/next/done pass (Task 14)
     ledger.jsonl        append-only events: {time, kind, step, task, text}
     plans/plan-<n>.md   copy of the plan at start (n=1) and after each replan or drift
     briefs/<step>.md    input files written for agent steps
@@ -242,6 +286,13 @@ emit it. Prose stays markdown; each task's machine data is one TOML block.
 <main checkout>/.spindle/history/   (survives worktree removal; workspace.HistoryDir)
   metrics.jsonl         one JSON object per finished step, all runs (Task 15)
   runs/<run-id>.json    compact run summary written at finish (Task 15)
+  costs.jsonl           one JSON object per measured job (Task 18)
+<main checkout>/.spindle/artifacts/<date>-<type>-<slug>/   ([artifacts] mode = "local")
+
+<host-wide running dir>   (Task 18; the only state shared across repos)
+  unix: /tmp/spindle-<uid>/running/   windows: %LOCALAPPDATA%\spindle\running\
+  .lock                 kernel lock held while one job is admitted
+  <supervisor pid>-<job id>   one JSON file per admitted, still-running job
 ```
 
 The main checkout is the parent directory of
@@ -260,7 +311,8 @@ the extension of its brief and report files.
 `parent-<id>/check`, `parent-<id>/fix-<n>`, `parent-<id>/commit`,
 `final/review`, `final/refactor`, `final/fix-<wave>`, `final/commit-<wave>`,
 `gate/<name>`, `job-<job-id>/stop`, `job-<job-id>/chase`,
-`chase/<step id>`, `human/<topic>`, `finish`.
+`chase/<step id>`, `human/<topic>` (including `human/job-<step id>`),
+`finish`.
 
 ## Batches
 
@@ -269,8 +321,15 @@ the extension of its brief and report files.
 | 1 | 1 |
 | 2 | 2, 3, 4, 7, 10, 11, 12, 17 |
 | 3 | 5, 6, 8, 15 |
-| 4 | 9, 13, 16, 18 |
+| 4a | follow-ups F1–F11 (section "Follow-up fixes to committed tasks"); then Task 11 open round (needs F1); 9, 16. Same-package items run in order: F4 then F9 (`plan`), F3 then F10 (`config`), F7 then F11 (`metrics`); F9 and F10 also need F5 |
+| 4 | 13, 18 |
 | 5 | 14 |
+
+Tasks 13 and 18 start only after every 4a item is committed: they consume
+F1 (`flock`), F2 (literal pathspecs), F3 (config keys), F4 (`plan.Problem`,
+clean paths), F5 (`model.Step.Workers`, `model.RiskTag`), F9 (`Task.Risk`),
+F10 (`[escalation.start]`), F11 (`Entry.Risk`) and the Task 11 open round
+(`SetQueueReason`, `ChildStarted`).
 
 No batch has two tasks writing the same internal package. Several tasks add
 one-line files to `cmd/spindle`, which no implementer compiles. Run at most 3
@@ -305,11 +364,13 @@ implementers at once (machine load).
 `model.Price`, `model.ChangeType`, `model.ValidSlug`,
 `model.StepKind`, `model.Status`, `model.TaskID`, `model.Step`, `gitx.Repo`,
 `gitx.Open`, `(*gitx.Repo).Run`, `(*gitx.Repo).Git`, `(*gitx.Repo).Snapshot`,
+`(*gitx.Repo).HeadTree`, `(*gitx.Repo).CurrentBranch`,
 `(*gitx.Repo).DiffNames`, `(*gitx.Repo).DiffQuiet`,
 `(*gitx.Repo).DiffNumstatLines`, `gitx.SnapshotCommand`, `glob.Match`,
 `glob.ToPathspec`, `workspace.Ensure`, `workspace.Scratch`,
-`workspace.CurrentRunDir`, `workspace.HistoryDir`, `workspace.Artifacts`,
-`workspace.ArtifactDir`
+`workspace.CurrentRunDir`, `workspace.HistoryPath`, `workspace.HistoryDir`,
+`workspace.Artifacts`, `workspace.ArtifactDir` (as built; F2 and F8 below
+change `glob`, `gitx` and `ArtifactDir`)
 
 **Consumes:** none
 
@@ -358,17 +419,25 @@ Decisions:
     Advisor bool; Resume string; Template string; Brief, Report string;
     Run string; Deadline time.Time; Statuses []Status; Reason string`.
     JSON tags are snake_case; empty fields are omitted.
-- `internal/glob` (imports nothing internal):
-  - `Match(pattern, path string) bool`: slash-separated, repo-relative.
-    Patterns are anchored at the repo root. `**` as a whole segment matches
-    zero or more segments; `*` and `?` match within one segment
-    (`path.Match` per segment). So `*.md` matches root files only,
-    `**/*.md` matches at every depth, `docs/**` matches everything under
-    `docs/`. These are git's `:(glob)` pathspec semantics.
-  - `ToPathspec(pattern string) string`: `":(glob)" + pattern` when the
-    pattern contains `*`, `?` or `[`; else the pattern unchanged.
-  - Tests: each rule above, including `**` matching zero segments and `*`
-    not matching across `/`.
+- `internal/glob` (imports nothing internal). As built, after the
+  controller's rulings:
+  - `Match(pattern, path string) bool`: slash-separated, repo-relative,
+    anchored at the repo root, selecting the same paths git selects for
+    `ToPathspec(pattern)`. The empty pattern matches every path (whole tree).
+    A pattern without any of `*?[\` names a path and everything under it
+    (`sub` matches `sub` and `sub/b.md`; a trailing `/` is trimmed).
+    Otherwise `**` as a whole segment matches zero or more segments, except a
+    trailing `**`, which needs at least one segment (`docs/**` matches
+    `docs/x`, not `docs`); `*` and `?` match within one segment
+    (`path.Match` per segment); wildcard patterns do not match below a
+    directory (`a*` does not match `ab/c`).
+  - `ToPathspec(pattern string) string`: always `":(glob)" + pattern`,
+    literal names and the empty pattern included.
+  - Tests: each rule above, and `TestPathspecMatchesGit`, which checks
+    `git ls-files -- ToPathspec(p)` against `Match` on a fixture repo.
+  - Patterns come from config (classes, overrides, gates). File paths
+    (declared files, `DiffNames` output, finding paths) are not patterns:
+    F2 adds `LiteralPathspec` for them.
 - `internal/workspace` (imports only `model`; the single source of
   `.spindle` paths, like legacy `sdd-workspace`):
   - Constants `Dir = ".spindle"`, `CurrentFile = "current"`.
@@ -378,13 +447,16 @@ Decisions:
     returns `.spindle/scratch/`.
   - `CurrentRunDir(root string) (dir string, ok bool, err error)`: reads
     `.spindle/current`; `ok` is false when the file is missing; returns
-    `.spindle/runs/<id>/`.
-  - `HistoryDir(root string) (string, error)`: runs
+    `.spindle/runs/<id>/`. Empty content, `.`, `..` or an id with a path
+    separator is an error.
+  - `HistoryPath(root string) (string, error)` (added by Task 15): runs
     `git -C <root> rev-parse --path-format=absolute --git-common-dir`
     itself (`os/exec`; this package does not import gitx), takes the
-    parent directory as the main checkout, calls `Ensure` there, and
-    creates and returns `<main>/.spindle/history/`. A bare repository
-    (`git rev-parse --is-bare-repository` true) is an error.
+    parent directory as the main checkout, and returns
+    `<main>/.spindle/history/`. It creates nothing. A bare repository
+    (`git rev-parse --is-bare-repository` true) is an error. Readers use it.
+  - `HistoryDir(root string) (string, error)`: `HistoryPath`, then `Ensure`
+    on the main checkout and `MkdirAll` of the history dir. Writers use it.
   - `type Artifacts struct { Mode, Dir string }` (`Mode` is `commit` or
     `local`; config embeds this type, Task 2).
     `ArtifactDir(root string, a Artifacts, day time.Time, typ
@@ -403,14 +475,18 @@ Decisions:
     via `git rev-parse --show-toplevel`.
   - `func (r *Repo) Run(ctx context.Context, env []string, args ...string) ([]byte, error)`:
     runs git in `Root` with `env` appended to the process env, returns raw
-    stdout (untrimmed), wraps stderr into the error.
+    stdout (untrimmed), wraps stderr, collapsed to one line, into the error;
+    no args is an error.
   - `func (r *Repo) Git(ctx context.Context, args ...string) (string, error)`:
     `Run` with no env, stdout trimmed.
   - Helpers: `HeadTree`, `CurrentBranch` (empty when detached),
     `DiffNames(ctx, a, b string, paths ...string) ([]string, error)`,
     `DiffQuiet(ctx, a, b string, paths ...string) (bool, error)` (true when
-    equal), `DiffNumstatLines(ctx, a, b string, paths ...string) (int, error)`.
-    Each path is passed to git through `glob.ToPathspec`.
+    equal), `DiffNumstatLines(ctx, a, b string, paths ...string) (int, error)`:
+    the sum of added plus deleted lines over every `--numstat --no-renames`
+    row; binary rows (`-`) add 0; a malformed row is an error.
+    Each path is passed to git through `glob.ToPathspec` (F2: a path that
+    already starts with `:(` passes unchanged).
   - `Snapshot(ctx) (string, error)`: port of legacy `snapshot`. Temp index
     file in `workspace.Scratch`, unique per process, seeded by copying the
     real index when it exists (so modes survive `core.fileMode=false`), then
@@ -888,6 +964,8 @@ Spec: §3.2; "Run state layout" above.
 **Files:**
 - Create: `internal/state/state.go`
 - Create: `internal/state/lock.go`
+- Create: `internal/state/lock_unix.go`
+- Create: `internal/state/lock_windows.go`
 - Create: `internal/state/ledger.go`
 - Create: `internal/state/state_test.go`
 - Create: `internal/state/testdata/*`
@@ -898,8 +976,9 @@ Spec: §3.2; "Run state layout" above.
 **Produces:** `state.Store`, `state.Open`, `state.Active`, `state.NewRun`,
 `state.ErrNoRun`, `state.RunState`, `state.StepRecord`, `state.ItemState`,
 `state.FileName`, `(*state.Store).Load`, `(*state.Store).Update`,
-`state.LedgerEvent`, `(*state.Store).AppendLedger`,
-`(*state.Store).ReadLedger`, `state.RenderLedgerMarkdown`,
+`state.LedgerEvent`, `state.Kind*` constants, `(*state.Store).AppendLedger`,
+`(*state.Store).ReadLedger`, `(*state.Store).ReadLedgerTorn`,
+`state.RenderLedgerMarkdown`,
 `state.LedgerCommand`, `(*state.Store).BriefPath`,
 `(*state.Store).ReportPath`, `(*state.Store).PackagePath`,
 `(*state.Store).PlanCopyPath`, `(*state.Store).JobsDir`
@@ -914,10 +993,16 @@ Decisions:
   Steps map[string]*StepRecord; Items map[model.TaskID]*ItemState;
   Batches [][]model.TaskID; CurrentBatch int; Jobs []string;
   FixWaves int; PlanReviews int; MinorFindings []string; StartDirty
-  []string; PlanHash string; PlanVersion int; Answers map[string]string }`.
+  []string; PlanHash string; PlanVersion int; Answers map[string]string;
+  Version int64 }`. JSON keys are the snake_case field names (`plan_hash`,
+  `fix_waves`, `version`, ...), as built; `StepRecord` and `ItemState`
+  likewise.
   `StartDirty` = paths dirty when the run started (excluded from the
-  clean-tree check at finish). `PlanHash` = hex sha256 of the plan file;
-  `PlanVersion` = the highest `plans/plan-<n>.md` copy.
+  clean-tree check at finish). `PlanHash` = the normalized plan hash of
+  reading 11 (the engine computes it; this package stores it);
+  `PlanVersion` = the highest `plans/plan-<n>.md` copy. `Version` counts
+  successful `Update` calls (incremented after `fn` succeeds, before the
+  save); it is informational only, and no code makes decisions from it.
 - `StepRecord{ ID string; Kind model.StepKind; Role model.Role; Task
   model.TaskID; State string ("running"|"done"|"stale"); Status
   model.Status; Statuses []model.Status; Model string; Tier int; Round int;
@@ -941,20 +1026,34 @@ Decisions:
   `workspace.Ensure`, creates the run directory tree, writes `state.json`,
   sets `current`.
 - `Load() (*RunState, error)`; `Update(fn func(*RunState) error) error`:
-  takes the lock, loads, calls `fn`, writes atomically (temp file in the same
-  dir + `os.Rename`), releases. `fn` error → nothing written.
-- Lock (`lock.go`): `os.Mkdir(<run>/lock)`; the holder writes `pid` and
-  start time inside; waiters retry every 50 ms up to 10 s. On unix, a lock
-  whose pid is not alive (`os.FindProcess` + signal 0) is broken at once; on
-  windows, where liveness is unknown, a lock older than 60 s is broken. Log
-  one line to stderr when breaking a lock.
+  takes the lock, loads, calls `fn`, increments `Version`, writes atomically
+  (temp file in the same dir, fsync, `os.Rename`, best-effort fsync of the
+  dir), releases. `fn` error → nothing written.
+- Lock (`lock.go`, `lock_unix.go`, `lock_windows.go`), as built: an exclusive
+  kernel advisory lock on `<run>/state.lock` (`flock(LOCK_EX|LOCK_NB)` on
+  unix; `LockFileEx` with `LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY`
+  on 1 byte at offset 0 on windows). The file is created once and never
+  removed. A per-path `sync.Mutex` serializes goroutines of one process
+  (the kernel lock is per open file description). Waiters retry every
+  50 ms (`lockRetry`) up to 10 s (`lockTimeout`), then fail with
+  `state: lock busy for 10s (another spindle process holds <path>)`. The
+  kernel drops the lock when its holder dies, so no stale-lock rule exists.
+  F1 moves this helper into `internal/flock` so `jobs`, `admit` and
+  `engine` share it.
 - Ledger (`ledger.go`): `LedgerEvent{ Time time.Time; Kind, Step string;
   Task model.TaskID; Text string }` with JSON keys `time`, `kind`, `step`,
   `task`, `text`. Kind constants: `escalation`, `promotion`, `consultant`,
   `minor`, `replan`, `plan-drift`, `commit`, `note`.
+  The constants are untyped strings named `KindEscalation`, `KindPromotion`,
+  `KindConsultant`, `KindMinor`, `KindReplan`, `KindPlanDrift`,
+  `KindCommit`, `KindNote`.
   `AppendLedger(ev LedgerEvent) error` appends one JSON line to
-  `ledger.jsonl` (`O_APPEND`, single write; zero `Time` filled with now).
-  `ReadLedger() ([]LedgerEvent, error)`.
+  `ledger.jsonl` (`O_APPEND`, single write; zero `Time` filled with now);
+  when the file does not end with `\n` (a torn line after a crash), it
+  writes one first. `ReadLedgerTorn() ([]LedgerEvent, int, error)` skips
+  and counts every malformed line; `ReadLedger()` wraps it. `spindle ledger`
+  warns on stderr when lines were skipped. Kinds outside the constant list
+  render after the known sections, sorted by name.
   `RenderLedgerMarkdown(evs []LedgerEvent) string`: one `## <Kind>` section
   per kind present, in the constant order above, each line
   `- <RFC3339> <task or step>: <text>`; empty input → empty string. The
@@ -966,11 +1065,14 @@ Decisions:
   and adds `__a<n>` for attempt ≥ 2; `BriefPath(step, attempt)`,
   `ReportPath(step, attempt)`, `PackagePath(step, attempt)`,
   `PlanCopyPath(n int)` (`plans/plan-<n>.md`), `JobsDir()`.
-- Tests: round trip; concurrent `Update` from 8 goroutines incrementing a
-  counter ends at 8; `fn` error leaves file unchanged; a lock with a dead pid
-  is broken at once; `NewRun` writes `.gitignore` and `current`; `Active`
-  returns `ErrNoRun` without `current`; ledger append and read back;
-  ledger markdown golden; `ledger --md` command output.
+- Tests (as built): round trip; concurrent `Update` from 8 goroutines ends
+  at 8; 4 processes × 25 cross-process `Update`s; `fn` error leaves the file
+  unchanged and releases the lock; a killed holder's lock is acquired at
+  once; `Version` increments only on success; `NewRun` writes `.gitignore`
+  and `current` and rejects a bad or existing id; `Active` returns
+  `ErrNoRun` without `current`; ledger append and read back; torn final and
+  middle lines skipped; append after a torn line; ledger markdown golden;
+  `ledger --md` and `--run` output; no run → exit 1.
 
 - [ ] Write tests; fail; implement; pass.
 - [ ] Write your report.
@@ -978,6 +1080,10 @@ Decisions:
 ### Task 11: Jobs: `run`, `jobs`, `stop`, `logs`
 
 Spec: §3.5, D15.
+
+Status: implemented (uncommitted) through fix round 1; one open round
+remains ("Task 11 open round" below). The text describes the code as built,
+then the open round.
 
 **Files:**
 - Create: `internal/jobs/jobs.go`
@@ -991,57 +1097,82 @@ Spec: §3.5, D15.
 **Test:** `go test ./internal/jobs/`
 
 **Produces:** `jobs.Job`, `jobs.Start`, `jobs.Supervise`,
-`jobs.SupervisorCommand`, `jobs.List`, `jobs.Get`, `jobs.Stop`,
-`jobs.Alive`, `jobs.State`, `jobs.RunCommand`, `jobs.JobsCommand`,
-`jobs.StopCommand`, `jobs.LogsCommand`, `jobs.SuperviseCommand`
+`jobs.SupervisorCommand`, `jobs.Admit`, `jobs.OnExit`, `jobs.List`,
+`jobs.Get`, `jobs.Stop`, `jobs.Alive`, `jobs.State`, `jobs.RunCommand`,
+`jobs.JobsCommand`, `jobs.StopCommand`, `jobs.LogsCommand`,
+`jobs.SuperviseCommand`; open round adds `jobs.SetQueueReason`
 
 **Consumes:** `gitx.Open`, `(*gitx.Repo).Snapshot`, `workspace.Scratch`,
-`workspace.CurrentRunDir`, `cli.Command` (does not import state)
+`workspace.CurrentRunDir`, `cli.Command` (does not import state); open
+round adds `flock.Lock` (F1)
 
-Decisions:
+Decisions (as built):
 
-- `Job{ ID, Step string; Argv []string; Dir string; Tree string;
-  SupervisorPID, PID, PGID int; SupervisorStart, ChildStart string;
-  Started time.Time; Deadline time.Time; Ended *time.Time; ExitCode *int;
-  Stopped bool; Log string }` stored as `<jobsDir>/<id>.json` (atomic
-  writes). Every write is read-modify-write under `<jobsDir>/<id>.lock`
-  (`os.Mkdir`, retry 50 ms up to 5 s), so `Stop` and `Supervise` never drop
-  each other's fields. ID: `j<unix-millis-base36>`.
+- `Job{ ID, Step string; Argv []string; Signature string; Dir string; Tree
+  string; SupervisorPID, PID, PGID int; SupervisorStart, ChildStart string;
+  Started time.Time; QueuedAt *time.Time; Budget time.Duration; Deadline
+  time.Time; Ended *time.Time; ExitCode *int; PeakRSSKB int64; CPUSeconds
+  float64; Stopped bool; Error string; Log string }`, JSON snake_case,
+  stored as `<jobsDir>/<id>.json` (atomic writes). Every write is
+  read-modify-write under `<jobsDir>/<id>.lock` (`os.Mkdir`, retry 50 ms up
+  to 5 s; the open round replaces it with F1's kernel lock), so `Stop` and
+  `Supervise` never drop each other's fields. ID: `j<unix-millis-base36>`,
+  claimed with the lock so two starts in one millisecond get different ids.
+- `Signature`: argv joined with spaces; an absolute argument inside the
+  repository that holds `Dir` is written relative to its root. Task 18 keys
+  learned costs by it.
 - `var SupervisorCommand func(jobsDir, id string) (*exec.Cmd, error)`; its
   default resolves `os.Executable()` and returns
   `exe __supervise <jobsDir> <id>`. Production code never reassigns it.
+- `var Admit func(ctx context.Context, j *Job) error` (nil by default): the
+  supervisor sets `QueuedAt`, calls `Admit` with a copy of the record, and
+  starts the child only after it returns nil. An error is written to the
+  log and `Error`, and ends the job with exit 125 (no child).
+- `var OnExit func(j *Job)` (nil by default): called by the supervisor after
+  `Ended`, `ExitCode`, `PeakRSSKB` and `CPUSeconds` are recorded. A panic is
+  recovered; a call longer than 2 s is abandoned, so recording never blocks.
 - `Start(jobsDir, step string, argv []string, dir, tree string, deadline
-  time.Duration) (*Job, error)`: writes the record, starts
-  `SupervisorCommand(jobsDir, id)` detached (unix: `Setsid`; windows:
-  `CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS`) with stdin from
-  `/dev/null` (or `NUL`), records `SupervisorPID` and `SupervisorStart`,
-  and returns at once.
+  time.Duration) (*Job, error)`: writes the record (`Budget = deadline`),
+  starts `SupervisorCommand(jobsDir, id)` detached (unix: `Setsid`; windows:
+  `CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS`) with stdin from the null
+  device, records `SupervisorPID` and `SupervisorStart`, returns at once.
 - `Supervise(jobsDir, id string) int` (hidden command `__supervise`,
-  `SuperviseCommand()`): starts the child (`Setpgid` on unix) with
-  stdout+stderr to `<id>.log`, records `PID`, `PGID` and `ChildStart`,
-  waits, records `Ended` and `ExitCode` (signal exit → 128+signal).
-- Process start time `procStart(pid)`: linux: field 22 of
-  `/proc/<pid>/stat`; darwin/bsd: `ps -o lstart= -p <pid>`; windows: empty.
-  `Alive(job)`: no `Ended`, and the supervisor pid is alive with the same
-  `SupervisorStart` (pid reuse guard).
-- `State(job Job, now time.Time) string`: `running`, `exit N`, `stopped`,
-  `deadline missed` (alive past `Deadline`), or `lost` (no `Ended` and the
-  supervisor is gone).
-- `Stop(jobsDir, id string) error`: only through the recorded PGID/PID, and
-  only when the child's start time still equals `ChildStart`: unix SIGTERM
-  to `-PGID`, wait up to 5 s, then SIGKILL `-PGID`; windows
-  `taskkill /T /F /PID <PID>`. Sets `Stopped`. Already ended → no-op.
-  No code path uses `pkill`, `killall` or process-name matching; add a test
-  that greps the package sources for those words and fails if found.
+  `SuperviseCommand()`): after admission, starts the child (`Setpgid` on
+  unix) under the job lock with stdout+stderr to `<id>.log`; a record already
+  `Stopped` ends the job with 143 and no child; a child that cannot start
+  ends it with 127. Records `PID`, `PGID`, `ChildStart`, and restarts
+  `Deadline = now + Budget`. Waits, then records `Ended`, `ExitCode`
+  (signal exit → 128+signal) and usage from `ProcessState.SysUsage()`:
+  `PeakRSSKB` = `ru_maxrss` (KB; darwin bytes / 1024; windows 0),
+  `CPUSeconds` = user + system time.
+- Process start time `procStart(pid)`: linux field 22 of `/proc/<pid>/stat`;
+  darwin/bsd `ps -o lstart= -p <pid>`; windows empty. Zombies count as gone.
+  `Alive(job)`: no `Ended`, and the supervisor **or** the child is alive with
+  a matching start time (pid reuse guard).
+- `State(job Job, now time.Time) string`, checked in this order: `stopped`
+  (ended or not); `exit N`; `lost` (no `Ended`, supervisor and child gone);
+  `queued` (`PID == 0` and `QueuedAt` set); `deadline missed` (alive past
+  `Deadline`); `running`.
+- `Stop(jobsDir, id string) error`: already ended → no-op. A job whose child
+  has not started (`PID == 0`) is marked `Stopped` and its live supervisor
+  is terminated, then the end (143) is recorded. Otherwise only through the
+  recorded PGID/PID, and only while the child's start time equals
+  `ChildStart` (else the job is only marked): unix SIGTERM to `-PGID`, wait
+  up to 5 s, then SIGKILL `-PGID`; windows `taskkill /T /F /PID <PID>` while
+  the child is alive. Sets `Stopped`; records `Ended` 143 when no supervisor
+  is left to do it. A test greps the package sources for `pkill`,
+  `killall` and process-name matching and fails if found.
 - Commands (`command.go`):
-  - `RunCommand()`: `spindle run [--step ID] [--deadline 20m] -- CMD...`:
-    jobs dir is `<run dir>/jobs/` when `workspace.CurrentRunDir` reports a
-    run, else `<scratch>/jobs/`; tree = `(*gitx.Repo).Snapshot`. Prints
-    `job <id> started (pid <n>), log <path>`.
-  - `JobsCommand()`: `spindle jobs [--json]`: id, step, state, age,
-    command.
+  - `RunCommand()`: `spindle run [--step ID] [--deadline 20m] -- CMD...`;
+    `--deadline` must be positive. Jobs dir is `<run dir>/jobs/` when
+    `workspace.CurrentRunDir` reports a run, else `<scratch>/jobs/`; `Dir`
+    is the working directory; tree = `(*gitx.Repo).Snapshot`. Waits up to
+    1 s for the child pid and prints `job <id> started (pid <n>), log
+    <path>`, else a line naming the supervisor pid.
+  - `JobsCommand()`: `spindle jobs [--json]`: id, step, state, age, command,
+    from both the run's and the scratch jobs dirs.
   - `StopCommand()`: `spindle stop <job-id>`; `LogsCommand()`:
-    `spindle logs <job-id> [--tail N]`.
+    `spindle logs <job-id> [--tail N]`; both search both dirs.
   - `cmd_run.go` registers `RunCommand` and the hidden `SuperviseCommand`;
     `cmd_jobs.go` registers `JobsCommand`, `StopCommand`, `LogsCommand`.
 - Tests (unix only, `//go:build unix`) use the helper-process pattern of the
@@ -1049,16 +1180,52 @@ Decisions:
   `SPINDLE_TEST_SUPERVISE=1`: when set, it calls `Supervise` with the last
   two args and exits with its result, running no tests; otherwise it points
   `SupervisorCommand` at `os.Args[0] -test.run=^$ -- <jobsDir> <id>` with
-  that variable in the env, then runs the tests. Temp dirs in `TestMain` use
-  `os.MkdirTemp` and are removed after `m.Run()`. Cases: run
-  `sh -c 'exit 3'` → exit code 3 recorded; a `sleep 30` job is alive, `Stop`
-  ends it and its child (spawn `sh -c 'sleep 30 & wait'`, assert both pids
-  gone) and `Stopped` survives the supervisor's final write; deadline missed
-  reported; pid reuse guard (fake record with a live pid and wrong
-  `SupervisorStart` → not alive); a record whose supervisor is gone →
-  `lost`.
+  that variable in the env. As built: exit code and usage recorded; 127 on a
+  missing program; running and deadline missed; `Stop` ends the child tree
+  (`sh -c 'sleep 30 & wait'`) with 143 and `Stopped` survives the final
+  write; reused child and supervisor pids left alone; a lost job with a live
+  child is alive and stoppable; stop before the child starts; `lost`;
+  `Admit` gates the child; `Admit` error → 125; `OnExit` sees the recorded
+  end, survives a panic and a stuck call; signature relativizes repo paths;
+  no pattern kills; `run` rejects a zero deadline; commands read jobs.
 
-- [ ] Write tests; fail; implement; pass. Ensure no test leaves a process running (check in a `t.Cleanup`).
+**Task 11 open round** (sonnet; folds review findings R1–R7 and decisions
+review I2, I3, M6):
+
+- **R1 / I3, queued stop.** `superviseMain` passes its `ctx` (the binary's
+  `signal.NotifyContext` on SIGINT/SIGTERM) to `Supervise(ctx, jobsDir, id)`;
+  the supervisor runs `Admit(ctx, ...)` with it. When `Admit` returns
+  `ctx.Err()` or the record is `Stopped`, the job takes the normal stopped
+  path: `startChild` sees `Stopped` and records 143 under the lock; never
+  125. Tests: an in-process `Admit` blocking on `ctx.Done()`, cancelled after
+  `Stop` marked the record → exit 143, `PID == 0`; one detached-supervisor
+  test whose supervisor installs a SIGTERM `NotifyContext` and an `Admit`
+  that blocks (test-only env switch in `TestMain`), then `Stop` returns nil
+  within 5 s, the supervisor is gone, `Ended` is 143.
+- **R2 / I2, queue reason.** Add `QueueReason string`
+  (`json:"queue_reason,omitempty"`) and
+  `func SetQueueReason(j *Job, reason string) error`, which resolves the jobs
+  dir as `filepath.Dir(j.Log)` and sets the field through the locked update.
+  `jobs` prints `queued (<reason>)` for queued jobs. Test: a fake `Admit`
+  calls `SetQueueReason`; `Get` shows it while queued.
+- **R2, OnExit contract.** Call `OnExit` only when `PID > 0` (the child ran).
+  Test: an admit-denied job does not call `OnExit`.
+- **R3 / I3, deadline.** `Start` leaves `Deadline` zero; only `startChild`
+  sets it (`now + Budget`). Test: a job queued longer than its budget has a
+  zero `Deadline` and state `queued`.
+- **I5, wall time.** Add `ChildStarted *time.Time`
+  (`json:"child_started,omitempty"`), set in `startChild`. Task 18 computes
+  wall seconds as `Ended − ChildStarted`.
+- **M6, locks.** Replace the mkdir job lock with `flock.Lock(<jobsDir>/<id>.lock,
+  5s)` (F1); the id claim keeps its exclusive-create of the record. Test: a
+  killed holder of a job lock does not block the next write.
+- **R4–R7.** `run` returns at once for a queued job and prints
+  `job <id> queued (supervisor pid <n>), log <path>`; correct the windows
+  `terminateChild` guard to require `supervisorAlive(job)`; document
+  `Start` with a zero deadline; redirect the panic message in
+  `TestOnExitPanicDoesNotBlockRecording`.
+
+- [ ] Open round: write tests; fail; implement; pass. Ensure no test leaves a process running (check in a `t.Cleanup`).
 - [ ] Write your report.
 
 ### Task 12: Stamping
@@ -1077,8 +1244,9 @@ Spec: §3.4.
 
 Decisions:
 
-- `Stamp{ Tree string; Scope []string }` (scope = paths or globs; empty =
-  whole tree).
+- `Stamp{ Tree string; Scope []string }` (scope = config globs, or file
+  paths already formed as `glob.LiteralPathspec(p)` after F2; empty = whole
+  tree).
 - `Stale(ctx, r *gitx.Repo, s Stamp, currentTree string) (bool, error)`:
   false when `s.Tree == currentTree`; else true iff `r.DiffQuiet(s.Tree,
   currentTree, scope...)` reports a difference. `DiffQuiet` turns globs into
@@ -1106,13 +1274,16 @@ Spec: §3.3, §3.5, §3.6, §3.7, §3.8, §4.5, §4.6; resolved readings 2–6, 
 **Test:** `go test ./internal/graph/`
 
 **Produces:** `graph.Input`, `graph.Decision`, `graph.Action`, `graph.Decide`,
-`graph.Apply`
+`graph.Apply`, `graph.StartTier`
 
 **Consumes:** `state.RunState`, `state.StepRecord`, `state.ItemState`,
 `plan.Plan`, `config.Config`, `(*config.Config).ModelFor`,
 `(*config.Config).Ladder`, `sizecheck.Verdict`, `batches.Result`,
-`jobs.Job`, `pathclass.CodeChanged`, `report.Report`, `report.Severity`,
-`(*report.Report).Has`, `state.LedgerEvent`, `model.*`
+`jobs.Job` (including `QueuedAt`, `QueueReason`), `pathclass.CodeChanged`,
+`report.Report`, `report.Severity`, `(*report.Report).Has`,
+`state.LedgerEvent`, `state.Kind*`, `config.Deadlines` (`QueueMinutes`, F3),
+`config.Escalation` (`Start`, F10), `plan.Task.Risk` (F9), `model.RiskTag`
+(F5), `model.*`
 
 Decisions:
 
@@ -1121,7 +1292,10 @@ Decisions:
   stale, computed by the engine via stamping); BranchClasses
   map[string][]string; Jobs []jobs.Job; JobAlive map[string]bool;
   JobStale map[string]bool (job id → stale: `Job.Tree` vs the current
-  snapshot within the job's step scope); LeafChecks
+  snapshot within the job's step scope); JobState map[string]string (job
+  id → `jobs.State(job, Now)`, computed by the engine); InfraExits
+  map[string]int (step id → infrastructure exits of its jobs since the
+  step's last result, reading 5, computed by the engine); LeafChecks
   map[model.TaskID]sizecheck.Verdict; QuickCheck *sizecheck.Verdict;
   Batches *batches.Result; PlanErrors []error; DirtyPaths []string
   (uncommitted paths outside `Run.StartDirty`) }`.
@@ -1151,6 +1325,9 @@ Decisions:
   - writer `done`/`done-with-concerns`: `LastWriter = AgentID`,
     `LastWriterTier = Tier`.
   - consultant `replan`: `Replan = "consultant"`.
+  - the second consecutive code-check `fail` at the same tier: a `note`
+    event `code check failed twice at tier <n>` (data for judging the
+    human's I3(a) choice; no state change).
   - a task or final review whose report has a minor finding
     (`rep.Has(minor)`, status `pass-minor` or `fail`): append the report
     path to `MinorFindings`, `minor` event.
@@ -1163,12 +1340,24 @@ Decisions:
   non-conflicting ready actions are returned together so independent work
   runs in parallel):
   1. Control:
-     - every alive job past its deadline → `job-<id>/chase` (kind control,
-       statuses `stopped`);
+     - every job whose `JobState` is `deadline missed` → `job-<id>/chase`
+       (kind control, statuses `stopped`). A queued job is never chased for
+       its deadline (its `Deadline` is zero until the child starts);
+     - every job whose `JobState` is `queued` and whose queue clock is
+       older than `Deadlines.QueueMinutes` → `job-<id>/chase` (kind control,
+       statuses `stopped answered`, reason `queued <N> min: <QueueReason>`).
+       The queue clock starts at `QueuedAt`, or at the `Ended` time of the
+       latest `answered` record of that `job-<id>/chase` step when later
+       (so `answered` restarts it without touching the job record);
      - every alive job with `JobStale[id]` → `job-<id>/stop` (kind control,
        statuses `stopped`, reason `stale`);
      - a command step whose job (`Job.Step == step id`) is alive → `Waiting`,
-       never `Ready`;
+       never `Ready`; the `Waiting` line is `<step id>: queued
+       (<QueueReason>)` when the job is queued, else `<step id>: job <id>
+       running`;
+     - a command step with `InfraExits[step] >= 2` → `human/job-<step id>`
+       (kind human, statuses `answered`, reason names the latest job log);
+       `answered` clears the count (the engine ignores older jobs);
      - every running agent step past its `Deadline` → `chase/<step id>`
        (kind control, statuses `stopped answered`; the engine re-emits the
        step fresh on `stopped` and moves its deadline by `agent_minutes` on
@@ -1197,7 +1386,8 @@ Decisions:
      - no implement attempt → agent `task-<id>/implement` (role
        implementer, template `implementer`, statuses the writer set). Model:
        rung `Items[id].Tier` of `Ladder`; on the `advisor` rung `Model` is
-       the ladder's base model (rung 0) and `Advisor` is true.
+       the ladder's base model (rung 0) and `Advisor` is true. An item with
+       no `ItemState` yet starts at `StartTier` (below).
      - last writer `done`/`done-with-concerns`, no current code check →
        command `task-<id>/code-check` with `Run` =
        `spindle run --step task-<id>/code-check -- sh -c '<task Test>'`
@@ -1255,6 +1445,15 @@ Decisions:
       result, and `DirtyPaths` is empty → `finish` (kind finish, statuses
       `merged abandoned`). A non-empty `DirtyPaths` with every check green →
       `human/stuck` naming the dirty paths.
+- `StartTier(cfg *config.Config, t *plan.Task) int`, pure: for each tag in
+  `t.Risk`, the rung is the index in `cfg.Ladder(implementer, t.Files)` of
+  the name `cfg.Escalation.Start[tag]`; a tag not in the table, or whose
+  rung name is not in this ladder (for example `advisor` removed because
+  the capability is off), gives rung 1. The start tier is the maximum over
+  the tags, 0 with no tags, clamped to `len(ladder) − 1`. The engine stores
+  it as `ItemState.Tier` when it creates the item's state (Task 14);
+  escalation (reading 2) continues from it; commit resets it as before.
+  The fixer uses the item's tier as now.
 - Deadlines: agent steps `Now + agent_minutes`; command steps carry no
   deadline here (the job carries it).
 - Tests: table tests with hand-built `Input`s for every rule and every
@@ -1269,9 +1468,16 @@ Decisions:
   minors and reaches gates; gates absent while a review is stale; final
   review and refactor ready together; docs-only branch has no refactor
   step; quick mode has no final review; a stale job → stop step; a missed
-  job deadline → chase step; a late agent step → `chase/<step id>`; a
-  command step with an alive job is waiting, not ready; a dirty tree blocks
-  `finish`; never an empty decision.
+  job deadline → chase step; a queued job past its original budget is not
+  chased; a job queued longer than `QueueMinutes` → queue chase; a queued
+  job's `Waiting` line carries its reason; `StartTier`: no tags → 0, one
+  unlisted tag → 1, a tag mapped to the top rung → top, two tags → the
+  higher, a mapped rung absent from the ladder → 1, a one-rung ladder → 0;
+  the first implement of a `security` leaf uses rung 1; `InfraExits` 2 →
+  `human/job-<step>`; two code-check fails at one tier emit a `note`; a late
+  agent step → `chase/<step id>`; a command step with an alive job is
+  waiting, not ready; a dirty tree blocks `finish`; never an empty
+  decision.
 
 - [ ] Write the table tests; fail; implement; pass.
 - [ ] Write your report.
@@ -1282,6 +1488,7 @@ Spec: §3.5 (admission).
 
 **Files:**
 - Create: `internal/admit/admit.go`
+- Create: `internal/admit/family.go`
 - Create: `internal/admit/host_linux.go`
 - Create: `internal/admit/host_darwin.go`
 - Create: `internal/admit/host_windows.go`
@@ -1291,58 +1498,153 @@ Spec: §3.5 (admission).
 
 **Test:** `go test ./internal/admit/`
 
-**Produces:** `admit.Host`, `admit.Sample`, `admit.Cost`, `admit.Decide`,
-`admit.Wait`, `admit.Record`, `admit.Costs`
+**Produces:** `admit.Host`, `admit.Sample`, `admit.Cost`, `admit.Running`,
+`admit.Limits`, `admit.Family`, `admit.Decide`, `admit.Floor`,
+`admit.Workers`, `admit.Wait`, `admit.Record`, `admit.Costs`,
+`admit.RunningDir`, `admit.Install`
 
-**Consumes:** `jobs.Job` (fields `Signature`, `PeakRSSKB`, `CPUSeconds`,
-hooks `jobs.Admit`, `jobs.OnExit`), `workspace.HistoryDir`
+**Consumes:** `jobs.Job` (fields `Signature`, `Argv`, `Dir`, `Log`, `PID`,
+`Stopped`, `ExitCode`, `ChildStarted`, `Ended`, `PeakRSSKB`, `CPUSeconds`),
+`jobs.Admit`, `jobs.OnExit`, `jobs.SetQueueReason`, `jobs.Get` (Task 11
+open round), `flock.Lock` (F1), `config.Load` (`[machine]`, F3),
+`workspace.HistoryDir`, `workspace.HistoryPath`
 
 Decisions:
 
 - Boundary: the engine on each host decides only whether a command starts
-  now. Agents shape commands (framework worker flags, test scoping). Users
-  configure nothing; `[machine]` holds only optional overrides
-  (`max_cpu_pressure`, `min_free_mb`), both absent by default.
-- `Sample{ Cores int; Load1 float64; MemAvailableKB int64;
-  CPUPressure10 float64 (PSI some avg10, -1 if unknown);
-  MemPressure10 float64 }`. `Host() (Sample, error)`: linux reads
-  `/proc/loadavg`, `/proc/meminfo` (`MemAvailable`), `/proc/pressure/cpu`
-  and `/proc/pressure/memory` (missing PSI → -1); darwin uses
-  `sysctl -n hw.ncpu vm.loadavg` and `vm_stat` (free+inactive pages ×
-  page size); windows uses `GlobalMemoryStatusEx` via stdlib `syscall`
-  (`kernel32.dll` lazy proc) and `runtime.NumCPU`, load unknown (-1);
-  other OS: cores only, rest -1.
-- `Cost{ Signature string; PeakRSSKB int64; CPUSeconds float64; Runs int }`.
-  History file `<HistoryDir>/costs.jsonl`, one line per finished job.
-  `Record(histDir string, j *jobs.Job) error` appends; `Costs(histDir)
-  (map[string]Cost, error)` folds lines per signature keeping the max
-  peak RSS of the last 5 runs and their median CPU seconds.
-- `Decide(s Sample, c *Cost, running int) (ok bool, reason string)`, pure:
-  - unknown cost (`c == nil`): ok only when `running == 0` (no other
-    spindle heavy job on this host); reason `unknown cost, running alone`.
-  - known cost: ok when `MemAvailableKB - PeakRSSKB*1.2 > 256 MB` and CPU
-    is not saturated: `CPUPressure10 < 40` when PSI is known, else
-    `Load1 < Cores` when load is known, else ok.
-  - reason strings carry the numbers, e.g.
-    `need 1.1 GB, have 0.4 GB` / `cpu pressure 62% >= 40%`.
-- "running" = spindle jobs on this host with state running: counted from
-  a host-wide directory `$XDG_RUNTIME_DIR/spindle/running/` (fallback
-  `os.TempDir()/spindle-<uid>/running/`), one file per running job named
-  `<pid>-<job id>` and removed on exit; entries whose pid is dead are
-  ignored and deleted. This is the only cross-repo shared state.
-- `Wait(ctx, histDir string, j *jobs.Job) error`: polls `Host` every 2 s,
-  writes the latest reason into the job record field the queue reports,
-  returns nil when `Decide` is ok (and registers the running file), or
-  `ctx.Err()`. Never gives up on its own; the engine shows the reason.
-- `cmd_admit.go`: `init()` sets `jobs.Admit` to call `Wait` with the
-  current repo's `HistoryDir`, and `jobs.OnExit` to call `Record` and
-  remove the running file. Errors from Record are written to the job log,
-  never fatal.
-- Tests: `Decide` table (unknown alone / not alone, RAM short, PSI high,
-  PSI unknown with load high and low, all unknown); `Costs` folding
-  (last-5 max, median); linux `Host` parses fixture files through an
-  injectable root path; running-dir stale-pid cleanup; `Wait` with a fake
-  `Host` that flips to ok.
+  now. Agents shape commands (test scope, and the stack's worker flag set
+  from the `workers` number the engine prints, Task 14). Users configure
+  nothing; `[machine]` (F3) holds only optional overrides, absent by
+  default.
+- `Sample{ Cores int; Load1 float64; MemTotalKB, MemAvailableKB int64;
+  CPUPressure10, MemPressure10 float64 }`; every unknown value is -1.
+  `Host() (Sample, error)` (`hostAt(root string)` reads under an injectable
+  root for tests):
+  - linux: `/proc/loadavg`, `/proc/meminfo` (`MemTotal`, `MemAvailable`),
+    `/proc/pressure/cpu` and `/proc/pressure/memory` (`some avg10`; missing
+    files → -1). With cgroup v2, read `memory.max` and `memory.current` of
+    the process's own cgroup (`/proc/self/cgroup` → `/sys/fs/cgroup/<path>/`);
+    when `memory.max` is a number, `MemTotalKB = min(MemTotalKB, max)` and
+    `MemAvailableKB = min(MemAvailableKB, max − current)`.
+  - darwin: `sysctl -n hw.ncpu hw.memsize vm.loadavg` and `vm_stat`
+    (free + inactive pages × page size).
+  - windows: `GlobalMemoryStatusEx` via stdlib `syscall` (`kernel32.dll`
+    lazy proc) for total and available; `runtime.NumCPU`; load -1.
+  - other: cores only.
+- `Floor(s Sample) int64` (KB), the memory that must stay free:
+  - linux, earlyoom running: find it by reading `/proc/*/comm` for
+    `earlyoom` (read-only; this never signals anything) and its
+    `/proc/<pid>/cmdline` `-m <percent>` (first number; default 10); floor =
+    `percent% × MemTotalKB + 256 MB`.
+  - otherwise: `max(1 GB, MemTotalKB / 10)`; with `MemTotalKB` unknown, 1 GB.
+  - `[machine] min_free_mb`, when set, replaces the computed floor.
+- `Cost{ Signature string; PeakRSSKB int64; CPUSeconds, WallSeconds float64;
+  Runs int }`. History file `<HistoryDir>/costs.jsonl`, one line per measured
+  job: `{signature, family, peak_rss_kb, cpu_seconds, wall_seconds, time}`.
+  `Record(histDir string, j *jobs.Job) error` appends one line, and skips a
+  job that never ran or did not finish normally: `PID == 0`, `Stopped`,
+  `ChildStarted` nil, exit 125 or 127, or a signal exit (≥ 128).
+  `Costs(histDir string) (exact, family map[string]Cost, err error)` folds
+  lines per signature and per family: max `PeakRSSKB` of the last 5 runs,
+  median `CPUSeconds` and `WallSeconds` of those runs; malformed lines are
+  skipped. A missing file is empty. The file stays per repo and per host:
+  never merge another host's `costs.jsonl` (handoff bundles do not carry it).
+- `Family(argv []string) string` (`family.go`), deterministic:
+  1. If `argv[0]`'s base name is `sh`, `bash`, `zsh` or `dash` and
+     `argv[1] == "-c"`, the tokens are `strings.Fields(argv[2])`, cut at the
+     first `&&`, `||`, `;` or `|` token; else the tokens are `argv`.
+  2. Drop leading `NAME=value` tokens (env assignments).
+  3. The first token becomes its base name (`/usr/bin/go` → `go`).
+  4. Walk the rest left to right: a flag token (starts with `-`) is
+     skipped, and when it has no `=` it also skips the next token (its
+     value); a path-like token (contains `/` or `.`, or starts with `~`) is
+     skipped; any other token is a word.
+  5. The family is the first token plus the following words, at most 3
+     tokens in all, joined by one space.
+  Table tests (exact outputs): `go test ./internal/x/` → `go test`;
+  `sh -c 'GOFLAGS=-p=1 flock /tmp/go-heavy.lock go test ./internal/x/'` →
+  `flock go test`; `sh -c 'go test -run TestX ./pkg && echo ok'` →
+  `go test`; `npx vitest run src/a.test.ts --maxWorkers=1` →
+  `npx vitest run`; `cargo test -p foo` → `cargo test`; `pytest -x tests/`
+  → `pytest`; `make -j4 test` → `make`; `/usr/bin/python3 -m pytest` →
+  `python3`.
+- `Running{ PID int; Start string; JobID string; ReservedKB int64;
+  CoresNeeded float64; Unknown bool; Admitted time.Time }`.
+  `RunningDir() (string, error)`: unix `/tmp/spindle-<uid>/running/`
+  (literal `/tmp`, not `TMPDIR` or `XDG_RUNTIME_DIR`, which differ between
+  harness sessions); windows `%LOCALAPPDATA%\spindle\running\`. Created on
+  demand.
+- `Limits{ Floor int64; MaxCPUPressure float64 }`; `MaxCPUPressure` is 40
+  unless `[machine] max_cpu_pressure` sets it.
+- `Decide(s Sample, c *Cost, run []Running, l Limits) (ok bool, reason
+  string)`, pure, rules in order. "Recent" = admitted less than 60 s ago
+  (named constant `reserveWindow`, a proposal; PSI and load lag that much):
+  1. any `run` entry with `Unknown` → deny, `waiting for an unknown-cost job
+     to finish`.
+  2. `c == nil` (no exact and no family history) → ok only when `run` is
+     empty; reason `unknown cost, running alone`.
+  3. memory, skipped when `MemAvailableKB < 0`: ok only when
+     `MemAvailableKB − Σ ReservedKB of recent entries − PeakRSSKB×1.2 >
+     l.Floor`; reason e.g. `need 1.1 GB, have 0.4 GB free above the 1.0 GB
+     floor`.
+  4. memory pressure: deny when `MemPressure10 ≥ 10` (named constant, a
+     proposal).
+  5. CPU: `need = max(1, CPUSeconds / WallSeconds)` (1 when `WallSeconds`
+     is 0). When `CPUPressure10 ≥ 0`: deny when `CPUPressure10 ≥
+     l.MaxCPUPressure`. Else when `Load1 ≥ 0`: deny when `Load1 + Σ
+     CoresNeeded of recent entries + need > Cores`. Else ok.
+  Reasons carry the numbers, e.g. `cpu pressure 62% >= 40%`.
+- A cost that can never fit (`PeakRSSKB×1.2 + l.Floor > MemTotalKB`, total
+  known) is decided as unknown cost: it runs alone instead of waiting
+  forever.
+- `Workers(s Sample, l Limits) int`: `max(1, floor(Cores − max(Load1, 0)))`,
+  further capped at `max(1, (MemAvailableKB − l.Floor) / 1 GB)` when memory
+  is known. Task 14 prints it.
+- `Wait(ctx context.Context, histDir, runDir string, j *jobs.Job, l Limits)
+  error`: the admission loop. Every 2 s:
+  1. return `ctx.Err()` when `ctx` is done; re-read the record
+     (`jobs.Get(filepath.Dir(j.Log), j.ID)`) and return `context.Canceled`
+     when it is `Stopped`;
+  2. take `flock.Lock(<runDir>/.lock, 10s)`; list the running files and
+     delete dead ones (pid not alive, or its start token differs); sample
+     `Host`; look up the cost (exact signature, else `Family(j.Argv)`, else
+     nil); call `Decide`;
+  3. on ok, write `<runDir>/<os.Getpid()>-<job id>` holding the `Running`
+     JSON (`ReservedKB = PeakRSSKB×1.2`, `Unknown` when the cost was nil),
+     release the lock, return nil;
+  4. else release the lock, `jobs.SetQueueReason(j, reason)`, sleep.
+  `Wait` never gives up on its own; the engine's queue chase (Task 13)
+  reports a long wait.
+- Failure handling: any error reading costs, history or the running dir is
+  written to the job log, and the job is decided as unknown cost (rule 2).
+  A broken admission layer never denies a job by itself.
+- `Install()`: sets `jobs.Admit` to a function that resolves
+  `histDir` with `workspace.HistoryPath(j.Dir)`, `runDir` with
+  `RunningDir()`, `Limits` from `config.Load(<repo root of j.Dir>)` and
+  `Floor(Host())`, then calls `Wait`; and sets `jobs.OnExit` to call
+  `Record(workspace.HistoryDir(j.Dir), j)` and remove the job's running
+  file. `Record` errors go to the job log, never fatal.
+  `cmd/spindle/cmd_admit.go` contains only `func init() { admit.Install() }`.
+- Tests: `Decide` table (unknown alone / not alone; a known job denied while
+  an unknown one runs; RAM short; a recent reservation blocks a second
+  admit, an old one does not; memory unknown skips rule 3; memory PSI high;
+  CPU PSI high; PSI unknown with load and `need` high and low; all unknown);
+  never-fit cost runs alone; `Floor` with an earlyoom fixture (`-m 15`, and
+  no `-m`), without earlyoom, and with `min_free_mb`; `Family` table above;
+  `Costs` folding (last-5 max, medians, fewer than 5 runs, family fold,
+  malformed line skipped); `Record` skips the six excluded cases; linux
+  `Host` parses fixture files (with and without PSI files, with a cgroup
+  limit); running-dir cleanup of a dead pid and of a reused pid (start token
+  mismatch); two concurrent `Wait` calls for unknown costs on one
+  `t.TempDir()` running dir → exactly one admitted until it exits; `Wait`
+  with a fake `Host` that flips to ok; `Wait` returns on `Stopped`; a
+  costs-read error falls back to unknown cost; `Install` sets both hooks;
+  `ru_maxrss` scope check (a parent forking two ~100 MB children at once,
+  documenting whether the peak is per process or per tree; the 1.2 factor
+  is the only margin either way).
+
+- [ ] Write the tests; fail; implement; pass.
+- [ ] Write your report.
 
 ### Task 14: Engine: `start`, `next`, `done`, `check`
 
@@ -1373,37 +1675,60 @@ Spec: §3.1–§3.6, §4.4; resolved readings 2 and 5–12.
 `engine.NextCommand`, `engine.DoneCommand`, `engine.CheckCommand`,
 `engine.NewCommand`, `engine.PlanCheckCommand`
 
-Lock discipline: `Next` and `Done` never hold the state lock during slow
-work (snapshots, review packages, commits, brief writing). Pattern: load
-under the lock, release, do the work, then re-acquire and apply the result
-only if `state.json` is unchanged since the load (compare a `Version`
-counter in `RunState`, incremented by every `Update`); on a mismatch,
-recompute once, then fail with a clear error. A test runs `Next` and `Done`
-concurrently and asserts neither hits the lock timeout.
+Lock discipline: every `Start`, `Next` and `Done` call holds
+`<run>/engine.lock` for its whole pass: `flock.Lock(<run>/engine.lock,
+10*time.Minute)` (F1, the same kernel-lock mechanism as `state.lock`).
+Engine passes are therefore serial; slow work (snapshots, review packages,
+commits, brief writing, plan copies) runs inside the pass, and nothing is
+recomputed or retried. `state.Store.Update` still takes `state.lock` for
+each write. Supervisors and `spindle run` never take `engine.lock`.
+`Check` takes no lock and writes nothing (below). `RunState.Version` is
+informational; no engine code reads it. Cost of this choice: a second
+`done` waits for a long `next` (tens of seconds on a large repo). A test
+runs 3 `Done` calls and 1 `Next` in parallel goroutines and asserts all 4
+succeed, every update is present, the ledger has no duplicate line, and
+each commit exists once.
 
 Agents never pick artifact paths (spec §1.1 principle 1):
 
 - `spindle new <type> <slug>` (`new.go`): validates type (`model.ChangeType`)
-  and slug (`model.ValidSlug`), computes the directory with
-  `workspace.ArtifactDir` from the loaded config's `[artifacts]` (commit
-  mode: `<dir>/<YYYY-MM-DD>-<type>-<slug>/`; local mode:
-  `.spindle/artifacts/<YYYY-MM-DD>-<type>-<slug>/`), creates it, and prints
-  two lines: `spec: <abs path>/spec.md` and `plan: <abs path>/plan.md`.
-  It creates no files inside. `--json` prints `{"dir","spec","plan"}`.
-  Uses `Options.Now` for the date. Tests: both modes, `-2` suffix on a
-  collision, invalid type/slug exit 2.
+  and slug (`model.ValidSlug`), and computes the directory from the loaded
+  config's `[artifacts]` (commit mode: `<root>/<dir>/<YYYY-MM-DD>-<type>-<slug>/`;
+  local mode: `<main checkout>/.spindle/artifacts/<YYYY-MM-DD>-<type>-<slug>/`,
+  F8). Idempotent: when today's folder for that type and slug exists (the
+  highest `-N` suffix), git tracks none of its files, and no run summary in
+  history or active run has its `plan.md` as `PlanPath`, `new` prints that
+  folder again; otherwise it calls `workspace.ArtifactDir` (which adds
+  `-2`, `-3`, …). It prints two lines: `spec: <abs path>/spec.md` and
+  `plan: <abs path>/plan.md`, and creates no files inside. `--json` prints
+  `{"dir","spec","plan"}`. `spindle new --quick <type> <slug>` creates no
+  folder and prints one line `plan: <scratch>/quick-<type>-<slug>.md` (the
+  one-task plan path, reading 12). Uses `Options.Now` for the date. Tests:
+  both modes; a second call prints the same folder; a folder with a tracked
+  file → `-2`; `--quick` path; invalid type/slug exit 2.
 - `spindle plan check <plan.md>`: `plan.ParseFile` + `Validate` with limits
-  from config + `sizecheck.Leaf` on every leaf; prints every problem as
-  `file:line: message` (or `ok: N tasks, M leaves`), exit 3 on any problem.
+  from config + the size check on every leaf: `sizecheck.Quick` when the
+  plan has exactly one task (a quick plan), else `sizecheck.Leaf`. Prints
+  every problem as `file:line: message` (or `ok: N tasks, M leaves`), exit 3
+  on any problem. Lines: a parse error carries its own; a validation error
+  is a `*plan.Problem` (F4) and prints at the `HeadingLine` of its first
+  task; a size verdict prints each reason at the leaf's `HeadingLine`. It
+  also rejects a plan inside an artifacts change folder whose `spindle-run`
+  type or slug differs from the folder name (`<date>-<type>-<slug>[-N]`).
   The writing-plans skill runs it before `spindle start`. Tests: a valid
-  fixture, a fixture with a parse error, one with a validation error, one
-  with a failing leaf.
+  fixture, a parse error, a validation error with its line, a failing leaf
+  with its line, a quick plan checked with the quick rules (`produces`
+  declared fails), a folder/slug mismatch.
 
 **Consumes:** everything above: `state.*`, `graph.Decide`, `graph.Apply`,
 `plan.*`, `config.Load`, `sizecheck.*`, `batches.Compute`, `jobs.*`,
 `stamp.Stale`, `pathclass.Classify`, `review.Brief`, `review.BuildPackage`,
 `gitx.*`, `workspace.*`, `report.ParseFile`, `report.Validate`,
-`(*report.Report).CitedPaths`, `metrics.Record`, `metrics.WriteRunSummary`
+`(*report.Report).CitedPaths`, `metrics.Record`, `metrics.WriteRunSummary`,
+`metrics.ReadRunSummaries`, `flock.Lock` (F1), `glob.LiteralPathspec` (F2),
+`plan.Problem` (F4), `model.Step.Workers` (F5), `jobs.State`,
+`jobs.SetQueueReason`, `admit.Host`, `admit.Floor`, `admit.Workers`,
+`admit.Limits`
 (Task 15), `cli.Command`
 
 Decisions:
@@ -1412,7 +1737,8 @@ Decisions:
   parameter of every exported function, so tests control deadlines and run
   ids.
 - `Start(ctx, repoRoot, planPath string, quick bool, label string, replace
-  bool, o Options) (*state.Store, error)`: refuses when a run is active and
+  bool, o Options) (*state.Store, error)`: holds `engine.lock` of the new
+  run once its directory exists; refuses when a run is active and
   unfinished (`replace`, flag `--new`, overrides and marks the old one
   `abandoned`). Parses the plan first (its `Type` and `Slug` name the
   branch and commits). Branch guard (§4.4): if the current branch is
@@ -1424,28 +1750,41 @@ Decisions:
   the plan sits in a change folder under `artifacts.dir` and that folder's
   `spec.md` and `plan.md` (those that exist) are uncommitted, commit them
   first with `git add -A -- <paths>` / `git commit -m "<type>: spec and plan
-  for <slug>" -- <paths>` plus trailers. Then records `StartDirty` (dirty
-  paths after that commit) and `BaseCommit` = HEAD.
+  for <slug>" -- <paths>` plus trailers (`GIT_LITERAL_PATHSPECS=1`). A plan
+  in a change folder whose type or slug differs from the folder name is
+  refused (same rule as `plan check`). Then records `StartDirty` (dirty
+  paths after that commit) and `BaseCommit` = HEAD. `PlanHash` is the
+  normalized hash of reading 11.
 - `Next(ctx, repoRoot string, o Options) (graph.Decision, error)` and
   `Check(ctx, repoRoot string, o Options) (graph.Decision, error)` share one
-  pass with a `mark` switch (`Next`: true; `Check`: false). The pass:
-  1. loads state, config, plan; plan drift (reading 11): when the plan
-     file's sha256 differs from `PlanHash`, it copies the plan to
+  pass with a `mark` switch (`Next`: true; `Check`: false). With `mark`
+  false the pass takes no lock, writes nothing (no state, ledger, metrics,
+  plan copy, commit, brief or job change) and runs no auto action: it works
+  on an in-memory copy, computes facts the same way, and reports. A ready
+  auto action counts as a ready step for `check`'s exit code (it is printed
+  as `STEP <id>` with `kind: auto`). The pass (writes only with `mark`
+  true):
+  1. loads state, config, plan; plan drift (reading 11): when the plan's
+     normalized hash differs from `PlanHash`, it copies the plan to
      `plans/plan-<PlanVersion+1>.md`, updates `PlanHash` and `PlanVersion`,
-     drops the batches and the `size-check` and `plan-review` records,
-     resets `PlanReviews`, keeps committed items, and appends a
-     `plan-drift` ledger event (validation runs on every pass anyway). With
-     `mark` false (`Check`), nothing is written: the pass decides as if
-     those records were dropped;
+     commits the plan in commit mode (reading 12), drops the batches and the
+     `size-check` and `plan-review` records, keeps `PlanReviews` and
+     committed items, and appends a `plan-drift` ledger event (validation
+     runs on every pass anyway). `Check` decides as if those records were
+     dropped;
   2. collects finished jobs into step records: exit 0 → `pass`, else
      `fail`, stamped with the job's tree and the step scope, then
      `graph.Apply` and `metrics.Record`; a job with `Stopped` or state
-     `lost` writes no result (its step is emitted again);
+     `lost`, or an infrastructure exit (reading 5: 125, or a signal exit with
+     `Stopped` false), writes no result (its step is emitted again) and
+     counts toward `InfraExits`;
   3. computes facts: current snapshot tree; staleness of every finished
      step with a stamp (`stamp.Stale`) and of every alive job
      (`JobStale`); branch classes from `git diff --name-only BaseCommit
      <tree>`; `DirtyPaths` = `DiffNames(HEAD^{tree}, snapshot)` minus
-     `StartDirty`; jobs and liveness; size-check verdicts; batches;
+     `StartDirty`; jobs, liveness and `JobState` (`jobs.State`);
+     `InfraExits`; size-check verdicts; batches; the host sample, its floor
+     and `admit.Workers` (for the `workers` line);
   4. calls `graph.Decide`; runs auto actions in place (size-check, batches,
      commits; each records a step, calls `graph.Apply` and
      `metrics.Record`) and recomputes until no auto action is ready (cap 20
@@ -1468,7 +1807,11 @@ Decisions:
   refactor reviews = the report's `CitedPaths()` when it has findings, else
   the task's declared files (final reviews: the branch diff paths); parent
   check = children's files; gates =
-  the class globs of the gate's class, `always` = whole tree.
+  the class globs of the gate's class, `always` = whole tree. File paths
+  (declared files, cited paths, diff paths) go into stamps and `gitx`
+  calls as `glob.LiteralPathspec(p)`; only class globs go in as patterns
+  (F2). Test: a declared file `app/[id]/page.tsx` next to a changed
+  `app/i/page.tsx` → the task commit holds only `app/[id]/page.tsx`.
 - Commits (auto), one routine for all three kinds: verify
   `DiffQuiet(reviewTree, currentSnapshot, paths)`; if different → mark the
   review stale (do not commit). Changed paths:
@@ -1479,11 +1822,23 @@ Decisions:
   - final wave: `DiffNames(wave BaseTree, re-reviewed tree)`; message
     `<type>: fix wave <n>` + blank line + `Spindle-Wave: <n>`.
   `<type>` is the plan's `Type`. Each message ends with the configured
-  trailers. Then `graph.Apply` and a `commit` ledger event.
+  trailers. `git add -A -- <paths>` and `git commit -- <paths>` run with
+  `GIT_LITERAL_PATHSPECS=1`. Wave commits exclude the artifacts change
+  folder. Then `graph.Apply` and a `commit` ledger event.
+- Plan update commit (commit mode, reading 12): after every new plan copy
+  (`fixed`, `replanned`, drift) the engine commits the change folder's
+  changed files with message `<type>: update plan for <slug>` plus trailers,
+  and a `commit` ledger event.
 - Promotion check after implement `done`: `sizecheck.Promote` with
-  `ChangedFiles` = `DiffNames(BaseTree, snapshot)`, `Declared` = task files,
-  `OtherDeclared` = files of other running leaves; not OK →
-  `Items[id].Replan = <verdict reasons>` and a `promotion` ledger event.
+  `ChangedFiles` = `DiffNames(BaseTree, snapshot)` ∩
+  `DiffNames(HEAD^{tree}, snapshot)` (changes other items already committed
+  are not this task's), `Declared` = task files, `OtherDeclared` = declared
+  files of every other leaf not yet committed (running, in review or in a
+  fix round), `DiffLines` = `DiffNumstatLines(BaseTree, snapshot, <declared
+  files as literal pathspecs>)`; not OK → `Items[id].Replan = <verdict
+  reasons>` and a `promotion` ledger event. Tests: a 2-task batch where B
+  commits before A reports `done` → A is not promoted; a task whose declared
+  diff exceeds `max_diff_lines` is promoted.
 - `Done(ctx, repoRoot, stepID string, status model.Status, opts DoneOpts,
   o Options) error`: `status` may be empty. `DoneOpts{ ReportFile, AgentID,
   PlanPath string; InputTokens, OutputTokens, Tokens *int }`. Report rule
@@ -1498,13 +1853,23 @@ Decisions:
   live job whose `Step` is this step (D15 / §3.5). Records `Ended`,
   `Status`, `Tree` (snapshot), `Scope` (rule above) and the token fields;
   calls `graph.Apply(run, rec, rep, cfg)` and appends its ledger events;
-  runs the promotion check after implement `done`. Status handling:
+  runs the promotion check after implement `done`. When it first creates
+  an item's `ItemState` (at the item's first implement emission, with
+  `BaseTree`), it sets `Tier = graph.StartTier(cfg, task)`. Every
+  `metrics.Record` entry for a task step carries `Risk` = the leaf's tags.
+  Status handling:
+  - plan-review `fixed`: reading 9 (re-hash; when changed, copy, commit in
+    commit mode, drop `size-check` and `batches`, keep the `plan-review`
+    record and `PlanReviews`, `replan` event `plan review fixes`).
   - `replanned`: require `PlanPath` when `Mode == "quick"`; set `PlanPath`;
     set `Mode = "plan"` when the new plan has more than one leaf; re-parse;
     copy the plan to `plans/plan-<PlanVersion+1>.md` and update `PlanHash`;
     keep committed items; clear `Replan`; drop the batches and the
     `size-check` and `plan-review` records (and reset `PlanReviews`) so size
-    check and plan review run again; `replan` ledger event.
+    check and plan review run again; commit the plan in commit mode
+    (reading 12); `replan` ledger event.
+  - `human/job-<step id>` `answered`: the engine ignores that step's earlier
+    jobs when counting `InfraExits`.
   - chase `stopped`: drop the chased agent step's record so it is emitted
     fresh; chase `answered`: move its `Deadline` by `agent_minutes`.
   - `merged`/`abandoned`: set `Finished`/`Outcome` and write the run
@@ -1525,19 +1890,25 @@ Decisions:
   done: spindle done task-2/implement --agent-id <id> --input-tokens <n> --output-tokens <n>
   statuses: done done-with-concerns blocked-context blocked-reasoning blocked-design needs-context
   ```
-  Command steps print `run: <cmd>` instead of brief/report. `WAIT` block
-  lists what is waited on. `--json` prints `{"ready":[Step...],
-  "waiting":[...], "done":bool}`.
+  Command steps print `run: <cmd>` instead of brief/report. Command,
+  implement and fix steps also print `workers: <N>` (`model.Step.Workers`,
+  from `admit.Workers`): the number of parallel workers the agent passes to
+  the stack's own worker flag. `WAIT` block lists what is waited on, one
+  `Waiting` line each (`<step id>: queued (<reason>)` for a queued job).
+  `--json` prints `{"ready":[Step...], "waiting":[...], "done":bool}`.
 - Commands (`command.go`; `cmd_<name>.go` registers each):
   - `CheckCommand()`: `spindle check` runs `Check`; exit 2 and prints the
-    ready steps when any are ready; exit 0 when waiting, finished or no run
-    (stop hook entry).
+    ready steps (auto actions included) when any are ready; exit 0 when
+    waiting, finished or no run (stop hook entry). It never writes.
   - `DoneCommand()`: `spindle done <step> [<status>] [--file F]
     [--agent-id ID] [--input-tokens N] [--output-tokens N] [--tokens N]
     [--plan P]`.
   - `StartCommand()`: `spindle start <plan.md> [--quick] [--label L]
     [--new]`.
   - `NextCommand()`: `spindle next [--json]`.
+  - `NewCommand()`: `spindle new [--quick] [--json] <type> <slug>`;
+    `PlanCheckCommand()`: `spindle plan check <plan.md>` (`cmd_plan.go`
+    registers a `plan` command whose only subcommand is `check`).
 - Tests: `engine_test.go` overrides `jobs.SupervisorCommand` with the same
   `TestMain` helper-process pattern as Task 11 (no test builds
   `cmd/spindle`). Goldens use a fixed `Options.Now` and replace the temp
@@ -1570,11 +1941,26 @@ Decisions:
      shows the ready steps.
   7. `plan-drift`: the plan file changed after batches → `next` shows the
      plan review again, `plans/plan-2.md` exists, the ledger has a
-     `plan-drift` event.
+     `plan-drift` event; ticking a `- [ ]` box is not drift.
+  8. `plan-review-fixed-bounded`: a plan review reports `fixed` after the
+     test edited the plan → `next` emits exactly one more `plan-review`; the
+     test edits the plan again and reports `fixed` → `next` moves on to
+     `batches`.
+  9. `queued-job-waits`: a command step whose job is queued past its budget
+     → `next` shows `WAIT` with `<step>: queued (<reason>)`, no chase; past
+     `queue_minutes` → `job-<id>/chase`.
+  10. `infra-exit`: a code-check job ended with exit 125 → no result, the
+      step is ready again, `Rounds` unchanged; after a second one →
+      `human/job-<step>`.
 - `Done` tests: status from the report; mismatching status argument
   rejected; missing front matter rejected; a human step without a status
   rejected; a review with findings is stamped with the cited paths, and a
   fix touching only an uncited file leaves it current.
+- `Check` tests: with a ready auto commit, `check` exits 2, and afterwards
+  HEAD, `state.json`, the ledger and `metrics.jsonl` are byte-identical.
+- Commit-mode plan run (golden): a plan-review `fixed` edits `plan.md`;
+  the `update plan for demo` commit exists and the tree is clean at
+  `finish`.
 
 - [ ] Write the golden and stall tests; fail; implement; pass.
 - [ ] Write your report.
@@ -1593,13 +1979,16 @@ Spec: §3.9 (logging part), §13.1; resolved reading 7.
 **Produces:** `metrics.Entry`, `metrics.Record`, `metrics.ReadAll`,
 `metrics.RunSummary`, `metrics.WriteRunSummary`, `metrics.ReadRunSummaries`
 
-**Consumes:** `model.*`, `model.Price`, `workspace.HistoryDir`
+**Consumes:** `model.*`, `model.Price`, `workspace.HistoryDir`,
+`workspace.HistoryPath`
 
 Decisions:
 
 - Storage: `<history>/metrics.jsonl` and `<history>/runs/<run-id>.json`,
   where `<history>` = `workspace.HistoryDir(repoRoot)` (the main
   checkout's `.spindle/history/`, so history survives worktree removal).
+  Writers use `HistoryDir` (creates it); readers use `HistoryPath` and never
+  create directories (a missing history reads as empty).
 - `Entry` — one JSON line, appended with `O_APPEND` in a single `write`.
   Field names follow the OpenTelemetry GenAI semantic conventions
   (Development status) where they apply; JSON keys in parentheses:
@@ -1629,7 +2018,8 @@ Decisions:
   InputTokens, OutputTokens, TotalTokens int; CostUSD *float64 }` (JSON
   snake_case). `WriteRunSummary(repoRoot string, s RunSummary) error`
   writes `runs/<run-id>.json` atomically; the engine calls it at finish.
-  `ReadRunSummaries(repoRoot string) ([]RunSummary, error)`.
+  `ReadRunSummaries(repoRoot string) ([]RunSummary, int, error)`: name
+  order; a file that does not parse is skipped and counted in the int.
 - Tests: append and read back (JSON keys checked against the names above);
   split cost math; total-only cost uses the input price and sets
   `cost_estimated`; unmeasured flag; malformed line skipped and counted;
@@ -1709,11 +2099,15 @@ Decisions:
 
 - A report is markdown with TOML front matter: the first line is exactly
   `+++`, the front matter runs to the next line that is exactly `+++`, the
-  rest is the body. Decoded with `toml.Decode`.
+  rest is the body. Decoded with `toml.Decode`. CRLF line ends are accepted
+  (a trailing `\r` is trimmed from front-matter lines). A type-mismatch
+  decode error (not a `toml.ParseError`) is parsed from its
+  `toml: line N (last key ...): msg` text so the reported line is exact.
 - `Severity` string type: `critical`, `important`, `minor` (with `Valid()`).
-- `Finding{ Severity Severity; Path string; Line int; Summary string }`
-  (TOML `[[finding]]`, keys `severity`, `path`, `line` (optional, ≥ 1 when
-  set), `summary`).
+- `Finding{ Severity Severity; Path string; Line *int; Summary string }`
+  (TOML `[[finding]]`, keys `severity`, `path`, `line`, `summary`). `Line`
+  is nil when the key is absent; a non-nil value below 1 is a validation
+  error (controller ruling). F6 adds `ID` and `[[declined]]`.
 - `Report{ Status model.Status; FilesChanged []string; Tests string;
   Concerns []string; Findings []Finding; Body string }` (TOML keys `status`,
   `files_changed`, `tests`, `concerns`, `finding`).
@@ -1729,13 +2123,15 @@ Decisions:
   writer roles (`implementer`, `fixer`) and reviewer roles
   (`plan_reviewer`, `task_reviewer`, `final_reviewer`, `refactor_reviewer`,
   `plan_consultant`) use different fields. Errors, exact text:
-  - `status <s> not allowed for this step (allowed: <list>)`
+  - `status <s> not allowed for this step (allowed: <list>)` (`(allowed:
+    none)` for an empty list)
   - `writer report has findings` / `reviewer report has <field>` for
     `files_changed`, `tests` or `concerns`
   - `writer report needs tests` (empty `tests` with status `done` or
     `done-with-concerns`)
   - `finding <n>: severity <s> is not critical|important|minor`
   - `finding <n>: missing path` / `missing summary` / `line must be >= 1`
+    (a present `line` below 1, including 0)
   - `status pass with findings` (a `pass` report must have no findings);
     `status pass-minor needs a minor finding and no critical or important
     one`; `status fail needs a critical or important finding`
@@ -1750,3 +2146,222 @@ Decisions:
 
 - [ ] Write tests; fail; implement; pass.
 - [ ] Write your report.
+
+---
+
+## Follow-up fixes to committed tasks
+
+Changes to code that is already committed. Each item is one small dispatch
+(batch 4a): it names its files, the decision and the test. Items touch
+disjoint packages and may run in parallel (at most 3 at once). The
+`internal/jobs` items live in Task 11's section as "Task 11 open round",
+which starts after F1. Each item follows the global constraints and runs
+only its own package tests.
+
+### F1. Shared kernel lock package (from Task 10)
+
+**Files:** Create `internal/flock/flock.go`, `internal/flock/flock_unix.go`,
+`internal/flock/flock_windows.go`, `internal/flock/flock_test.go`; Modify
+`internal/state/lock.go`, delete `internal/state/lock_unix.go` and
+`internal/state/lock_windows.go`, Modify `internal/state/state_test.go`.
+
+**Test:** `go test ./internal/flock/ ./internal/state/`
+
+**Produces:** `flock.Lock`
+
+- Move Task 10's lock helper unchanged in behaviour into
+  `internal/flock` (imports nothing internal):
+  `Lock(path string, timeout time.Duration) (unlock func(), err error)`:
+  creates the file once (never removes it), per-path in-process
+  `sync.Mutex`, `flock(LOCK_EX|LOCK_NB)` / `LockFileEx`, retry every 50 ms
+  until `timeout`, then `flock: lock busy for <timeout> (another process
+  holds <path>)`.
+- `state` calls `flock.Lock(<run>/state.lock, lockTimeout)` and wraps the
+  error as `state: ...`; `lockTimeout` stays a package variable.
+- Tests: move the killed-holder and cross-process tests to `flock`
+  (helper-process pattern); `state` keeps its concurrent `Update`,
+  cross-process `Update` and error-release tests.
+
+### F2. Literal pathspecs for file paths (from Task 1)
+
+**Files:** Modify `internal/glob/glob.go`, `internal/glob/glob_test.go`,
+`internal/gitx/gitx.go`, `internal/gitx/gitx_test.go`.
+
+**Test:** `go test ./internal/glob/ ./internal/gitx/`
+
+**Produces:** `glob.LiteralPathspec`
+
+- `LiteralPathspec(path string) string` returns `":(literal)" + path`. File
+  paths (declared files, `DiffNames` output, finding paths) use it; config
+  patterns keep `ToPathspec`.
+- `gitx` `pathArgs`: an argument that already starts with `:(` is passed
+  unchanged; any other goes through `glob.ToPathspec`, as now.
+- `glob.Match`: a pattern equal to the path, or to one of its leading
+  directories, matches it before wildcard rules apply (git checks the
+  literal name first; `:(glob)app/[id]/page.tsx` selects the file named
+  `app/[id]/page.tsx`).
+- Tests: `Match("app/[id]/page.tsx", "app/[id]/page.tsx")` is true;
+  `TestPathspecMatchesGit` gains an `app/[id]/page.tsx` + `app/i/page.tsx`
+  fixture; `DiffNames` with `LiteralPathspec("app/[id]/page.tsx")` lists
+  only that file.
+
+### F3. Config keys for admission and queueing; empty globs (from Task 2)
+
+**Files:** Modify `internal/config/config.go`, `internal/config/defaults.toml`,
+`internal/config/load.go`, `internal/config/config_test.go`.
+
+**Test:** `go test ./internal/config/`
+
+**Produces:** `config.Deadlines.QueueMinutes`, `config.Machine`
+
+- `[deadlines] queue_minutes = 30` (`Deadlines.QueueMinutes int`, positive,
+  layered like the other deadline fields).
+- `[machine]` table, absent by default: `Machine{ MinFreeMB *int;
+  MaxCPUPressure *float64 }` (TOML `min_free_mb`, `max_cpu_pressure`); each
+  replaces only when its layer sets it; values must be positive
+  (`max_cpu_pressure` ≤ 100). `Config.Machine Machine`.
+- `Load` rejects an empty string in any glob list: `[classes]` entries,
+  override `paths`, `modules.markers` (`<file>: <key>: empty pattern`),
+  since the empty pattern means the whole tree.
+- Tests: default `queue_minutes`; a repo layer overriding it; `[machine]`
+  absent → nil fields; set → values; negative rejected; empty class glob
+  rejected.
+
+### F4. Plan problems carry task ids; clean paths at parse (from Task 4)
+
+**Files:** Modify `internal/plan/plan.go`, `internal/plan/parse.go`,
+`internal/plan/validate.go`, `internal/plan/plan_test.go`,
+`internal/plan/testdata/*`.
+
+**Test:** `go test ./internal/plan/ ./internal/batches/`
+
+**Produces:** `plan.Problem`
+
+- `Problem{ Tasks []model.TaskID; Msg string }` implements `error`
+  (`Error()` returns `Msg`, unchanged text). `Validate` still returns
+  `[]error`; every element is a `*Problem` naming the tasks in the order its
+  message names them.
+- `Parse` normalizes every `files` entry with `path.Clean`; an absolute
+  path, a path that cleans to `.` or starts with `../`, or one containing
+  `\` is a parse error naming `file:line`.
+- Tests: each validation fixture asserts `Tasks`; `./a.go` parses as
+  `a.go`; `../x.go` and `/abs.go` are errors; batches tests still pass.
+
+### F5. `model.Step.Workers` and `model.RiskTag` (from Task 1)
+
+**Files:** Modify `internal/model/model.go`, `internal/model/model_test.go`.
+
+**Test:** `go test ./internal/model/`
+
+- Add `Workers int` with JSON tag `workers,omitempty` to `model.Step`.
+  Test: JSON round trip; zero omitted.
+- `RiskTag` string type with constants `concurrency`, `process-control`,
+  `security`, `parsing-semantics`, `cross-module-invariant`,
+  `data-migration`, a `Valid() bool` method and `RiskTags()` returning them
+  in this order (used in error messages). Test: each valid, `""` and
+  `perf` invalid.
+
+### F6. Report: declined items and finding ids (from Task 17)
+
+**Files:** Modify `internal/report/report.go`, `internal/report/report_test.go`,
+`internal/report/testdata/*`.
+
+**Test:** `go test ./internal/report/`
+
+**Produces:** `report.Declined`
+
+- `Finding` gains `ID string` (TOML `id`, optional): re-reviews echo the id
+  of an open finding they re-judge.
+- `Declined{ Path, Reason string }` (TOML `[[declined]]`, both required);
+  `Report.Declined []Declined`. Reviewers list what they declined to judge
+  (spec §4.8). Validate errors, exact text: `declined <n>: missing path` /
+  `missing reason`; `writer report has declined`.
+- Tests: one fixture per new error; a reviewer report with ids and
+  declined entries validates.
+
+### F7. Metrics schema marker (from Task 15)
+
+**Files:** Modify `internal/metrics/metrics.go`, `internal/metrics/metrics_test.go`.
+
+**Test:** `go test ./internal/metrics/`
+
+- `const Schema = "otel-genai-semconv-<version>"`, where `<version>` is the
+  OpenTelemetry semantic-conventions release whose GenAI registry the
+  implementer checks the four `gen_ai.*` names against (write the release
+  and the check into the report). `Entry.Schema string` (`schema`);
+  `Record` fills it. Test: the written line has `schema` equal to the
+  constant.
+
+### F8. Local-mode artifacts in the main checkout (from Task 1)
+
+**Files:** Modify `internal/workspace/workspace.go`,
+`internal/workspace/workspace_test.go`.
+
+**Test:** `go test ./internal/workspace/`
+
+- Extract `mainCheckout(root string) (string, error)` (bare check +
+  `--git-common-dir` parent), used by `HistoryPath` (removes the
+  `Dir(Dir(hist))` coupling).
+- `ArtifactDir` in local mode uses `<main checkout>/.spindle/artifacts`
+  (and `Ensure` there); commit mode is unchanged (`<root>/<a.Dir>`).
+- Tests: local mode from a linked worktree lands in the main checkout;
+  commit mode from a worktree stays in the worktree.
+
+### F9. `risk` key in `spindle-task` (from Task 4; after F4 and F5)
+
+**Files:** Modify `internal/plan/plan.go`, `internal/plan/parse.go`,
+`internal/plan/validate.go`, `internal/plan/plan_test.go`,
+`internal/plan/testdata/*`.
+
+**Test:** `go test ./internal/plan/ ./internal/batches/`
+
+**Produces:** `plan.Task.Risk`
+
+- `Task.Risk []model.RiskTag`, decoded from the `risk` string array of the
+  `spindle-task` block (absent = empty).
+- Parse errors, exact text, at the block's line of the `risk` key
+  (`name:line: `): `risk: unknown tag "<t>" (allowed: concurrency,
+  process-control, security, parsing-semantics, cross-module-invariant,
+  data-migration)`; `risk: duplicate tag "<t>"`.
+- Validate (a `*Problem` naming the task): `task <id>: parent declares
+  risk` (leaves declare, parents integrate; reading 1).
+- Tests: a leaf with two tags; an unknown tag with its exact message and
+  line; a duplicate tag; a parent with `risk`; no key → empty.
+
+### F10. `[escalation.start]` config table (from Task 2; after F3 and F5)
+
+**Files:** Modify `internal/config/config.go`, `internal/config/defaults.toml`,
+`internal/config/load.go`, `internal/config/models.go`,
+`internal/config/config_test.go`, `internal/config/testdata/*`.
+
+**Test:** `go test ./internal/config/`
+
+**Produces:** `config.Escalation`
+
+- `[escalation.start]` maps a risk tag to a rung name; empty by default
+  (every tag then starts one rung above the base, Task 13 `StartTier`).
+  `Config.Escalation Escalation{ Start map[model.RiskTag]string }`; map
+  entries merge key by key across layers, like the models tables.
+- Validation, exact text: `escalation.start: unknown risk tag "<t>"
+  (allowed: ...)` for a key outside `model.RiskTags()`; `escalation.start.<t>:
+  rung "<r>" is not in the implementer ladder (<ladder>)` when the value is
+  neither `advisor` nor a model named in the effective harness's
+  `implementer` choice (`model` or `escalate_to`).
+- `spindle models` prints one extra line per configured tag:
+  `start <tag>: <rung> (<layer>)`; the golden updates.
+- Tests: default empty; a user layer sets `security = "opus"` and a repo
+  layer sets `concurrency = "sonnet"` (both kept); unknown tag; rung not in
+  the ladder; `models` golden.
+
+### F11. `risk` field on metrics entries (from Task 15; after F7)
+
+**Files:** Modify `internal/metrics/metrics.go`, `internal/metrics/metrics_test.go`.
+
+**Test:** `go test ./internal/metrics/`
+
+- `Entry.Risk []string` (JSON `risk`, omitted when empty): the leaf's risk
+  tags, filled by the engine for task steps. `metrics` stays free of
+  `plan` and `config` imports. First-pass rates per risk tag and module
+  come from these entries (bench and finishing read them; out of scope
+  here). Test: an entry with two tags round-trips; an entry without tags
+  has no `risk` key.

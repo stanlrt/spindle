@@ -67,13 +67,13 @@ transport. Models plan, implement, review, fix, and talk to the human.
 | Command | Purpose |
 |---|---|
 | `spindle init` | Detect harness, forge, browser, capabilities, path classes and gates; write config; ask the human only what it cannot detect. |
-| `spindle new <type> <slug>` | Create the change's artifact directory and print the spec and plan paths; agents never pick artifact paths. |
+| `spindle new [--quick] <type> <slug>` | Create the change's artifact directory and print the spec and plan paths (idempotent within a day until the folder is committed or run); `--quick` prints the one-task plan path. Agents never pick artifact paths. |
 | `spindle plan check <plan.md>` | Parse and validate a plan (tree rules, leaf size checks); writing-plans runs it before `start`. |
 | `spindle next` | Print every ready step, fully specified (step id, role, model, effort, template, brief path, return channel). Prints `wait` only when nothing is ready, naming the jobs or agents waited on. |
 | `spindle done <step-id> <status> [--file report.md]` | Record a step result. Refuses while jobs the step started are still alive. |
 | `spindle run -- <cmd>` | Launch a background job; record PID, start time, tree SHA, deadline. |
 | `spindle jobs` / `spindle stop <job>` | List jobs; stop one by its recorded PID. |
-| `spindle check` | Stop-hook entry point: non-zero with the ready steps if the agent must not end its turn. |
+| `spindle check` | Stop-hook entry point: non-zero with the ready steps if the agent must not end its turn. Reports only: writes nothing and runs no step. |
 | `spindle status` | Progress by estimated work, ETA range, cost, critical path (§3.9). |
 | `spindle models` | Effective model per role and the config layer that set it. |
 | `spindle bench` | Run the same plan under two configurations and compare tokens, cost, fix rounds, wall time (§13.1). |
@@ -91,26 +91,33 @@ config lives in `~/.config/spindle/config.toml`; repo config in
 if the user wants it shared). Keeping state inside the workspace keeps it
 writable in sandboxed harnesses (Codex default sandbox).
 
+- Engine commands that change state (`start`, `next`, `done`) run one at a
+  time per run: each holds a kernel lock on the run for its whole pass.
 - The ledger is `ledger.jsonl`, one JSON event per line (time, kind, step,
   task, text); `spindle ledger --md` renders it for people and the PR body.
 - Agent reports are markdown with TOML front matter between `+++` lines.
   Writers give `status`, `files_changed`, `tests`, `concerns`; reviewers
-  give `status` and `[[finding]]` entries (`severity` critical | important
-  | minor, `path`, optional `line`, `summary`). `spindle done` reads the
+  give `status`, `[[finding]]` entries (`severity` critical | important
+  | minor, `path`, optional `line`, optional `id`, `summary`) and
+  `[[declined]]` entries (`path`, `reason`). `spindle done` reads the
   status from the report and rejects a missing or invalid front matter.
 - Each run keeps a copy of its plan at start and after each replan, and
-  `RunState` stores the plan's sha256. A changed hash re-runs validation,
-  size check and plan review, and logs a ledger event.
+  `RunState` stores the plan's sha256 (checkbox marks normalized, so ticking
+  a box is not a change). A hash changed outside the engine re-runs
+  validation, size check and plan review, and logs a ledger event. The
+  plan review re-runs at most once after a `fixed` result; drift does not
+  reset that count.
 - Run history (`metrics.jsonl` and a per-run summary written at finish)
   lives in the main checkout's `.spindle/history/`, so it survives worktree
   removal.
 - Plan-mode spec and plan live in Spec Kit-style per-change folders,
   date-prefixed: `<artifacts.dir>/<YYYY-MM-DD>-<type>-<slug>/` (`-2` on a
   collision). In `commit` mode `spindle start` commits them as the run's
-  first commit; in `local` mode they live in `.spindle/artifacts/` and are
-  never committed. Quick mode keeps its one-task plan in the run directory
-  only. The branch is `<type>/<slug>`, and engine commits start with
-  `<type>: `.
+  first commit, and the engine commits every later plan change (review
+  fixes, replans, drift) so the plan never blocks finishing; in `local`
+  mode they live in the main checkout's `.spindle/artifacts/` and are never
+  committed. Quick mode keeps its one-task plan in the run directory only.
+  The branch is `<type>/<slug>`, and engine commits start with `<type>: `.
 
 ### 3.3 Step graph
 
@@ -165,13 +172,24 @@ check. "Gates ran on old code" cannot happen by construction.
 - A job whose tree SHA went stale appears in `next` as "stop job N (stale)".
 - Admission: the engine on each host decides only whether a heavy command
   starts now, from measured facts: CPU and memory pressure (PSI where
-  available, else load and free memory) and each command's learned peak
-  memory and CPU time from history. An unknown command runs alone, then is
-  learned. A queued job shows its reason in `next`; queue time does not
-  count against its deadline. Agents shape commands (framework worker
-  flags, test scope); users set nothing (optional overrides only). Each
-  host, including a remote VM, admits its own jobs; nothing coordinates
-  CPU across machines.
+  available, else load and free memory, within a container's memory
+  limit) and each command's learned peak memory and CPU time from history.
+  A command with no history uses the learned cost of its command family
+  (a deterministic prefix of the command line); only a family with no
+  history runs alone, then is learned. A cost that can never fit also runs
+  alone. Admission keeps a host-derived memory floor free: above the
+  out-of-memory killer's threshold when it is detectable, else the larger
+  of 1 GB and 10% of RAM. Each admission is atomic across the host and
+  reserves the admitted cost until pressure readings catch up, so queued
+  jobs do not start in a burst. A queued job shows its reason in `next`;
+  queue time does not count against its deadline, and a job queued longer
+  than a configured cap becomes a chase step. An admission failure, or a
+  job killed by the system, is not a code failure: its step runs again,
+  and the human is asked after a repeat. Agents shape commands (test scope,
+  and the stack's worker flag, set to the worker count the engine prints);
+  users set nothing (optional overrides only). Each host, including a
+  remote VM, admits its own jobs and keeps its own cost history; nothing
+  coordinates CPU across machines.
 - `spindle done` refuses while jobs started by that step are alive.
 - Every job and every subagent dispatch has a deadline; a missed deadline
   becomes a "chase" step, never a silent hang.
@@ -237,7 +255,9 @@ of history exist.
 Per-step metrics use OpenTelemetry GenAI semantic-convention names where
 they apply (`gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`,
 `gen_ai.request.model`, `gen_ai.agent.name` for the role), plus a total for
-harnesses that report only a total. The controller passes the counts with
+harnesses that report only a total, and a schema marker naming the
+semantic-conventions release the names were checked against. The
+controller passes the counts with
 `spindle done --input-tokens/--output-tokens` (or `--tokens`). Cost uses
 per-model input and output prices; a total-only count is priced at the
 input price and flagged as estimated.
@@ -249,9 +269,9 @@ input price and flagged as estimated.
 - Minor findings collect for the final fix wave; they never cost a per-task
   round.
 - Parallel fixers produce one combined re-review.
-- First-pass review rate is logged per tier and module; finishing suggests
-  raising the implementer tier where it is low. The engine never changes
-  config itself.
+- First-pass review rate is logged per tier, module and risk tag; finishing
+  suggests raising the implementer tier, or a risk tag's start rung (§4.5),
+  where it is low. The engine never changes config itself.
 
 ## 4. Planning and control rules
 
@@ -273,7 +293,7 @@ writing-plans emits a task tree (depth ≤ 3, ≤ ~7 children per node, a leaf
 cap). Each node declares `files`, `produces` and `consumes` (by symbol).
 Prose stays markdown; each task's data is one fenced `spindle-task` TOML
 block (`id`, `files`, `produces`, `consumes`, `test`, `integration_test`,
-`open_questions`), and the preamble has one `spindle-run` block (`type`, a
+`open_questions`, `risk`), and the preamble has one `spindle-run` block (`type`, a
 Conventional Commits type; `slug`, kebab-case, at most 5 words). Siblings,
 including top-level tasks, own disjoint files.
 Rules checked by code: leaf criteria (§4.1), unique producer per symbol
@@ -309,6 +329,17 @@ immediately; last rung fails → plan consultant, then `needs-human`.
 Reviewers never escalate. Tier is stored per work item, survives compaction,
 resets when the item commits. Escalations are reported at finish.
 
+Risk tags set the start rung. The planner tags each leaf with `risk = [...]`
+from a fixed vocabulary: `concurrency`, `process-control`, `security`,
+`parsing-semantics`, `cross-module-invariant`, `data-migration` (an empty
+list means no risk). The plan reviewer checks the tags against the task; a
+missing or unjustified tag is a plan finding. The engine maps tags to the
+writer's start rung through `[escalation.start]` (tag → rung name); a tag
+not listed starts one rung above the base. A leaf starts at the highest
+rung its tags give, clamped to the ladder; escalation continues from there.
+Models never pick models: the planner states facts about the work, and the
+engine computes the rung.
+
 ### 4.6 Fix rounds
 
 Rounds 1–2 resume the implementer on the same tier (it keeps its files and
@@ -337,8 +368,8 @@ Unclassifiable → ask.
 
 - Reviewers judge unspecified behaviour by what a reasonable user would
   expect (a crash on an unnamed input is not Minor).
-- Reviewers list what they declined to judge, with a reason; the controller
-  rules on each.
+- Reviewers list what they declined to judge, with a reason (`[[declined]]`
+  in the report); the controller rules on each.
 - Reviewers re-read evidence they cannot read instead of re-running tests.
 - Reviews and briefs carry the AGENTS.md / CLAUDE.md files governing the
   changed files, as binding rules; hunks are widened to their enclosing
