@@ -74,12 +74,15 @@ transport. Models plan, implement, review, fix, and talk to the human.
 | `spindle run -- <cmd>` | Launch a background job; record PID, start time, tree SHA, deadline. |
 | `spindle jobs` / `spindle stop <job>` | List jobs; stop one by its recorded PID. |
 | `spindle check` | Stop-hook entry point: non-zero with the ready steps if the agent must not end its turn. Reports only: writes nothing and runs no step. |
-| `spindle status` | Progress as percent of weighted steps, running and next steps, cost so far (§3.9). |
+| `spindle status [--line \| --brief]` | Progress as percent of weighted steps, running and next steps, the most urgent alert, cost so far; one line or a digest (§3.9). |
+| `spindle statusline [--wrapped]` | Statusline renderer, or the wrapper around the user's own command statusline (§3.9). |
+| `spindle ask <question.toml> [--step human/<topic>] [--blocks <ids>]` | Check and render a question to the human and record it as a `human/*` step; never blocks (§5.6). |
+| `spindle check-ask` | Pre-tool-hook entry point: non-zero with the ready steps while any step is ready, so the harness's blocking question tool is refused (§3.6). Writes nothing. |
 | `spindle models` | Effective model per role and the config layer that set it. |
 | `spindle bench` | Run the same plan under two configurations and compare tokens, cost, fix rounds, wall time (§13.1). |
 | `spindle handoff-out` / `spindle integrate <task>` | Implementer side / controller side of the handoff contract (§7). |
 | `spindle install` | Wire every detected harness and remove legacy installs with consent (§9). |
-| `spindle doctor` | Report broken or conflicting installs, including active legacy installs (§9). |
+| `spindle doctor` | Report broken or conflicting installs, including active legacy installs (§9), and weaker enforcement where a hook capability is missing (§10.1). |
 
 ### 3.2 State
 
@@ -91,8 +94,9 @@ config lives in `~/.config/spindle/config.toml`; repo config in
 if the user wants it shared). Keeping state inside the workspace keeps it
 writable in sandboxed harnesses (Codex default sandbox).
 
-- Engine commands that change state (`start`, `next`, `done`) run one at a
-  time per run: each holds a kernel lock on the run for its whole pass.
+- Engine passes (`start`, `next`, `done`) run one at a time per run: each
+  holds a kernel lock on the run for its whole pass. Job supervisors (job
+  records, cost history, the host's running files) never take this lock.
 - The ledger is `ledger.jsonl`, one JSON event per line (time, kind, step,
   task, text); `spindle ledger --md` renders it for people and the PR body.
 - Agent reports are markdown with TOML front matter between `+++` lines.
@@ -191,6 +195,42 @@ check. "Gates ran on old code" cannot happen by construction.
   remote VM, admits its own jobs and keeps its own cost history; nothing
   coordinates CPU across machines.
 - `spindle done` refuses while jobs started by that step are alive.
+- Process identity: no process outlives its step, and no process is ever
+  chosen for a kill by its name. Every job runs with `SPINDLE_RUN=<run
+  id>`, `SPINDLE_STEP=<step id>` and `SPINDLE_OWNER=<pid>:<start token>`
+  (the controller process that ran it) in its environment; descendants
+  inherit the tag through `setsid`, double-fork and reparenting. A step's
+  processes are the same-user processes carrying its tag: Linux reads
+  `/proc/<pid>/environ`, macOS reads `ps eww`; Windows has no sweep.
+  - On Linux the supervisor is a child subreaper, so orphans reparent to
+    it; it reaps defunct children and kills tagged leftovers when the job
+    ends. A process adopted by PID 1 or by the user's `systemd --user` is
+    an orphan.
+  - Containment and admission are one mechanism. Where a systemd user
+    session exists (detected at init), each job runs in its own user scope
+    with `MemoryMax` = the learned peak of its command family × 1.5,
+    clamped to free memory minus the admission floor (a family with no
+    history gets free memory minus the floor), and `MemorySwapMax=0`, so a
+    leak kills the job's scope, not the host. Stop writes `cgroup.kill`.
+    An out-of-memory kill of a scope is an infrastructure exit (no fix
+    round; the human is asked after a repeat). Tag plus subreaper is the
+    fallback.
+  - `spindle done` refuses while any process tagged with that step is
+    alive (extends D15); `spindle stop --step <id>` kills them by tag.
+  - Every `next` pass sweeps tagged processes by owner, never by age: a
+    process is killed only when its step has finished or failed, its run
+    has finished, or its owner is dead (pid gone, or the start token
+    differs).
+  - Spindle never signals the owner process or its ancestors (the agent and
+    the harness), whatever the tags say.
+  - Limits: processes launched outside spindle stay invisible. A process
+    started by one step and used by others is invisible as shared; the
+    engine knows only a fixed list of shared helpers (Chrome's crash
+    handler, shared by every Chrome instance), which is spared while
+    another unfinished step still runs a browser that uses it.
+  - Implementers start browsers and long-lived tools only through `spindle
+    run --step`. Where the harness has a pre-tool hook, the invariant-7
+    hook can also deny direct browser starts.
 - Every job and every subagent dispatch has a deadline; a missed deadline
   becomes a "chase" step, never a silent hang.
 
@@ -204,11 +244,19 @@ check. "Gates ran on old code" cannot happen by construction.
    on harnesses that support a blocking stop hook.
 6. Every reported stall becomes a regression test: a recorded state plus the
    expected `next` output.
+7. The harness's blocking question tool is never used while any step is
+   ready. A pre-tool hook runs `spindle check-ask` before that tool: it
+   denies the call with the ready steps and "ask through spindle ask" while
+   steps are ready, and allows it when nothing is ready. Questions go
+   through `spindle ask`, which never blocks (§5.6).
 
 Known legacy failures that become tests: gates launched before a re-review
 found more fixes, then the controller idled; a CI poll that slept forever on
 "no checks reported"; a repo-specific gate (`icons:check`) skipped; review
-and checks run strictly in sequence while CI waited.
+and checks run strictly in sequence while CI waited; a blocking question
+froze the controller for 8 hours while independent review results waited
+(2026-12-13); leaked headless Chrome processes outlived their sessions and
+needed a cron cleaner on the development host.
 
 ### 3.7 Path classes and conditional steps
 
@@ -268,26 +316,71 @@ input price and flagged as estimated.
 Status reaches the human without being asked, driven by events and by the
 human's return, never by a timer:
 
-- **Statusline:** the engine rewrites `.spindle/status.json` atomically on
-  every state change (`percent`, `batch`, `running`, `next`,
-  `needs_human`); `spindle status --line` renders it as one line. Spindle
-  never replaces an existing statusline. `spindle install`: with no
-  statusline, installs `spindle statusline` (minimal renderer); with any
-  other statusline, offers `spindle statusline --wrap '<their command>'`,
-  which runs their command with the harness's stdin, prints its output
-  unchanged, and appends the spindle segment only inside a run (the original
-  command is saved; uninstall restores it); a statusline that reads
-  `status.json` natively (cache-aware-status-line,
-  github.com/stanlrt/cache-aware-status-line) is left as is. No tokens.
-- **Return digest:** a prompt-submit hook runs `spindle status --brief`
-  when a human message arrives after more than `status.return_minutes`
-  (default 10) of silence, and injects it, so the reply opens with done /
-  running / next / blockers. Nothing runs while the human is away.
-- **Push:** `needs-human`, a plan-consultant escalation, and run end send a
-  notification (harness push tool, OS notification, or a configured
-  webhook). Nothing else pushes.
-- **Fallback** without hooks: the controller prints `spindle status --line`
-  after each `done` that completes a batch.
+- **Status file:** at the end of every `start`, `next` and `done` pass,
+  under the run's engine lock, the engine rewrites `.spindle/status.json`
+  (temp file and rename; skipped when only the time would change) with
+  `schema`, `run`, `active`, `outcome`, `updated`, `phase`, `alert`,
+  `percent`, `done`, `total`, `batch`, `running`, `next` and `cost_usd`.
+  `phase` is the run's top-level state; `alert` is the most urgent nested
+  state (needs-you, then a late step, then a queued job). The step graph
+  computes both, so renderers hold no logic. `check`, `status` and job
+  supervisors never write the file, so a job that ended since the last pass
+  may still show as running. A failed write never fails the pass. After a
+  finish or a replaced run the file keeps the last state with `active`
+  false; a crash leaves it as it was until the next pass. The file is a
+  public contract: `schema` changes only when a key is renamed or removed;
+  readers ignore unknown keys and refuse a `schema` they do not know.
+  Readers find it by walking up from the session's working directory to the
+  first `.spindle/status.json`. A run lives in the worktree where `spindle
+  start` ran; a session in another checkout shows nothing for it.
+- **Statusline:** `spindle status --line` renders the file as one line,
+  reads no other file and runs no git. Spindle never replaces an existing
+  statusline. `spindle install`: with no statusline, installs `spindle
+  statusline` (minimal renderer). Where the harness statusline is a shell
+  command, it offers to wrap it: the installer stores the original command
+  in the user config (`[[statusline.wrapped]]`, keyed by the settings file
+  path) and sets the statusline to `<absolute spindle binary> statusline
+  --wrapped`. The wrapper reads stdin to EOF (cap 1 MB, 500 ms), runs the
+  stored command through the harness's shell with those bytes, in its own
+  process group and with `SPINDLE_STATUS_WRAPPED=1` in its environment,
+  prints its output unchanged, and appends the spindle segment to the last
+  line after an ANSI reset, only inside a run. On its timeout, or when the
+  harness stops it, it stops the child's process group by the recorded PID.
+  It exits 0 whenever it printed anything. A reinstall that finds the
+  wrapper does nothing; uninstall restores the stored command only while
+  the setting still holds the wrapper, else it warns and drops the stored
+  entry. The installer never points a statusline at the download shim. A
+  statusline that reads `status.json` itself (the harness adapter keeps a
+  list of known renderers) is left as is, and it skips its own spindle
+  segment when `SPINDLE_STATUS_WRAPPED` is set. A harness whose statusline
+  is not a shell command gets a native provider from its harness adapter
+  (§10). No tokens.
+- **Return digest:** where the harness has a prompt-submit hook that can
+  add context, the hook runs `spindle status --brief --hook`. It reads the
+  harness session id from the hook input, records the prompt time in
+  `.spindle/sessions/<session id hash>` (atomic; never in run state), and
+  prints the digest only when a run is active and either the session's
+  previous prompt was more than `status.return_minutes` (default 10) ago or
+  this is the session's first prompt. It passes the previous prompt time as
+  `--since`, so "done" lists what finished while the human was away. The
+  reply opens with done / running / next / blockers. It always exits 0 and
+  prints nothing on any error. Nothing runs while the human is away.
+- **Push:** the engine sends one notification when a pass first emits a
+  `human/*` step or `spindle ask` records one (once per step id and attempt, recorded in the step
+  record) and when a run finishes. Channels: an OS notification when the
+  host has one, and a webhook whose URL comes only from the user config or
+  the `SPINDLE_WEBHOOK_URL` environment variable; a webhook in a repo
+  config file is a config error. The payload names the repository
+  directory, the run slug, the event and the step id; it carries no file
+  paths, findings or reasons. The engine sends after releasing the engine
+  lock, with a 5 s timeout and no retry; a failure is a ledger `note` and
+  never fails the pass. The URL never appears in output, ledger, metrics or
+  the PR body. Where the harness has a push tool, `next` prints a `notify:`
+  line and skill text says to send it. Nothing else pushes.
+- **Fallback:** without a statusline, `spindle next` and `spindle done` end
+  their output with a `status: <line>` line; skill text says to show the
+  human that line when one is printed. Without a prompt-submit hook there is
+  no digest: `spindle status` prints it on request.
 
 The digest reads run state, not the agent's memory.
 
@@ -298,9 +391,11 @@ The digest reads run state, not the agent's memory.
 - Minor findings collect for the final fix wave; they never cost a per-task
   round.
 - Parallel fixers produce one combined re-review.
-- First-pass review rate is logged per tier, module and risk tag; finishing
-  suggests raising the implementer tier, or a risk tag's start rung (§4.5),
-  where it is low. The engine never changes config itself.
+- First-pass review rate is logged per start tier, module and risk tag;
+  finishing suggests raising the implementer tier, or a risk tag's start
+  rung (§4.5), where it is low, and lists each leaf with no tags that
+  escalated as a possible missing tag. The engine never changes config
+  itself.
 
 ## 4. Planning and control rules
 
@@ -358,16 +453,35 @@ immediately; last rung fails → plan consultant, then `needs-human`.
 Reviewers never escalate. Tier is stored per work item, survives compaction,
 resets when the item commits. Escalations are reported at finish.
 
-Risk tags set the start rung. The planner tags each leaf with `risk = [...]`
-from a fixed vocabulary: `concurrency`, `process-control`, `security`,
-`parsing-semantics`, `cross-module-invariant`, `data-migration` (an empty
-list means no risk). The plan reviewer checks the tags against the task; a
-missing or unjustified tag is a plan finding. The engine maps tags to the
-writer's start rung through `[escalation.start]` (tag → rung name); a tag
-not listed starts one rung above the base. A leaf starts at the highest
-rung its tags give, clamped to the ladder; escalation continues from there.
-Models never pick models: the planner states facts about the work, and the
-engine computes the rung.
+Risk tags set the start rung. Every leaf declares `risk = [...]` (`[]`
+means no risk; `spindle plan check` warns when the key is missing) from a
+fixed vocabulary. Each tag has one decision test:
+
+- `concurrency`: two threads, processes or agents touch the same state,
+  lock or file.
+- `process-control`: the task starts, signals, waits for or kills
+  processes.
+- `security`: the task handles untrusted input, paths, secrets,
+  permissions or authentication.
+- `parsing-semantics`: the task parses or emits a format whose edge cases
+  decide correctness.
+- `cross-module-invariant`: the task must keep a rule that code outside its
+  declared files relies on and that its own tests cannot see.
+- `platform-specific`: code paths that differ by OS, architecture or tool
+  version and cannot all run on the dev host.
+- `data-migration`: the engine adds it whenever a leaf declares a file in
+  the `schema` path class; planners do not write it.
+
+The plan reviewer checks each leaf's tags against these tests; a missing or
+unjustified tag is a plan finding with the corrected list. The engine maps
+tags to the writer's start rung through `[escalation.start]` (tag → rung
+name); a tag not listed starts one rung above the base. On a ladder without
+the `advisor` rung, one rung up is the next model; `spindle models` prints
+each tag's effective start rung. A leaf starts at the highest rung its tags
+give, clamped to the ladder; escalation continues from there. A fixer tier
+past the fixer ladder is clamped to its last rung. Models never pick
+models: the planner states facts about the work, and the engine computes
+the rung.
 
 ### 4.6 Fix rounds
 
@@ -432,8 +546,9 @@ arguments).
 No git writes; own files only; scoped tests only; ask, don't guess; escalate
 with a status (DONE / DONE_WITH_CONCERNS / BLOCKED(reason: context |
 reasoning | design) / NEEDS_CONTEXT); report to a file, return a short form;
-self-review; long commands via `spindle run`; kill only by recorded PID; no
-lingering jobs at report time; read-only search subagents only; advisor only
+self-review; long commands, browsers and long-lived tools via `spindle run
+--step`; kill only by recorded PID or by tag; no lingering jobs or tagged
+processes at report time; ask the human only through `spindle ask`; read-only search subagents only; advisor only
 when stuck.
 
 ### 5.3 Visual work in brainstorming
@@ -467,22 +582,42 @@ silently skipped.
 
 ### 5.6 Questions to the human
 
-Every skill that asks the human a question (brainstorming, pre-flight,
-needs-human steps, finishing triage) uses one shared question template
-(`templates/question.md`):
+Every question to the human (brainstorming, pre-flight, needs-human
+steps, finishing triage) goes through `spindle ask`. The agent writes the
+question as TOML following the shared template (`templates/question.md`);
+the engine checks its structure, refuses a question with a missing required
+field with an exact error, and renders it as plain text. Integration with a
+harness's own question UI belongs to the harness layer.
+
+`spindle ask` never blocks. Inside a run it records the question as a
+running `human/<id>` step in run state (or attaches it to a `human/*` step
+the engine already emitted, with `--step`), adds a ledger event, and
+returns at once. The step graph keeps emitting every ready step; only the
+steps named by `--blocks` (step ids, or task ids covering every step of
+that task and its subtasks; default none) wait for the answer. A step the
+engine emitted for the human blocks what its own rule blocks. The answer
+comes back with `spindle done human/<id> answered --file <answer.md>`; a
+`human/*` step is done only with an attached question and an answer that
+names one of its options (or a note, for an open question). Outside a run,
+`spindle ask` checks and renders the question and appends it to the
+workspace's question log; the human's reply in chat is the answer.
 
 - Ask only real decisions (§1.1 principle 7). A question carries its
   context in plain words, so it reads alone.
-- Each option states what it means for the human, its pros, its cons, and
-  its consequences per dimension that applies: user experience, security,
-  performance, cost, maintenance, reversibility. Technical detail appears
-  only when the question is about that detail.
-- The recommended option comes first and says why.
+- An open question (no options) is allowed. A question with options has at
+  least two.
+- Each option states what it means for the human (summary), its pros, its
+  cons, and its consequences per dimension that applies: user experience,
+  security, performance, cost, maintenance, reversibility. At least one
+  dimension is required. Technical detail appears only when the question is
+  about that detail.
+- Exactly one option is recommended; it comes first and says why.
 - Wording follows the ASD-STE100 writing rules (one meaning per word, active
   voice, one idea per sentence, short sentences), adapted from
-  danyuchn/asd-ste100-skill (MIT, credited in the README).
-- The plan reviewer and the question template's own check reject a question
-  that lists options without consequences.
+  danyuchn/asd-ste100-skill (MIT, credited in the README); the rules are
+  paraphrased and no ASD-STE100 dictionary content is shipped. The engine
+  checks sentence length (at most 25 words); the asking model judges the
+  rest of the content.
 
 ## 6. Models and configuration
 
@@ -523,10 +658,22 @@ dir  = "docs/spindle"
 
 [prices]                             # USD per million tokens; no built-in values
 # "model-name" = { input = 0.0, output = 0.0 }
+
+[status]
+return_minutes = 10                  # return digest threshold (§3.9)
+
+[notify]                             # user file or SPINDLE_WEBHOOK_URL only
+webhook = ""
+
+# [[statusline.wrapped]]             # written by the installer, user file only
+# settings = "/abs/path/settings.json"
+# command  = "<the user's original statusline command>"
 ```
 
-`[artifacts]` and `[prices]` layer like every other key, so a repo file
-overrides the user file.
+`[artifacts]`, `[prices]` and `[status]` layer like every other key, so a
+repo file overrides the user file. `[notify]` and `[[statusline.wrapped]]`
+are read only from the user file (and `SPINDLE_WEBHOOK_URL`); a repo file
+that sets them is a config error.
 
 Benchmark note (Artificial Analysis, 2026-12): Haiku 5.5 index 37, $1.87 per
 task; Opus 5.5 index 59; gpt-6.1-terra index 51 (38 at medium effort), $0.96
@@ -581,9 +728,13 @@ step).
   project's `AGENTS.md`.
 - The installer adds one permission allow rule for `spindle *` per harness,
   with consent.
-- Installer behaviour follows cache-aware-status-line's installer: detect
-  each CLI on PATH or by its settings file, honour `CLAUDE_CONFIG_DIR` /
-  `CODEX_HOME`, `--dry-run`, `--agent <name|all>` (repeatable).
+- Target detection and flags follow cache-aware-status-line's installer
+  (native routes follow caveman, D7): detect each CLI on PATH or by its
+  settings file, honour `CLAUDE_CONFIG_DIR` / `CODEX_HOME` and per-harness
+  settings-path overrides, `--dry-run`, `--agent <name|all>` (repeatable).
+- The installer wires status (§3.9) with consent: the statusline (minimal
+  renderer, or the wrapper around a command statusline), the prompt-submit
+  hook where it can add context, and nothing else.
 - Legacy removal: `spindle install` finds every install of
   `superpowers-custom` and of the official `superpowers`, by every route:
   plugin marketplace entries (`extraKnownMarketplaces`), enabled-plugin keys,
@@ -620,9 +771,12 @@ step).
 | browser | §5.5 ladder |
 | advisor | rung skipped |
 | resume a running subagent | fresh agent each round |
-| statusline command | status line printed after each completed batch |
-| prompt-submit hook (return digest) | status line printed after each completed batch |
-| push notification | OS notification or configured webhook; else none |
+| statusline as a shell command | native provider from the harness adapter; else `status:` line in `next`/`done` output |
+| prompt-submit hook that adds context | none; `spindle status` on request |
+| push tool | OS notification or configured webhook; else none |
+| question UI | plain-text rendering from `spindle ask` |
+| pre-tool hook (blocking-question interception) | stop hook plus skill text; `spindle doctor` warns that enforcement is weaker |
+| process tagging / subreaper / cgroup scope | tag sweep without subreaper (macOS); no sweep, PID-only stop (Windows); tag plus subreaper without a systemd user session |
 
 Engine-owned regardless of harness: background jobs, state, instruction-file
 injection into briefs, shell (single binary), todo tracking.
@@ -632,22 +786,29 @@ injection into briefs, shell (single binary), todo tracking.
 - Claude Code: per-dispatch `model`; nested subagents up to 3 layers
   (`CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH`); advisor (`advisorModel`, must be
   ≥ main model; works in subagents: UNVERIFIED); SessionStart and blocking
-  Stop hooks.
+  Stop hooks; `statusLine.command` with JSON on stdin; `UserPromptSubmit`
+  stdout added to context (both to confirm in the smoke test).
 - Codex: `spawn_agent` with `model` and `reasoning_effort`, `fork_turns:
   "none"`; role files in `.codex/agents/*.toml`; `[agents]`
   `default_subagent_model`, `max_threads` (default 6), `max_depth` (default
   1: children cannot spawn — installer offers `2` with consent);
   `followup_task` to resume; `wait_agent` in 5–10 minute stretches; default
-  sandbox blocks network.
+  sandbox blocks network; statusline is built-in items plus
+  `status_line_provider` (an MCP server tool), not a shell command;
+  prompt-submit context injection UNVERIFIED.
 - agy: `invoke_subagent`; custom agents in `.agents/agents/<name>.md`
   (global `~/.gemini/config/agents/`), frontmatter `model: inherit|flash|pro`;
-  nesting up to 10 levels (grant mechanism UNVERIFIED); artifacts built in.
+  nesting up to 10 levels (grant mechanism UNVERIFIED); artifacts built in;
+  `statusLine.command` in `~/.gemini/antigravity-cli/settings.json`;
+  prompt-submit context injection UNVERIFIED.
 - Copilot CLI: custom agents in `.github/agents` / `~/.copilot/agents`;
   `/fleet`; nesting undocumented; Copilot Free includes the CLI but only auto
   model selection — testing model-per-role needs Copilot Pro.
 - Cursor: nesting main → L1 → L2 (staff forum reply).
 - OpenCode: children denied the `task` tool by default (UNVERIFIED, conflicting
   reports); plugin can inject system prompt.
+- Copilot CLI, Cursor, OpenCode: statusline and prompt-submit context
+  injection UNVERIFIED.
 
 ### 10.3 Nested search
 
@@ -708,6 +869,12 @@ task fails.
     tokens. A weak manager adds nothing.
   - Gap: no study varies code in the plan with the executor held fixed, and
     none uses Haiku-class executors on repo tasks.
+- Process containment prior art: the author's `chrome-run` and
+  `chrome-reaper` (github.com/stanlrt/linux-configs, `axi/`, MIT): one
+  memory-capped systemd scope per headless Chrome, and a reaper that judges
+  by owner rather than age, treats adoption by PID 1 or `systemd --user` as
+  orphaning, spares the shared crash handler while any browser lives, and
+  never signals the agent process.
 - Standards: there is no workflow-format standard. Spindle follows
   AGENTS.md, Agent Skills, Spec Kit-style per-change folders, date-prefixed,
   OpenTelemetry GenAI field names and SARIF export.

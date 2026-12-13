@@ -91,9 +91,13 @@ Every task's requirements include this section.
 
 Order-of-work-3 notes (templates are out of scope here, recorded so they
 are not lost): the plan-reviewer template checks every leaf's `risk` tags
-against the task (a missing tag where the work touches one of the six
-areas, or a tag the task does not justify, is a plan finding with the
-corrected list); the writing-plans skill emits `risk` on every leaf.
+against the decision tests of spec §4.5 (a missing tag, or a tag the task
+does not justify, is a plan finding with the corrected list); the
+writing-plans skill emits `risk` on every leaf and never writes
+`data-migration` (the engine derives it, Task 14). The question template
+(`templates/question.md`) matches the `spindle ask` schema (Task 20). The
+implementer template says: start browsers and long-lived tools only through
+`spindle run --step`; ask the human only through `spindle ask`.
 
 UI checks, CI watching, forge adapters, executors other than the shared tree,
 harness detection (`spindle init`), installer, templates and skills (order of
@@ -102,6 +106,16 @@ work 3–6), rulings classification (§4.7, needs structured reports from step
 schema/infra final checks of §3.3 step 5 (configure them as class gates until
 then). Harness capabilities that this slice needs (advisor, resume) come from
 config keys with safe defaults.
+
+Status and questions, out of scope here (order of work 6, harness layer):
+`spindle statusline` and `--wrapped`, the installer writing statusline
+settings and storing `[[statusline.wrapped]]`, the prompt-submit hook and
+its session records (`status --brief --hook`), push notifications (OS,
+webhook, harness push tool, `notify:` lines), the `[status]` and `[notify]`
+config tables, native statusline providers for harnesses without a command
+statusline, the `status:` fallback line in `next`/`done` output, the
+pre-tool hook that calls `spindle check-ask`, `spindle doctor`'s
+weaker-enforcement warning, and harness question-UI rendering.
 
 ## Resolved readings of the spec
 
@@ -239,10 +253,12 @@ emit it. Prose stays markdown; each task's machine data is one TOML block.
   - `test` (string): the task's scoped test command.
   - `integration_test` (string): parents only.
   - `open_questions` (string array).
-  - `risk` (string array, leaves only; F9): tags from the fixed vocabulary
-    `concurrency`, `process-control`, `security`, `parsing-semantics`,
-    `cross-module-invariant`, `data-migration` (spec §4.5). They set the
-    writer's start rung (Task 13).
+  - `risk` (string array, leaves only; F9, F13): tags from the fixed
+    vocabulary `concurrency`, `process-control`, `security`,
+    `parsing-semantics`, `cross-module-invariant`, `platform-specific`,
+    `data-migration` (spec §4.5). They set the writer's start rung (Task 13).
+    The engine adds `data-migration` itself for a leaf with a `schema`-class
+    file (Task 14); `spindle plan check` warns about a leaf without the key.
   Unknown keys are errors. Every error names `file:line` (for TOML errors,
   the block's first content line plus the decoder's line offset).
   Example:
@@ -270,7 +286,9 @@ emit it. Prose stays markdown; each task's machine data is one TOML block.
 .spindle/                   (in the current worktree)
   .gitignore            contains "*" (self-ignoring)
   current               the active run id, one line
+  status.json           status snapshot, rewritten at the end of each pass (Task 19, Task 14)
   scratch/              review packages, briefs, temp indexes and jobs made outside a run
+    questions.jsonl     questions asked outside a run (Task 14 `spindle ask`)
   runs/<run-id>/
     state.json          RunState (below), written atomically
     state.lock          kernel lock for each state write (Task 10)
@@ -280,6 +298,8 @@ emit it. Prose stays markdown; each task's machine data is one TOML block.
     briefs/<step>.md    input files written for agent steps
     reports/<step>.md   reports agents write (TOML front matter, Task 17)
     packages/<step>.md  review packages
+    questions/<id>.toml copy of each question recorded by `spindle ask`
+    answers/<step>.md   answer files given to `spindle done human/<id> answered`
     jobs/<job-id>.json  job records (written by the supervisor)
     jobs/<job-id>.log   job stdout+stderr
 
@@ -323,6 +343,8 @@ the extension of its brief and report files.
 | 3 | 5, 6, 8, 15 |
 | 4a | follow-ups F1–F11 (section "Follow-up fixes to committed tasks"); then Task 11 open round (needs F1); 9, 16. Same-package items run in order: F4 then F9 (`plan`), F3 then F10 (`config`), F7 then F11 (`metrics`); F9 and F10 also need F5 |
 | 4 | 13, 18 |
+| 4b | follow-ups F13, F14, F15, F16 (disjoint packages: `model`/`plan`/`config` tests; `graph`; `state`/`workspace`; `jobs`, after F12 commits), then F17 (`admit`, after F16) |
+| 4c | 19, 20 |
 | 5 | 14 |
 
 Tasks 13 and 18 start only after every 4a item is committed: they consume
@@ -330,6 +352,10 @@ F1 (`flock`), F2 (literal pathspecs), F3 (config keys), F4 (`plan.Problem`,
 clean paths), F5 (`model.Step.Workers`, `model.RiskTag`), F9 (`Task.Risk`),
 F10 (`[escalation.start]`), F11 (`Entry.Risk`) and the Task 11 open round
 (`SetQueueReason`, `ChildStarted`).
+
+Batch 4b starts after Tasks 13 and 18 commit (F14 changes `graph`; F15
+changes `state` and `workspace`, which both tasks compile). Task 19 consumes
+F14 and F15; Task 20 consumes F15. Task 14 consumes Tasks 19 and 20.
 
 No batch has two tasks writing the same internal package. Several tasks add
 one-line files to `cmd/spindle`, which no implementer compiles. Run at most 3
@@ -1274,7 +1300,8 @@ Spec: §3.3, §3.5, §3.6, §3.7, §3.8, §4.5, §4.6; resolved readings 2–6, 
 **Test:** `go test ./internal/graph/`
 
 **Produces:** `graph.Input`, `graph.Decision`, `graph.Action`, `graph.Decide`,
-`graph.Apply`, `graph.StartTier`
+`graph.Apply`, `graph.StartTier` (F14 later adds `Decision.Phase`, `Alert`,
+`Progress`, question blocking and the fixer-tier clamp)
 
 **Consumes:** `state.RunState`, `state.StepRecord`, `state.ItemState`,
 `plan.Plan`, `config.Config`, `(*config.Config).ModelFor`,
@@ -1646,6 +1673,207 @@ Decisions:
 - [ ] Write the tests; fail; implement; pass.
 - [ ] Write your report.
 
+### Task 19: Status snapshot and `spindle status --line|--brief`
+
+Spec: §3.9 (status part); §3.1 `spindle status`.
+
+**Files:**
+- Create: `internal/status/status.go`
+- Create: `internal/status/render.go`
+- Create: `internal/status/command.go`
+- Create: `internal/status/status_test.go`
+- Create: `internal/status/testdata/golden/*`
+- Create: `cmd/spindle/cmd_status.go`
+
+**Test:** `go test ./internal/status/`
+
+**Produces:** `status.Snapshot`, `status.Alert`, `status.Cost`, `status.Schema`,
+`status.Build`, `status.Write`, `status.Read`, `status.RenderLine`,
+`status.RenderBrief`, `status.StatusCommand`
+
+**Consumes:** `state.RunState`, `state.StepRecord`, `state.Open`,
+`(*state.Store).ReadLedger`, `state.LedgerEvent`, `state.KindCommit`,
+`state.WriteFileAtomic`, `workspace.StatusFile` (F15), `graph.Decision`
+(`Ready`, `Phase`, `Alert`, `Progress`; F14), `model.Step`, `model.StepKind`,
+`cli.Command`
+
+Decisions:
+
+- `const Schema = 1`. `Snapshot` JSON keys, in this order: `schema int`;
+  `run string`; `active bool`; `outcome string` (omitted when empty);
+  `updated time.Time` (RFC 3339, UTC); `phase string`; `alert *Alert`
+  (`{"kind","step","reason"}`, null when none; `kind` is `needs-you`,
+  `late` or `queued`); `percent int`; `done int`; `total int`; `batch
+  string` (`"<k>/<n>"`, omitted when there are no batches or every batch is
+  committed); `running []string`; `next []string`; `cost_usd *float64`
+  (null when no step is priced); `cost_estimated bool`. Lists are never
+  null (`[]`). There is no ETA key (spec §3.9). The file is a public
+  contract: adding a key keeps `Schema`; renaming or removing one bumps it.
+- `Cost{ USD *float64; Estimated bool }`.
+- `Build(prev *Snapshot, rs *state.RunState, d *graph.Decision, live
+  []string, c Cost, now time.Time) Snapshot`, pure. The renderers hold no
+  logic: every value is decided here or in the graph.
+  - With `d` non-nil: `phase` = `d.Phase`; `alert` = `d.Alert`; `done`,
+    `total` = `d.Progress`; `next` = ids of `d.Ready`, in order, excluding
+    kind `auto` and any id whose record is `running`.
+  - With `d` nil (`start`, `done`, `ask` passes): `phase`, `alert`, `done`,
+    `total` come from `prev`; `next` = `prev.Next` minus ids whose record is
+    now `done` or `running`. With no `prev`: phase `planning`, no alert,
+    zeros. A running `human/*` record always yields at least an alert of
+    kind `needs-you` (the first by id, `reason` = its `Reason`) when the
+    carried alert is empty.
+  - `percent` = `100*done/total` (floor), capped at 99 until `rs.Finished`
+    is set; a finished run gives 100 and phase `finished`; `total == 0`
+    gives 0.
+  - `batch`: `k` = 1 + index of the first entry of `rs.Batches` with an
+    uncommitted leaf; `n` = `len(rs.Batches)`.
+  - `running` = sorted ids of records with `State == "running"` and kind
+    `agent`, plus `live` (command steps with an alive job), no duplicates.
+  - `active` = `rs.Finished == nil`; `outcome` = `rs.Outcome`; `cost_usd`,
+    `cost_estimated` from `c`; `updated` = `now`.
+- `Write(root string, s Snapshot) error`: compares with the file on disk
+  ignoring `updated`; equal → writes nothing. Otherwise marshals with
+  two-space indent and a trailing newline and calls
+  `state.WriteFileAtomic(dir, "status.json", b)` for
+  `workspace.StatusFile(root)`. The caller holds `engine.lock`; this
+  package takes no lock.
+- `Read(root string) (*Snapshot, error)`: missing file → `nil, nil`; bad JSON
+  or a `schema` above `Schema` → error. No lock, no git.
+- `RenderLine(s *Snapshot) string`: one line, ASCII only, no ANSI codes, at
+  most 80 bytes (the `next` id is cut and ends with `...`). `""` when `s` is
+  nil or not active. With an alert: `spindle <percent>% | <kind>: <step>`.
+  Otherwise: `spindle <percent>% | <phase>[ <batch>] | <n> running | next
+  <first id>[ +<count-1>][ | $<cost, 2 decimals>[~]]` (`next -` when empty;
+  `~` marks an estimated cost).
+- `RenderBrief(s *Snapshot, evs []state.LedgerEvent, since time.Time)
+  string`, at most 7 lines:
+  ```
+  spindle run <run>: <percent>% (<done>/<total> steps, <phase>[, batch <batch>])
+  done since <since RFC3339>: <task ids of commit events after since, max 10, then +N>
+  running: <ids> | none
+  next: <ids> | none
+  blockers: <kind> <step>: <reason> | none
+  cost so far: $<cost>[ (estimated)] | unpriced
+  updated: <RFC3339> (<m> min ago)
+  ```
+  With a zero `since`, line 2 is `done: <done> of <total> steps`. A finished
+  run prints only line 1 with `finished: <outcome>` in place of the phase.
+  `""` when `s` is nil.
+- `StatusCommand()`: `spindle status [--line | --brief] [--since RFC3339]`;
+  bare `status` = `--brief`. It finds `<root>` by walking up from the cwd to
+  the first directory with a status file (`workspace.StatusFile`); it runs
+  no git. `--line` always exits 0 and prints nothing for a missing,
+  malformed or inactive snapshot (a statusline never shows an error).
+  `--brief` reads the ledger of the snapshot's run (`state.Open`; missing =
+  empty); a missing snapshot prints nothing, exit 0; a malformed one prints
+  a one-line error to stderr, exit 1. `cmd_status.go` registers it.
+- Tests: `Build` table cases (decision path; nil-decision carry-over; no
+  `prev`; percent floor and cap; second batch current; finished run; `auto`
+  and running ids excluded from `next`; running human record gives a
+  `needs-you` alert); `Write` skips identical content (mtime unchanged) and
+  rewrites on change; `Read` with missing file, bad JSON, future schema;
+  `RenderLine` goldens (normal, alert, empty next, cost estimated,
+  truncation, inactive → empty); `RenderBrief` goldens (with and without
+  `--since`, finished); the command walks up from a subdirectory; `--line`
+  on a malformed file prints nothing and exits 0.
+
+- [ ] Write tests; fail; implement; pass.
+- [ ] Write your report.
+
+### Task 20: Question schema (`internal/ask`)
+
+Spec: §5.6.
+
+**Files:**
+- Create: `internal/ask/ask.go`
+- Create: `internal/ask/render.go`
+- Create: `internal/ask/answer.go`
+- Create: `internal/ask/ask_test.go`
+- Create: `internal/ask/testdata/*`
+
+**Test:** `go test ./internal/ask/`
+
+**Produces:** `ask.Question`, `ask.Option`, `ask.Consequences`, `ask.Answer`,
+`ask.Parse`, `ask.ParseFile`, `ask.Validate`, `ask.Render`,
+`ask.ParseAnswerFile`, `ask.CheckAnswer`
+
+**Consumes:** `model.ValidSlug`
+
+The `spindle ask` and `spindle check-ask` commands live in Task 14: recording
+a question changes run state under `engine.lock` and interacts with the step
+graph. This task is the pure schema: parse, check, render.
+
+Decisions:
+
+- Question file: TOML, decoded with `github.com/BurntSushi/toml`; undecoded
+  keys are errors.
+  ```toml
+  id = "storage-choice"          # required; model.ValidSlug
+  question = "..."               # required
+  context = "..."                # required: the facts the human needs
+  [[option]]                     # none (open question) or two or more
+  label = "..."                  # required, unique
+  summary = "..."                # required: what it means for the human
+  pros = ["..."]                 # required, non-empty
+  cons = ["..."]                 # required, non-empty
+  recommended = true             # exactly one option, the first
+  why = "..."                    # required on the recommended option only
+  [option.consequences]          # at least one key
+  user_experience = "..."        # also: security, performance, cost, maintenance, reversibility
+  ```
+- `Validate(q *Question) []error` collects every problem; exact texts:
+  `missing id`; `id "<x>" is not kebab-case (at most 5 words)`;
+  `missing question`; `missing context`;
+  `one option only: give two or more, or none for an open question`;
+  `option <n>: missing label` (likewise `summary`, `pros`, `cons`);
+  `option <n>: duplicate label "<l>"`;
+  `option <n>: no consequences (give at least one of: user_experience,
+  security, performance, cost, maintenance, reversibility)`;
+  `no recommended option`; `more than one recommended option`;
+  `the recommended option must come first`; `option 1: missing why`;
+  `option <n>: why on an option that is not recommended`;
+  `<field>: sentence over 25 words: "<first 8 words>..."`, where `<field>`
+  is `question`, `context`, `option <n> summary`, `option <n> why`,
+  `option <n> pros <m>`, `option <n> cons <m>` or `option <n>
+  <dimension>`. A sentence ends at `.`, `!` or `?` followed by a space or
+  the end; words are `strings.Fields`. Option numbers count from 1.
+  Decoder errors read `question: <decoder message>` with the file line.
+- `Render(q *Question) string`, plain text, golden-tested:
+  ```
+  Question <id>: <question>
+
+  <context>
+
+  1. <label> (recommended)
+     <summary>
+     Why: <why>
+     Pros: <p1>; <p2>
+     Cons: <c1>; <c2>
+     User experience: <text>
+     (other given dimensions in the order security, performance, cost,
+     maintenance, reversibility)
+
+  2. <label>
+     ...
+  ```
+  An open question prints the first three lines only.
+- Answer file (`answers/<step>.md`): markdown with TOML front matter between
+  `+++` lines: `choice` (int, the option number; absent for an open
+  question), `note` (string). `ParseAnswerFile(path) (*Answer, error)`:
+  missing or invalid front matter → `answer: <reason>`.
+  `CheckAnswer(q *Question, a *Answer) error`, exact texts:
+  `answer: choice <n> out of range (1-<len>)`;
+  `answer: choice required (the question has options)`;
+  `answer: open question needs a note`;
+  `answer: an open question takes no choice`.
+- Tests: a valid two-option question renders to its golden; an open
+  question golden; one fixture per error with its exact text; a long
+  sentence in an option's cons; an unknown key; answers: valid choice, out
+  of range, missing choice, open with and without note.
+
+- [ ] Write tests; fail; implement; pass.
+- [ ] Write your report.
+
 ### Task 14: Engine: `start`, `next`, `done`, `check`
 
 Spec: §3.1–§3.6, §4.4; resolved readings 2 and 5–12.
@@ -1667,13 +1895,19 @@ Spec: §3.1–§3.6, §4.4; resolved readings 2 and 5–12.
 - Create: `internal/engine/new.go`
 - Create: `cmd/spindle/cmd_new.go`
 - Create: `cmd/spindle/cmd_plan.go`
+- Create: `internal/engine/ask.go`
+- Create: `internal/engine/status.go`
+- Create: `cmd/spindle/cmd_ask.go`
+- Create: `cmd/spindle/cmd_check_ask.go`
 
 **Test:** `go test ./internal/engine/ ./cmd/spindle/`
 
 **Produces:** `engine.Start`, `engine.Next`, `engine.Done`, `engine.Check`,
 `engine.Options`, `engine.DoneOpts`, `engine.StartCommand`,
 `engine.NextCommand`, `engine.DoneCommand`, `engine.CheckCommand`,
-`engine.NewCommand`, `engine.PlanCheckCommand`
+`engine.NewCommand`, `engine.PlanCheckCommand`, `engine.Ask`,
+`engine.AskOpts`, `engine.CheckAsk`, `engine.AskCommand`,
+`engine.CheckAskCommand`
 
 Lock discipline: every `Start`, `Next` and `Done` call holds
 `<run>/engine.lock` for its whole pass: `flock.Lock(<run>/engine.lock,
@@ -1715,10 +1949,15 @@ Agents never pick artifact paths (spec §1.1 principle 1):
   task; a size verdict prints each reason at the leaf's `HeadingLine`. It
   also rejects a plan inside an artifacts change folder whose `spindle-run`
   type or slug differs from the folder name (`<date>-<type>-<slug>[-N]`).
-  The writing-plans skill runs it before `spindle start`. Tests: a valid
+  A leaf whose `spindle-task` block has no `risk` key prints the warning
+  `<file>:<line>: task <id>: no risk key (write risk = [] for none)` at the
+  leaf's `HeadingLine` and does not change the exit code (the parser keeps
+  absent = empty; committed fixtures stay valid). The writing-plans skill
+  runs it before `spindle start`. Tests: a valid
   fixture, a parse error, a validation error with its line, a failing leaf
   with its line, a quick plan checked with the quick rules (`produces`
-  declared fails), a folder/slug mismatch.
+  declared fails), a folder/slug mismatch, a leaf without `risk` warns and
+  exits 0.
 
 **Consumes:** everything above: `state.*`, `graph.Decide`, `graph.Apply`,
 `plan.*`, `config.Load`, `sizecheck.*`, `batches.Compute`, `jobs.*`,
@@ -1727,6 +1966,13 @@ Agents never pick artifact paths (spec §1.1 principle 1):
 `(*report.Report).CitedPaths`, `metrics.Record`, `metrics.WriteRunSummary`,
 `metrics.ReadRunSummaries`, `flock.Lock` (F1), `glob.LiteralPathspec` (F2),
 `plan.Problem` (F4), `model.Step.Workers` (F5), `jobs.State`,
+`graph.Decision.Phase`/`Alert`/`Progress` (F14), `state.StepRecord.Reason`/`Blocks`/`Question`,
+`state.KindQuestion`, `state.KindAnswer`, `(*state.Store).QuestionPath`,
+`(*state.Store).AnswerPath`, `workspace.StatusFile`, `workspace.QuestionLog` (F15),
+`status.Build`, `status.Write`, `status.Read` (Task 19), `ask.ParseFile`,
+`ask.Validate`, `ask.Render`, `ask.ParseAnswerFile`, `ask.CheckAnswer` (Task 20),
+`metrics.ReadAll`, `pathclass.Classify`, `jobs.Tagged`, `jobs.SweepTagged`
+(F16),
 `jobs.SetQueueReason`, `admit.Host`, `admit.Floor`, `admit.Workers`,
 `admit.Limits`
 (Task 15), `cli.Command`
@@ -1772,7 +2018,11 @@ Decisions:
      committed items, and appends a `plan-drift` ledger event (validation
      runs on every pass anyway). `Check` decides as if those records were
      dropped;
-  2. collects finished jobs into step records: exit 0 → `pass`, else
+  2. sweeps leftovers (with `mark` true): `jobs.SweepTagged(run,
+     <ids of finished step records>, Finished != nil)`, and counts each kill
+     in a `note` ledger event `killed <n> leftover processes of <step>`
+     (owner-based: finished or failed steps, dead owners; never by age);
+     then collects finished jobs into step records: exit 0 → `pass`, else
      `fail`, stamped with the job's tree and the step scope, then
      `graph.Apply` and `metrics.Record`; a job with `Stopped` or state
      `lost`, or an infrastructure exit (reading 5: 125, or a signal exit with
@@ -1850,12 +2100,18 @@ Decisions:
   missing or invalid front matter is rejected with the parser's message.
   Other steps need the `status` argument and read no report. Errors also:
   unknown step; step not running; status not in the record's `Statuses`; a
-  live job whose `Step` is this step (D15 / §3.5). Records `Ended`,
+  live job whose `Step` is this step (D15 / §3.5); a live process tagged
+  with this step (`jobs.Tagged(run, step)` non-empty: `step <id> still has
+  tagged processes: <pid list> (spindle stop --step <id>)`). Records `Ended`,
   `Status`, `Tree` (snapshot), `Scope` (rule above) and the token fields;
   calls `graph.Apply(run, rec, rep, cfg)` and appends its ledger events;
   runs the promotion check after implement `done`. When it first creates
   an item's `ItemState` (at the item's first implement emission, with
-  `BaseTree`), it sets `Tier = graph.StartTier(cfg, task)`. Every
+  `BaseTree`), it sets `Tier = graph.StartTier(cfg, task')`, where `task'`
+  is a copy of the leaf whose `Risk` also holds `data-migration` when
+  `pathclass.Classify` puts any declared file in class `schema` (spec §4.5;
+  `StartTier` stays pure and unchanged). The metrics `Risk` field carries
+  the same derived list. Every
   `metrics.Record` entry for a task step carries `Risk` = the leaf's tags.
   Status handling:
   - plan-review `fixed`: reading 9 (re-hash; when changed, copy, commit in
@@ -1868,6 +2124,14 @@ Decisions:
     `size-check` and `plan-review` records (and reset `PlanReviews`) so size
     check and plan review run again; commit the plan in commit mode
     (reading 12); `replan` ledger event.
+  - any `human/*` step (status `answered`): `--file` is required. The
+    record must have a `Question` (attached by `spindle ask`), else the error
+    `human step <id> has no question (ask with spindle ask --step <id>)`.
+    The answer file is parsed with `ask.ParseAnswerFile` and checked with
+    `ask.CheckAnswer` against the question copy; its errors print as given.
+    The engine copies the file to `AnswerPath(step)`, appends an `answer`
+    ledger event (`Step` = the step id, `Text` = `<question id>: <choice
+    label or "open">[ — <note>]`), and the step's `Blocks` stop applying.
   - `human/job-<step id>` `answered`: the engine ignores that step's earlier
     jobs when counting `InfraExits`.
   - chase `stopped`: drop the chased agent step's record so it is emitted
@@ -1875,6 +2139,47 @@ Decisions:
   - `merged`/`abandoned`: set `Finished`/`Outcome` and write the run
     summary with `metrics.WriteRunSummary`.
   Calls `metrics.Record` with the token split and `config.Prices`.
+- Status snapshot (`status.go`): when a pass marks a step running, it
+  copies `Step.Reason` into `StepRecord.Reason`. At the end of every
+  `Start`, `Next`, `Done` and recording `Ask` pass, after the last state
+  write and still under `engine.lock`, the engine writes `status.json` with
+  `status.Write(root, status.Build(prev, run, decision, live, cost, now))`,
+  only when the run is the current run (`state.Active`). `prev` =
+  `status.Read` (nil on any error). `Next` passes its final decision and the
+  command steps with an alive job; `Start`, `Done` and `Ask` pass a nil
+  decision (Task 19 carries phase, alert, progress and `next` from `prev`).
+  `cost` = the sum of `CostUSD` over `metrics.ReadAll` entries of this run
+  (nil when none is priced; estimated when any is). `Check` and `CheckAsk`
+  never write it. A write error prints `spindle: status.json: <err>` to
+  stderr and changes neither the exit code nor the pass result.
+- `Ask(ctx, repoRoot, file string, opts AskOpts, o Options) (string,
+  error)` (`ask.go`), `AskOpts{ Step string; Blocks []string }`. It parses
+  and validates the question (`ask.ParseFile`, `ask.Validate`; all errors
+  returned, one per line) and returns `ask.Render(q)`. With no active run it
+  appends `{"time","kind":"question","id","text"}` to
+  `workspace.QuestionLog` and records nothing else. With an active run it
+  holds `engine.lock` and, in one `Update`:
+  - without `--step`: creates the record `human/<id>` (kind human, role
+    controller, `State` running, `Statuses` `answered`, `Reason` = the
+    question text, `Started` = now, `Blocks`, `Question` = the copy path);
+    an existing record with that id is the error `step human/<id> exists`;
+  - with `--step`: the step must be a running `human/*` record, else
+    `--step <s>: not a running human step`; it sets `Question` and appends
+    `Blocks`;
+  - each `Blocks` entry is a step id or a task id of the plan, else
+    `--blocks <x>: unknown step or task`;
+  - copies the file to `QuestionPath(id)` and appends a `question` ledger
+    event (`Step` = the human step id, `Text` = `<id>: <question>`), then
+    writes the status snapshot. It never waits for an answer.
+- `CheckAsk(ctx, repoRoot string, o Options) (graph.Decision, error)`: the
+  same no-write pass as `Check`. `CheckAskCommand()`: `spindle check-ask`
+  exits 2 when any step is ready (auto actions included) and prints to
+  stderr `ask through spindle ask; ready steps:` then one ready step id per
+  line; exits 0 when nothing is ready, when the run is finished, or with no
+  run. It never writes.
+- `AskCommand()`: `spindle ask <question.toml> [--step S] [--blocks
+  ID[,ID...]]`: prints the rendered question and exits 0; validation errors
+  go to stderr, exit 3; other errors exit 1.
 - Output (`output.go`), text default, one block per step, golden-tested:
   ```
   STEP task-2/implement
@@ -1952,12 +2257,36 @@ Decisions:
   10. `infra-exit`: a code-check job ended with exit 125 → no result, the
       step is ready again, `Rounds` unchanged; after a second one →
       `human/job-<step>`.
+  11. `ask-does-not-block`: ready steps plus a pending `human/<id>` question
+      (no `Blocks`) → `next` lists the ready steps and the question in
+      `WAIT` lines only if nothing else is ready; `check-ask` exits 2 and
+      prints the ready steps. (Evidence: on 2026-12-13 a blocking question
+      froze the controller for 8 hours while independent review results
+      waited.)
 - `Done` tests: status from the report; mismatching status argument
   rejected; missing front matter rejected; a human step without a status
   rejected; a review with findings is stamped with the cited paths, and a
   fix touching only an uncited file leaves it current.
 - `Check` tests: with a ready auto commit, `check` exits 2, and afterwards
-  HEAD, `state.json`, the ledger and `metrics.jsonl` are byte-identical.
+  HEAD, `state.json`, the ledger, `metrics.jsonl` and `status.json` are
+  byte-identical. The same holds for `check-ask`.
+- Status tests: in the plan golden run, `status.json` after the first
+  `next` (`phase` `planning`, `percent` 0), after the first task commit
+  (`done` grows) and at `finish` (`active` false, `outcome` `merged`,
+  `percent` 100); an emitted `human/plan-review` gives `alert.kind`
+  `needs-you`.
+- Ask tests: a recorded question creates a running `human/<id>` record and
+  a ledger event and returns at once; `--blocks 2` holds every step of task
+  2 while task 3's steps stay ready; `--step` attaches to an emitted
+  `human/plan-review`; `done human/<id> answered` without `--file`, without
+  a question, or with an out-of-range choice is rejected; a valid answer
+  releases the blocked steps; outside a run only the question log grows.
+- Derived risk: a leaf declaring a `schema` file with no tags starts at the
+  `data-migration` rung.
+- Tagging (linux): `done` on a step whose job left a tagged `setsid` sleeper
+  is refused with the PID; after `spindle stop --step`, `done` succeeds; a
+  `next` pass after a step finished kills its tagged leftover and logs the
+  `note`.
 - Commit-mode plan run (golden): a plan-review `fixed` edits `plan.md`;
   the `update plan for demo` commit exists and the tree is clean at
   `finish`.
@@ -2152,7 +2481,10 @@ Decisions:
 ## Follow-up fixes to committed tasks
 
 Changes to code that is already committed. Each item is one small dispatch
-(batch 4a): it names its files, the decision and the test. Items touch
+(F1–F11: batch 4a; F13–F15: batch 4b; F16 then F17: batch 4b after F12
+and Task 18 commit): it
+names its files, the decision and the test. F12 (job tree RSS sampling) is
+recorded in the progress ledger. Items touch
 disjoint packages and may run in parallel (at most 3 at once). The
 `internal/jobs` items live in Task 11's section as "Task 11 open round",
 which starts after F1. Each item follows the global constraints and runs
@@ -2365,3 +2697,227 @@ only its own package tests.
   come from these entries (bench and finishing read them; out of scope
   here). Test: an entry with two tags round-trips; an entry without tags
   has no `risk` key.
+
+### F13. `platform-specific` risk tag; `[machine] systemd_scope` (from Task 1 / F5 and Task 2 / F3)
+
+**Files:** Modify `internal/model/model.go`, `internal/model/model_test.go`,
+`internal/plan/plan_test.go`, `internal/plan/testdata/*`,
+`internal/config/config_test.go`, `internal/config/testdata/*`.
+
+**Test:** `go test ./internal/model/ ./internal/plan/ ./internal/config/`
+
+- Add `RiskPlatformSpecific RiskTag = "platform-specific"` ("code paths
+  that differ by OS, architecture or tool version and cannot all run on the
+  dev host", spec §4.5). `RiskTags()` order: `concurrency`,
+  `process-control`, `security`, `parsing-semantics`,
+  `cross-module-invariant`, `platform-specific`, `data-migration`.
+- The plan parser and config validation build their `(allowed: ...)` text
+  from `RiskTags()`; only tests and fixtures holding the old six-tag text
+  change. Tests: `platform-specific` valid; the exact allowed-list messages
+  in plan and config tests list seven tags.
+- Config: `[machine] systemd_scope` (bool, default false; `spindle init`
+  sets it later when a systemd user session exists), read by F16. Files:
+  also `internal/config/config.go`, `internal/config/defaults.toml`,
+  `internal/config/load.go`. Test: default false; a user layer sets true.
+- `spindle models` prints, for every risk tag, its effective start rung on
+  the effective implementer ladder (`start <tag>: <rung> (<layer or
+  default>)`; an unlisted tag shows rung 1, so on a ladder without
+  `advisor` it shows the next model; spec §4.5). The `models` golden
+  updates. Also `internal/config/models.go`.
+
+### F14. Run phase, alert, progress, question blocking, fixer clamp (from Task 13)
+
+**Files:** Modify `internal/graph/graph.go`, `internal/graph/rules.go`,
+`internal/graph/graph_test.go`, `internal/graph/control_test.go`.
+
+**Test:** `go test ./internal/graph/`
+
+**Produces:** `graph.RunPhase`, `graph.Run*` phase constants, `graph.Alert`,
+`graph.Progress`, `Decision.Phase`, `Decision.Alert`, `Decision.Progress`
+
+**Consumes:** `state.StepRecord.Blocks` (F15)
+
+- `Decision` gains `Phase RunPhase`, `Alert *Alert`, `Progress Progress`.
+- `RunPhase` (string; constants `RunPlanning` `planning`, `RunTasks`
+  `tasks`, `RunFinal` `final`, `RunGates` `gates`, `RunFinishing`
+  `finishing`, `RunFinished` `finished`): the stage of the earliest
+  main-path rule (2–10) whose condition is not yet met; rules 2–5 are
+  `planning`, 6–7 `tasks`, 8 `final`, 9 `gates`, 10 `finishing`; `Done` →
+  `finished`. Control steps never set it.
+- `Alert{ Kind, Step, Reason string }`, the most urgent nested state, by
+  priority: `needs-you` (a ready `human/*` step, or a running `human/*`
+  record, reason from `Step.Reason` or `StepRecord.Reason`), then `late` (a
+  ready `chase/<id>` or a deadline `job-<id>/chase`), then `queued` (a
+  command step waiting on a queued job, reason = its `QueueReason`). Within
+  a kind, the first by step id. Nil when none.
+- `Progress{ Done, Total int }`: one unit per planned step, equal weights
+  (estimate weights come in order of work 7): `size-check`, `plan-review`,
+  `batches`; per leaf `implement`, `code-check`, `review`, `commit`; per
+  parent with an integration test its `check`; `final/review` in plan mode;
+  `final/refactor` when code changed; one per configured gate of the
+  current branch classes; `finish`. A unit is done when its latest record
+  is current and passing (a committed leaf counts all four units). Fix
+  rounds, chases and human steps are not units.
+- Question blocking: every running `human/*` record appears in `Waiting` as
+  `human/<id>: waiting for answer`. A step is held (in `Waiting` as `<step
+  id>: waits for human/<id>`, never in `Ready`) when a running `human/*`
+  record's `Blocks` names its id, or names a task id that is the step's
+  task or an ancestor of it. Steps not held are emitted as before; a pending
+  question never empties `Ready` on its own and never yields `human/stuck`.
+- Fixer clamp (spec §4.5): a fix step's tier is clamped to the fixer
+  ladder's last rung; "no rung left" means a failure on the fixer ladder's
+  last rung.
+- Tests: one case per phase; alert priority (needs-you over late over
+  queued; first by id); progress counts on a fresh plan, after a commit, at
+  finish; a question blocking task 2 holds task 2's steps while task 3's are
+  ready; a question with no `Blocks` holds nothing; a fixer ladder shorter
+  than the item's tier clamps.
+
+### F15. State and workspace helpers for status and questions (from Tasks 1 and 10)
+
+**Files:** Modify `internal/state/state.go`, `internal/state/ledger.go`,
+`internal/state/state_test.go`, `internal/workspace/workspace.go`,
+`internal/workspace/workspace_test.go`.
+
+**Test:** `go test ./internal/state/ ./internal/workspace/`
+
+**Produces:** `state.WriteFileAtomic`, `StepRecord.Reason`,
+`StepRecord.Blocks`, `StepRecord.Question`, `state.KindQuestion`,
+`state.KindAnswer`, `(*state.Store).QuestionPath`, `(*state.Store).AnswerPath`,
+`workspace.StatusFile`, `workspace.QuestionLog`
+
+- `state.WriteFileAtomic(dir, name string, data []byte) error`: the existing
+  private `writeAtomic`, exported; `save` calls it. On Windows the rename is
+  retried 3 times at 20 ms before the error is returned (a reader may hold
+  the file open).
+- `StepRecord` gains `Reason string`, `Blocks []string`, `Question string`
+  (JSON `reason`, `blocks`, `question`, each omitted when empty).
+- Ledger kinds `KindQuestion` = `question` and `KindAnswer` = `answer`,
+  appended to the render order after `note`.
+- `QuestionPath(id string) string` = `questions/<id>.toml`;
+  `AnswerPath(step string) string` = `answers/<FileName(step, 1)>.md`.
+  Neither creates directories (callers `MkdirAll`).
+- `workspace.StatusFile(root string) string` = `<root>/.spindle/status.json`
+  (creates nothing); `workspace.QuestionLog(root string) (string, error)` =
+  `Scratch(root)` + `questions.jsonl`.
+- Tests: atomic write replaces a file and leaves no temp file; record JSON
+  round trip with the new fields, empty omitted; ledger markdown golden
+  with the two new kinds; path helpers.
+
+### F16. Process tagging, ownership, subreaper, sweep and scopes (from Task 11; after F12)
+
+**Files:** Modify `internal/jobs/jobs.go`, `internal/jobs/command.go`,
+`internal/jobs/proc_unix.go`, `internal/jobs/proc_windows.go`,
+`internal/jobs/jobs_test.go`; create `internal/jobs/tag.go`,
+`internal/jobs/tag_linux.go`, `internal/jobs/tag_darwin.go`,
+`internal/jobs/tag_other.go`, `internal/jobs/scope_linux.go`,
+`internal/jobs/scope_other.go`, `internal/jobs/tag_test.go`.
+
+**Test:** `go test ./internal/jobs/`
+
+**Produces:** `jobs.Owner`, `jobs.TagProc`, `jobs.Tagged`, `jobs.KillTagged`,
+`jobs.SweepTagged`, `jobs.SharedHelper`, `jobs.Job.Run`, `jobs.Job.Owner`,
+`jobs.Job.Scope`, `jobs.Job.MemoryMaxKB`, `jobs.Job.OOMKilled`
+
+Spec: §3.5 (process identity and containment). Never select a process for
+a kill by its name. Prior art: the user's `chrome-run` and `chrome-reaper`
+(github.com/stanlrt/linux-configs/axi, MIT): owner-based, never age-based;
+orphans adopted by PID 1 or `systemd --user`; the shared crashpad handler;
+never signal the agent.
+
+- Tag. `Start(jobsDir, run, step string, argv []string, dir, tree string,
+  deadline time.Duration)` gains `run` (`RunCommand` passes the base name of
+  `workspace.CurrentRunDir`, or `scratch` outside a run; Task 14 writes its
+  calls against this signature). The child's environment gains
+  `SPINDLE_RUN=<run>`, `SPINDLE_STEP=<step>` and
+  `SPINDLE_OWNER=<pid>:<start token>`; descendants inherit them through
+  `setsid`, double-fork and reparenting. `Job.Run`, `Job.Owner` are stored.
+- Owner. `Owner() (pid int, start string)`: the controller process that ran
+  the job = the first ancestor of `spindle run` that is not a shell
+  interpreter (base name of its executable in `sh bash zsh dash ksh fish
+  pwsh powershell cmd`; this list only skips ancestors, it never selects a
+  kill). When `SPINDLE_OWNER` is already set in the environment (a job
+  started from inside another job), it is kept. `start` is `ProcStart(pid)`.
+  An owner is dead when its pid is gone or its start token differs.
+- `TagProc{ PID, PPID int; Start, Run, Step, Owner, Exe string }`.
+  `Tagged(run, step string) ([]TagProc, error)`: every process of the same
+  uid whose environment holds `SPINDLE_RUN=<run>` and, when `step` is not
+  empty, `SPINDLE_STEP=<step>`. Linux reads `/proc/<pid>/environ`
+  (unreadable entries skipped) and `/proc/<pid>/stat`; darwin parses `ps
+  eww -o pid=,ppid=,command=` for the `KEY=value` words; other systems
+  (windows) return an empty list and a nil error (no sweep; documented).
+- Orphan. A tagged process is orphaned when its parent is PID 1 or the
+  user's `systemd --user` instance (the parent's executable is `systemd`
+  and its uid is the user's).
+- Hard guard. No function in this package signals the owner pid or any of
+  its ancestors, or the current process or its ancestors, whatever the tags
+  say; such a target is skipped and logged `refused to signal <pid>
+  (owner or ancestor)`.
+- Shared helpers. `SharedHelper{ Helper string; Users []string }`, a fixed
+  built-in table (executable base names), initially `{Helper:
+  "chrome_crashpad_handler", Users: ["chrome", "headless_shell",
+  "chromium"]}`. A tagged helper process whose step finished is spared
+  while any live, unfinished spindle step (another tag) still has a running
+  process whose executable is one of `Users`. Names here only spare, never
+  select a kill. Processes started by one step and used by others are
+  otherwise invisible to spindle; this is a documented limit (spec §3.5).
+- `KillTagged(run, step string, grace time.Duration) (int, error)`: SIGTERM
+  each matching process by PID (re-checking its start token, applying the
+  guard and the shared-helper rule), waits up to `grace`, then SIGKILL;
+  returns how many it signalled.
+- `SweepTagged(run string, finishedSteps map[string]bool, runFinished
+  bool) (int, error)`, owner-based, never age-based: kills a tagged process
+  of `run` only when its step is in `finishedSteps` (finished or failed),
+  when `runFinished`, or when its owner is dead. Task 14 calls it in every
+  `next` pass.
+- Subreaper (`tag_linux.go`): the supervisor calls
+  `syscall.RawSyscall(syscall.SYS_PRCTL, 36 /* PR_SET_CHILD_SUBREAPER */, 1,
+  0)` before starting the child, so orphans reparent to it; it reaps
+  defunct children (`Wait4(-1, WNOHANG)` on SIGCHLD) and, when the job ends
+  (exit, stop or deadline), runs `KillTagged(run, step, 5s)`.
+- systemd scope (`scope_linux.go`): when `[machine] systemd_scope` is true
+  (detected by `spindle init` later; default false), the child runs as
+  `systemd-run --user --scope --unit spindle-<job id> -p
+  MemoryMax=<MemoryMaxKB>K -p MemorySwapMax=0 -- <argv>` (`-p MemoryMax` is
+  left out when `MemoryMaxKB` is 0). `Job.MemoryMaxKB` is set by the
+  admission hook (F17) before the child starts. `Job.Scope` records the
+  unit. `Stop` writes `1` to the scope's `cgroup.kill` before the tag
+  sweep. When the scope's `memory.events` shows `oom_kill > 0` at exit,
+  `Job.OOMKilled` is true and the exit stays a signal exit with `Stopped`
+  false, which reading 5 already treats as an infrastructure exit (no fix
+  round; `human/job-<step id>` after 2); the log gets `oom-killed at
+  <MemoryMaxKB> KB`. When `systemd-run` fails to start, the job falls back
+  to tag plus subreaper and logs one line.
+- `StopCommand` gains `spindle stop --step <id>`: stops every alive job of
+  that step, then `KillTagged(<current run>, <id>, 5s)`.
+- Tests (linux; darwin where `ps` exists; skipped elsewhere): a job whose
+  launcher double-forks a `setsid sleep 300` and exits → `Tagged` finds the
+  sleeper with its step and owner; `KillTagged` kills it by PID; with the
+  subreaper, the orphan's parent is the supervisor (`/proc/<pid>/stat`
+  field 4); orphan detection for a parent of PID 1 and for a parent that is
+  the user's `systemd --user` (fake process table); `SweepTagged` kills a
+  tagged process of a finished step, kills one whose owner start token
+  differs, and spares one whose step is unfinished and owner alive,
+  whatever its age; the guard refuses a tag on the owner pid and on the
+  test process; a tagged `chrome_crashpad_handler` of a finished step is
+  spared while another unfinished step has a running `chrome`, then killed
+  once none remains (fake process table); an untagged process with the same
+  name survives; `stop --step` kills a tagged leftover; scope command line
+  carries `MemoryMax` and `MemorySwapMax=0` (argv built without running
+  systemd).
+
+### F17. Memory cap from admission (from Task 18; after Task 18 commits and F16)
+
+**Files:** Modify `internal/admit/admit.go`, `internal/admit/admit_test.go`.
+
+**Test:** `go test ./internal/admit/`
+
+**Consumes:** `jobs.Job.MemoryMaxKB` (F16)
+
+- Containment and admission are one mechanism: `admitJob` sets
+  `j.MemoryMaxKB` before returning nil: the learned peak of the command (or
+  its family) × 1.5, clamped to the host's available memory minus `Floor`;
+  a family with no history gets the available memory minus `Floor`. Zero
+  when available memory is unknown.
+- Tests: known peak → 1.5 × peak; clamp at available − floor; unknown
+  family → available − floor; unknown host memory → 0.
