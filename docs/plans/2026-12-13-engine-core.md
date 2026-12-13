@@ -269,7 +269,7 @@ the extension of its brief and report files.
 | 1 | 1 |
 | 2 | 2, 3, 4, 7, 10, 11, 12, 17 |
 | 3 | 5, 6, 8, 15 |
-| 4 | 9, 13, 16 |
+| 4 | 9, 13, 16, 18 |
 | 5 | 14 |
 
 No batch has two tasks writing the same internal package. Several tasks add
@@ -1276,6 +1276,74 @@ Decisions:
 - [ ] Write the table tests; fail; implement; pass.
 - [ ] Write your report.
 
+### Task 18: Admission control (machine headroom)
+
+Spec: §3.5 (admission).
+
+**Files:**
+- Create: `internal/admit/admit.go`
+- Create: `internal/admit/host_linux.go`
+- Create: `internal/admit/host_darwin.go`
+- Create: `internal/admit/host_windows.go`
+- Create: `internal/admit/host_other.go`
+- Create: `internal/admit/admit_test.go`
+- Create: `cmd/spindle/cmd_admit.go`
+
+**Test:** `go test ./internal/admit/`
+
+**Produces:** `admit.Host`, `admit.Sample`, `admit.Cost`, `admit.Decide`,
+`admit.Wait`, `admit.Record`, `admit.Costs`
+
+**Consumes:** `jobs.Job` (fields `Signature`, `PeakRSSKB`, `CPUSeconds`,
+hooks `jobs.Admit`, `jobs.OnExit`), `workspace.HistoryDir`
+
+Decisions:
+
+- Boundary: the engine on each host decides only whether a command starts
+  now. Agents shape commands (framework worker flags, test scoping). Users
+  configure nothing; `[machine]` holds only optional overrides
+  (`max_cpu_pressure`, `min_free_mb`), both absent by default.
+- `Sample{ Cores int; Load1 float64; MemAvailableKB int64;
+  CPUPressure10 float64 (PSI some avg10, -1 if unknown);
+  MemPressure10 float64 }`. `Host() (Sample, error)`: linux reads
+  `/proc/loadavg`, `/proc/meminfo` (`MemAvailable`), `/proc/pressure/cpu`
+  and `/proc/pressure/memory` (missing PSI → -1); darwin uses
+  `sysctl -n hw.ncpu vm.loadavg` and `vm_stat` (free+inactive pages ×
+  page size); windows uses `GlobalMemoryStatusEx` via stdlib `syscall`
+  (`kernel32.dll` lazy proc) and `runtime.NumCPU`, load unknown (-1);
+  other OS: cores only, rest -1.
+- `Cost{ Signature string; PeakRSSKB int64; CPUSeconds float64; Runs int }`.
+  History file `<HistoryDir>/costs.jsonl`, one line per finished job.
+  `Record(histDir string, j *jobs.Job) error` appends; `Costs(histDir)
+  (map[string]Cost, error)` folds lines per signature keeping the max
+  peak RSS of the last 5 runs and their median CPU seconds.
+- `Decide(s Sample, c *Cost, running int) (ok bool, reason string)`, pure:
+  - unknown cost (`c == nil`): ok only when `running == 0` (no other
+    spindle heavy job on this host); reason `unknown cost, running alone`.
+  - known cost: ok when `MemAvailableKB - PeakRSSKB*1.2 > 256 MB` and CPU
+    is not saturated: `CPUPressure10 < 40` when PSI is known, else
+    `Load1 < Cores` when load is known, else ok.
+  - reason strings carry the numbers, e.g.
+    `need 1.1 GB, have 0.4 GB` / `cpu pressure 62% >= 40%`.
+- "running" = spindle jobs on this host with state running: counted from
+  a host-wide directory `$XDG_RUNTIME_DIR/spindle/running/` (fallback
+  `os.TempDir()/spindle-<uid>/running/`), one file per running job named
+  `<pid>-<job id>` and removed on exit; entries whose pid is dead are
+  ignored and deleted. This is the only cross-repo shared state.
+- `Wait(ctx, histDir string, j *jobs.Job) error`: polls `Host` every 2 s,
+  writes the latest reason into the job record field the queue reports,
+  returns nil when `Decide` is ok (and registers the running file), or
+  `ctx.Err()`. Never gives up on its own; the engine shows the reason.
+- `cmd_admit.go`: `init()` sets `jobs.Admit` to call `Wait` with the
+  current repo's `HistoryDir`, and `jobs.OnExit` to call `Record` and
+  remove the running file. Errors from Record are written to the job log,
+  never fatal.
+- Tests: `Decide` table (unknown alone / not alone, RAM short, PSI high,
+  PSI unknown with load high and low, all unknown); `Costs` folding
+  (last-5 max, median); linux `Host` parses fixture files through an
+  injectable root path; running-dir stale-pid cleanup; `Wait` with a fake
+  `Host` that flips to ok.
+
 ### Task 14: Engine: `start`, `next`, `done`, `check`
 
 Spec: §3.1–§3.6, §4.4; resolved readings 2 and 5–12.
@@ -1294,12 +1362,42 @@ Spec: §3.1–§3.6, §4.4; resolved readings 2 and 5–12.
 - Create: `cmd/spindle/cmd_next.go`
 - Create: `cmd/spindle/cmd_done.go`
 - Create: `cmd/spindle/cmd_check.go`
+- Create: `internal/engine/new.go`
+- Create: `cmd/spindle/cmd_new.go`
+- Create: `cmd/spindle/cmd_plan.go`
 
 **Test:** `go test ./internal/engine/ ./cmd/spindle/`
 
 **Produces:** `engine.Start`, `engine.Next`, `engine.Done`, `engine.Check`,
 `engine.Options`, `engine.DoneOpts`, `engine.StartCommand`,
-`engine.NextCommand`, `engine.DoneCommand`, `engine.CheckCommand`
+`engine.NextCommand`, `engine.DoneCommand`, `engine.CheckCommand`,
+`engine.NewCommand`, `engine.PlanCheckCommand`
+
+Lock discipline: `Next` and `Done` never hold the state lock during slow
+work (snapshots, review packages, commits, brief writing). Pattern: load
+under the lock, release, do the work, then re-acquire and apply the result
+only if `state.json` is unchanged since the load (compare a `Version`
+counter in `RunState`, incremented by every `Update`); on a mismatch,
+recompute once, then fail with a clear error. A test runs `Next` and `Done`
+concurrently and asserts neither hits the lock timeout.
+
+Agents never pick artifact paths (spec §1.1 principle 1):
+
+- `spindle new <type> <slug>` (`new.go`): validates type (`model.ChangeType`)
+  and slug (`model.ValidSlug`), computes the directory with
+  `workspace.ArtifactDir` from the loaded config's `[artifacts]` (commit
+  mode: `<dir>/<YYYY-MM-DD>-<type>-<slug>/`; local mode:
+  `.spindle/artifacts/<YYYY-MM-DD>-<type>-<slug>/`), creates it, and prints
+  two lines: `spec: <abs path>/spec.md` and `plan: <abs path>/plan.md`.
+  It creates no files inside. `--json` prints `{"dir","spec","plan"}`.
+  Uses `Options.Now` for the date. Tests: both modes, `-2` suffix on a
+  collision, invalid type/slug exit 2.
+- `spindle plan check <plan.md>`: `plan.ParseFile` + `Validate` with limits
+  from config + `sizecheck.Leaf` on every leaf; prints every problem as
+  `file:line: message` (or `ok: N tasks, M leaves`), exit 3 on any problem.
+  The writing-plans skill runs it before `spindle start`. Tests: a valid
+  fixture, a fixture with a parse error, one with a validation error, one
+  with a failing leaf.
 
 **Consumes:** everything above: `state.*`, `graph.Decide`, `graph.Apply`,
 `plan.*`, `config.Load`, `sizecheck.*`, `batches.Compute`, `jobs.*`,

@@ -67,6 +67,8 @@ transport. Models plan, implement, review, fix, and talk to the human.
 | Command | Purpose |
 |---|---|
 | `spindle init` | Detect harness, forge, browser, capabilities, path classes and gates; write config; ask the human only what it cannot detect. |
+| `spindle new <type> <slug>` | Create the change's artifact directory and print the spec and plan paths; agents never pick artifact paths. |
+| `spindle plan check <plan.md>` | Parse and validate a plan (tree rules, leaf size checks); writing-plans runs it before `start`. |
 | `spindle next` | Print every ready step, fully specified (step id, role, model, effort, template, brief path, return channel). Prints `wait` only when nothing is ready, naming the jobs or agents waited on. |
 | `spindle done <step-id> <status> [--file report.md]` | Record a step result. Refuses while jobs the step started are still alive. |
 | `spindle run -- <cmd>` | Launch a background job; record PID, start time, tree SHA, deadline. |
@@ -161,6 +163,15 @@ check. "Gates ran on old code" cannot happen by construction.
 - Long commands run through `spindle run`, never as bare background shells.
 - The engine stops jobs only by recorded PID; it never pattern-kills.
 - A job whose tree SHA went stale appears in `next` as "stop job N (stale)".
+- Admission: the engine on each host decides only whether a heavy command
+  starts now, from measured facts: CPU and memory pressure (PSI where
+  available, else load and free memory) and each command's learned peak
+  memory and CPU time from history. An unknown command runs alone, then is
+  learned. A queued job shows its reason in `next`; queue time does not
+  count against its deadline. Agents shape commands (framework worker
+  flags, test scope); users set nothing (optional overrides only). Each
+  host, including a remote VM, admits its own jobs; nothing coordinates
+  CPU across machines.
 - `spindle done` refuses while jobs started by that step are alive.
 - Every job and every subagent dispatch has a deadline; a missed deadline
   becomes a "chase" step, never a silent hang.
