@@ -1810,16 +1810,16 @@ func (e *env) assertArchivedNotRunning(rs *state.RunState, key string) {
 	if r == nil {
 		e.t.Fatalf("%s not archived: %v", key, sortedKeys(rs.Steps))
 	}
-	if r.State == stateRunning || r.Ended.IsZero() {
+	if r.State == state.StepRunning || r.Ended.IsZero() {
 		e.t.Errorf("%s: state %q ended %s", key, r.State, r.Ended)
 	}
 	s := e.snap()
 	for _, id := range s.Running {
-		if strings.Contains(id, archiveMarker) {
+		if strings.Contains(id, state.ArchiveMarker) {
 			e.t.Errorf("status.json lists archived %s as running: %v", id, s.Running)
 		}
 	}
-	if s.Alert != nil && strings.Contains(s.Alert.Step, archiveMarker) {
+	if s.Alert != nil && strings.Contains(s.Alert.Step, state.ArchiveMarker) {
 		e.t.Errorf("status.json alert from archived record: %+v", s.Alert)
 	}
 }
@@ -2076,7 +2076,7 @@ func TestInputsFallbackIgnoresArchivedRecord(t *testing.T) {
 	defer p.close()
 	// An attempt archived by a replan carries Inputs written for the old plan.
 	p.rs.Steps["task-1/implement@r1"] = &state.StepRecord{ID: "task-1/implement", Kind: model.StepKindAgent,
-		Role: model.RoleImplementer, Task: "1", State: stateStale, Attempt: 1, Inputs: []string{"old-plan.log"}}
+		Role: model.RoleImplementer, Task: "1", State: state.StepStale, Attempt: 1, Inputs: []string{"old-plan.log"}}
 	dec := graph.Decision{Ready: []graph.Action{{Step: model.Step{ID: "task-1/implement", Kind: model.StepKindAgent,
 		Role: model.RoleImplementer, Task: "1", Statuses: []model.Status{model.StatusDone}}}}}
 	if err := p.markRunning(&dec); err != nil {
@@ -2146,7 +2146,7 @@ func TestReplanArchivesConsultantAndContextRecords(t *testing.T) {
 	// A human step of the task still runs when the replan lands.
 	if err := st.Update(func(rs *state.RunState) error {
 		r := rs.Steps["human/context-1"]
-		r.Kind, r.State, r.Status, r.Ended = model.StepKindHuman, stateRunning, "", time.Time{}
+		r.Kind, r.State, r.Status, r.Ended = model.StepKindHuman, state.StepRunning, "", time.Time{}
 		return nil
 	}); err != nil {
 		t.Fatal(err)

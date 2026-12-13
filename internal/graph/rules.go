@@ -15,11 +15,11 @@ import (
 	"github.com/stanlrt/spindle/internal/state"
 )
 
+// PlanCommitStep keys the failure of the engine's plan-folder commit in
+// RunState.AutoFailures. The commit has no step of its own.
+const PlanCommitStep = "plan-commit"
+
 const (
-	stateRunning = "running"
-	stateDone    = "done"
-	jobQueued    = "queued"
-	jobMissed    = "deadline missed"
 	// finalReview and finalRefactor are the whole-branch review steps.
 	finalReview   = "final/review"
 	finalRefactor = "final/refactor"
@@ -41,7 +41,7 @@ var (
 // the run waits for. It never returns an empty decision for an unfinished
 // run: it falls back to a human/stuck step.
 func Decide(in Input) Decision {
-	w := &walker{in: in, seen: map[string]bool{}, phase: RunPlanning}
+	w := &walker{in: in, seen: map[string]bool{}, phase: RunPlanning, quick: in.Run != nil && in.Run.Mode == "quick"}
 	if in.Run == nil || in.Cfg == nil {
 		w.emit(w.humanAction("human/stuck", "the engine gave Decide no run or config"))
 		return w.result()
@@ -53,6 +53,10 @@ func Decide(in Input) Decision {
 	}
 	w.control()
 	w.questions()
+	if msg, failed := in.Run.AutoFailures[PlanCommitStep]; failed {
+		w.emit(w.humanAction("human/auto-"+PlanCommitStep, "committing the plan folder failed: "+msg))
+		return w.result()
+	}
 	if len(in.PlanErrors) > 0 {
 		msgs := make([]string, len(in.PlanErrors))
 		for i, e := range in.PlanErrors {
@@ -66,7 +70,6 @@ func Decide(in Input) Decision {
 		return w.result()
 	}
 	w.files = allFiles(in.Plan)
-	w.quick = in.Run.Mode == "quick"
 	w.main()
 	return w.result()
 }
@@ -109,7 +112,7 @@ func (w *walker) result() Decision {
 // human.
 func (w *walker) anyInFlight() bool {
 	for _, id := range sortedIDs(w.in.Run.Steps) {
-		if r := w.in.Run.Steps[id]; r.State == stateRunning && r.Kind != model.StepKindCommand {
+		if r := w.in.Run.Steps[id]; r.State == state.StepRunning && r.Kind != model.StepKindCommand {
 			return true
 		}
 	}
@@ -139,7 +142,7 @@ func (w *walker) rec(id string) *state.StepRecord { return w.in.Run.Steps[id] }
 
 func (w *walker) isDone(id string) bool {
 	r := w.rec(id)
-	return r != nil && r.State == stateDone
+	return r != nil && r.State == state.StepDone
 }
 
 // current reports a finished record whose stamped result is not stale.
@@ -190,6 +193,11 @@ func (w *walker) logInputs(r *state.StepRecord) []string {
 // exits replace it with a human step. Other steps are in flight while their
 // record is running.
 func (w *walker) emit(a Action) {
+	if msg, failed := w.in.Run.AutoFailures[a.Step.ID]; failed && a.Step.Kind == model.StepKindAuto {
+		task := a.Step.Task
+		a = w.humanAction("human/auto-"+a.Step.ID, fmt.Sprintf("auto action %s failed: %s", a.Step.ID, msg))
+		a.Step.Task = task
+	}
 	id := a.Step.ID
 	if w.seen[id] {
 		return
@@ -197,7 +205,7 @@ func (w *walker) emit(a Action) {
 	w.seen[id] = true
 	if a.Step.Kind == model.StepKindCommand {
 		if j := w.aliveJob(id); j != nil {
-			if w.in.JobState[j.ID] == jobQueued {
+			if w.in.JobState[j.ID] == jobs.StateQueued {
 				w.queued = append(w.queued, Alert{Kind: AlertQueued, Step: id, Reason: j.QueueReason})
 				w.wait(fmt.Sprintf("%s: queued (%s)", id, j.QueueReason))
 			} else {
@@ -214,7 +222,7 @@ func (w *walker) emit(a Action) {
 			w.emit(w.humanAction("human/job-"+id, reason))
 			return
 		}
-	} else if r := w.rec(id); r != nil && r.State == stateRunning {
+	} else if r := w.rec(id); r != nil && r.State == state.StepRunning {
 		if isHuman(id) {
 			w.wait(id + ": waiting for answer")
 		} else {
@@ -235,7 +243,7 @@ func isHuman(id string) bool { return strings.HasPrefix(id, "human/") }
 // holds only the steps its Blocks names, so it never empties Ready itself.
 func (w *walker) questions() {
 	for _, id := range sortedIDs(w.in.Run.Steps) {
-		if r := w.in.Run.Steps[id]; isHuman(id) && r.State == stateRunning {
+		if r := w.in.Run.Steps[id]; isHuman(id) && r.State == state.StepRunning {
 			w.wait(id + ": waiting for answer")
 		}
 	}
@@ -250,7 +258,7 @@ func (w *walker) heldBy(s model.Step) string {
 	}
 	for _, id := range sortedIDs(w.in.Run.Steps) {
 		r := w.in.Run.Steps[id]
-		if !isHuman(id) || r.State != stateRunning {
+		if !isHuman(id) || r.State != state.StepRunning {
 			continue
 		}
 		for _, b := range r.Blocks {
@@ -295,7 +303,7 @@ func (w *walker) alert() *Alert {
 	}
 	if w.in.Run != nil {
 		for id, r := range w.in.Run.Steps {
-			if r.State == stateRunning {
+			if r.State == state.StepRunning {
 				add(id, r.Reason)
 			}
 		}
@@ -323,7 +331,7 @@ func alertKind(id, reason string) string {
 	case strings.HasPrefix(id, "chase/"):
 		return AlertLate
 	case strings.HasPrefix(id, "job-") && strings.HasSuffix(id, "/chase"):
-		if strings.HasPrefix(reason, jobMissed) {
+		if strings.HasPrefix(reason, jobs.StateDeadlineMissed) {
 			return AlertLate
 		}
 		return AlertQueued
@@ -392,13 +400,13 @@ func (w *walker) control() {
 		switch {
 		case in.JobAlive[id] && in.JobStale[id]:
 			w.emit(Action{Step: model.Step{ID: "job-" + id + "/stop", Kind: model.StepKindControl, Statuses: stoppedStatus, Reason: "stale"}})
-		case in.JobState[id] == jobMissed:
+		case in.JobState[id] == jobs.StateDeadlineMissed:
 			w.emit(Action{Step: model.Step{ID: "job-" + id + "/chase", Kind: model.StepKindControl, Statuses: stoppedStatus,
 				Reason: fmt.Sprintf("deadline missed for %s", j.Step)}})
-		case in.JobState[id] == jobQueued && j.QueuedAt != nil:
+		case in.JobState[id] == jobs.StateQueued && j.QueuedAt != nil:
 			clock := *j.QueuedAt
 			chaseID := "job-" + id + "/chase"
-			if r := w.rec(chaseID); r != nil && r.State == stateDone && r.Status == model.StatusAnswered && r.Ended.After(clock) {
+			if r := w.rec(chaseID); r != nil && r.State == state.StepDone && r.Status == model.StatusAnswered && r.Ended.After(clock) {
 				clock = r.Ended
 			}
 			age := in.Now.Sub(clock)
@@ -410,7 +418,7 @@ func (w *walker) control() {
 	}
 	for _, id := range sortedIDs(in.Run.Steps) {
 		r := in.Run.Steps[id]
-		if r.State == stateRunning && r.Kind == model.StepKindAgent && !r.Deadline.IsZero() && in.Now.After(r.Deadline) {
+		if r.State == state.StepRunning && r.Kind == model.StepKindAgent && !r.Deadline.IsZero() && in.Now.After(r.Deadline) {
 			w.emit(Action{Step: model.Step{ID: "chase/" + id, Kind: model.StepKindControl, Statuses: stoppedOrAnswered,
 				Reason: fmt.Sprintf("%s is past its deadline", id)}})
 		}
@@ -465,7 +473,7 @@ func (w *walker) planReview() bool {
 	if w.planReviewPassed() {
 		return true
 	}
-	if r := w.rec("plan-review"); r != nil && r.State == stateDone && r.Status == model.StatusNeedsHuman {
+	if r := w.rec("plan-review"); r != nil && r.State == state.StepDone && r.Status == model.StatusNeedsHuman {
 		w.emit(w.humanAction("human/plan-review", "the plan reviewer needs a human decision"))
 		return false
 	}
@@ -477,7 +485,7 @@ func (w *walker) planReview() bool {
 // fixed the plan on its second round, or a human decided after it.
 func (w *walker) planReviewPassed() bool {
 	r := w.rec("plan-review")
-	if r == nil || r.State != stateDone {
+	if r == nil || r.State != state.StepDone {
 		return false
 	}
 	switch {
@@ -487,7 +495,7 @@ func (w *walker) planReviewPassed() bool {
 		return w.in.Run.PlanReviews >= 2
 	case r.Status == model.StatusNeedsHuman:
 		h := w.rec("human/plan-review")
-		return h != nil && h.State == stateDone && !r.Ended.After(h.Ended)
+		return h != nil && h.State == state.StepDone && !r.Ended.After(h.Ended)
 	}
 	return false
 }
@@ -556,6 +564,16 @@ func (w *walker) parentDone(p *plan.Task) bool {
 		return true
 	}
 	pre := "parent-" + string(p.ID) + "/"
+	if w.finalStarted() && w.parentCheckSettled(p) {
+		// The final reviews and gates own the files from here on: a final
+		// wave that edits them must not re-run the parent's check.
+		return true
+	}
+	if h := w.rec("human/parent-" + string(p.ID)); h != nil && h.Accept && h.State == state.StepDone && h.Status == model.StatusAnswered {
+		if r := w.rec(pre + "check"); r != nil && h.Ended.After(r.Ended) {
+			return true // the human accepted the failing check
+		}
+	}
 	nfix := 0
 	for w.rec(fmt.Sprintf("%sfix-%d", pre, nfix+1)) != nil {
 		nfix++
@@ -573,12 +591,12 @@ func (w *walker) parentDone(p *plan.Task) bool {
 		}
 		return a
 	}
-	if lastFix != nil && lastFix.State == stateRunning {
+	if lastFix != nil && lastFix.State == state.StepRunning {
 		w.emit(fixStep(nfix))
 		return false
 	}
 	check := w.command(pre+"check", p.ID, p.IntegrationTest)
-	if r == nil || r.State != stateDone || w.in.Stale[r.ID] || (lastFix != nil && lastFix.Ended.After(r.Ended)) {
+	if r == nil || r.State != state.StepDone || w.in.Stale[r.ID] || (lastFix != nil && lastFix.Ended.After(r.Ended)) {
 		w.emit(check)
 		return false
 	}
@@ -589,7 +607,11 @@ func (w *walker) parentDone(p *plan.Task) bool {
 		}
 		w.emit(w.auto(pre+"commit", "commit", p.ID))
 	case r.Status == model.StatusFail:
-		if nfix+1 > w.in.Cfg.Thresholds.MaxFixRounds {
+		after := time.Time{}
+		if lastFix != nil {
+			after = lastFix.Ended
+		}
+		if nfix+1 > w.in.Cfg.Thresholds.MaxFixRounds && !w.answeredAfter("human/parent-"+string(p.ID), after) {
 			w.emit(w.humanAction("human/parent-"+string(p.ID), fmt.Sprintf("parent %s check still fails after %d fixes", p.ID, nfix)))
 		} else {
 			scope := w.leafFiles(p)
@@ -632,7 +654,7 @@ func (w *walker) leaf(id model.TaskID, t *plan.Task) {
 	}
 	inFlight := false
 	for _, sid := range sortedIDs(w.in.Run.Steps) {
-		if r := w.in.Run.Steps[sid]; strings.HasPrefix(sid, pre) && r.State == stateRunning && r.Kind != model.StepKindCommand {
+		if r := w.in.Run.Steps[sid]; strings.HasPrefix(sid, pre) && r.State == state.StepRunning && r.Kind != model.StepKindCommand {
 			w.wait(sid + ": running")
 			inFlight = true
 		}
@@ -643,12 +665,12 @@ func (w *walker) leaf(id model.TaskID, t *plan.Task) {
 
 	wr := w.latestWriter(pre)
 	cons := w.rec(pre + "consultant")
-	if cons != nil && cons.State == stateDone && (wr == nil || !wr.Ended.After(cons.Ended)) {
+	if cons != nil && cons.State == state.StepDone && (wr == nil || !wr.Ended.After(cons.Ended)) {
 		if w.consultantResult(id, t, it, cons) {
 			return
 		}
 	}
-	if h := w.rec("human/consultant-" + string(id)); wr != nil && h != nil && h.State == stateDone && h.Ended.After(wr.Ended) {
+	if h := w.rec("human/consultant-" + string(id)); wr != nil && h != nil && h.State == state.StepDone && h.Ended.After(wr.Ended) {
 		// A human answer after the cap hit acts as guidance: one more
 		// fresh writer with the answer as input.
 		w.emit(w.writerStep(pre+"implement", id, t, it, "", "", nonEmpty(h.Report)))
@@ -664,21 +686,21 @@ func (w *walker) leaf(id model.TaskID, t *plan.Task) {
 		w.checks(id, t, it, wr)
 	case failed == model.StatusBlockedReasoning:
 		if w.noRung(wr, t, it) {
-			w.capHit(id, t, nil)
+			w.capHit(id, t, nil, capHitAgain(id))
 		} else {
-			w.emit(w.writerStep(wr.ID, id, t, it, "", "", w.findings(pre, wr)))
+			w.emit(w.writerStep(wr.ID, id, t, it, "", "", w.findings(id, wr)))
 		}
 	case failed == model.StatusBlockedDesign:
-		w.consultant(id, t, nil)
+		w.capHit(id, t, nil, "the writer reported a design block again after guidance on task "+string(id))
 	case failed == model.StatusBlockedContext || failed == model.StatusNeedsContext:
 		if it.ContextRounds > w.in.Cfg.Thresholds.MaxContextRounds {
 			h := w.rec("human/context-" + string(id))
-			if h == nil || h.State != stateDone || h.Ended.Before(wr.Ended) {
+			if h == nil || h.State != state.StepDone || h.Ended.Before(wr.Ended) {
 				w.emit(w.humanAction("human/context-"+string(id), "the brief still lacks context after "+fmt.Sprint(it.ContextRounds)+" rounds"))
 				return
 			}
 		}
-		w.emit(w.writerStep(wr.ID, id, t, it, "", "add context to brief", w.findings(pre, wr)))
+		w.emit(w.writerStep(wr.ID, id, t, it, "", "add context to brief", w.findings(id, wr)))
 	}
 }
 
@@ -687,7 +709,7 @@ func (w *walker) latestWriter(pre string) *state.StepRecord {
 	var best *state.StepRecord
 	for _, sid := range sortedIDs(w.in.Run.Steps) {
 		r := w.in.Run.Steps[sid]
-		if r.State != stateDone || !(sid == pre+"implement" || strings.HasPrefix(sid, pre+"fix-")) {
+		if r.State != state.StepDone || !(sid == pre+"implement" || strings.HasPrefix(sid, pre+"fix-")) {
 			continue
 		}
 		if best == nil || !r.Ended.Before(best.Ended) {
@@ -706,7 +728,7 @@ func (w *walker) consultantResult(id model.TaskID, t *plan.Task, it state.ItemSt
 		w.emit(w.writerStep(pre+"implement", id, t, it, "", "", []string{cons.Report}))
 	case cons.Status == model.StatusNeedsHuman:
 		hid := "human/consultant-" + string(id)
-		if h := w.rec(hid); h != nil && h.State == stateDone && !cons.Ended.After(h.Ended) {
+		if h := w.rec(hid); h != nil && h.State == state.StepDone && !cons.Ended.After(h.Ended) {
 			w.emit(w.writerStep(pre+"implement", id, t, it, "", "", nonEmpty(cons.Report, h.Report)))
 		} else {
 			w.emit(w.humanAction(hid, "the plan consultant needs a human decision: "+cons.Report))
@@ -735,25 +757,38 @@ func nonEmpty(paths ...string) []string {
 
 // findings gathers what a re-emitted writer needs: its own last report, the
 // inputs it was given, the failed review report and the failed check log.
-func (w *walker) findings(pre string, wr *state.StepRecord) []string {
+func (w *walker) findings(id model.TaskID, wr *state.StepRecord) []string {
+	pre := fmt.Sprintf("task-%s/", id)
 	out := nonEmpty(append([]string{wr.Report}, wr.Inputs...)...)
-	if rv := w.rec(pre + "review"); rv != nil && rv.State == stateDone && rv.Status == model.StatusFail {
+	// A result that ended before the latest guidance or human answer is
+	// superseded.
+	var answered time.Time
+	for _, rid := range []string{pre + "consultant", "human/consultant-" + string(id)} {
+		if r := w.rec(rid); r != nil && r.State == state.StepDone && r.Ended.After(answered) {
+			answered = r.Ended
+		}
+	}
+	if rv := w.rec(pre + "review"); rv != nil && rv.State == state.StepDone && rv.Status == model.StatusFail && rv.Ended.After(answered) {
 		out = nonEmpty(append(out, rv.Report)...)
 	}
-	if cc := w.rec(pre + "code-check"); cc != nil && cc.State == stateDone && cc.Status == model.StatusFail {
+	if cc := w.rec(pre + "code-check"); cc != nil && cc.State == state.StepDone && cc.Status == model.StatusFail && cc.Ended.After(answered) {
 		out = nonEmpty(append(out, w.logInputs(cc)...)...)
 	}
 	return out
 }
 
+func capHitAgain(id model.TaskID) string {
+	return "the writer hit its cap again after guidance on task " + string(id)
+}
+
 // capHit handles a spent ladder or round cap. The first hit goes to the
 // consultant; a hit after the consultant gave guidance, or after a human
 // answered, goes to the human, so the loop always needs the human.
-func (w *walker) capHit(id model.TaskID, t *plan.Task, inputs []string) {
+func (w *walker) capHit(id model.TaskID, t *plan.Task, inputs []string, again string) {
 	cons := w.rec(fmt.Sprintf("task-%s/consultant", id))
 	h := w.rec("human/consultant-" + string(id))
-	if (cons != nil && cons.State == stateDone && cons.Status == model.StatusGuidance) || (h != nil && h.State == stateDone) {
-		w.emit(w.humanAction("human/consultant-"+string(id), "the writer hit its cap again after guidance on task "+string(id)))
+	if (cons != nil && cons.State == state.StepDone && cons.Status == model.StatusGuidance) || (h != nil && h.State == state.StepDone) {
+		w.emit(w.humanAction("human/consultant-"+string(id), again))
 		return
 	}
 	w.consultant(id, t, inputs)
@@ -825,7 +860,7 @@ func (w *walker) checks(id model.TaskID, t *plan.Task, it state.ItemState, wr *s
 func (w *walker) fixRound(id model.TaskID, t *plan.Task, it state.ItemState, inputs []string) {
 	th := w.in.Cfg.Thresholds
 	if it.Tier >= len(w.in.Cfg.Ladder(model.RoleFixer, t.Files)) || it.Rounds > th.MaxFixRounds {
-		w.capHit(id, t, inputs)
+		w.capHit(id, t, inputs, capHitAgain(id))
 		return
 	}
 	round := max(it.Rounds, 1)
@@ -840,7 +875,7 @@ func (w *walker) fixRound(id model.TaskID, t *plan.Task, it state.ItemState, inp
 func (w *walker) lastFixEnd() time.Time {
 	var last time.Time
 	for id, r := range w.in.Run.Steps {
-		if archived(id) || !strings.HasPrefix(id, "final/fix-") || !fixDone(r) {
+		if state.Archived(id) || !strings.HasPrefix(id, "final/fix-") || !fixDone(r) {
 			continue
 		}
 		if r.Ended.After(last) {
@@ -853,7 +888,26 @@ func (w *walker) lastFixEnd() time.Time {
 // fixDone reports a finished writer record that did the work: done or
 // done-with-concerns, not a blocked one.
 func fixDone(r *state.StepRecord) bool {
-	return r.State == stateDone && (r.Status == model.StatusDone || r.Status == model.StatusDoneWithConcerns)
+	return r.State == state.StepDone && (r.Status == model.StatusDone || r.Status == model.StatusDoneWithConcerns)
+}
+
+// answeredAfter reports a human step answered after t. An answer grants one
+// more try: a later finished try ends after the answer, so the cap asks
+// again.
+func (w *walker) answeredAfter(id string, t time.Time) bool {
+	h := w.rec(id)
+	return h != nil && h.State == state.StepDone && h.Status == model.StatusAnswered && h.Ended.After(t)
+}
+
+// finalStarted reports that the final stage has begun: a final review, a fix
+// wave or a gate has a live record.
+func (w *walker) finalStarted() bool {
+	for id := range w.in.Run.Steps {
+		if !state.Archived(id) && (strings.HasPrefix(id, "final/") || strings.HasPrefix(id, "gate/")) {
+			return true
+		}
+	}
+	return false
 }
 
 // finalCurrent reports a finished review or gate that still stands: not
@@ -870,7 +924,7 @@ func (w *walker) finalCurrent(id string, fixEnd time.Time) bool {
 func (w *walker) finalStage() {
 	run := w.in.Run
 	w.phase = RunFinal
-	if id := fmt.Sprintf("final/fix-%d", run.FixWaves+1); w.rec(id) != nil && w.rec(id).State == stateRunning {
+	if id := fmt.Sprintf("final/fix-%d", run.FixWaves+1); w.rec(id) != nil && w.rec(id).State == state.StepRunning {
 		if w.reviewsPassed() {
 			w.phase = RunGates // a gate failure started this wave
 		}
@@ -907,6 +961,9 @@ func (w *walker) finalStage() {
 		return
 	}
 	if run.FixWaves >= 1 && !w.isDone(fmt.Sprintf("final/commit-%d", run.FixWaves)) {
+		if w.reviewsPassed() {
+			w.phase = RunGates // the wave a gate failure started
+		}
 		w.emit(w.auto(fmt.Sprintf("final/commit-%d", run.FixWaves), "commit", ""))
 		return
 	}
@@ -957,13 +1014,13 @@ func (w *walker) finalStage() {
 // wave emits the next final fix wave with every open finding as input.
 func (w *walker) wave(inputs []string, reason string) {
 	run := w.in.Run
-	if run.FixWaves >= w.in.Cfg.Thresholds.MaxFixWaves {
+	if run.FixWaves >= w.in.Cfg.Thresholds.MaxFixWaves && !w.answeredAfter("human/fix-waves", w.lastFixEnd()) {
 		w.emit(w.humanAction("human/fix-waves", fmt.Sprintf("%d fix waves did not converge", run.FixWaves)))
 		return
 	}
 	id := fmt.Sprintf("final/fix-%d", run.FixWaves+1)
-	if r := w.rec(id); r != nil && r.State == stateDone && !fixDone(r) {
-		if h := w.rec("human/fix-waves"); h == nil || h.State != stateDone || !h.Ended.After(r.Ended) {
+	if r := w.rec(id); r != nil && r.State == state.StepDone && !fixDone(r) {
+		if h := w.rec("human/fix-waves"); h == nil || h.State != state.StepDone || !h.Ended.After(r.Ended) {
 			w.emit(w.humanAction("human/fix-waves", fmt.Sprintf("%s ended %s", id, r.Status)))
 			return
 		}
@@ -1048,7 +1105,7 @@ func (w *walker) progress() Progress {
 			unit(w.parentCheckPassed(t))
 		}
 	}
-	if w.in.Run.Mode != "quick" {
+	if !w.quick {
 		unit(w.unitDone(finalReview, passedStatuses))
 	}
 	if pathclass.CodeChanged(w.in.BranchClasses) {
@@ -1061,10 +1118,22 @@ func (w *walker) progress() Progress {
 	return p
 }
 
+// parentCheckSettled reports a passing integration check whose fixes, if
+// any, are committed.
+func (w *walker) parentCheckSettled(p *plan.Task) bool {
+	pre := "parent-" + string(p.ID) + "/"
+	r := w.rec(pre + "check")
+	return r != nil && r.State == state.StepDone && r.Status == model.StatusPass &&
+		(w.rec(pre+"fix-1") == nil || w.isDone(pre+"commit"))
+}
+
 // parentCheckPassed reports a current passing integration check that no
 // later fix round has changed under.
 func (w *walker) parentCheckPassed(p *plan.Task) bool {
 	pre := "parent-" + string(p.ID) + "/"
+	if w.finalStarted() && w.parentCheckSettled(p) {
+		return true
+	}
 	if !w.unitDone(pre+"check", []model.Status{model.StatusPass}) {
 		return false
 	}
@@ -1094,7 +1163,7 @@ func (w *walker) reviewsPassed() bool {
 	if len(w.in.Run.MinorFindings) > 0 {
 		return false
 	}
-	if w.in.Run.Mode != "quick" && !w.unitDone(finalReview, passedStatuses) {
+	if !w.quick && !w.unitDone(finalReview, passedStatuses) {
 		return false
 	}
 	return !pathclass.CodeChanged(w.in.BranchClasses) || w.unitDone(finalRefactor, passedStatuses)
@@ -1242,7 +1311,7 @@ func (w *walker) runningFiles() map[string][]holder {
 		}
 		pre := "parent-" + string(id) + "/fix-"
 		for _, sid := range sortedIDs(w.in.Run.Steps) {
-			if w.in.Run.Steps[sid].State == stateRunning && strings.HasPrefix(sid, pre) {
+			if w.in.Run.Steps[sid].State == state.StepRunning && strings.HasPrefix(sid, pre) {
 				hold(w.leafFiles(t), holder{"parent-" + string(id), id})
 				break
 			}

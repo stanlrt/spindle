@@ -219,7 +219,7 @@ func ledgerMain(_ context.Context, args []string, stdout, stderr io.Writer) int 
 			return 1
 		}
 	} else {
-		if !validRunID(*runID) {
+		if !ValidRunID(*runID) {
 			fmt.Fprintf(stderr, "spindle: invalid run id %q\n", *runID)
 			return 1
 		}

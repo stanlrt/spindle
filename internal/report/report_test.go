@@ -1,6 +1,7 @@
 package report
 
 import (
+	"errors"
 	"reflect"
 	"testing"
 
@@ -385,5 +386,12 @@ func TestValidateDeclinedErrors(t *testing.T) {
 				t.Errorf("Validate error = %v, want %q", err, tt.want)
 			}
 		})
+	}
+}
+
+func TestFrontMatterErrorFallbackHasOneTomlPrefix(t *testing.T) {
+	got := frontMatterError("r.md", errors.New("toml: something odd"))
+	if want := "r.md:1: front matter: something odd"; got.Error() != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }

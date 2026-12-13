@@ -55,7 +55,7 @@ func (p *pass) markRunning(d *graph.Decision) error {
 		if prev == nil {
 			prev = p.lastArchived(s.ID)
 		}
-		rec := &state.StepRecord{ID: s.ID, Kind: s.Kind, Role: s.Role, Task: s.Task, State: stateRunning,
+		rec := &state.StepRecord{ID: s.ID, Kind: s.Kind, Role: s.Role, Task: s.Task, State: state.StepRunning,
 			Statuses: s.Statuses, Model: s.Model, Started: p.stamp(), Deadline: s.Deadline,
 			Reason: s.Reason, BaseTree: tree, Attempt: 1, Inputs: a.Inputs}
 		if live != nil && len(rec.Inputs) == 0 {
@@ -85,7 +85,11 @@ func (p *pass) markRunning(d *graph.Decision) error {
 					rec.Tier = it.Tier
 				}
 				if s.ID == fmt.Sprintf("task-%s/implement", s.Task) && it.BaseTree == "" {
-					it.BaseTree = tree
+					base, err := p.inheritedBase(s.Task, tree)
+					if err != nil {
+						return err
+					}
+					it.BaseTree = base
 				}
 			}
 		} else if strings.HasPrefix(s.ID, "final/fix-") {
@@ -157,6 +161,9 @@ func (p *pass) writeBrief(a *graph.Action, rec *state.StepRecord, tree string) e
 			return err
 		}
 		parts = append(parts, "## Review package\n\n"+pkg)
+	case model.RoleImplementer, model.RoleFixer, model.RolePlanReviewer, model.RoleUIText,
+		model.RoleUIVision, model.RolePlanConsultant, model.RoleController:
+		// No review package for these roles.
 	}
 	path := p.store.BriefPath(s.ID, rec.Attempt)
 	if err := os.WriteFile(path, []byte(strings.Join(parts, "\n\n")+"\n"), 0o644); err != nil {
@@ -194,7 +201,7 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 	switch {
 	case rec == nil:
 		return fmt.Errorf("unknown step %s", stepID)
-	case rec.State != stateRunning:
+	case rec.State != state.StepRunning:
 		return fmt.Errorf("step %s is not running", stepID)
 	case p.rs.Finished != nil:
 		return fmt.Errorf("run %s is finished", p.rs.ID)
@@ -281,7 +288,7 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 	if err != nil {
 		return err
 	}
-	rec.State, rec.Status, rec.Ended, rec.Tree = stateDone, status, p.stamp(), tree
+	rec.State, rec.Status, rec.Ended, rec.Tree = state.StepDone, status, p.stamp(), tree
 	rec.AgentID = opts.AgentID
 	rec.InputTokens, rec.OutputTokens, rec.Tokens = opts.InputTokens, opts.OutputTokens, opts.Tokens
 	if reportPath != "" {
@@ -324,6 +331,12 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 		js := jobsByStep(all)[strings.TrimPrefix(stepID, "human/job-")]
 		if len(js) > 0 {
 			rec.JobID = js[len(js)-1].ID
+		}
+	case stepID == "human/auto-"+graph.PlanCommitStep:
+		if pl, err := plan.ParseFile(p.rs.PlanPath); err == nil {
+			if err := p.commitPlanFolderOrAsk(pl); err != nil {
+				return err
+			}
 		}
 	case stepID == "finish":
 		if err := p.finishRun(string(status), all); err != nil {
@@ -386,6 +399,7 @@ func (p *pass) recordAnswer(rec *state.StepRecord, ai *answerInfo) error {
 		return err
 	}
 	rec.Report = dst
+	rec.Accept = ai.a.Accept
 	text := "open"
 	if ai.a.Choice != nil {
 		text = ai.q.Options[*ai.a.Choice-1].Label
@@ -430,7 +444,7 @@ func (p *pass) checkReplanPlan(planPath string) error {
 	if err != nil {
 		return err
 	}
-	if errs := pl.Validate(limitsOf(p.cfg)); len(errs) > 0 {
+	if errs := pl.Validate(p.cfg.Thresholds.PlanLimits()); len(errs) > 0 {
 		return errJoin(errs)
 	}
 	return nil
@@ -449,7 +463,7 @@ func (p *pass) replanned(rec *state.StepRecord, planPath string) error {
 	if err != nil {
 		return err
 	}
-	if errs := pl.Validate(limitsOf(p.cfg)); len(errs) > 0 {
+	if errs := pl.Validate(p.cfg.Thresholds.PlanLimits()); len(errs) > 0 {
 		return errJoin(errs)
 	}
 	h, err := planHash(p.rs.PlanPath)
@@ -469,7 +483,7 @@ func (p *pass) replanned(rec *state.StepRecord, planPath string) error {
 	p.rs.PlanReviews = 0
 	tid := string(rec.Task)
 	for _, key := range sortedKeys(p.rs.Steps) {
-		if archived(key) {
+		if state.Archived(key) {
 			continue
 		}
 		if strings.HasPrefix(key, "task-"+tid+"/") || key == "human/consultant-"+tid || key == "human/context-"+tid {
@@ -507,6 +521,12 @@ func (p *pass) chased(target string, status model.Status) {
 		p.note(target, t.Task, "%s stopped by chase; it is emitted again", target)
 	case model.StatusAnswered:
 		t.Deadline = p.now.Add(time.Duration(p.cfg.Deadlines.AgentMinutes) * time.Minute)
+	case model.StatusDone, model.StatusDoneWithConcerns, model.StatusBlockedContext,
+		model.StatusBlockedReasoning, model.StatusBlockedDesign, model.StatusNeedsContext,
+		model.StatusPass, model.StatusPassMinor, model.StatusFail, model.StatusFixed,
+		model.StatusNeedsHuman, model.StatusReplan, model.StatusGuidance,
+		model.StatusReplanned, model.StatusMerged, model.StatusAbandoned:
+		// A chase answers only with stopped or answered.
 	}
 }
 
@@ -538,10 +558,10 @@ func (p *pass) writeSummary(end time.Time) error {
 		s.Tasks = len(p.plan.Leaves())
 	}
 	for key, r := range rs.Steps {
-		if archived(key) {
+		if state.Archived(key) {
 			continue
 		}
-		if r.State == stateDone {
+		if r.State == state.StepDone {
 			s.Steps++
 		}
 		if strings.Contains(key, "/fix-") {
@@ -556,8 +576,6 @@ func (p *pass) writeSummary(end time.Time) error {
 		}
 	}
 	entries, _, _ := metrics.ReadAll(p.root)
-	var cost float64
-	priced := false
 	for _, e := range entries {
 		if e.Run != rs.ID {
 			continue
@@ -571,14 +589,9 @@ func (p *pass) writeSummary(end time.Time) error {
 		if e.TotalTokens != nil {
 			s.TotalTokens += *e.TotalTokens
 		}
-		if e.CostUSD != nil {
-			cost += *e.CostUSD
-			priced = true
-		}
 	}
-	if priced {
-		s.CostUSD = &cost
-	}
+	c := p.costOf()
+	s.CostUSD, s.CostEstimated, s.CostPartial = c.USD, c.Estimated, c.Partial
 	return metrics.WriteRunSummary(p.root, s)
 }
 
@@ -590,18 +603,18 @@ func (p *pass) archive(id string) {
 	if r == nil {
 		return
 	}
-	if r.State == stateRunning {
-		r.State, r.Ended = stateStale, p.stamp()
+	if r.State == state.StepRunning {
+		r.State, r.Ended = state.StepStale, p.stamp()
 	}
 	n := 1
 	for k := range p.rs.Steps {
-		if rest, ok := strings.CutPrefix(k, id+archiveMarker); ok {
+		if rest, ok := strings.CutPrefix(k, id+state.ArchiveMarker); ok {
 			if v, err := strconv.Atoi(rest); err == nil {
 				n = max(n, v+1)
 			}
 		}
 	}
-	p.rs.Steps[id+archiveMarker+strconv.Itoa(n)] = r
+	p.rs.Steps[id+state.ArchiveMarker+strconv.Itoa(n)] = r
 	delete(p.rs.Steps, id)
 }
 
@@ -609,7 +622,7 @@ func (p *pass) archive(id string) {
 func (p *pass) lastArchived(id string) *state.StepRecord {
 	var best *state.StepRecord
 	for k, r := range p.rs.Steps {
-		if strings.HasPrefix(k, id+archiveMarker) && (best == nil || r.Attempt > best.Attempt) {
+		if strings.HasPrefix(k, id+state.ArchiveMarker) && (best == nil || r.Attempt > best.Attempt) {
 			best = r
 		}
 	}

@@ -158,6 +158,13 @@ var (
 		if c.it.Rounds < 1 || prev == nil || prev.Tier != c.it.Tier {
 			return
 		}
+		// A fix from before the latest guidance or human answer belongs to
+		// the old round count.
+		for _, id := range []string{fmt.Sprintf("task-%s/consultant", c.task), "human/consultant-" + string(c.task)} {
+			if r := c.run.Steps[id]; r != nil && r.State == state.StepDone && !prev.Ended.After(r.Ended) {
+				return
+			}
+		}
 		if slices.ContainsFunc(prev.Inputs, func(p string) bool { return strings.HasSuffix(p, ".log") }) {
 			c.log(state.KindNote, fmt.Sprintf("code check failed twice at tier %d", c.it.Tier))
 		}
@@ -458,10 +465,10 @@ func PhaseOf(run *state.RunState, task model.TaskID) ItemPhase {
 		if !ok || t != task {
 			continue
 		}
-		if r.State == "running" {
+		if r.State == state.StepRunning {
 			return partPhase[part]
 		}
-		if r.State == "done" && (latest == nil || !r.Ended.Before(latest.Ended)) {
+		if r.State == state.StepDone && (latest == nil || !r.Ended.Before(latest.Ended)) {
 			latest, latestPart = r, part
 		}
 	}
@@ -504,15 +511,10 @@ func phaseAfter(part string, status model.Status) ItemPhase {
 	return PhasePending
 }
 
-// archived reports a step key that holds a record the engine moved out of
-// the live set when a task was replanned (`<step id>@r<n>`). Graph rules
-// ignore those records.
-func archived(id string) bool { return strings.Contains(id, "@r") }
-
 func sortedIDs(steps map[string]*state.StepRecord) []string {
 	ids := make([]string, 0, len(steps))
 	for id := range steps {
-		if !archived(id) {
+		if !state.Archived(id) {
 			ids = append(ids, id)
 		}
 	}
@@ -561,6 +563,15 @@ func applyRunLevel(c *applyCtx) {
 	switch {
 	case id == "plan-review":
 		c.run.PlanReviews++
+	case id == "human/fix-waves" && c.rec.Status == model.StatusAnswered && c.rec.Accept:
+		for _, p := range c.run.MinorFindings {
+			c.log(state.KindMinor, "accepted "+p)
+		}
+		c.run.MinorFindings = nil
+	case strings.HasPrefix(id, "human/parent-") && c.rec.Status == model.StatusAnswered && c.rec.Accept:
+		c.log(state.KindNote, "accepted the failing integration check of "+strings.TrimPrefix(id, "human/"))
+	case strings.HasPrefix(id, "human/auto-") && c.rec.Status == model.StatusAnswered:
+		delete(c.run.AutoFailures, strings.TrimPrefix(id, "human/auto-"))
 	case strings.HasPrefix(id, "final/fix-"):
 		if c.rec.Status == model.StatusDone || c.rec.Status == model.StatusDoneWithConcerns {
 			c.run.FixWaves++

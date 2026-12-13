@@ -52,7 +52,7 @@ func newRS(id string) *state.RunState {
 	}
 }
 
-func agentRec(st string) *state.StepRecord {
+func agentRec(st state.StepState) *state.StepRecord {
 	return &state.StepRecord{Kind: model.StepKindAgent, State: st}
 }
 

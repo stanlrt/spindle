@@ -5,10 +5,11 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/stanlrt/spindle/internal/graph"
+	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/state"
+	"github.com/stanlrt/spindle/internal/termwidth"
 )
 
 // clock is the time source for "min ago" in RenderBrief. Tests replace it.
@@ -61,13 +62,16 @@ func tierOf(width int) tier {
 	}
 }
 
-type glyphs struct{ run, count, sep, needs, late, queued, done string }
+type glyphs struct {
+	run, count, sep, needs, late, queued, done, abandoned string
+	ascii                                                 bool
+}
 
 func glyphSet(ascii bool) glyphs {
 	if ascii {
-		return glyphs{run: "*", count: ">", sep: "|", needs: "!", late: "~", queued: "=", done: "+"}
+		return glyphs{run: "*", count: ">", sep: "|", needs: "!", late: "~", queued: "=", done: "+", abandoned: "x", ascii: true}
 	}
-	return glyphs{run: "⟳", count: "▶", sep: "·", needs: "⚠", late: "⌛", queued: "⏸", done: "✓"}
+	return glyphs{run: "⟳", count: "▶", sep: "·", needs: "⚠", late: "⌛", queued: "⏸", done: "✓", abandoned: "✗"}
 }
 
 // ANSI colour codes, used on alert lines only.
@@ -88,14 +92,17 @@ func RenderLine(s *Snapshot, env LineEnv) string {
 	t := tierOf(env.Width)
 	g := glyphSet(env.ASCII)
 	if !s.Active {
-		if s.Phase != phaseFinished {
+		if s.Phase != string(graph.RunFinished) {
 			return ""
 		}
-		word := "spindle done"
-		if t == tierNarrow {
-			word = "done"
+		glyph, word := g.done, "spindle done"
+		if s.Outcome == string(model.StatusAbandoned) {
+			glyph, word = g.abandoned, "spindle abandoned"
 		}
-		return capRunes(g.done+" "+word, env.Width)
+		if t == tierNarrow {
+			word = strings.TrimPrefix(word, "spindle ")
+		}
+		return capRunes(glyph+" "+word, env.Width)
 	}
 	if s.Alert != nil {
 		line, color := alertLine(s.Alert, t, g, env.Width)
@@ -137,6 +144,9 @@ func normalLine(s *Snapshot, t tier, g glyphs, width int) string {
 		if s.CostEstimated {
 			cost += "~"
 		}
+		if s.CostPartial {
+			cost += "+"
+		}
 	}
 	// (batch, next, cost) kept, in drop order.
 	states := [][3]bool{{true, true, true}, {true, true, false}, {true, false, false}, {false, false, false}}
@@ -154,7 +164,7 @@ func normalLine(s *Snapshot, t tier, g glyphs, width int) string {
 			parts = append(parts, cost)
 		}
 		line = strings.Join(parts, " "+g.sep+" ")
-		if width <= 0 || utf8.RuneCountInString(line) <= width {
+		if width <= 0 || termwidth.Width(line) <= width {
 			return line
 		}
 	}
@@ -179,7 +189,11 @@ func alertLine(a *Alert, t tier, g glyphs, width int) (string, string) {
 	if t == tierNarrow {
 		return fitAlert(glyph, short, "", width), color
 	}
-	return fitAlert(glyph, long, oneLine(a.Reason), width), color
+	reason := oneLine(a.Reason)
+	if g.ascii {
+		reason = ascii(reason)
+	}
+	return fitAlert(glyph, long, reason, width), color
 }
 
 // fitAlert is "<glyph> <label>[: <reason>]", cut to width with "..." on the
@@ -193,11 +207,11 @@ func fitAlert(glyph, label, reason string, width int) string {
 	if reason != "" {
 		line += ": " + reason
 	}
-	if width <= 0 || utf8.RuneCountInString(line) <= width {
+	if width <= 0 || termwidth.Width(line) <= width {
 		return line
 	}
 	if reason != "" {
-		if room := width - utf8.RuneCountInString(head+": ") - 3; room >= 1 {
+		if room := width - termwidth.Width(head+": ") - 3; room >= 1 {
 			return head + ": " + cutRunes(reason, room) + "..."
 		}
 	}
@@ -225,7 +239,7 @@ func friendly(id string, wide bool) string {
 // capRunes cuts s to width runes, ending with "..." when it can. A width
 // of 0 means no limit.
 func capRunes(s string, width int) string {
-	if width <= 0 || utf8.RuneCountInString(s) <= width {
+	if width <= 0 || termwidth.Width(s) <= width {
 		return s
 	}
 	if width > 3 {
@@ -238,11 +252,7 @@ func cutRunes(s string, n int) string {
 	if n <= 0 {
 		return ""
 	}
-	r := []rune(s)
-	if len(r) <= n {
-		return s
-	}
-	return string(r[:n])
+	return termwidth.Cut(s, n)
 }
 
 // RenderBrief formats s as the digest of at most seven lines. Line two lists
@@ -287,6 +297,9 @@ func RenderBrief(s *Snapshot, evs []state.LedgerEvent, since time.Time) string {
 		c := fmt.Sprintf("cost so far: $%.2f", *s.CostUSD)
 		if s.CostEstimated {
 			c += " (estimated)"
+		}
+		if s.CostPartial {
+			c += " (partial: some steps unpriced)"
 		}
 		lines = append(lines, c)
 	}

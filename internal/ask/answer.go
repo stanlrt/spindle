@@ -14,6 +14,9 @@ import (
 type Answer struct {
 	Choice *int   `toml:"choice"`
 	Note   string `toml:"note"`
+	// Accept tells a human/fix-waves or human/parent-<id> step to accept the
+	// open findings as they are and let the run continue.
+	Accept bool `toml:"accept"`
 }
 
 // ParseAnswerFile reads the answer file at path. The file starts with TOML

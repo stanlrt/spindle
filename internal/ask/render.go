@@ -3,7 +3,8 @@ package ask
 import (
 	"fmt"
 	"strings"
-	"unicode/utf8"
+
+	"github.com/stanlrt/spindle/internal/termwidth"
 )
 
 // defaultWidth is the column width Render uses when given no positive width.
@@ -13,7 +14,7 @@ const defaultWidth = 80
 // (80 when width is 0 or less). Each option is indented three spaces. A
 // wrapped line keeps a hanging indent under its label. Runs of whitespace
 // collapse to one space; a blank line inside a field starts a new paragraph,
-// shown as one blank line carrying the field's indent. Words are never split,
+// shown as one empty line. Words are never split,
 // so a word wider than width sits alone on its line. An open question renders
 // its first lines only.
 func Render(q *Question, width int) string {
@@ -56,7 +57,12 @@ func Render(q *Question, width int) string {
 // with indent and label; continuation lines are indented under the label.
 func writeField(b *strings.Builder, indent, label, text string, width int) {
 	first := indent + label
-	cont := indent + strings.Repeat(" ", utf8.RuneCountInString(label))
+	hang := termwidth.Width(label)
+	if hang > width/3 {
+		// A long label would squeeze the text into a narrow column.
+		hang = min(hang, 3)
+	}
+	cont := indent + strings.Repeat(" ", hang)
 	paras := paragraphs(text)
 	if len(paras) == 0 {
 		b.WriteString(strings.TrimRight(first, " ") + "\n")
@@ -64,7 +70,7 @@ func writeField(b *strings.Builder, indent, label, text string, width int) {
 	}
 	for i, words := range paras {
 		if i > 0 {
-			b.WriteString(indent + "\n")
+			b.WriteString("\n")
 		}
 		start := cont
 		if i == 0 {
@@ -103,7 +109,7 @@ func wrap(words []string, first, cont string, width int) []string {
 	var lines []string
 	cur := first + words[0]
 	for _, w := range words[1:] {
-		if utf8.RuneCountInString(cur)+1+utf8.RuneCountInString(w) <= width {
+		if termwidth.Width(cur)+1+termwidth.Width(w) <= width {
 			cur += " " + w
 			continue
 		}

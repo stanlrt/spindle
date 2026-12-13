@@ -22,5 +22,6 @@
     "task-10/implement"
   ],
   "cost_usd": 3.5,
-  "cost_estimated": false
+  "cost_estimated": false,
+  "cost_partial": false
 }

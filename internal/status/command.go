@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/stanlrt/spindle/internal/cli"
@@ -15,7 +14,7 @@ import (
 	"github.com/stanlrt/spindle/internal/workspace"
 )
 
-// StatusCommand is `spindle status [--line | --brief] [--since RFC3339]`.
+// StatusCommand is `spindle status [--line | --brief] [--since RFC3339] [--color=auto|always|never]`.
 // Bare status is --brief. The snapshot is found by walking up from the
 // working directory. --line always exits 0 and prints nothing when the
 // snapshot is missing, malformed or inactive. It reads no other file and runs
@@ -34,11 +33,16 @@ func statusMain(_ context.Context, args []string, stdout, stderr io.Writer) int 
 	line := fl.Bool("line", false, "print the one-line statusline")
 	brief := fl.Bool("brief", false, "print the digest (default)")
 	since := fl.String("since", "", "list commits after this RFC 3339 time")
+	color := fl.String("color", "auto", "colour the --line alert: auto, always or never")
 	if err := fl.Parse(args); err != nil {
 		return 2
 	}
 	if fl.NArg() != 0 {
 		fmt.Fprintf(stderr, "spindle: status takes no positional arguments\n")
+		return 2
+	}
+	if *color != "auto" && *color != "always" && *color != "never" {
+		fmt.Fprintf(stderr, "spindle: status: --color must be auto, always or never, not %q\n", *color)
 		return 2
 	}
 	if *line && *brief {
@@ -71,6 +75,12 @@ func statusMain(_ context.Context, args []string, stdout, stderr io.Writer) int 
 	if *line {
 		if err == nil {
 			env := LineEnvFor(os.LookupEnv, isTerminal(stdout))
+			switch *color {
+			case "always":
+				env.Color = true
+			case "never":
+				env.Color = false
+			}
 			if out := RenderLine(snap, env); out != "" {
 				fmt.Fprintln(stdout, out)
 			}
@@ -125,7 +135,7 @@ func findRoot(dir string) (string, bool) {
 
 // briefEvents reads the ledger of run. A missing ledger is empty.
 func briefEvents(root, run string) ([]state.LedgerEvent, error) {
-	if run == "" || run == "." || run == ".." || filepath.Base(run) != run || strings.ContainsAny(run, `/\`) {
+	if !state.ValidRunID(run) {
 		return nil, fmt.Errorf("status file holds run %q, not a run id", run)
 	}
 	return state.Open(root, run).ReadLedger()

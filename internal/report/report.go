@@ -107,11 +107,7 @@ func Parse(name string, src []byte) (*Report, error) {
 		if errors.As(err, &pe) {
 			return nil, fmt.Errorf("%s:%d: front matter: %s", name, pe.Position.Line+1, pe.Message)
 		}
-		if m := decodeLineRE.FindStringSubmatch(err.Error()); m != nil {
-			n, _ := strconv.Atoi(m[1])
-			return nil, fmt.Errorf("%s:%d: front matter: %s", name, n+1, m[2])
-		}
-		return nil, fmt.Errorf("%s:1: front matter: %s", name, err)
+		return nil, frontMatterError(name, err)
 	}
 	if undecoded := md.Undecoded(); len(undecoded) > 0 {
 		k := undecoded[0]
@@ -139,6 +135,15 @@ func keyLine(lines []string, key string) int {
 	return 1
 }
 
+// frontMatterError locates a TOML decode error that is not a ParseError.
+func frontMatterError(name string, err error) error {
+	if m := decodeLineRE.FindStringSubmatch(err.Error()); m != nil {
+		n, _ := strconv.Atoi(m[1])
+		return fmt.Errorf("%s:%d: front matter: %s", name, n+1, m[2])
+	}
+	return fmt.Errorf("%s:1: front matter: %s", name, strings.TrimPrefix(err.Error(), "toml: "))
+}
+
 func trimCR(s string) string {
 	return strings.TrimSuffix(s, "\r")
 }
@@ -152,6 +157,8 @@ func Validate(r *Report, role model.Role, allowed []model.Status) error {
 	case model.RolePlanReviewer, model.RoleTaskReviewer, model.RoleFinalReviewer,
 		model.RoleRefactorReviewer, model.RolePlanConsultant:
 		return validateReviewer(r, allowed)
+	case model.RoleUIText, model.RoleUIVision, model.RoleController:
+		return fmt.Errorf("role %s has no report schema", role)
 	}
 	return fmt.Errorf("role %s has no report schema", role)
 }
@@ -237,6 +244,12 @@ func validateReviewer(r *Report, allowed []model.Status) error {
 		if !r.Has(SeverityCritical) && !r.Has(SeverityImportant) {
 			return errors.New("status fail needs a critical or important finding")
 		}
+	case model.StatusDone, model.StatusDoneWithConcerns, model.StatusBlockedContext,
+		model.StatusBlockedReasoning, model.StatusBlockedDesign, model.StatusNeedsContext,
+		model.StatusFixed, model.StatusNeedsHuman, model.StatusReplan, model.StatusGuidance,
+		model.StatusReplanned, model.StatusAnswered, model.StatusStopped, model.StatusMerged,
+		model.StatusAbandoned:
+		// Writer and answer statuses carry no reviewer finding rule.
 	}
 	return nil
 }

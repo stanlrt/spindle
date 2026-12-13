@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -32,16 +33,13 @@ import (
 	"github.com/stanlrt/spindle/internal/sizecheck"
 	"github.com/stanlrt/spindle/internal/stamp"
 	"github.com/stanlrt/spindle/internal/state"
+	"github.com/stanlrt/spindle/internal/workspace"
 )
 
 const (
-	engineLock    = "engine.lock"
-	lockTimeout   = 10 * time.Minute
-	maxAutoLoops  = 20
-	stateRunning  = "running"
-	stateDone     = "done"
-	stateStale    = "stale"
-	archiveMarker = "@r"
+	engineLock   = "engine.lock"
+	lockTimeout  = 10 * time.Minute
+	maxAutoLoops = 20
 )
 
 // ErrNoRun means the workspace has no active run.
@@ -144,16 +142,11 @@ func (p *pass) loadPlan() {
 		p.errs = []error{err}
 		return
 	}
-	for _, e := range pl.Validate(limitsOf(p.cfg)) {
+	for _, e := range pl.Validate(p.cfg.Thresholds.PlanLimits()) {
 		p.errs = append(p.errs, e)
 	}
 	derive(pl, p.cfg)
 	p.plan = pl
-}
-
-func limitsOf(cfg *config.Config) plan.Limits {
-	t := cfg.Thresholds
-	return plan.Limits{MaxDepth: t.MaxDepth, MaxChildren: t.MaxChildren, MaxLeaves: t.MaxLeaves}
 }
 
 // derive adds the data-migration risk tag to a leaf that declares a schema
@@ -164,7 +157,7 @@ func derive(pl *plan.Plan, cfg *config.Config) {
 		if slices.Contains(t.Risk, model.RiskDataMigration) {
 			continue
 		}
-		if len(pathclass.Classify(cfg.Classes, t.Files)["schema"]) > 0 {
+		if len(pathclass.Classify(cfg.Classes, t.Files)[pathclass.Schema]) > 0 {
 			t.Risk = append(slices.Clone(t.Risk), model.RiskDataMigration)
 		}
 	}
@@ -302,7 +295,7 @@ func isCommandStep(id string) bool {
 }
 
 func baseKey(key string) string {
-	if i := strings.Index(key, archiveMarker); i >= 0 {
+	if i := strings.Index(key, state.ArchiveMarker); i >= 0 {
 		return key[:i]
 	}
 	return key
@@ -320,12 +313,16 @@ func (p *pass) scopeOf(rec *state.StepRecord, rep *report.Report) ([]string, err
 	switch {
 	case strings.HasPrefix(id, "task-") && strings.HasSuffix(id, "/review"):
 		if rep != nil && len(rep.Findings) > 0 {
-			return lit(rep.CitedPaths()), nil
+			if sc, ok, err := p.citedScope(rep.CitedPaths(), rec.Tree, p.rs.BaseCommit); err != nil || ok {
+				return sc, err
+			}
 		}
 		return declared(), nil
 	case id == "final/review" || id == "final/refactor":
 		if rep != nil && len(rep.Findings) > 0 {
-			return lit(rep.CitedPaths()), nil
+			if sc, ok, err := p.citedScope(rep.CitedPaths(), rec.Tree, p.rs.BaseCommit); err != nil || ok {
+				return sc, err
+			}
 		}
 		names, err := p.repo.DiffNames(p.ctx, p.rs.BaseCommit, rec.Tree)
 		if err != nil {
@@ -342,6 +339,56 @@ func (p *pass) scopeOf(rec *state.StepRecord, rep *report.Report) ([]string, err
 		return declared(), nil
 	}
 	return nil, nil
+}
+
+// citedScope turns the paths a report cites into a stamp scope. A path the
+// reviewer typed (with a line suffix, another case, absolute or outside the
+// repo) would name no file and never go stale, or break the comparison. So
+// the scope is the cited paths only when each one is clean, repo-relative and
+// an entry of one of trees; otherwise ok is false and the caller uses its
+// declared scope.
+func (p *pass) citedScope(cited []string, trees ...string) (scope []string, ok bool, err error) {
+	known := map[string]bool{}
+	for _, t := range trees {
+		out, err := p.repo.Git(p.ctx, "ls-tree", "-r", "--name-only", "-z", t)
+		if err != nil {
+			return nil, false, err
+		}
+		for _, n := range strings.Split(out, "\x00") {
+			if n != "" {
+				known[n] = true
+			}
+		}
+	}
+	for _, c := range cited {
+		if c == "" || path.Clean(c) != c || filepath.IsAbs(c) || strings.HasPrefix(c, "../") || !known[c] {
+			return nil, false, nil
+		}
+	}
+	return lit(cited), true, nil
+}
+
+// stampScope is the scope a stamp comparison uses. The live plan file is
+// left out: a checkbox tick must not make a recorded result stale (a real
+// plan change is drift, which planHash sees).
+func (p *pass) stampScope(scope []string) []string {
+	if p.rs.Mode == "quick" {
+		return scope
+	}
+	rel, err := filepath.Rel(p.root, p.rs.PlanPath)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		return scope
+	}
+	rel = filepath.ToSlash(rel)
+	if len(scope) == 0 {
+		return []string{":(exclude,literal)" + rel}
+	}
+	rest := slices.DeleteFunc(slices.Clone(scope), func(sp string) bool { return sp == glob.LiteralPathspec(rel) })
+	if len(rest) == 0 {
+		return scope
+	}
+	// A class glob may match the plan file too: exclude it explicitly.
+	return append(rest, ":(exclude,literal)"+rel)
 }
 
 // gateScope is the class globs of the gate's class; the always class and an
@@ -388,24 +435,21 @@ func (p *pass) refreshTiers() {
 	}
 }
 
-// jobInfra reports a job that ended without a result: stopped, lost, killed
-// by a signal it did not get from spindle, or an admission error.
-func jobInfra(j jobs.Job, now time.Time) bool {
-	if j.Stopped {
-		return true
-	}
-	if j.Ended == nil {
-		return jobs.State(j, now) == "lost"
-	}
-	if j.ExitCode == nil {
-		return true
-	}
-	c := *j.ExitCode
-	return c == 125 || c == 128+9 || c == 128+15
+// jobFinished reports a job that has ended or whose processes are gone.
+func jobFinished(j jobs.Job, now time.Time) bool {
+	return j.Ended != nil || jobs.State(j, now) == jobs.StateLost
 }
 
-func jobFinished(j jobs.Job, now time.Time) bool {
-	return j.Ended != nil || jobs.State(j, now) == "lost"
+// jobInfraExit reports a finished job that ended without a result of its own
+// (see jobs.InfraExit).
+func jobInfraExit(j jobs.Job, now time.Time) bool {
+	return jobFinished(j, now) && jobs.InfraExit(&j)
+}
+
+// jobResult reports a finished job whose exit is a result. A job the engine
+// stopped itself is neither a result nor an infrastructure exit.
+func jobResult(j jobs.Job, now time.Time) bool {
+	return jobFinished(j, now) && !j.Stopped && !jobs.InfraExit(&j)
 }
 
 // jobIndex returns the position of job id in js, or -1.
@@ -455,7 +499,7 @@ func (p *pass) collect(all []jobs.Job) error {
 		after := p.collectedIdx(js, s)
 		var res *jobs.Job
 		for i := after + 1; i < len(js); i++ {
-			if jobFinished(js[i], p.now) && !jobInfra(js[i], p.now) {
+			if jobResult(js[i], p.now) {
 				res = &js[i]
 			}
 		}
@@ -463,7 +507,7 @@ func (p *pass) collect(all []jobs.Job) error {
 			continue
 		}
 		rec := &state.StepRecord{
-			ID: s, Kind: model.StepKindCommand, Task: stepTask(s), State: stateDone,
+			ID: s, Kind: model.StepKindCommand, Task: stepTask(s), State: state.StepDone,
 			Tree: res.Tree, JobID: res.ID, Started: res.Started.UTC(), Ended: p.stamp(),
 		}
 		if prev := p.rs.Steps[s]; prev != nil {
@@ -556,7 +600,7 @@ func (p *pass) sweep() {
 		cur, seen := steps[id]
 		switch {
 		case key == id:
-			steps[id] = jobs.StepEnd{Running: r.State == stateRunning, Ended: r.Ended}
+			steps[id] = jobs.StepEnd{Running: r.State == state.StepRunning, Ended: r.Ended}
 		case !seen:
 			steps[id] = jobs.StepEnd{Ended: r.Ended}
 		case !cur.Running && r.Ended.After(cur.Ended) && p.rs.Steps[id] == nil:
@@ -592,10 +636,10 @@ func (p *pass) facts() (graph.Input, error) {
 		Stale: map[string]bool{}, JobAlive: map[string]bool{}, JobStale: map[string]bool{},
 		JobState: map[string]string{}, InfraExits: map[string]int{}}
 	for id, r := range p.rs.Steps {
-		if r.State != stateDone || r.Tree == "" || archived(id) || !stampedStep(id) {
+		if r.State != state.StepDone || r.Tree == "" || state.Archived(id) || !stampedStep(id) {
 			continue
 		}
-		s, err := stamp.Stale(p.ctx, p.repo, stamp.Stamp{Tree: r.Tree, Scope: r.Scope}, tree)
+		s, err := stamp.Stale(p.ctx, p.repo, stamp.Stamp{Tree: r.Tree, Scope: p.stampScope(r.Scope)}, tree)
 		if err != nil {
 			return in, err
 		}
@@ -630,7 +674,7 @@ func (p *pass) facts() (graph.Input, error) {
 			in.JobAlive[j.ID] = true
 			if j.Tree != "" {
 				sc, _ := p.scopeOf(&state.StepRecord{ID: j.Step, Task: stepTask(j.Step)}, nil)
-				s, err := stamp.Stale(p.ctx, p.repo, stamp.Stamp{Tree: j.Tree, Scope: sc}, tree)
+				s, err := stamp.Stale(p.ctx, p.repo, stamp.Stamp{Tree: j.Tree, Scope: p.stampScope(sc)}, tree)
 				if err != nil {
 					return in, err
 				}
@@ -642,7 +686,7 @@ func (p *pass) facts() (graph.Input, error) {
 		after := p.collectedIdx(js, step)
 		n := 0
 		for i := after + 1; i < len(js); i++ {
-			if jobFinished(js[i], p.now) && jobInfra(js[i], p.now) {
+			if jobInfraExit(js[i], p.now) {
 				n++
 			}
 		}
@@ -663,8 +707,6 @@ func (p *pass) facts() (graph.Input, error) {
 	}
 	return in, nil
 }
-
-func archived(id string) bool { return strings.Contains(id, archiveMarker) }
 
 // stampedStep lists the records whose staleness Decide reads.
 func stampedStep(id string) bool {
@@ -700,7 +742,11 @@ func (p *pass) drift() error {
 		return err
 	}
 	delete(p.rs.Steps, "size-check")
-	delete(p.rs.Steps, "plan-review")
+	// A running plan review stays: the controller edits the plan before it
+	// reports "fixed".
+	if r := p.rs.Steps["plan-review"]; r == nil || r.State != state.StepRunning {
+		delete(p.rs.Steps, "plan-review")
+	}
 	delete(p.rs.Steps, "batches")
 	p.rs.Batches = nil
 	p.ledger(state.LedgerEvent{Kind: state.KindPlanDrift, Text: fmt.Sprintf("plan changed; now version %d", p.rs.PlanVersion)})
@@ -708,9 +754,10 @@ func (p *pass) drift() error {
 	return p.save()
 }
 
-// adoptPlan records a new plan version: it copies the file, updates the hash
-// and, in commit mode, commits the change folder. With mark false it only
-// updates the in-memory state.
+// adoptPlan records a new plan version: it copies the file, updates the hash,
+// hands the uncommitted work of tasks the plan no longer has as leaves to
+// PendingBases and, in commit mode, commits the change folder. With mark
+// false it only updates the in-memory state.
 func (p *pass) adoptPlan(hash string) error {
 	p.rs.PlanHash = hash
 	p.rs.PlanVersion++
@@ -729,7 +776,10 @@ func (p *pass) adoptPlan(hash string) error {
 	if err != nil {
 		return nil
 	}
-	return p.commitPlanFolder(pl)
+	if err := p.releaseOrphans(pl); err != nil {
+		return err
+	}
+	return p.commitPlanFolderOrAsk(pl)
 }
 
 func errJoin(errs []error) error {
@@ -801,7 +851,18 @@ func runPass(ctx context.Context, root string, o Options, mark bool) (graph.Deci
 		}
 		for _, a := range autos {
 			if err := p.runAuto(a); err != nil {
-				return graph.Decision{}, fmt.Errorf("%s: %w", a.Step.ID, err)
+				// A failing auto action never stalls the run: Decide turns
+				// it into human/auto-<step> with the error.
+				if p.rs.AutoFailures == nil {
+					p.rs.AutoFailures = map[string]string{}
+				}
+				p.rs.AutoFailures[a.Step.ID] = err.Error()
+				p.note(a.Step.ID, a.Step.Task, "auto action failed: %v", err)
+				if err := p.save(); err != nil {
+					return graph.Decision{}, err
+				}
+			} else if _, failed := p.rs.AutoFailures[a.Step.ID]; failed {
+				delete(p.rs.AutoFailures, a.Step.ID)
 			}
 		}
 	}
@@ -824,8 +885,6 @@ func (p *pass) liveSteps(all []jobs.Job) []string {
 	}
 	return out
 }
-
-var folderRE = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}-([a-z]+)-([a-z0-9]+(?:-[a-z0-9]+)*?)(?:-\d+)?$`)
 
 // checkFolderName rejects a plan inside an artifacts change folder whose
 // spindle-run type or slug differs from the folder name.
@@ -870,7 +929,7 @@ func Start(ctx context.Context, repoRoot, planPath string, quick bool, label str
 	if err != nil {
 		return nil, err
 	}
-	if errs := pl.Validate(limitsOf(cfg)); len(errs) > 0 {
+	if errs := pl.Validate(cfg.Thresholds.PlanLimits()); len(errs) > 0 {
 		return nil, errJoin(errs)
 	}
 	if quick && len(pl.Tasks) != 1 {
@@ -884,6 +943,17 @@ func Start(ctx context.Context, repoRoot, planPath string, quick bool, label str
 		}
 	}
 	now := o.now()
+
+	// Two starts at once would both read the old run and both replace it.
+	wsDir, err := workspace.Ensure(root)
+	if err != nil {
+		return nil, err
+	}
+	unlockStart, err := flock.Lock(filepath.Join(wsDir, "start.lock"), lockTimeout)
+	if err != nil {
+		return nil, err
+	}
+	defer unlockStart()
 
 	// An unfinished active run is replaced or refused; it is abandoned only
 	// once every step that can fail has passed.
@@ -972,7 +1042,9 @@ func Start(ctx context.Context, repoRoot, planPath string, quick bool, label str
 			return nil, err
 		}
 	}
-	store, err = state.NewRun(root, rs)
+	// The run becomes current only after its plan copy and directories
+	// exist, so a concurrent pass never sees it half made.
+	store, err = state.CreateRun(root, rs)
 	if err != nil {
 		return nil, err
 	}
@@ -992,6 +1064,9 @@ func Start(ctx context.Context, repoRoot, planPath string, quick bool, label str
 		if err := os.MkdirAll(filepath.Join(store.Dir, d), 0o755); err != nil {
 			return nil, err
 		}
+	}
+	if err := store.MakeCurrent(); err != nil {
+		return nil, err
 	}
 	if scratch, err := workspaceScratch(root); err == nil {
 		spare := sparesOf(cfg)

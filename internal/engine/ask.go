@@ -77,7 +77,7 @@ func Ask(ctx context.Context, repoRoot, file string, opts AskOpts, o Options) (s
 	id := "human/" + q.ID
 	if opts.Step != "" {
 		id = opts.Step
-		if r := p.rs.Steps[id]; r == nil || r.State != stateRunning || !strings.HasPrefix(id, "human/") {
+		if r := p.rs.Steps[id]; r == nil || r.State != state.StepRunning || !strings.HasPrefix(id, "human/") {
 			return "", fmt.Errorf("--step %s: not a running human step", opts.Step)
 		}
 	} else if p.rs.Steps[id] != nil {
@@ -105,7 +105,7 @@ func Ask(ctx context.Context, repoRoot, file string, opts AskOpts, o Options) (s
 		r.Blocks = append(r.Blocks, opts.Blocks...)
 	} else {
 		p.rs.Steps[id] = &state.StepRecord{ID: id, Kind: model.StepKindHuman, Role: model.RoleController,
-			State: stateRunning, Statuses: []model.Status{model.StatusAnswered}, Reason: q.Question,
+			State: state.StepRunning, Statuses: []model.Status{model.StatusAnswered}, Reason: q.Question,
 			Started: p.stamp(), Blocks: opts.Blocks, Question: dst, Attempt: 1}
 	}
 	p.ledger(state.LedgerEvent{Kind: state.KindQuestion, Step: id, Text: q.ID + ": " + q.Question})
@@ -205,6 +205,9 @@ var (
 	checkAskPass = func(ctx context.Context, root string, o Options) (graph.Decision, error) { return Check(ctx, root, o) }
 	// checkAskBudget bounds that check.
 	checkAskBudget = 200 * time.Millisecond
+	// checkAskUnwind bounds the wait for a cancelled check to clean up; with the
+	// budget it keeps the hook within spec invariant 7.
+	checkAskUnwind = 50 * time.Millisecond
 )
 
 // timeoutError reports that the bounded check ran out of time.
@@ -240,10 +243,10 @@ func CheckAsk(ctx context.Context, repoRoot string, o Options) ([]string, error)
 	}
 	var ids []string
 	for id, r := range rs.Steps {
-		if archived(id) {
+		if state.Archived(id) {
 			continue
 		}
-		if r.State == stateRunning && (r.Kind == model.StepKindAgent || r.Kind == model.StepKindControl) {
+		if r.State == state.StepRunning && (r.Kind == model.StepKindAgent || r.Kind == model.StepKindControl) {
 			ids = append(ids, id)
 		}
 	}
@@ -274,6 +277,12 @@ func CheckAsk(ctx context.Context, repoRoot string, o Options) ([]string, error)
 	}()
 	select {
 	case <-cctx.Done():
+		// The check was cancelled; let it unwind (its deferred cleanups, such
+		// as the snapshot's temporary index) before the process exits.
+		select {
+		case <-ch:
+		case <-time.After(checkAskUnwind):
+		}
 		return nil, timeoutError{checkAskBudget}
 	case r := <-ch:
 		if r.err != nil {

@@ -42,11 +42,7 @@ func cwdRoot() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	repo, err := gitx.Open(wd)
-	if err != nil {
-		return "", err
-	}
-	return repo.Root, nil
+	return cwdRootOf(wd)
 }
 
 // parseInterspersed parses flags that may follow positional arguments.
@@ -210,8 +206,6 @@ func usedByRun(root, plan string) bool {
 	return slices.ContainsFunc(sums, func(s metrics.RunSummary) bool { return s.PlanPath == plan })
 }
 
-var riskKeyRE = regexp.MustCompile(`(?m)^\s*risk\s*=`)
-
 // PlanCommand is `spindle plan <subcommand>`; its only subcommand is check.
 func PlanCommand() cli.Command {
 	check := PlanCheckCommand()
@@ -254,7 +248,7 @@ func planCheckMain(_ context.Context, args []string, stdout, stderr io.Writer) i
 	say := func(line int, format string, a ...any) {
 		fmt.Fprintf(stdout, "%s:%d: %s\n", path, line, fmt.Sprintf(format, a...))
 	}
-	for _, e := range pl.Validate(limitsOf(cfg)) {
+	for _, e := range pl.Validate(cfg.Thresholds.PlanLimits()) {
 		line := 1
 		var pr *plan.Problem
 		if errors.As(e, &pr) && len(pr.Tasks) > 0 {
@@ -286,7 +280,7 @@ func planCheckMain(_ context.Context, args []string, stdout, stderr io.Writer) i
 	}
 	for _, id := range pl.Leaves() {
 		t := pl.Tasks[id]
-		if !riskKeyRE.MatchString(taskBlock(t.Section)) {
+		if !t.RiskDeclared {
 			say(t.HeadingLine, "task %s: no risk key (write risk = [] for none)", id)
 		}
 		if slices.Contains(t.Risk, model.RiskDataMigration) {
@@ -307,23 +301,4 @@ func cwdRootOf(dir string) (string, error) {
 		return "", err
 	}
 	return repo.Root, nil
-}
-
-// taskBlock returns the content of the spindle-task fenced block of a task
-// section, so a prose line cannot stand in for the risk key.
-func taskBlock(section string) string {
-	lines := strings.Split(section, "\n")
-	var out []string
-	in := false
-	for _, l := range lines {
-		switch {
-		case !in && strings.HasPrefix(strings.TrimSpace(l), "```spindle-task"):
-			in = true
-		case in && strings.HasPrefix(strings.TrimSpace(l), "```"):
-			return strings.Join(out, "\n")
-		case in:
-			out = append(out, l)
-		}
-	}
-	return strings.Join(out, "\n")
 }

@@ -8,6 +8,7 @@ import (
 	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/graph"
 	"github.com/stanlrt/spindle/internal/metrics"
+	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/state"
 	"github.com/stanlrt/spindle/internal/status"
 )
@@ -26,7 +27,15 @@ func (p *pass) costOf() status.Cost {
 	var sum float64
 	priced := false
 	for _, e := range entries {
-		if e.Run != p.rs.ID || e.CostUSD == nil {
+		if e.Run != p.rs.ID {
+			continue
+		}
+		if e.CostUSD == nil {
+			// An agent step with no price or no measurement leaves the sum
+			// short.
+			if e.Kind == model.StepKindAgent {
+				c.Partial = true
+			}
 			continue
 		}
 		sum += *e.CostUSD

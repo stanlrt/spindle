@@ -25,6 +25,26 @@ const (
 	runsDir   = "runs"
 )
 
+// StepState is the lifecycle state of a step record.
+type StepState string
+
+const (
+	// StepRunning is a step that was emitted and has no result yet.
+	StepRunning StepState = "running"
+	// StepDone is a finished step.
+	StepDone StepState = "done"
+	// StepStale is a step that ended without a result, as when a replan
+	// archives it.
+	StepStale StepState = "stale"
+)
+
+// ArchiveMarker joins a step id and its archive number in the key of a record
+// the engine moved out of the live set (`<step id>@r<n>`).
+const ArchiveMarker = "@r"
+
+// Archived reports a Steps key that holds an archived record.
+func Archived(key string) bool { return strings.Contains(key, ArchiveMarker) }
+
 // RunState is the content of state.json.
 type RunState struct {
 	ID            string                      `json:"id"`
@@ -50,6 +70,14 @@ type RunState struct {
 	PlanHash    string            `json:"plan_hash"`
 	PlanVersion int               `json:"plan_version"`
 	Answers     map[string]string `json:"answers"`
+	// AutoFailures maps an auto step id to the error its last run ended
+	// with. Decide turns such a step into human/auto-<step>.
+	AutoFailures map[string]string `json:"auto_failures,omitempty"`
+	// PendingBases maps each file that holds uncommitted work of a task that
+	// stopped being a plan leaf (dropped or split) to the tree that work
+	// started from. The first leaf that declares the file starts its review
+	// base there; the entry goes when a leaf declaring the file commits.
+	PendingBases map[string]string `json:"pending_bases,omitempty"`
 	// Version counts successful Update calls. The engine compares it to
 	// detect changes made while it worked unlocked.
 	Version int64 `json:"version"`
@@ -62,7 +90,7 @@ type StepRecord struct {
 	Kind     model.StepKind `json:"kind"`
 	Role     model.Role     `json:"role"`
 	Task     model.TaskID   `json:"task"`
-	State    string         `json:"state"` // running | done | stale
+	State    StepState      `json:"state"`
 	Status   model.Status   `json:"status"`
 	Statuses []model.Status `json:"statuses"`
 	Model    string         `json:"model"`
@@ -91,6 +119,9 @@ type StepRecord struct {
 	OutputTokens *int   `json:"output_tokens,omitempty"`
 	Tokens       *int   `json:"tokens,omitempty"`
 	JobID        string `json:"job_id"`
+	// Accept is set on a finished human step whose answer file said
+	// accept = true.
+	Accept bool `json:"accept,omitempty"`
 }
 
 // ItemState tracks one plan task through tiers, rounds and commit.
@@ -103,7 +134,10 @@ type ItemState struct {
 	CommitSHA      string `json:"commit_sha"`
 	LastWriter     string `json:"last_writer"`
 	LastWriterTier int    `json:"last_writer_tier"`
-	// BaseTree is set when the first implement step is emitted and cleared on commit.
+	// BaseTree is set when the first implement step is emitted (see
+	// RunState.PendingBases for the files it inherits) and cleared on commit,
+	// or when the task stops being a plan leaf and its uncommitted work moves
+	// to PendingBases.
 	BaseTree string `json:"base_tree"`
 	// Replan is the reason for a replan; empty means none.
 	Replan string `json:"replan"`
@@ -134,10 +168,28 @@ func Active(repoRoot string) (*Store, error) {
 	return &Store{Root: absOr(repoRoot), Dir: dir}, nil
 }
 
-// NewRun creates the run directory tree under repoRoot, writes state.json
-// and makes rs.ID the current run. The run id must not exist yet.
+// NewRun creates the run (see CreateRun) and makes rs.ID the current run.
 func NewRun(repoRoot string, rs *RunState) (*Store, error) {
-	if !validRunID(rs.ID) {
+	s, err := CreateRun(repoRoot, rs)
+	if err != nil {
+		return nil, err
+	}
+	return s, s.MakeCurrent()
+}
+
+// MakeCurrent makes the store's run the current run.
+func (s *Store) MakeCurrent() error {
+	wsDir, err := workspace.Ensure(s.Root)
+	if err != nil {
+		return fmt.Errorf("state: %w", err)
+	}
+	return WriteFileAtomic(wsDir, workspace.CurrentFile, []byte(filepath.Base(s.Dir)+"\n"))
+}
+
+// CreateRun creates the run directory tree under repoRoot and writes
+// state.json, without making the run current. The run id must not exist yet.
+func CreateRun(repoRoot string, rs *RunState) (*Store, error) {
+	if !ValidRunID(rs.ID) {
 		return nil, fmt.Errorf("state: invalid run id %q", rs.ID)
 	}
 	wsDir, err := workspace.Ensure(repoRoot)
@@ -161,9 +213,6 @@ func NewRun(repoRoot string, rs *RunState) (*Store, error) {
 	}
 	initMaps(rs)
 	if err := s.save(rs); err != nil {
-		return nil, err
-	}
-	if err := WriteFileAtomic(wsDir, workspace.CurrentFile, []byte(rs.ID+"\n")); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -268,8 +317,8 @@ func initMaps(rs *RunState) {
 	}
 }
 
-// validRunID accepts one path element that is not "." or "..".
-func validRunID(id string) bool {
+// ValidRunID accepts one path element that is not "." or "..".
+func ValidRunID(id string) bool {
 	return id != "" && id != "." && id != ".." && filepath.Base(id) == id && !strings.ContainsAny(id, `/\`)
 }
 

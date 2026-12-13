@@ -23,14 +23,10 @@ import (
 const Schema = 1
 
 const (
-	phaseFinished = "finished"
-	phasePlanning = "planning"
-	stateRunning  = "running"
-	stateDone     = "done"
-	kindAgent     = model.StepKindAgent
-	kindHuman     = model.StepKindHuman
-	kindAuto      = model.StepKindAuto
-	alertNeeds    = graph.AlertNeedsYou
+	kindAgent  = model.StepKindAgent
+	kindHuman  = model.StepKindHuman
+	kindAuto   = model.StepKindAuto
+	alertNeeds = graph.AlertNeedsYou
 )
 
 // Snapshot is the content of status.json. Key order is the contract order.
@@ -50,6 +46,7 @@ type Snapshot struct {
 	Next          []string  `json:"next"`
 	CostUSD       *float64  `json:"cost_usd"`
 	CostEstimated bool      `json:"cost_estimated"`
+	CostPartial   bool      `json:"cost_partial"`
 }
 
 // Alert is the most urgent nested state: kind is needs-you, late or queued.
@@ -63,6 +60,9 @@ type Alert struct {
 type Cost struct {
 	USD       *float64
 	Estimated bool
+	// Partial is true when an agent step has no price or no measurement, so
+	// USD undercounts.
+	Partial bool
 }
 
 // Build returns the snapshot after a pass. With a decision (d non-nil) the
@@ -82,6 +82,7 @@ func Build(prev *Snapshot, rs *state.RunState, d *graph.Decision, live []string,
 		Updated:       now.UTC().Truncate(time.Second),
 		CostUSD:       c.USD,
 		CostEstimated: c.Estimated,
+		CostPartial:   c.Partial,
 		Batch:         batchOf(rs),
 		Running:       runningOf(rs, live),
 	}
@@ -92,7 +93,7 @@ func Build(prev *Snapshot, rs *state.RunState, d *graph.Decision, live []string,
 		s.Done, s.Total = d.Progress.Done, d.Progress.Total
 		s.Next = nextOf(rs, d)
 	} else {
-		s.Phase = phasePlanning
+		s.Phase = string(graph.RunPlanning)
 		if prev != nil {
 			s.Phase = prev.Phase
 			s.Done, s.Total = prev.Done, prev.Total
@@ -108,7 +109,7 @@ func Build(prev *Snapshot, rs *state.RunState, d *graph.Decision, live []string,
 	}
 
 	if finished {
-		s.Phase = phaseFinished
+		s.Phase = string(graph.RunFinished)
 	}
 	s.Percent = percentOf(s.Done, s.Total, finished)
 	return s
@@ -143,7 +144,7 @@ func batchOf(rs *state.RunState) string {
 func runningOf(rs *state.RunState, live []string) []string {
 	out := []string{}
 	for id, r := range rs.Steps {
-		if r.State == stateRunning && r.Kind == kindAgent {
+		if r.State == state.StepRunning && r.Kind == kindAgent && !state.Archived(id) {
 			out = append(out, id)
 		}
 	}
@@ -171,14 +172,14 @@ func nextOf(rs *state.RunState, d *graph.Decision) []string {
 
 func running(rs *state.RunState, id string) bool {
 	r := rs.Steps[id]
-	return r != nil && r.State == stateRunning
+	return r != nil && r.State == state.StepRunning
 }
 
 // carriedNext drops the prev next ids that are now done or running.
 func carriedNext(prev []string, rs *state.RunState) []string {
 	out := []string{}
 	for _, id := range prev {
-		if r := rs.Steps[id]; r != nil && (r.State == stateDone || r.State == stateRunning) {
+		if r := rs.Steps[id]; r != nil && (r.State == state.StepDone || r.State == state.StepRunning) {
 			continue
 		}
 		out = append(out, id)
@@ -191,7 +192,7 @@ func carriedAlert(a *Alert, rs *state.RunState) *Alert {
 	if a == nil {
 		return nil
 	}
-	if r := rs.Steps[a.Step]; r != nil && r.State == stateDone {
+	if r := rs.Steps[a.Step]; r != nil && r.State == state.StepDone {
 		return nil
 	}
 	c := *a
@@ -203,7 +204,7 @@ func carriedAlert(a *Alert, rs *state.RunState) *Alert {
 func humanAlert(rs *state.RunState) *Alert {
 	var ids []string
 	for id, r := range rs.Steps {
-		if r.State == stateRunning && r.Kind == kindHuman {
+		if r.State == state.StepRunning && r.Kind == kindHuman && !state.Archived(id) {
 			ids = append(ids, id)
 		}
 	}

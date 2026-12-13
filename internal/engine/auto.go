@@ -88,6 +88,23 @@ func (p *pass) commitPlanFolder(pl *plan.Plan) error {
 	return nil
 }
 
+// commitPlanFolderOrAsk commits the change folder. A commit that git or a
+// hook rejects is recorded as a failure Decide turns into
+// human/auto-plan-commit; it never fails the pass or the done call.
+func (p *pass) commitPlanFolderOrAsk(pl *plan.Plan) error {
+	err := p.commitPlanFolder(pl)
+	if err == nil {
+		delete(p.rs.AutoFailures, graph.PlanCommitStep)
+		return nil
+	}
+	if p.rs.AutoFailures == nil {
+		p.rs.AutoFailures = map[string]string{}
+	}
+	p.rs.AutoFailures[graph.PlanCommitStep] = err.Error()
+	p.note(graph.PlanCommitStep, "", "plan folder commit failed: %v", err)
+	return nil
+}
+
 func short(sha string) string {
 	if len(sha) > 7 {
 		return sha[:7]
@@ -98,7 +115,7 @@ func short(sha string) string {
 // runAuto runs one ready auto action in place.
 func (p *pass) runAuto(a graph.Action) error {
 	id := a.Step.ID
-	rec := &state.StepRecord{ID: id, Kind: model.StepKindAuto, Task: a.Step.Task, State: stateDone,
+	rec := &state.StepRecord{ID: id, Kind: model.StepKindAuto, Task: a.Step.Task, State: state.StepDone,
 		Status: model.StatusPass, Started: p.stamp()}
 	tree, err := p.snapshot()
 	if err != nil {
@@ -188,7 +205,7 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 			return false, err
 		}
 		if !same {
-			rv.State = stateStale
+			rv.State = state.StepStale
 			p.note(id, tid, "files changed since the review of task %s; review is stale", tid)
 			return false, p.save()
 		}
@@ -205,6 +222,10 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 		if err != nil {
 			return false, err
 		}
+		if !done {
+			sha = p.priorCommit(tid)
+		}
+		p.retirePending(t.Files)
 		p.afterCommit(rec, id, tid, sha, done, subject)
 		rec.Round = it.Rounds
 		p.sha = sha
@@ -222,7 +243,7 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 			return false, err
 		}
 		if !same {
-			chk.State = stateStale
+			chk.State = state.StepStale
 			p.note(id, tid, "files changed since the check of parent %s; check is stale", tid)
 			return false, p.save()
 		}
@@ -245,7 +266,7 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 		reviewTree := cur
 		var reviews []*state.StepRecord
 		for _, rid := range []string{"final/review", "final/refactor"} {
-			if r := p.rs.Steps[rid]; r != nil && r.State == stateDone && r.Ended.After(fix.Ended) {
+			if r := p.rs.Steps[rid]; r != nil && r.State == state.StepDone && r.Ended.After(fix.Ended) {
 				reviews = append(reviews, r)
 				reviewTree = r.Tree
 			}
@@ -271,7 +292,7 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 		}
 		if !same {
 			for _, r := range reviews {
-				r.State = stateStale
+				r.State = state.StepStale
 			}
 			p.note(id, "", "files changed since the re-review of wave %s; reviews are stale", n)
 			return false, p.save()
@@ -286,6 +307,21 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 		return false, fmt.Errorf("unknown commit step %s", id)
 	}
 	return true, nil
+}
+
+// priorCommit returns HEAD when it is this task's commit: a pass that
+// crashed after the git commit and before it saved finds nothing left to
+// commit, and the task's commit hash is still HEAD's.
+func (p *pass) priorCommit(tid model.TaskID) string {
+	msg, err := p.repo.Git(p.ctx, "log", "-1", "--format=%B")
+	if err != nil || !strings.Contains(msg, "Spindle-Task: "+string(tid)+"\n") && !strings.HasSuffix(msg, "Spindle-Task: "+string(tid)) {
+		return ""
+	}
+	sha, err := p.repo.Git(p.ctx, "rev-parse", "HEAD")
+	if err != nil {
+		return ""
+	}
+	return sha
 }
 
 func (p *pass) afterCommit(rec *state.StepRecord, id string, tid model.TaskID, sha string, done bool, subject string) {
@@ -319,7 +355,7 @@ func (p *pass) promotion(rec *state.StepRecord) error {
 	}
 	var changed []string
 	for _, f := range sinceBase {
-		if slices.Contains(uncommitted, f) {
+		if slices.Contains(uncommitted, f) && filepath.Join(p.root, f) != p.rs.PlanPath {
 			changed = append(changed, f)
 		}
 	}
@@ -333,6 +369,9 @@ func (p *pass) promotion(rec *state.StepRecord) error {
 		}
 		other = append(other, p.plan.Tasks[id].Files...)
 	}
+	// Pending work of a dropped or split task belongs to the leaves that
+	// will declare its files, never to this one.
+	other = append(other, p.pendingOutside(t.Files)...)
 	lines, err := p.repo.DiffNumstatLines(p.ctx, it.BaseTree, tree, lit(t.Files)...)
 	if err != nil {
 		return err

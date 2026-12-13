@@ -1,5 +1,5 @@
 Question storage-choice: Where should run
-                         artifacts be stored?
+   artifacts be stored?
 
 Artifacts grow about 2 GB per week. The disk has
 40 GB free. Both choices keep the run history.

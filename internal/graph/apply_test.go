@@ -3,6 +3,7 @@ package graph
 import (
 	"flag"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -145,7 +146,7 @@ func TestApplyTransitions(t *testing.T) {
 			tc.rec.Task = "1"
 			run.Steps[tc.rec.ID] = tc.rec
 			evs := Apply(run, tc.rec, tc.rep, testCfg(), nil)
-			if got := *run.Items["1"]; got != tc.want {
+			if got := *run.Items["1"]; !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("item = %+v\nwant   %+v", got, tc.want)
 			}
 			if got := kinds(evs); !slices.Equal(got, tc.kinds) {
@@ -198,7 +199,7 @@ func TestApplyRunLevel(t *testing.T) {
 		run := newRun(state.ItemState{})
 		r := rec("task-1/implement", model.StatusPass, 1)
 		evs := Apply(run, r, nil, testCfg(), nil)
-		if *run.Items["1"] != (state.ItemState{}) || !slices.Equal(kinds(evs), []string{state.KindNote}) {
+		if !reflect.DeepEqual(*run.Items["1"], state.ItemState{}) || !slices.Equal(kinds(evs), []string{state.KindNote}) {
 			t.Errorf("item %+v events %v", *run.Items["1"], kinds(evs))
 		}
 	})

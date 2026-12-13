@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"reflect"
 	"slices"
 	"testing"
 
@@ -21,7 +22,7 @@ func TestApplyGuidanceResets(t *testing.T) {
 			run.Steps[r.ID] = r
 			Apply(run, r, nil, testCfg(), nil)
 			want := state.ItemState{Tier: 2, ContextRounds: 1}
-			if got := *run.Items["1"]; got != want {
+			if got := *run.Items["1"]; !reflect.DeepEqual(got, want) {
 				t.Errorf("item = %+v, want %+v", got, want)
 			}
 		})
