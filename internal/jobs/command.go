@@ -119,6 +119,12 @@ func runMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "spindle run: %v\n", err)
 		return 1
 	}
+	if *step != "" {
+		if err := checkStep(ctx, repo.Root, *step); err != nil {
+			fmt.Fprintf(stderr, "spindle run: %v\n", err)
+			return 2
+		}
+	}
 	dirs, run, err := jobDirsAndToken(repo.Root)
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle run: %v\n", err)
@@ -128,6 +134,17 @@ func runMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle run: %v\n", err)
 		return 1
+	}
+	if *step != "" {
+		dup, ok, err := liveDuplicate(dirs[0], *step, argv, tree)
+		if err != nil {
+			fmt.Fprintf(stderr, "spindle run: %v\n", err)
+			return 1
+		}
+		if ok {
+			fmt.Fprintf(stdout, "job %s already running for %s; spindle wait %s\n", dup.ID, *step, dup.ID)
+			return 0
+		}
 	}
 	job, err := StartExclusive(dirs[0], run, *step, argv, wd, tree, *deadline, exclusive)
 	if err != nil {
@@ -457,14 +474,27 @@ func jobDirsAndToken(root string) ([]string, string, error) {
 
 // findJob returns the directory and record of job id, searching dirs in order.
 func findJob(dirs []string, id string) (string, Job, error) {
+	d, job, ok, err := searchJob(dirs, id)
+	if err != nil {
+		return "", Job{}, err
+	}
+	if !ok {
+		return "", Job{}, fmt.Errorf("no job %q", id)
+	}
+	return d, job, nil
+}
+
+// searchJob returns the directory and record of job id from the first of dirs
+// that holds it; ok is false when none does.
+func searchJob(dirs []string, id string) (string, Job, bool, error) {
 	for _, d := range dirs {
 		job, err := Get(d, id)
 		if err == nil {
-			return d, job, nil
+			return d, job, true, nil
 		}
 		if !errors.Is(err, fs.ErrNotExist) {
-			return "", Job{}, err
+			return "", Job{}, false, err
 		}
 	}
-	return "", Job{}, fmt.Errorf("no job %q", id)
+	return "", Job{}, false, nil
 }
