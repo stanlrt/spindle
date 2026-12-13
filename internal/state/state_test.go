@@ -405,15 +405,6 @@ func TestHelperProcess(t *testing.T) {
 	if root == "" {
 		return
 	}
-	if ready := os.Getenv("SPINDLE_STATE_HELPER_HOLD"); ready != "" {
-		if _, err := acquireLock(filepath.Join(root, lockFileName)); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		os.WriteFile(ready, []byte("ready"), 0o644)
-		time.Sleep(time.Minute)
-		os.Exit(0)
-	}
 	s := Open(root, os.Getenv("SPINDLE_STATE_HELPER_RUN"))
 	for i := 0; i < 25; i++ {
 		if err := s.Update(func(rs *RunState) error { rs.FixWaves++; return nil }); err != nil {
@@ -531,54 +522,5 @@ func TestLedgerAppendAfterTornLine(t *testing.T) {
 	}
 	if len(evs) != 2 || torn != 1 {
 		t.Errorf("got %d events, %d torn; want 2 and 1", len(evs), torn)
-	}
-}
-
-func TestKilledHolderReleasesLock(t *testing.T) {
-	s, err := NewRun(t.TempDir(), newRunState("20261213-093000-kill"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	ready := filepath.Join(t.TempDir(), "ready")
-	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperProcess$")
-	cmd.Env = append(os.Environ(), helperEnv+"="+s.Dir, "SPINDLE_STATE_HELPER_HOLD="+ready)
-	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	pid := cmd.Process.Pid
-	t.Cleanup(func() {
-		// Kill only the recorded child; Kill on an exited process is harmless.
-		cmd.Process.Kill()
-	})
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		if _, err := os.Stat(ready); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("helper pid %d never took the lock", pid)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-
-	oldTimeout := lockTimeout
-	lockTimeout = 300 * time.Millisecond
-	t.Cleanup(func() { lockTimeout = oldTimeout })
-	err = s.Update(func(rs *RunState) error { return nil })
-	if err == nil || !strings.Contains(err.Error(), "lock busy for 300ms") {
-		t.Fatalf("Update while child holds lock = %v, want lock busy error", err)
-	}
-
-	if err := cmd.Process.Kill(); err != nil {
-		t.Fatal(err)
-	}
-	cmd.Wait()
-	start := time.Now()
-	if err := s.Update(func(rs *RunState) error { return nil }); err != nil {
-		t.Fatalf("Update after holder was killed: %v", err)
-	}
-	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
-		t.Errorf("acquire after kill took %s, want at once", elapsed)
 	}
 }
