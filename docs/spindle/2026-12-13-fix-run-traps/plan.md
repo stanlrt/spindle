@@ -37,7 +37,7 @@ Decisions:
 - `type StepGuard func(ctx context.Context, root, step string) error`; `RegisterStepGuard(g StepGuard)` stores one process-wide guard (nil allowed). `runMain` calls it when `--step` is set, before the job starts; a non-nil error prints `spindle run: <err>` and exits 2. No guard registered: no check (jobs tests stay as they are).
 - Dedupe in `runMain`: when `--step` is set and a live job (`Alive`) in `dirs[0]` has the same step, the same argv (`slices.Equal`) and the same tree SHA, start nothing, print `job <id> already running for <step>; spindle wait <id>` and exit 0.
 Tests (`wait_test.go`): `TestWaitJobsExitCodes` (0, first non-zero, stopped counts 1), `TestWaitJobsTimeout` (124 and the message), `TestWaitJobsUnknown`, `TestRunGuardRefuses` (guard error, exit 2, no job record), `TestRunDedupe` (second identical run prints the live id, one record).
-Review Focus: a job that ends between two polls; mixed ended and running ids at timeout; dedupe with a different tree starts a job; a guard that is nil; argument order of exit codes.
+Review Focus: a job ending between polls; mixed ids at timeout; dedupe on a different tree starts a job; a nil guard; exit-code order.
 
 ```spindle-task
 id = "1.1"
@@ -58,9 +58,10 @@ Decisions (`internal/engine/jobcmd.go`):
 - `WaitCommand() cli.Command`, name `wait`, summary `wait for jobs, or for the run to change`. Usage: `spindle wait [<job>...] [--timeout <duration>]` (Go duration). Flags may follow job ids (use `parseInterspersed`).
 - With job ids: `jobs.WaitJobs` over the run's job dirs; default timeout 100 s (const `defaultJobWait`; the adapter bound arrives in a later plan).
 - With no id (wake wait, S6.5): default timeout 30 min. At start record the ready step ids and the `human/*` ids (ready, or running in state) from `Check` (read-only, no lock) and the ledger length (`len` of `Store.ReadLedgerTorn` events). Every 5 s (package var `wakePoll`) evaluate again; on any change, or when the run is finished, print `run spindle next` and exit 0. On timeout print `no change; run spindle next` and exit 0. No active run: `noRunMessage`, exit 1.
+- Gap 72: one wake wait per run: it holds `<run dir>/wait.lock` (`flock.Lock(path, 0)`, pid inside); a second one prints `already waiting: pid <N>; end the turn` and exits 0.
 - `func init()` calls `jobs.RegisterStepGuard(stepGuard)`. `stepGuard` allows the step when the active run is unfinished and the step is a live (not archived) running record, or a command step id (`isCommandStep`) that `Check` lists as ready or that has an alive job. Otherwise: `step <id> is not running; running steps: <ids, sorted, comma-separated>; copy the run line from your brief`. No active run: `no active run; drop --step outside a run`.
-Tests (`jobcmd_test.go`, use the existing engine test env): `TestWaitWakesOnReadyChange`, `TestWaitWakeTimeout` (short poll and timeout), `TestWaitNoRun`, `TestStepGuardAllowsRunningAndReadyCommand`, `TestStepGuardRefusesUnknown` (message lists running steps).
-Review Focus: the code-check `run:` line of a ready command step must pass the guard; an archived id is refused; wake wait sees a job end through `Check` without a pass; timeout parse error exits 2.
+Tests (`jobcmd_test.go`, use the existing engine test env): `TestWaitWakesOnReadyChange`, `TestWaitWakeTimeout` (short poll and timeout), `TestWaitWakeSingleInstance` (a second wait exits at once with the pid), `TestWaitNoRun`, `TestStepGuardAllowsRunningAndReadyCommand`, `TestStepGuardRefusesUnknown` (message lists running steps).
+Review Focus: a ready command step's `run:` line passes the guard; a killed wait frees the lock; an archived id is refused; wake wait sees a job end through `Check` without a pass; timeout parse error exits 2.
 
 ```spindle-task
 id = "1.2"
@@ -68,7 +69,7 @@ files = ["internal/engine/jobcmd.go", "internal/engine/jobcmd_test.go"]
 produces = ["engine.WaitCommand"]
 consumes = ["jobs.WaitJobs", "jobs.RegisterStepGuard"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestWait|TestStepGuard"'
-risk = ["process-control", "cross-module-invariant"]
+risk = ["process-control", "cross-module-invariant", "concurrency"]
 ```
 
 This run has no `spindle wait`: check `spindle jobs` in the foreground, then read `spindle logs <job>`.
@@ -134,7 +135,7 @@ Decisions:
 - `next <id>...` (`internal/engine/reprint.go`, `Reprint(ctx context.Context, root string, ids []string, w io.Writer) int`): takes no lock, writes nothing, reads `state.Active` + `Load`. Per id: a live running record prints `RUNNING since <started, RFC3339 UTC>: do not dispatch again unless the agent is lost`, then its block from the record (model, the prompt with template `strings.ReplaceAll(role, "_", "-")`, brief `Store.BriefPath(id, attempt)`, report, done line). A step that `Check` lists as ready prints `<id>: ready, not dispatched: run spindle next` and nothing else. A done or archived record prints `STEP <id>`, `state`, `status`, `brief`, `report`, and `job` when set. An unknown id prints `<id>: unknown step`. Ends with the `printed:` line. Exit 1 when any id is unknown, else 0.
 - `done --amend-tokens` (with `--tokens` or `--input-tokens/--output-tokens`, no status) calls `AmendTokens` and prints `amended <step>`. Without token flags it exits 2 with usage. A recorded `done` with tokens prints `recorded <step> (tokens <n>)`.
 Tests (`reprint_test.go`): running, ready, done and unknown ids; no lock taken (a held run lock does not block it); state file unchanged; amend usage errors; template name per role matches the graph's emitted template for every agent role.
-Review Focus: reprint never prints a prompt for a ready step; archived ids with `@r<n>`; mixed known and unknown ids; `--json` with ids exits 2.
+Review Focus: no prompt for a ready step; archived `@r<n>` ids; mixed known and unknown ids; `--json` with ids exits 2.
 
 ```spindle-task
 id = "2.2"
@@ -265,7 +266,7 @@ spindle run --step task-4.1/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$P
 Decisions:
 - `skills/spindle/SKILL.md`: pass the printed prompt block verbatim (its last line is the `Report:` line); never pipe or truncate spindle output; for `kind: command`, run the `run:` line, then `spindle wait <job>` (again on exit 124); on `WAIT`, do what the `wake:` line says: by default start one `spindle wait` as your only background task and end the turn, and start a new one only after it ended; `spindle next <id>` reprints a step and never dispatches; when an agent returns, run `done` without a status (the report gives it); when the harness says the agent still waits on its own background work, stop the agent with the harness stop tool, then run `spindle stop --step <step>` and the `done` line; record late token counts with `done <step> --amend-tokens --tokens <n>`.
 - `templates/implementer.md`, `templates/fixer.md`: the report file is mandatory and overrides any rule to return findings in the hand-back; start long commands only with the `## Run` line of the brief (copy it, never type a step id) and wait with `spindle wait <job>`, again on exit 124; never a watcher tool, a `sleep` loop, a background shell or a trailing `&`; optional `friction = ["<one line>"]` for problems with spindle itself. Keep the phrases `templates_test.go` requires; name no harness or product.
-Review Focus: skill and templates agree on the prompt and wait rules; no banned names; the report example still parses.
+Review Focus: skill and templates agree; no banned names; the report example parses.
 
 ```spindle-task
 id = "4.2"

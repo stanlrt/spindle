@@ -1,6 +1,6 @@
 # Fix the dogfood gaps outside the statechart
 
-**Spec:** `docs/specs/2026-12-15-dogfood-designs.md` S0.2 (fact file only), S2.2 (control reasons), S5, S6.2, S6.3, S6.4, S6.5 (Claude Code async wake hook), S7.2, S8.1 to S8.6, S11.1, S11.3, S11.5, S12, S13, S15 (keys of these sections), S16 (relay markers, lint, skill text); fuzz defects D1, D2, W1-N3, W1-b (`.spindle/notes/triage-fuzz-finds.md`); seams gaps 56, 57, 58, 61, 62, 64, 65; fix-pr gaps 5, 6, 8, 12.
+**Spec:** `docs/specs/2026-12-15-dogfood-designs.md` S0.2 (fact file only), S2.2 (control reasons), S5, S6.2, S6.3, S6.4, S6.5 (Claude Code async wake hook), S7.2, S8.1 to S8.6, S11.1, S11.3, S11.5, S12, S13, S15 (keys of these sections), S16 (relay markers, lint, skill text); fuzz defects D1, D2, W1-N3, W1-b (`.spindle/notes/triage-fuzz-finds.md`); seams gaps 56, 57, 58, 61, 62, 64, 65, 68, 70; fix-pr gaps 5, 6, 8, 12.
 **Goal:** Close every dogfood gap the spec places outside the statechart, plus the four engine defects the fuzzer pins, so the next run needs no workaround.
 
 ```spindle-run
@@ -8,7 +8,7 @@ type = "fix"
 slug = "dogfood-gaps"
 ```
 
-Requires repo config: `[thresholds] max_files = 5, max_diff_lines = 2000`. Leaves above 3 files: 1.1, 3.1, 3.2, 4.3, 4.6, 5.1, 5.2, 5.3, 6.1, 6.2, 6.4, 6.5, 7.1, 7.2, 7.3 (every other leaf has at most 3).
+Requires repo config: `[thresholds] max_files = 5, max_diff_lines = 2000`. Leaves above 3 files: 1.1, 1.3, 3.1, 3.2, 4.3, 4.6, 5.1, 5.2, 5.3, 6.1, 6.2, 6.4, 6.5, 7.1, 7.2, 7.3 (every other leaf has at most 3).
 
 Base: main after the seams PR and plan `2026-12-13-fix-run-traps` merged (`WriteNext` with `NextFormat`, `spindle wait`, the run guard, `AmendTokens`, the brief run line exist). One Go package dir per leaf, except 1.1 (`internal/fuzz/world.go` must change with the engine, `TestWorldTracksEngine`), 4.6 (`cmd/spindle/main_test.go` pins `spindle plan` exit code) and 6.2 (`templates/question.md`). Leaves that share a file sit in different parents and are ordered by a symbol edge. Each leaf ends with its exact `spindle run` line.
 
@@ -98,19 +98,20 @@ risk = ["parsing-semantics"]
 
 spindle run --step task-1.2/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/state'
 
-### Task 1.3: Graph rules: `after`, `changes` check, replan template, stop reasons
+### Task 1.3: Graph rules: `after`, `changes` check, task-review minors, replan template, stop reasons
 
 Decisions (`internal/graph/rules.go`):
 - `after`: a leaf is not scheduled until every task in `t.After` is done (a leaf: committed; a parent: every leaf under it committed). Wait line `task-<id>: waits for task-<a> (after)`.
 - A leaf with `Changes` runs its test, then each `[gates] always` gate command unscoped, joined with ` && `, as its code check.
 - `task-<id>/replan` steps carry `Template: "replan"`.
+- Gap 68 (`apply.go`): task-review minor findings were lost (`minor_findings` stayed empty, no final wave got them). Write the regression test first with the seams shape: a task review that reports a minor finding with status `pass`, and one with `pass-minor`, then a final stage. `RunState.MinorFindings` must hold both report paths and the first `final/fix-<n>` must list them in its inputs. Fix where the test fails (the `EventReviewPass` row lacks `effRecordMinor`; also check that a later re-review of the same task does not drop an earlier path).
 - Gap 58: a `job-<id>/stop` for a stale job has reason `stale: files in the job's scope changed since its tree <first 8 of j.Tree>`.
-Tests (`rules_b1_test.go`, plus the reason pinned in `control_test.go`): after on a leaf and on a parent, the code-check command of a `changes` leaf, replan template, stop reason.
+Tests (`rules_b1_test.go`, `minor_test.go`, plus the reason pinned in `control_test.go`): the gap-68 regression, after on a leaf and on a parent, the code-check command of a `changes` leaf, replan template, stop reason.
 Review Focus: an `after` naming a finished parent; an `after` naming a parent whose leaves are partly committed; no always gate configured; the World runs plans without `after` unchanged.
 
 ```spindle-task
 id = "1.3"
-files = ["internal/graph/rules.go", "internal/graph/rules_b1_test.go", "internal/graph/control_test.go"]
+files = ["internal/graph/rules.go", "internal/graph/apply.go", "internal/graph/rules_b1_test.go", "internal/graph/minor_test.go", "internal/graph/control_test.go"]
 produces = []
 consumes = ["plan.Task.After", "plan.Task.Changes"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph ./internal/fuzz -short'
@@ -208,13 +209,14 @@ Decisions:
 - `spindle check --agent-stop` reads stdin (at most 1 MB). It fails open (exit 0) on any error, no run, no decoder, or a step that is not a running agent step. A decoded payload with no step while agent steps run creates `stop-guard/no-step-<unix nanos>`. It always writes the facts (`WriteFacts`) when the step is known. It blocks (exit 2, reason on stderr) when the report is missing or does not parse (`write <report> as your template says, front matter first`), when a job or tagged process of the step is alive (lists them; `run spindle stop --step <step> or spindle wait <job>`), or when `background` is non-empty. The count lives in `stop-guard/<step file>`; a third stop is allowed and creates `<step file>.gaveup`.
 - `start` prints each `config.StartRungWarnings` line after `started run`.
 - `command.go` builds the `engine.NextFormat` that `WriteNext` takes: with `subagent-stop-block` in `HarnessCaps.Hooks` the agent done flags are empty; else they are `--tokens <n>` or `--input-tokens <n> --output-tokens <n>` per caps `tokens`. The wake line is `wake: the harness wakes you; end the turn` with `async-wake`, else `wake: start spindle wait in the background, then end the turn`.
+- Gap 70 (`output.go`): a human step's block adds the answer format after its `done` line: `answer file: +++ TOML front matter: choice = <option number> (omit for an open answer), note = "<text>", accept = false (true accepts open findings), then +++; see spindle template question`.
 - `jobcmd.go`: the default job wait is caps `foreground_bound` minus 20 s (100 s when unset).
-Tests (`agentstop_test.go`): each block reason, the third stop allowed, fail-open cases, facts written, done line per caps, wait default.
+Tests (`agentstop_test.go`): the human answer-format lines, each block reason, the third stop allowed, fail-open cases, facts written, done line per caps, wait default.
 Review Focus: a payload for a finished run; a report written but with bad front matter; counter files under concurrent stops; caps unset.
 
 ```spindle-task
 id = "3.2"
-files = ["internal/engine/agentstop.go", "internal/engine/agentstop_test.go", "internal/engine/command.go", "internal/engine/jobcmd.go"]
+files = ["internal/engine/agentstop.go", "internal/engine/agentstop_test.go", "internal/engine/command.go", "internal/engine/jobcmd.go", "internal/engine/output.go"]
 produces = ["engine.RegisterStopDecoder", "engine.stopGuardDir"]
 consumes = ["state.StepFacts", "config.HarnessCaps.Hooks", "config.StartRungWarnings"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestAgentStop|TestWriteNext|TestWait"'
@@ -601,7 +603,7 @@ integration_test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=
 
 ### Task 7.1: Skills
 
-Decisions: `writing-plans`: run `spindle plan` first (it prints the format and limits; the skill names no numbers); `kind`, `after`, `changes`, the constraints block; expand/contract for breaking changes (add the new symbol, move callers, remove the old after them). New `converting-plans` skill (gap 12): drop process and command rules the templates own (raw flock, background shells, commit steps), move shared rules to the constraints block, split to the limits, order shared files with `after`, run `spindle plan check`. `spindle` loop skill: one question at a time; write the relay text alone in plain chat and keep working; use the question tool only when `next` says so. `skills_test.go` covers the new skill.
+Decisions: `writing-plans`: run `spindle plan` first (it prints the format and limits; the skill names no numbers); `kind`, `after`, `changes`, the constraints block; expand/contract for breaking changes (add the new symbol, move callers, remove the old after them). New `converting-plans` skill (gap 12): drop process and command rules the templates own (raw flock, background shells, commit steps), move shared rules to the constraints block, split to the limits, order shared files with `after`, run `spindle plan check`. `spindle` loop skill: for a human step, write the answer file in the format the block prints (`spindle template question` shows it); one question at a time; write the relay text alone in plain chat and keep working; use the question tool only when `next` says so. `skills_test.go` covers the new skill.
 Review Focus: no harness names; no numbers in writing-plans.
 
 ```spindle-task
