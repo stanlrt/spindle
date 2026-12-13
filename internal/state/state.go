@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -73,15 +74,23 @@ type StepRecord struct {
 	Tree     string         `json:"tree"`
 	Scope    []string       `json:"scope"`
 	// Inputs are the report and log paths the step was given.
-	Inputs       []string  `json:"inputs"`
-	Started      time.Time `json:"started"`
-	Ended        time.Time `json:"ended"`
-	Deadline     time.Time `json:"deadline"`
-	Report       string    `json:"report"`
-	InputTokens  *int      `json:"input_tokens,omitempty"`
-	OutputTokens *int      `json:"output_tokens,omitempty"`
-	Tokens       *int      `json:"tokens,omitempty"`
-	JobID        string    `json:"job_id"`
+	Inputs   []string  `json:"inputs"`
+	Started  time.Time `json:"started"`
+	Ended    time.Time `json:"ended"`
+	Deadline time.Time `json:"deadline"`
+	Report   string    `json:"report"`
+	// Reason is the step's reason text: why it was emitted (copied from
+	// graph Step.Reason when it starts), or the question text of a human step.
+	Reason string `json:"reason,omitempty"`
+	// Blocks lists the step ids or task ids a pending question holds.
+	Blocks []string `json:"blocks,omitempty"`
+	// Question is the path of the question file copied by spindle ask
+	// (QuestionPath).
+	Question     string `json:"question,omitempty"`
+	InputTokens  *int   `json:"input_tokens,omitempty"`
+	OutputTokens *int   `json:"output_tokens,omitempty"`
+	Tokens       *int   `json:"tokens,omitempty"`
+	JobID        string `json:"job_id"`
 }
 
 // ItemState tracks one plan task through tiers, rounds and commit.
@@ -154,7 +163,7 @@ func NewRun(repoRoot string, rs *RunState) (*Store, error) {
 	if err := s.save(rs); err != nil {
 		return nil, err
 	}
-	if err := writeAtomic(wsDir, workspace.CurrentFile, []byte(rs.ID+"\n")); err != nil {
+	if err := WriteFileAtomic(wsDir, workspace.CurrentFile, []byte(rs.ID+"\n")); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -198,7 +207,7 @@ func (s *Store) save(rs *RunState) error {
 	if err != nil {
 		return fmt.Errorf("state: encode: %w", err)
 	}
-	return writeAtomic(s.Dir, stateFile, append(b, '\n'))
+	return WriteFileAtomic(s.Dir, stateFile, append(b, '\n'))
 }
 
 // FileName maps a step id to a file name stem: "/" becomes "__", and
@@ -209,6 +218,17 @@ func FileName(step string, attempt int) string {
 		name += fmt.Sprintf("__a%d", attempt)
 	}
 	return name
+}
+
+// QuestionPath is questions/<id>.toml. It creates nothing.
+func (s *Store) QuestionPath(id string) string {
+	return filepath.Join(s.Dir, "questions", id+".toml")
+}
+
+// AnswerPath is answers/<step>.md, with "/" in the step mapped as FileName
+// does. It creates nothing.
+func (s *Store) AnswerPath(step string) string {
+	return filepath.Join(s.Dir, "answers", FileName(step, 1)+".md")
 }
 
 // BriefPath is briefs/<step>.md for the given attempt.
@@ -260,9 +280,10 @@ func absOr(p string) string {
 	return p
 }
 
-// writeAtomic writes data to dir/name through a temp file in the same
-// directory and a rename.
-func writeAtomic(dir, name string, data []byte) error {
+// WriteFileAtomic writes data to dir/name through a temp file in the same
+// directory and a rename. On Windows the rename is retried 3 times at 20 ms
+// before the error is returned, because a reader may hold the file open.
+func WriteFileAtomic(dir, name string, data []byte) error {
 	tmp, err := os.CreateTemp(dir, name+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("state: write %s: %w", name, err)
@@ -286,7 +307,7 @@ func writeAtomic(dir, name string, data []byte) error {
 		os.Remove(tmpName)
 		return fmt.Errorf("state: write %s: %w", name, err)
 	}
-	if err := os.Rename(tmpName, filepath.Join(dir, name)); err != nil {
+	if err := renameReplace(tmpName, filepath.Join(dir, name)); err != nil {
 		os.Remove(tmpName)
 		return fmt.Errorf("state: write %s: %w", name, err)
 	}
@@ -296,4 +317,18 @@ func writeAtomic(dir, name string, data []byte) error {
 		d.Close()
 	}
 	return nil
+}
+
+// renameReplace renames from over to. Windows can refuse the rename while a
+// reader has the target open, so it retries before it gives up.
+func renameReplace(from, to string) error {
+	err := os.Rename(from, to)
+	if runtime.GOOS != "windows" {
+		return err
+	}
+	for i := 0; i < 3 && err != nil; i++ {
+		time.Sleep(20 * time.Millisecond)
+		err = os.Rename(from, to)
+	}
+	return err
 }

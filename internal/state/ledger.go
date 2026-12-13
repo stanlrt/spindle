@@ -31,11 +31,14 @@ const (
 	KindPlanDrift  = "plan-drift"
 	KindCommit     = "commit"
 	KindNote       = "note"
+	KindQuestion   = "question"
+	KindAnswer     = "answer"
 )
 
 var ledgerKinds = []string{
 	KindEscalation, KindPromotion, KindConsultant, KindMinor,
 	KindReplan, KindPlanDrift, KindCommit, KindNote,
+	KindQuestion, KindAnswer,
 }
 
 const ledgerFile = "ledger.jsonl"

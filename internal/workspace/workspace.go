@@ -61,6 +61,21 @@ func Scratch(root string) (string, error) {
 	return scratch, nil
 }
 
+// StatusFile returns <root>/.spindle/status.json. It creates nothing.
+func StatusFile(root string) string {
+	return filepath.Join(root, Dir, "status.json")
+}
+
+// QuestionLog returns the questions.jsonl path in the scratch directory,
+// creating the scratch directory on demand.
+func QuestionLog(root string) (string, error) {
+	scratch, err := Scratch(root)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(scratch, "questions.jsonl"), nil
+}
+
 // CurrentRunDir reads .spindle/current and returns the run directory
 // .spindle/runs/<id>/. ok is false when there is no current file.
 func CurrentRunDir(root string) (dir string, ok bool, err error) {

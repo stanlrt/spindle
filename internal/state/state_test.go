@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -522,5 +523,106 @@ func TestLedgerAppendAfterTornLine(t *testing.T) {
 	}
 	if len(evs) != 2 || torn != 1 {
 		t.Errorf("got %d events, %d torn; want 2 and 1", len(evs), torn)
+	}
+}
+
+func TestWriteFileAtomicReplacesAndLeavesNoTemp(t *testing.T) {
+	dir := t.TempDir()
+	if err := WriteFileAtomic(dir, "f.txt", []byte("one")); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFileAtomic(dir, "f.txt", []byte("two")); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "f.txt"))
+	if err != nil || string(b) != "two" {
+		t.Fatalf("content = %q, %v; want two", b, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Errorf("dir holds %v, want only f.txt", names)
+	}
+}
+
+func TestStepRecordNewFieldsRoundTrip(t *testing.T) {
+	rec := &StepRecord{
+		ID:       "task-1/review",
+		State:    "done",
+		Reason:   "tests red",
+		Blocks:   []string{"task-2", "task-3"},
+		Question: "/run/questions/q-7.toml",
+	}
+	b, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"reason":"tests red"`, `"blocks":["task-2","task-3"]`, `"question":"/run/questions/q-7.toml"`} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("JSON %s lacks %s", b, want)
+		}
+	}
+	var got StepRecord
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Reason != rec.Reason || got.Question != rec.Question || !slices.Equal(got.Blocks, rec.Blocks) {
+		t.Errorf("round trip = %+v, want %+v", got, rec)
+	}
+
+	empty, err := json.Marshal(&StepRecord{ID: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{`"reason"`, `"blocks"`, `"question"`} {
+		if strings.Contains(string(empty), key) {
+			t.Errorf("empty record JSON %s contains %s; want it omitted", empty, key)
+		}
+	}
+}
+
+var questionEvents = []LedgerEvent{
+	{Time: time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC), Kind: KindNote, Text: "started"},
+	{Time: time.Date(2026, 12, 13, 10, 5, 0, 0, time.UTC), Kind: KindQuestion, Task: "2", Text: "which schema?"},
+	{Time: time.Date(2026, 12, 13, 10, 9, 0, 0, time.UTC), Kind: KindAnswer, Task: "2", Text: "use v2"},
+}
+
+func TestRenderLedgerMarkdownQuestionAnswerGolden(t *testing.T) {
+	golden(t, "ledger-questions.md.golden", RenderLedgerMarkdown(questionEvents))
+}
+
+func TestQuestionAndAnswerKindsOrderedAfterNote(t *testing.T) {
+	if KindQuestion != "question" || KindAnswer != "answer" {
+		t.Fatalf("kinds = %q, %q", KindQuestion, KindAnswer)
+	}
+	out := RenderLedgerMarkdown(questionEvents)
+	note := strings.Index(out, "## note")
+	question := strings.Index(out, "## question")
+	answer := strings.Index(out, "## answer")
+	if note < 0 || question <= note || answer <= question {
+		t.Errorf("section order wrong:\n%s", out)
+	}
+}
+
+func TestQuestionAnswerPaths(t *testing.T) {
+	s := Open(t.TempDir(), "20261213-093000-qa")
+	if got, want := s.QuestionPath("q-7"), filepath.Join(s.Dir, "questions", "q-7.toml"); got != want {
+		t.Errorf("QuestionPath = %s, want %s", got, want)
+	}
+	if got, want := s.AnswerPath("task-a/implement"), filepath.Join(s.Dir, "answers", "task-a__implement.md"); got != want {
+		t.Errorf("AnswerPath = %s, want %s", got, want)
+	}
+	s.QuestionPath("q-7")
+	s.AnswerPath("task-a/implement")
+	for _, dir := range []string{"questions", "answers"} {
+		if _, err := os.Stat(filepath.Join(s.Dir, dir)); !os.IsNotExist(err) {
+			t.Errorf("path helper created %s: %v", dir, err)
+		}
 	}
 }

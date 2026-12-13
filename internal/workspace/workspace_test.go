@@ -370,3 +370,29 @@ func TestArtifactDirRejectsInvalidInput(t *testing.T) {
 		}
 	}
 }
+
+func TestStatusFileCreatesNothing(t *testing.T) {
+	root := t.TempDir()
+	got := StatusFile(root)
+	if want := filepath.Join(root, Dir, "status.json"); got != want {
+		t.Errorf("StatusFile = %q, want %q", got, want)
+	}
+	if _, err := os.Stat(filepath.Join(root, Dir)); !os.IsNotExist(err) {
+		t.Errorf("StatusFile created the workspace: %v", err)
+	}
+}
+
+func TestQuestionLogUnderScratch(t *testing.T) {
+	root := t.TempDir()
+	got, err := QuestionLog(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(root, Dir, "scratch", "questions.jsonl")
+	if got != want {
+		t.Errorf("QuestionLog = %q, want %q", got, want)
+	}
+	if fi, err := os.Stat(filepath.Join(root, Dir, "scratch")); err != nil || !fi.IsDir() {
+		t.Errorf("scratch not created: %v", err)
+	}
+}
