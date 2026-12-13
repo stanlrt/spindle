@@ -443,6 +443,23 @@ human's return, never by a timer:
   human that line when one is printed. Without a prompt-submit hook there is
   no digest: `spindle status` prints it on request.
 
+Statusline layout (`spindle status --line`), width from `COLUMNS`
+(unknown means narrow):
+
+- wide (>= 120): `⟳ spindle 63% · batch 4/5 · 3 running · next: review task 11 · $4.10`
+- medium (80-119): `⟳ 63% · b4/5 · ▶3 · next: review 11`
+- narrow (< 80): `⟳ 63% ▶3`
+- Alerts replace the normal line at every width, highest first:
+  needs-you `⚠ spindle needs you: <reason>` / `⚠ needs you`; late
+  `⌛ chase: <reason>` / `⌛ late`; queued `⏸ queued: <reason>` / `⏸ <short>`;
+  done `✓ spindle done` / `✓ done`.
+- Drop order as width shrinks: cost, next-step detail, batch; percent,
+  running count and the alert always stay. Reasons collapse to one line.
+- ASCII fallback (`SPINDLE_ASCII=1`, or `TERM` is `linux` or `dumb`):
+  `*` running, `>` count, `!` needs you, `~` late, `=` queued, `+` done.
+- Colour only on alerts (yellow late/queued, red needs-you); none when
+  `NO_COLOR` is set or stdout is not a terminal. Outside a run: no output.
+
 The digest reads run state, not the agent's memory.
 
 ### 3.10 Speed without lowering the bar
