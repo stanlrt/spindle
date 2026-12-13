@@ -387,13 +387,17 @@ func WriteFileAtomic(dir, name string, data []byte) error {
 	return WriteFileAtomicMode(dir, name, data, 0o644)
 }
 
+// TempMark is in the name of the temp files WriteFileAtomicMode leaves while
+// it writes; readers skip them.
+const TempMark = ".tmp-"
+
 // WriteFileAtomicMode writes data to dir/name through a temp file in the same
 // directory and a rename. The temp file gets perm before any data is written,
 // so the content is never wider than perm. On Windows the rename is retried
 // 3 times at 20 ms before the error is returned, because a reader may hold
 // the file open.
 func WriteFileAtomicMode(dir, name string, data []byte, perm os.FileMode) error {
-	tmp, err := os.CreateTemp(dir, name+".tmp-*")
+	tmp, err := os.CreateTemp(dir, name+TempMark+"*")
 	if err != nil {
 		return fmt.Errorf("state: write %s: %w", name, err)
 	}

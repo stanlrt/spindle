@@ -37,6 +37,16 @@ func (s *Store) WriteFacts(step string, f StepFacts) error {
 	return WriteFileAtomic(dir, filepath.Base(p), append(b, '\n'))
 }
 
+// RemoveFacts deletes the facts of step, so a new attempt starts without the
+// previous attempt's facts. A missing file is not an error.
+func (s *Store) RemoveFacts(step string) error {
+	err := os.Remove(s.FactsPath(step))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("state: remove facts: %w", err)
+	}
+	return nil
+}
+
 // ReadFacts returns the facts of step. A missing file is zero, false, nil.
 func (s *Store) ReadFacts(step string) (StepFacts, bool, error) {
 	var f StepFacts

@@ -27,10 +27,6 @@ var (
 	decoders  []CallDecoder
 )
 
-// Decoder extracts the shell command text from a harness hook payload; ok
-// is false when the payload is not its harness's shape.
-type Decoder func(payload []byte) (cmd string, ok bool)
-
 // Call is one shell tool call of the agent: the command text and what the
 // harness says about how and by whom it runs. AgentKnown is false when the
 // harness cannot tell a subagent from the controller.
@@ -48,14 +44,6 @@ func RegisterCallDecoder(d CallDecoder) {
 	decoders = append(decoders, d)
 }
 
-// RegisterDecoder adds a decoder that yields only the command text.
-func RegisterDecoder(d Decoder) {
-	RegisterCallDecoder(func(p []byte) (Call, bool) {
-		cmd, ok := d(p)
-		return Call{Command: cmd}, ok
-	})
-}
-
 // decodeCall returns the first accepting decoder's call, else the payload
 // itself as the command of a call with no caller information.
 func decodeCall(payload []byte) Call {
@@ -65,11 +53,6 @@ func decodeCall(payload []byte) Call {
 		}
 	}
 	return Call{Command: string(payload)}
-}
-
-// decode returns the command text of payload.
-func decode(payload []byte) string {
-	return decodeCall(payload).Command
 }
 
 // refusal returns the message that refuses call while a run is active, or ""

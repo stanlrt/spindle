@@ -97,6 +97,11 @@ func settle(dirs []string, j Job) (Job, bool, error) {
 	if !ok {
 		return j, true, nil
 	}
+	// A record read before StartExclusive wrote the supervisor's pid is a
+	// live job, not an ended one.
+	if fresh.Ended == nil && Alive(fresh) {
+		return fresh, false, nil
+	}
 	return fresh, true, nil
 }
 

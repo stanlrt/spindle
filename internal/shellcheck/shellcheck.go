@@ -77,17 +77,10 @@ func callsFlock(cmd string, depth int) (bool, error) {
 
 // wordsCallFlock inspects one simple command.
 func wordsCallFlock(words []string, depth int) (bool, error) {
-	for i := 0; i < len(words); i++ {
-		w := words[i]
-		base := filepath.Base(w)
+	i := skipPrefix(words, 0)
+	for i < len(words) {
+		base := filepath.Base(words[i])
 		switch {
-		case assignRe.MatchString(w), keywordWords[w]:
-			continue
-		case redirOpRe.MatchString(w):
-			i++
-			continue
-		case redirWordRe.MatchString(w):
-			continue
 		case base == "flock":
 			return true, nil
 		case base == "spindle" && i+1 < len(words) && words[i+1] == "run":
@@ -105,7 +98,7 @@ func wordsCallFlock(words []string, depth int) (bool, error) {
 		if base == "command" && i+1 < len(words) && (words[i+1] == "-v" || words[i+1] == "-V") {
 			return false, nil
 		}
-		i = skipWrapper(words, i, wr)
+		i = skipPrefix(words, skipWrapper(words, i, wr)+1)
 	}
 	return false, nil
 }
@@ -210,24 +203,34 @@ func baseOf(words []string) string {
 // commandIndex returns the index of the word that names the command words
 // runs, past assignments, keywords, redirections and wrappers; -1 if none.
 func commandIndex(words []string) int {
-	for i := 0; i < len(words); i++ {
-		w := words[i]
-		switch {
-		case assignRe.MatchString(w), keywordWords[w]:
-			continue
-		case redirOpRe.MatchString(w):
-			i++
-			continue
-		case redirWordRe.MatchString(w):
-			continue
-		}
-		wr, ok := wrappers[filepath.Base(w)]
+	i := skipPrefix(words, 0)
+	for i < len(words) {
+		wr, ok := wrappers[filepath.Base(words[i])]
 		if !ok {
 			return i
 		}
-		i = skipWrapper(words, i, wr)
+		i = skipPrefix(words, skipWrapper(words, i, wr)+1)
 	}
 	return -1
+}
+
+// skipPrefix returns the index of the first word at or after i that is not an
+// assignment, a keyword or a redirection (with its target), or len(words).
+func skipPrefix(words []string, i int) int {
+	for i < len(words) {
+		w := words[i]
+		switch {
+		case assignRe.MatchString(w), keywordWords[w]:
+			i++
+		case redirOpRe.MatchString(w):
+			i += 2
+		case redirWordRe.MatchString(w):
+			i++
+		default:
+			return i
+		}
+	}
+	return i
 }
 
 // shellString returns the script of `sh -c <script>` when words runs a shell

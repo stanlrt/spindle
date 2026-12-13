@@ -224,10 +224,14 @@ func waitGroupGone(pgid int, limit time.Duration) bool {
 // Linux has the mechanism; tag_linux.go replaces this no-op.
 var setSubreaper = func(on bool) error { return nil }
 
-// reapZombies reaps every zombie child of self except mainPID, by pid. It
-// never waits on -1: the main child's status belongs to the supervisor's own
-// wait, which records the exit code and peak memory. Linux only.
-func reapZombies(self, mainPID int) {
+// reapRest reaps the zombie children of this process that are in the main
+// child's process group (pgid == mainPID), one pid at a time. Those are the
+// orphaned descendants the supervisor adopted. It never waits on -1: any other
+// child of this process (a git snapshot, a systemctl call made by another
+// goroutine) keeps its own exit status, and mainPID's status stays with the
+// supervisor's own wait, which records the exit code and peak memory. Call it
+// on SIGCHLD and again after the main child's wait. Linux only.
+func reapRest(mainPID int) {
 	if runtime.GOOS != "linux" {
 		return
 	}
@@ -235,14 +239,15 @@ func reapZombies(self, mainPID int) {
 	if err != nil {
 		return
 	}
-	want := strconv.Itoa(self)
+	self := strconv.Itoa(os.Getpid())
+	group := strconv.Itoa(mainPID)
 	for _, e := range entries {
 		pid, err := strconv.Atoi(e.Name())
-		if err != nil || pid == mainPID || pid == self {
+		if err != nil || pid == mainPID || pid == os.Getpid() {
 			continue
 		}
 		f, err := readStat(pid)
-		if err != nil || len(f) < 2 || f[0] != "Z" || f[1] != want {
+		if err != nil || len(f) < 3 || f[0] != "Z" || f[1] != self || f[2] != group {
 			continue
 		}
 		var ws syscall.WaitStatus
@@ -255,42 +260,26 @@ func reapZombies(self, mainPID int) {
 	}
 }
 
-// reapRest reaps every remaining zombie child until none is left. Call it
-// only after the main child's wait has returned.
-func reapRest() {
-	var ws syscall.WaitStatus
-	for {
-		pid, err := syscall.Wait4(-1, &ws, syscall.WNOHANG, nil)
-		if err == syscall.EINTR {
-			continue
-		}
-		if err != nil || pid <= 0 {
-			return
-		}
-	}
-}
-
-// startReaper reaps reparented zombies on every SIGCHLD while the main child
-// runs, never touching mainPID. The returned stop function ends the
-// goroutine and waits for it.
+// startReaper reaps the adopted zombies on every SIGCHLD while the main child
+// runs, never touching mainPID. The returned stop function ends the goroutine
+// and waits for it.
 func startReaper(mainPID int) (stop func()) {
 	if runtime.GOOS != "linux" {
 		return func() {}
 	}
-	self := os.Getpid()
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGCHLD)
 	quit := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		reapZombies(self, mainPID)
+		reapRest(mainPID)
 		for {
 			select {
 			case <-quit:
 				return
 			case <-ch:
-				reapZombies(self, mainPID)
+				reapRest(mainPID)
 			}
 		}
 	}()

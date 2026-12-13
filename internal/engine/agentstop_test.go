@@ -202,7 +202,7 @@ func TestAgentStopThirdStopAllowedAndNoted(t *testing.T) {
 		t.Fatalf("gaveup markers = %v", gaveUp)
 	}
 	e.markingPass()
-	if !e.hasLedger(state.KindNote, "stop guard gave up on "+stopStep+" after two blocks") {
+	if !e.hasLedger(state.KindNote, "stop guard gave up on "+stopStep+" after "+strconv.Itoa(stopGuardBlocks)+" blocks") {
 		t.Error("no give-up note")
 	}
 	if left := e.guardFiles(func(n string) bool { return strings.HasSuffix(n, gaveUpSuffix) }); len(left) != 0 {

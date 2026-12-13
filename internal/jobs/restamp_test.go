@@ -1,10 +1,12 @@
 package jobs
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -116,6 +118,46 @@ func TestQueuedJobRestampedAtStart(t *testing.T) {
 	}
 	if got.Tree != want {
 		t.Errorf("Tree = %q, want the snapshot at start %q (queued with %q)", got.Tree, want, before)
+	}
+	if got.RestampError != "" {
+		t.Errorf("RestampError = %q, want none", got.RestampError)
+	}
+}
+
+// A failed snapshot keeps the queued tree and records the failure on the
+// record, so it shows beyond the job log.
+func TestRestampFailureIsRecorded(t *testing.T) {
+	jobsDir := newJobsDir(t)
+	notRepo := t.TempDir()
+	queued := time.Now()
+	id := "jrf" + strconv.FormatInt(time.Now().UnixNano()%1e9, 36)
+	writeJob(t, jobsDir, Job{
+		ID:       id,
+		Argv:     []string{"sh", "-c", "exit 0"},
+		Dir:      notRepo,
+		Tree:     "tree-before",
+		QueuedAt: &queued,
+		Started:  queued,
+		Log:      filepath.Join(jobsDir, id+".log"),
+	})
+	job, err := Get(jobsDir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var log bytes.Buffer
+	restampQueued(context.Background(), jobsDir, id, &job, &log)
+	got, err := Get(jobsDir, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Tree != "tree-before" {
+		t.Errorf("Tree = %q, want the queued tree kept", got.Tree)
+	}
+	if !strings.Contains(got.RestampError, "restamp: keeping tree tree-before") {
+		t.Errorf("RestampError = %q, want the kept tree named", got.RestampError)
+	}
+	if !strings.Contains(log.String(), got.RestampError) {
+		t.Errorf("job log = %q, want the same failure line", log.String())
 	}
 }
 

@@ -31,8 +31,6 @@ type DoneOpts struct {
 	Tokens                        *int
 }
 
-func isWriter(r model.Role) bool { return r == model.RoleImplementer || r == model.RoleFixer }
-
 // markRunning records every ready agent, human, control and finish step as
 // running, writes the briefs and fills the step's brief, report and workers.
 func (p *pass) markRunning(d *graph.Decision) error {
@@ -65,6 +63,11 @@ func (p *pass) markRunning(d *graph.Decision) error {
 		}
 		if prev != nil {
 			rec.Attempt = prev.Attempt + 1
+			// The previous attempt's facts must not answer for this one:
+			// spindle done would otherwise refuse this attempt's own agent id.
+			if err := p.store.RemoveFacts(s.ID); err != nil {
+				return err
+			}
 			// A re-emitted fix wave keeps the tree its first attempt started
 			// from, so the wave commit holds every attempt's edits.
 			if strings.HasPrefix(s.ID, "final/fix-") && prev.BaseTree != "" {
@@ -83,7 +86,7 @@ func (p *pass) markRunning(d *graph.Decision) error {
 			}
 			if it := p.rs.Items[s.Task]; it != nil {
 				rec.Round = it.Rounds
-				if isWriter(s.Role) {
+				if graph.IsWriter(s.Role) {
 					rec.Tier = it.Tier
 				}
 				if s.ID == fmt.Sprintf("task-%s/implement", s.Task) && it.BaseTree == "" {
@@ -102,7 +105,7 @@ func (p *pass) markRunning(d *graph.Decision) error {
 				p.note(s.ID, s.Task, "brief for %s not built: %v", s.ID, err)
 				return fmt.Errorf("%s: %w", s.ID, err)
 			}
-			if isWriter(s.Role) {
+			if graph.IsWriter(s.Role) {
 				s.Workers = p.workerCount()
 			}
 		}
@@ -129,7 +132,7 @@ func (p *pass) writeBrief(a *graph.Action, rec *state.StepRecord, tree string) e
 	var parts []string
 	task := p.leaf(s.Task)
 	switch {
-	case (isWriter(s.Role) || s.Role == model.RoleTaskReviewer || s.Role == model.RolePlanConsultant) && task != nil:
+	case (graph.IsWriter(s.Role) || s.Role == model.RoleTaskReviewer || s.Role == model.RolePlanConsultant) && task != nil:
 		text, err := review.Brief(p.ctx, p.repo, p.plan, s.Task, "", p.cfg.Review.InstructionFiles)
 		if err != nil {
 			return err
@@ -171,7 +174,7 @@ func (p *pass) writeBrief(a *graph.Action, rec *state.StepRecord, tree string) e
 		model.RoleUIVision, model.RolePlanConsultant, model.RoleController:
 		// No review package for these roles.
 	}
-	if isWriter(s.Role) && task != nil && task.Test != "" {
+	if graph.IsWriter(s.Role) && task != nil && task.Test != "" {
 		parts = append(parts, "## Run\n\n"+graph.RunLine(s.ID, p.cfg.Commands.ShellArgv(runtime.GOOS), task.Test)+
 			"\n\nCopy this line; never type a step id.")
 	}
@@ -222,7 +225,7 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 	case rec == nil && strings.HasPrefix(stepID, "chase/") && p.lastArchived(stepID) != nil:
 		// endMootChase archived it when its target finished.
 		return fmt.Errorf("step %s is not running", stepID)
-	case rec == nil && stepID == "plan-review" && p.archivedRunningPlanReview():
+	case rec == nil && stepID == graph.PlanReviewStep && p.archivedRunningPlanReview():
 		// A replan archived it while it ran (D2): the plan it reviewed is
 		// gone, and a new plan review is emitted.
 		p.note(stepID, "", "result of %s dropped: a replan archived it", stepID)
@@ -349,7 +352,7 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 		if err := p.promotion(rec); err != nil {
 			return err
 		}
-	case stepID == "plan-review" && status == model.StatusFixed:
+	case stepID == graph.PlanReviewStep && status == model.StatusFixed:
 		if err := p.planReviewFixed(); err != nil {
 			return err
 		}
@@ -386,8 +389,21 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 	if err := p.save(); err != nil {
 		return err
 	}
+	if stepID == "finish" {
+		p.unbindRun()
+	}
 	p.writeStatus(nil, nil)
 	return nil
+}
+
+// unbindRun drops the run's binding once the finished run is saved, so a
+// failed sweep or save leaves the run bound. A leftover binding is harmless
+// (Find skips finished runs), so an unbind error is a note, not a failure.
+func (p *pass) unbindRun() {
+	if err := runbind.Unbind(p.store.Dir); err != nil {
+		p.note("", "", "unbind run from its owner: %v", err)
+		_ = p.save()
+	}
 }
 
 // withFacts fills the agent id and token counts opts leaves out from the
@@ -515,7 +531,7 @@ func (p *pass) planReviewFixed() error {
 	delete(p.rs.Steps, "size-check")
 	delete(p.rs.Steps, "batches")
 	p.rs.Batches = nil
-	p.ledger(state.LedgerEvent{Kind: state.KindReplan, Step: "plan-review", Text: "plan review fixes"})
+	p.ledger(state.LedgerEvent{Kind: state.KindReplan, Step: graph.PlanReviewStep, Text: "plan review fixes"})
 	p.loadPlan()
 	return nil
 }
@@ -581,7 +597,7 @@ func (p *pass) replanned(rec *state.StepRecord, planPath string) error {
 	// A running plan review is archived, so its late result is dropped
 	// (D2); a finished one is deleted.
 	archiveRunningPlanReview(p)
-	delete(p.rs.Steps, "plan-review")
+	delete(p.rs.Steps, graph.PlanReviewStep)
 	p.rs.Batches = nil
 	p.rs.PlanReviews = 0
 	tid := string(rec.Task)
@@ -676,17 +692,17 @@ func (p *pass) planAdoptedSince(t time.Time) bool {
 // plan it reviews is replaced, and its late result is dropped rather than
 // landing on an unknown step (D2). Its chase, if any, ends with it.
 func archiveRunningPlanReview(p *pass) {
-	if r := p.rs.Steps["plan-review"]; r != nil && r.State == state.StepRunning {
-		p.archive("plan-review")
-		p.note("plan-review", "", "plan-review ran while the plan was replaced; archived")
-		endMootChase(p, "plan-review")
+	if r := p.rs.Steps[graph.PlanReviewStep]; r != nil && r.State == state.StepRunning {
+		p.archive(graph.PlanReviewStep)
+		p.note(graph.PlanReviewStep, "", "plan-review ran while the plan was replaced; archived")
+		endMootChase(p, graph.PlanReviewStep)
 	}
 }
 
 // archivedRunningPlanReview reports whether the latest archived plan-review
 // was archived while it ran.
 func (p *pass) archivedRunningPlanReview() bool {
-	r := p.lastArchived("plan-review")
+	r := p.lastArchived(graph.PlanReviewStep)
 	return r != nil && r.State == state.StepStale
 }
 
@@ -705,11 +721,6 @@ func (p *pass) finishRun(outcome string, all []jobs.Job) error {
 			}
 			p.note(j.Step, "", "stopped job %s at run end", j.ID)
 		}
-	}
-	// A leftover binding is harmless (Find skips finished runs), so an
-	// unbind error is a note, not a failure.
-	if err := runbind.Unbind(p.store.Dir); err != nil {
-		p.note("", "", "unbind run from its owner: %v", err)
 	}
 	_, err := jobs.SweepTagged(p.store.JobsDir(), jobs.RunToken(p.root, p.rs.ID), nil, true, nil)
 	return err

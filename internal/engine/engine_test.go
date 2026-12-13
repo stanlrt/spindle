@@ -369,7 +369,7 @@ func (e *env) norm(s string) string {
 
 func (e *env) text(d graph.Decision) string {
 	var b bytes.Buffer
-	WriteText(&b, d)
+	writeText(&b, d)
 	return e.norm(b.String())
 }
 
@@ -2476,5 +2476,35 @@ func TestCheckAskOutsideRepoAndAskMissingFile(t *testing.T) {
 func killPID(pid int) {
 	if p, err := os.FindProcess(pid); err == nil {
 		p.Kill()
+	}
+}
+
+// TestNewAttemptDropsStepFacts checks that a new attempt of a step does not
+// inherit the previous attempt's facts, so its own agent id is accepted.
+func TestNewAttemptDropsStepFacts(t *testing.T) {
+	e := newEnv(t)
+	e.startPlan(three("")...)
+	d := e.next()
+	s := e.step(d, "task-1/implement")
+	st := e.rsStore()
+	if err := st.WriteFacts(s.ID, state.StepFacts{AgentID: "agent-1"}); err != nil {
+		t.Fatal(err)
+	}
+	p, err := openPass(context.Background(), e.root, e.opts(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.close()
+	p.rs.Steps[s.ID].State = "done"
+	dec := graph.Decision{Ready: []graph.Action{{Step: model.Step{ID: s.ID, Kind: model.StepKindAgent,
+		Role: model.RoleImplementer, Task: "1", Statuses: []model.Status{model.StatusDone}}}}}
+	if err := p.markRunning(&dec); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.rs.Steps[s.ID]; got.Attempt != 2 {
+		t.Fatalf("attempt %d, want 2", got.Attempt)
+	}
+	if _, ok, err := st.ReadFacts(s.ID); err != nil || ok {
+		t.Errorf("attempt 2 still sees attempt 1 facts: ok %v err %v", ok, err)
 	}
 }

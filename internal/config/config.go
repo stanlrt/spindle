@@ -137,6 +137,18 @@ const (
 	ContainOff  = "off"
 )
 
+// DefaultMaxWriters is the writer cap when no layer sets machine.max_writers.
+const DefaultMaxWriters = 2
+
+// WritersCap returns the writer cap: machine.max_writers when a layer sets
+// it, else DefaultMaxWriters. A nil Config gives the default.
+func (c *Config) WritersCap() int {
+	if c != nil && c.Machine.MaxWriters != nil {
+		return *c.Machine.MaxWriters
+	}
+	return DefaultMaxWriters
+}
+
 // Machine holds the host limits that admission checks before starting work. A
 // nil field means the layers did not set it.
 type Machine struct {

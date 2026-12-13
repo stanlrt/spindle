@@ -430,7 +430,7 @@ func (p *pass) refreshTiers() {
 		}
 		started := false
 		for key := range p.rs.Steps {
-			if strings.HasPrefix(key, "task-"+string(id)+"/implement") || strings.HasPrefix(key, "task-"+string(id)+"/fix-") {
+			if isWriterStepOf(key, id) {
 				started = true
 			}
 		}
@@ -784,8 +784,8 @@ func (p *pass) drift() error {
 	delete(p.rs.Steps, "size-check")
 	// A running plan review stays: the controller edits the plan before it
 	// reports "fixed".
-	if r := p.rs.Steps["plan-review"]; r == nil || r.State != state.StepRunning {
-		delete(p.rs.Steps, "plan-review")
+	if r := p.rs.Steps[graph.PlanReviewStep]; r == nil || r.State != state.StepRunning {
+		delete(p.rs.Steps, graph.PlanReviewStep)
 	}
 	delete(p.rs.Steps, "batches")
 	p.rs.Batches = nil
@@ -910,7 +910,7 @@ func runPass(ctx context.Context, root string, o Options, mark bool) (graph.Deci
 		}
 	}
 	// Writer admission runs in check too, so check sees what next marks.
-	graph.HoldWriters(&d, p.rs, maxWriters(p.cfg))
+	graph.HoldWriters(&d, p.rs, p.cfg.WritersCap())
 	if p.mark {
 		if err := p.markRunning(&d); err != nil {
 			return graph.Decision{}, err
@@ -918,14 +918,6 @@ func runPass(ctx context.Context, root string, o Options, mark bool) (graph.Deci
 		p.writeStatus(&d, p.liveSteps(all))
 	}
 	return d, nil
-}
-
-// maxWriters is cfg.Machine.MaxWriters, else 2.
-func maxWriters(cfg *config.Config) int {
-	if cfg != nil && cfg.Machine.MaxWriters != nil {
-		return *cfg.Machine.MaxWriters
-	}
-	return 2
 }
 
 // liveSteps lists the command steps that have an alive job.
@@ -1181,5 +1173,9 @@ func abandon(ctx context.Context, root string, o Options) error {
 	if err := p.finishRun(string(model.StatusAbandoned), all); err != nil {
 		return err
 	}
-	return p.save()
+	if err := p.save(); err != nil {
+		return err
+	}
+	p.unbindRun()
+	return nil
 }

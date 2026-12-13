@@ -111,7 +111,9 @@ func TestCallDecoder(t *testing.T) {
 		}
 		return Call{}, false
 	})
-	RegisterDecoder(func(p []byte) (string, bool) { return "legacy " + string(p), string(p) == "old" })
+	RegisterCallDecoder(func(p []byte) (Call, bool) {
+		return Call{Command: "legacy " + string(p)}, string(p) == "old"
+	})
 	if got := decodeCall([]byte("bg")); got != (Call{Command: "sleep 9", Background: true, Subagent: true, AgentKnown: true}) {
 		t.Errorf("decodeCall(bg) = %+v", got)
 	}

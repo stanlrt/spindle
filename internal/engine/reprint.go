@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/state"
 )
@@ -29,11 +28,7 @@ func Reprint(ctx context.Context, root string, ids []string, w io.Writer) int {
 		fmt.Fprintf(w, "spindle next: %v\n", err)
 		return 1
 	}
-	var f NextFormat
-	if cfg, _, err := config.Load(root); err == nil {
-		f.AgentType = cfg.AgentType(cfg.Harness)
-	}
-	f = f.withDefaults()
+	f := nextFormat(root)
 
 	var ready map[string]bool
 	isReady := func(id string) bool {

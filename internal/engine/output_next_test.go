@@ -58,14 +58,14 @@ printed: task-1/implement
 	}
 }
 
-func TestWriteNextFormatOverrides(t *testing.T) {
+func TestWriteNextNoAgentTypeWhenEmpty(t *testing.T) {
 	d := graph.Decision{Ready: []graph.Action{{Step: implementStep()}}}
-	got := nextText(d, NextFormat{AgentDoneFlags: "--x <y>"})
+	got := nextText(d, NextFormat{})
 	if strings.Contains(got, "agent type:") {
 		t.Errorf("agent type line with empty AgentType:\n%s", got)
 	}
-	if !strings.Contains(got, "done: spindle done task-1/implement --x <y>\n") {
-		t.Errorf("custom done flags missing:\n%s", got)
+	if !strings.Contains(got, "done: spindle done task-1/implement --agent-id <id> --tokens <n>\n") {
+		t.Errorf("done flags missing:\n%s", got)
 	}
 }
 
@@ -194,14 +194,14 @@ func TestWriteNextJobLines(t *testing.T) {
 			{Step: "task-4/code-check", Job: "j4"},
 		},
 	}
-	got := nextText(d, NextFormat{Wake: "poll"})
+	got := nextText(d, NextFormat{})
 	want := `WAIT
 task-1/code-check: job j1 running, deadline 2026-12-13T09:30:00Z; spindle wait j1; spindle logs j1
 task-2/code-check: job j2 running (idle: stdin), deadline 2026-12-13T09:30:00Z; spindle wait j2; spindle logs j2
 task-3/code-check: job j3 queued (low memory), deadline 2026-12-13T09:30:00Z; spindle wait j3
 task-4/code-check: job j4 running; spindle wait j4; spindle logs j4
 task-5/implement: running
-wake: poll
+wake: start spindle wait in the background, then end the turn
 `
 	if got != want {
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)

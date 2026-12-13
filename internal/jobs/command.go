@@ -259,10 +259,11 @@ func jobsMain(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 
 			Exclusive          []string `json:"exclusive,omitempty"`
 			ExclusiveInherited []string `json:"exclusive_inherited,omitempty"`
+			RestampError       string   `json:"restamp_error,omitempty"`
 		}
 		rows := make([]row, 0, len(all))
 		for _, j := range all {
-			rows = append(rows, row{j.ID, j.Step, State(j, now), j.QueueReason, j.Started, j.Argv, j.Log, j.Exclusive, j.ExclusiveInherited})
+			rows = append(rows, row{j.ID, j.Step, State(j, now), j.QueueReason, j.Started, j.Argv, j.Log, j.Exclusive, j.ExclusiveInherited, j.RestampError})
 		}
 		b, err := json.MarshalIndent(rows, "", "  ")
 		if err != nil {

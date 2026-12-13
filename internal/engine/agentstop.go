@@ -213,17 +213,27 @@ func markNoStep(store *state.Store) {
 	}
 }
 
+// stepAliveJobs lists the ids of the alive jobs of step in jobsDir.
+func stepAliveJobs(jobsDir, step string) ([]string, error) {
+	all, err := jobs.List(jobsDir)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, j := range all {
+		if j.Step == step && jobs.Alive(j) {
+			ids = append(ids, j.ID)
+		}
+	}
+	return ids, nil
+}
+
 // stepLiveWork lists the alive jobs of step and its tagged processes that
 // no spare rule covers.
 func stepLiveWork(store *state.Store, root, runID string, cfg *config.Config, step string) (jobIDs []string, pids []int, err error) {
-	all, err := jobs.List(store.JobsDir())
+	jobIDs, err = stepAliveJobs(store.JobsDir(), step)
 	if err != nil {
 		return nil, nil, err
-	}
-	for _, j := range all {
-		if j.Step == step && jobs.Alive(j) {
-			jobIDs = append(jobIDs, j.ID)
-		}
 	}
 	procs, err := jobs.Tagged(store.JobsDir(), jobs.Selector{Run: jobs.RunToken(root, runID), Step: step})
 	if err != nil {
@@ -263,7 +273,7 @@ func (p *pass) stopGuardNotes() {
 				step = strings.TrimSpace(string(b))
 			}
 			if os.Remove(path) == nil {
-				p.note(step, stepTask(step), "stop guard gave up on %s after two blocks", step)
+				p.note(step, stepTask(step), "stop guard gave up on %s after %d blocks", step, stopGuardBlocks)
 			}
 		case strings.HasPrefix(name, noStepPrefix):
 			if os.Remove(path) == nil {

@@ -48,9 +48,8 @@ type binding struct {
 	RunDir string `json:"run_dir"`
 }
 
-// tmpMark is in the name of the temp files that state.WriteFileAtomicMode
-// leaves while it writes; readers skip them.
-const tmpMark = ".tmp-"
+// tmpMark is state's temp-file marker, which readers skip.
+const tmpMark = state.TempMark
 
 // bindName names the binding of the owner pid with start token start. It is
 // empty when the token cannot be one path element.

@@ -217,14 +217,20 @@ func (p *pass) keepNarrowed(pl *plan.Plan, narrowed map[model.TaskID][]string, t
 	return nil
 }
 
+// isWriterStepOf reports whether the step key is an implement or fix step of
+// task id.
+func isWriterStepOf(key string, id model.TaskID) bool {
+	pre := "task-" + string(id) + "/"
+	return strings.HasPrefix(key, pre+"implement") || strings.HasPrefix(key, pre+"fix-")
+}
+
 // writerRunning reports whether an implement or fix step of task id runs.
 func (p *pass) writerRunning(id model.TaskID) bool {
-	pre := "task-" + string(id) + "/"
 	for key, r := range p.rs.Steps {
 		if r == nil || r.State != state.StepRunning || state.Archived(key) {
 			continue
 		}
-		if strings.HasPrefix(key, pre+"implement") || strings.HasPrefix(key, pre+"fix-") {
+		if isWriterStepOf(key, id) {
 			return true
 		}
 	}
@@ -379,9 +385,8 @@ func (p *pass) pendingOutside(declared []string) []string {
 // included; the zero time when it has none.
 func (p *pass) firstWrite(id model.TaskID) time.Time {
 	var first time.Time
-	pre := "task-" + string(id) + "/"
 	for key, r := range p.rs.Steps {
-		if strings.HasPrefix(key, pre+"implement") || strings.HasPrefix(key, pre+"fix-") {
+		if isWriterStepOf(key, id) {
 			if first.IsZero() || r.Started.Before(first) {
 				first = r.Started
 			}

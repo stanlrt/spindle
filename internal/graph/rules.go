@@ -19,6 +19,9 @@ import (
 // RunState.AutoFailures. The commit has no step of its own.
 const PlanCommitStep = "plan-commit"
 
+// PlanReviewStep is the plan review step id.
+const PlanReviewStep = "plan-review"
+
 const (
 	// finalReview and finalRefactor are the whole-branch review steps.
 	finalReview   = "final/review"
@@ -540,18 +543,18 @@ func (w *walker) planReview() bool {
 	if w.planReviewPassed() {
 		return true
 	}
-	if r := w.rec("plan-review"); r != nil && r.State == state.StepDone && r.Status == model.StatusNeedsHuman {
+	if r := w.rec(PlanReviewStep); r != nil && r.State == state.StepDone && r.Status == model.StatusNeedsHuman {
 		w.emit(w.humanAction("human/plan-review", "the plan reviewer needs a human decision"))
 		return false
 	}
-	w.emit(w.agent("plan-review", model.RolePlanReviewer, "plan-reviewer", "", w.files, 0, planReviewStatus))
+	w.emit(w.agent(PlanReviewStep, model.RolePlanReviewer, "plan-reviewer", "", w.files, 0, planReviewStatus))
 	return false
 }
 
 // planReviewPassed reports that the plan review is finished: it passed, it
 // fixed the plan on its second round, or a human decided after it.
 func (w *walker) planReviewPassed() bool {
-	r := w.rec("plan-review")
+	r := w.rec(PlanReviewStep)
 	if r == nil || r.State != state.StepDone {
 		return false
 	}

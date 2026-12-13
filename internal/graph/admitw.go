@@ -8,8 +8,8 @@ import (
 	"github.com/stanlrt/spindle/internal/state"
 )
 
-// isWriter reports whether a role writes code: implementers and fixers.
-func isWriter(r model.Role) bool {
+// IsWriter reports whether a role writes code: implementers and fixers.
+func IsWriter(r model.Role) bool {
 	return r == model.RoleImplementer || r == model.RoleFixer
 }
 
@@ -21,14 +21,14 @@ func isWriter(r model.Role) bool {
 func HoldWriters(d *Decision, rs *state.RunState, max int) {
 	var running []string
 	for id, rec := range rs.Steps {
-		if rec != nil && rec.State == state.StepRunning && isWriter(rec.Role) {
+		if rec != nil && rec.State == state.StepRunning && IsWriter(rec.Role) {
 			running = append(running, id)
 		}
 	}
 	free := max - len(running)
 	var ready []Action
 	for _, a := range d.Ready {
-		if !isWriter(a.Step.Role) {
+		if !IsWriter(a.Step.Role) {
 			ready = append(ready, a)
 			continue
 		}

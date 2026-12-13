@@ -248,14 +248,12 @@ func stepGuard(ctx context.Context, root, step string) error {
 		}
 	}
 	if isCommandStep(step) {
-		all, err := jobs.List(st.JobsDir())
+		alive, err := stepAliveJobs(st.JobsDir(), step)
 		if err != nil {
 			return err
 		}
-		for _, j := range all {
-			if j.Step == step && jobs.Alive(j) {
-				return nil
-			}
+		if len(alive) > 0 {
+			return nil
 		}
 		d, err := Check(ctx, root, Options{})
 		if err != nil {

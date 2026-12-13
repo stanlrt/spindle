@@ -82,3 +82,23 @@ func TestOldStateLoadsWithoutKept(t *testing.T) {
 		t.Fatalf("%+v %v", rs, err)
 	}
 }
+
+func TestRemoveFacts(t *testing.T) {
+	s, err := NewRun(t.TempDir(), newRunState("20261213-093000-rmfacts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WriteFacts("task-1/implement", StepFacts{AgentID: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RemoveFacts("task-1/implement"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := s.ReadFacts("task-1/implement"); ok || err != nil {
+		t.Fatalf("facts survive removal: ok %v err %v", ok, err)
+	}
+	// Removing again, or a step with no facts, is not an error.
+	if err := s.RemoveFacts("task-1/implement"); err != nil {
+		t.Fatalf("second removal: %v", err)
+	}
+}

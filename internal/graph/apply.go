@@ -561,7 +561,7 @@ func Apply(run *state.RunState, rec *state.StepRecord, rep *report.Report, cfg *
 func applyRunLevel(c *applyCtx) {
 	id := c.rec.ID
 	switch {
-	case id == "plan-review":
+	case id == PlanReviewStep:
 		c.run.PlanReviews++
 	case id == "human/fix-waves" && c.rec.Status == model.StatusAnswered && c.rec.Accept:
 		for _, p := range c.run.MinorFindings {

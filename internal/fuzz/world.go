@@ -324,8 +324,6 @@ func worldLeafFiles(pl *plan.Plan, t *plan.Task) []string {
 	return slices.Compact(out)
 }
 
-func worldIsWriter(r model.Role) bool { return r == model.RoleImplementer || r == model.RoleFixer }
-
 func (w *World) leaf(id model.TaskID) *plan.Task { return w.plan.Tasks[id] }
 
 // finishRecord stores a finished record and applies it.
@@ -377,11 +375,7 @@ func (w *World) Next() (graph.Decision, error) {
 			}
 		}
 	}
-	maxW := 2
-	if w.cfg != nil && w.cfg.Machine.MaxWriters != nil {
-		maxW = *w.cfg.Machine.MaxWriters
-	}
-	graph.HoldWriters(&d, w.run, maxW)
+	graph.HoldWriters(&d, w.run, w.cfg.WritersCap())
 	w.markRunning(&d)
 	return d, nil
 }
@@ -689,7 +683,7 @@ func (w *World) markRunning(d *graph.Decision) {
 			}
 			if it := w.run.Items[s.Task]; it != nil {
 				rec.Round = it.Rounds
-				if worldIsWriter(s.Role) {
+				if graph.IsWriter(s.Role) {
 					rec.Tier = it.Tier
 				}
 				if implement && it.BaseTree == "" {
@@ -793,7 +787,7 @@ func (w *World) finishCommand(s model.Step, o Outcome) {
 // finding cites the step's first leaf file, or FallbackCite.
 func (w *World) reportOf(rec *state.StepRecord, o Outcome) *report.Report {
 	rep := &report.Report{Status: o.Status}
-	if worldIsWriter(rec.Role) {
+	if graph.IsWriter(rec.Role) {
 		rep.FilesChanged = slices.Clone(o.Writes)
 		rep.Tests = "true"
 	}
