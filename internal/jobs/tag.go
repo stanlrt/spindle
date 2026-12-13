@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -26,10 +27,48 @@ const (
 	envParent = "SPINDLE_PARENT_JOB"
 )
 
+// ownerMu guards ownerVars and sharedHelpers.
+var ownerMu sync.RWMutex
+
 // ownerVars lists the harness owner variables: each names the pid of the
 // harness process that owns the jobs started under it. Harness adapters
-// extend it.
-var ownerVars = []string{"CLAUDE_PID"}
+// register theirs with RegisterOwnerEnv. It starts empty. Guarded by ownerMu.
+var ownerVars []string
+
+// RegisterOwnerEnv adds harness owner variables: each names the pid of the
+// harness process that owns jobs started under it. Harness adapters call it
+// at init. Empty names and repeats are ignored. Safe for concurrent use.
+func RegisterOwnerEnv(names ...string) {
+	ownerMu.Lock()
+	defer ownerMu.Unlock()
+	for _, n := range names {
+		if n != "" && !slices.Contains(ownerVars, n) {
+			ownerVars = append(ownerVars, n)
+		}
+	}
+}
+
+// OwnerEnv returns a copy of the registered owner variables, sorted.
+func OwnerEnv() []string {
+	ownerMu.RLock()
+	out := slices.Clone(ownerVars)
+	ownerMu.RUnlock()
+	slices.Sort(out)
+	return out
+}
+
+// SetSharedHelpers replaces the shared-helper table the sweep and Unspared
+// read. The engine calls it with the configured list at the start of each
+// pass. Entries only spare, never select. Safe for concurrent use.
+func SetSharedHelpers(list []SharedHelper) {
+	cp := make([]SharedHelper, len(list))
+	for i, h := range list {
+		cp[i] = SharedHelper{Helper: h.Helper, Users: slices.Clone(h.Users)}
+	}
+	ownerMu.Lock()
+	sharedHelpers = cp
+	ownerMu.Unlock()
+}
 
 // sweepGrace is how long the sweep waits after SIGTERM before SIGKILL.
 var sweepGrace = 3 * time.Second
@@ -111,9 +150,9 @@ type SharedHelper struct {
 	Users  []string
 }
 
-var sharedHelpers = []SharedHelper{
-	{Helper: "chrome_crashpad_handler", Users: []string{"chrome", "headless_shell", "chromium"}},
-}
+// sharedHelpers is the registered helper table. It starts empty and is
+// replaced whole by SetSharedHelpers; readers copy under ownerMu.
+var sharedHelpers []SharedHelper
 
 // RunToken returns the run token for the worktree root: "run-<runID>-<h>", or
 // "scratch-<h>" without a run, h being the first 12 hex of sha256 of the
@@ -269,7 +308,7 @@ func ownerCandidate() int {
 	if pid, start, ok := parseOwner(os.Getenv(envOwner)); ok && PIDAlive(pid, start) {
 		return pid
 	}
-	for _, name := range ownerVars {
+	for _, name := range OwnerEnv() {
 		pid, err := strconv.Atoi(os.Getenv(name))
 		if err == nil && pid > 0 && slices.Contains(ancestors(os.Getpid()), pid) {
 			return pid
@@ -619,9 +658,14 @@ func matchesSpare(p TagProc, spare []Spare) bool {
 
 func helperOf(p TagProc) *SharedHelper {
 	base := filepath.Base(p.Exe)
-	for i := range sharedHelpers {
-		if p.Exe != "" && sharedHelpers[i].Helper == base {
-			return &sharedHelpers[i]
+	if p.Exe == "" {
+		return nil
+	}
+	ownerMu.RLock()
+	defer ownerMu.RUnlock()
+	for _, h := range sharedHelpers {
+		if h.Helper == base {
+			return &SharedHelper{Helper: h.Helper, Users: slices.Clone(h.Users)}
 		}
 	}
 	return nil
