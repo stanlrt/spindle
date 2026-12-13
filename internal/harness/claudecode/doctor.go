@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/stanlrt/spindle/internal/doctor"
+	"github.com/stanlrt/spindle/internal/statusline"
 )
 
 // DoctorChecks is the Claude Code adapter's doctor check for the repo at
@@ -116,16 +117,8 @@ func wrappedSettings(rest string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	v = strings.TrimLeft(v, " ")
-	if strings.HasPrefix(v, "'") {
-		end := strings.Index(v[1:], "'")
-		if end < 0 {
-			return "", false
-		}
-		return v[1 : 1+end], true
-	}
-	v, _, _ = strings.Cut(v, " ")
-	return v, v != ""
+	w, _, ok := statusline.SplitWord(v)
+	return w, ok
 }
 
 // RefreshFix is the fix "statusline-refresh": it removes statusLine.refreshInterval

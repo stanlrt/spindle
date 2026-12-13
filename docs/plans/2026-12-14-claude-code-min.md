@@ -111,7 +111,7 @@ re-declare it.
 | `graph.AlertIdle` (= `"idle"`), `graph.IdleReason` | const, func | 5 | 6, 7 |
 | `status.FindRoot` | func | 6 | 10 |
 | `status.PatchJobAlert`, `status.InstallJobAlerts` | funcs | 7 | `cmd_jobalert.go` |
-| `claudecode.PluginKey`, `CLI` (= `"claude"`), `AllowRules` (read-only and bookkeeping subcommands; not `run`, `install`, `doctor --fix`), `LegacyPlugins`, `DefaultRefreshSeconds` (= 15), `SettingsPath`, `SettingsFiles`, `Load`, `Settings` (incl. `ShowsSpindle`, refresh get/set/unset), `LegacyKeys`, `SessionDir`, `DisableHint`, `MarketplaceAddArgs`, `InstallArgs` | consts, funcs | 8 | 10 (wiring), 11, 24 |
+| `claudecode.PluginKey`, `CLI` (= `"claude"`), `AllowRules` (spindle subcommands on its own run state and jobs; not `run`, `install`, `doctor --fix`), `LegacyPlugins`, `DefaultRefreshSeconds` (= 15), `SettingsPath`, `SettingsFiles`, `Load`, `Settings` (incl. `ShowsSpindle`, refresh get/set/unset), `LegacyKeys`, `SessionDir`, `DisableHint`, `MarketplaceAddArgs`, `InstallArgs` | consts, funcs | 8 | 10 (wiring), 11, 24 |
 | `statusline.WrappedEnv` (= `"SPINDLE_STATUS_WRAPPED"`), `statusline.SessionDirFunc` | const, type | 10 | — |
 | `doctor.Finding`, `doctor.Check`, `doctor.Fix`, `doctor.DoctorCommand` | types, func | 12 | 24 |
 | `claudecode.DoctorChecks`, `claudecode.RefreshFix` | funcs | 24 | `cmd_doctor.go` |
@@ -1305,7 +1305,7 @@ risk = ["parsing-semantics"]
 
 ```go
 const PluginKey = "spindle@spindle"
-// AllowRules: as built, a []string var of read-only and bookkeeping rules
+// AllowRules: as built, a []string var of rules for spindle's own run-state commands
 // (see internal/harness/claudecode/settings.go); the broad rule below was
 // replaced in the final fix wave because it also allowed `spindle run -- <cmd>`.
 const AllowRule = "Bash(spindle *)"

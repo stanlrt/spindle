@@ -851,9 +851,10 @@ step).
   via `/hooks`; Cursor; OpenCode plugin); opt-in marker-fenced block in the
   project's `AGENTS.md`.
 - The installer adds permission allow rules, with consent, only for the
-  spindle commands that read state or record bookkeeping (`status`, `next`,
-  `done`, `check`, `check-ask`, `template`, `ask`, `jobs`, `doctor` without
-  `--fix`, `plan check`, `statusline`). `spindle run` is not allowed, because
+  spindle commands that act on spindle's own run state and jobs (`status`,
+  `next`, `done`, `check`, `check-ask`, `template`, `ask`, `jobs`, `doctor`
+  without `--fix`, `plan check`, `statusline`, `start`, `new`, `stop`,
+  `logs`). `spindle run` is not allowed, because
   it runs any command; `spindle install` and `doctor --fix` edit settings.
   The consent line lists every rule.
 - Target detection and flags follow cache-aware-status-line's installer
@@ -893,7 +894,7 @@ step).
 | blocking stop hook | invariant 1 plus skill text |
 | session-start injection | skill descriptions + AGENTS.md block |
 | sandbox / network | state in `.spindle/`; network steps emitted as "needs approval" with the exact command |
-| permission prompts | allow rules for read-only and bookkeeping spindle commands |
+| permission prompts | allow rules for spindle commands except `run`, `install` and `doctor --fix` |
 | harness-owned worktree / detached HEAD | no branch creation; hand branch/PR to the harness UI |
 | artifacts | plain HTML file |
 | browser | §5.5 ladder |

@@ -142,17 +142,9 @@ func storedCommand(settings string) (string, bool) {
 // " statusline". The installer and doctor of each harness use it, and so
 // does Run to skip a stored command that runs spindle again.
 func SelfCommand(cmd, exe string) (bin, rest string, ok bool) {
-	cmd = strings.TrimSpace(cmd)
-	if strings.HasPrefix(cmd, "'") {
-		end := strings.Index(cmd[1:], "'")
-		if end < 0 {
-			return "", "", false
-		}
-		bin, rest = cmd[1:1+end], cmd[2+end:]
-	} else {
-		var tail string
-		bin, tail, _ = strings.Cut(cmd, " ")
-		rest = " " + tail
+	bin, rest, ok = SplitWord(cmd)
+	if !ok {
+		return "", "", false
 	}
 	name := filepath.Base(bin)
 	if name != "spindle" && (exe == "" || name != filepath.Base(exe)) {
@@ -163,6 +155,25 @@ func SelfCommand(cmd, exe string) (bin, rest string, ok bool) {
 		return "", "", false
 	}
 	return bin, rest, true
+}
+
+// SplitWord splits the first word off s after leading spaces: a word in
+// single quotes (no escapes) or up to the next space. rest is what follows
+// the word, unchanged. ok is false for an empty word or a missing closing
+// quote. Shell commands spindle writes quote paths this way.
+func SplitWord(s string) (word, rest string, ok bool) {
+	s = strings.TrimLeft(s, " ")
+	if strings.HasPrefix(s, "'") {
+		end := strings.Index(s[1:], "'")
+		if end < 0 {
+			return "", "", false
+		}
+		return s[1 : 1+end], s[2+end:], true
+	}
+	if i := strings.IndexByte(s, ' '); i >= 0 {
+		return s[:i], s[i:], i > 0
+	}
+	return s, "", s != ""
 }
 
 // selfWrapped reports whether cmd runs `spindle statusline`. A binary

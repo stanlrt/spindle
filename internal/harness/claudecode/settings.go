@@ -22,9 +22,9 @@ const PluginKey = "spindle@spindle"
 // CLI is the name of the harness command-line tool.
 const CLI = "claude"
 
-// AllowRules are the permission rules install adds. They cover only the
-// spindle subcommands that read state or record bookkeeping. `spindle run`
-// is left out because `spindle run -- <cmd>` runs any command; `spindle
+// AllowRules are the permission rules install adds. They cover the spindle
+// subcommands that act only on spindle's own run state and jobs. `spindle
+// run` is left out because `spindle run -- <cmd>` runs any command; `spindle
 // install` and `spindle doctor --fix` are left out because they edit user
 // settings. A trailing " *" also matches the bare command; the doctor rule
 // has none, so `spindle doctor --fix` still prompts. Change the list here
@@ -41,6 +41,10 @@ var AllowRules = []string{
 	"Bash(spindle doctor)",
 	"Bash(spindle plan check *)",
 	"Bash(spindle statusline *)",
+	"Bash(spindle start *)",
+	"Bash(spindle new *)",
+	"Bash(spindle stop *)",
+	"Bash(spindle logs *)",
 }
 
 var LegacyPlugins = []string{"superpowers", "superpowers-custom"}

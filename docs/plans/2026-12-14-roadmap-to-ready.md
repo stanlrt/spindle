@@ -483,7 +483,7 @@ commands and carry over as they are.
   4. Claude Code wiring: a Stop hook that calls `spindle check`, a PreToolUse
      hook on the blocking question tool that calls `spindle check-ask`, a
      SessionStart bootstrap, `statusLine` calling `spindle statusline`, and
-     the spindle allow rules for read-only and bookkeeping commands. Disable `superpowers-custom` for that repo.
+     the spindle allow rules (every command except `run`, `install` and `doctor --fix`). Disable `superpowers-custom` for that repo.
   5. A hand-written `.spindle/spindle.toml` with the gates
      (`scripts/check.sh`), `resume = true`, `advisor = true` (only after a
      real advisor call has worked), and the path override from decision 7.5.

@@ -293,7 +293,8 @@ func jsonStr(s string) string { b, _ := json.Marshal(s); return string(b) }
 // allAllowed is the permissions.allow array install writes, spelled out.
 const allAllowed = `["Bash(spindle status *)","Bash(spindle next *)","Bash(spindle done *)","Bash(spindle check *)",` +
 	`"Bash(spindle check-ask *)","Bash(spindle template *)","Bash(spindle ask *)","Bash(spindle jobs *)",` +
-	`"Bash(spindle doctor)","Bash(spindle plan check *)","Bash(spindle statusline *)"]`
+	`"Bash(spindle doctor)","Bash(spindle plan check *)","Bash(spindle statusline *)",` +
+	`"Bash(spindle start *)","Bash(spindle new *)","Bash(spindle stop *)","Bash(spindle logs *)"]`
 
 func TestAllowConsentLinePinned(t *testing.T) {
 	f := newFixture(t, `{"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"enabledPlugins":{"spindle@spindle":true}}`)
@@ -302,7 +303,8 @@ func TestAllowConsentLinePinned(t *testing.T) {
 	}
 	want := "+ allow Bash(spindle status *), Bash(spindle next *), Bash(spindle done *), Bash(spindle check *), " +
 		"Bash(spindle check-ask *), Bash(spindle template *), Bash(spindle ask *), Bash(spindle jobs *), " +
-		"Bash(spindle doctor), Bash(spindle plan check *), Bash(spindle statusline *) in " + f.settings +
+		"Bash(spindle doctor), Bash(spindle plan check *), Bash(spindle statusline *), " +
+		"Bash(spindle start *), Bash(spindle new *), Bash(spindle stop *), Bash(spindle logs *) in " + f.settings +
 		": agents run these spindle commands without a prompt; spindle run, spindle install and spindle doctor --fix still prompt\n"
 	if !strings.Contains(f.out.String(), want) {
 		t.Fatalf("out = %s\nwant line %s", f.out.String(), want)

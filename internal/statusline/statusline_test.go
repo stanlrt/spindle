@@ -146,3 +146,22 @@ func TestStdinReadCapped(t *testing.T) {
 		t.Fatalf("read %d bytes, want %d", len(got), stdinMax)
 	}
 }
+
+func TestSplitWord(t *testing.T) {
+	for _, tc := range []struct {
+		s, word, rest string
+		ok            bool
+	}{
+		{"'/a b/x' y", "/a b/x", " y", true},
+		{"  /x  y", "/x", "  y", true},
+		{"/x", "/x", "", true},
+		{"'/x'", "/x", "", true},
+		{"'/x", "", "", false},
+		{"   ", "", "", false},
+	} {
+		w, r, ok := SplitWord(tc.s)
+		if w != tc.word || r != tc.rest || ok != tc.ok {
+			t.Errorf("SplitWord(%q) = %q, %q, %v; want %q, %q, %v", tc.s, w, r, ok, tc.word, tc.rest, tc.ok)
+		}
+	}
+}
