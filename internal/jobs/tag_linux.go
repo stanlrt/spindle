@@ -16,6 +16,17 @@ import (
 // on every Linux platform.
 const clockTicks = 100
 
+func init() {
+	listBelow = listBelowLinux
+	setSubreaper = func(on bool) error {
+		v := uintptr(0)
+		if on {
+			v = 1
+		}
+		return unix.Prctl(unix.PR_SET_CHILD_SUBREAPER, v, 0, 0, 0)
+	}
+}
+
 // listProcs lists the live processes of the current user with their tags,
 // executable, argv and parent. Zombies are skipped, and a process whose
 // environment cannot be read keeps empty tags.
@@ -35,23 +46,65 @@ func listProcs() ([]TagProc, error) {
 		if u, ok := procUID(pid); !ok || uint32(u) != uid {
 			continue
 		}
-		f, err := readStat(pid)
-		if err != nil || len(f) < 20 || f[0] == "Z" || f[0] == "X" {
+		if p, ok := readProc(pid, btime); ok {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+// readProc reads one process with its tags, executable and argv. It reports
+// false for a zombie or a process that is gone.
+func readProc(pid int, btime time.Time) (TagProc, bool) {
+	f, err := readStat(pid)
+	if err != nil || len(f) < 20 || f[0] == "Z" || f[0] == "X" {
+		return TagProc{}, false
+	}
+	name := strconv.Itoa(pid)
+	ppid, _ := strconv.Atoi(f[1])
+	p := TagProc{PID: pid, PPID: ppid, Start: f[19]}
+	if ticks, err := strconv.ParseUint(f[19], 10, 64); err == nil && !btime.IsZero() {
+		p.started = btime.Add(time.Duration(ticks) * time.Second / clockTicks)
+	}
+	p.Exe, _ = os.Readlink("/proc/" + name + "/exe")
+	if b, err := os.ReadFile("/proc/" + name + "/cmdline"); err == nil && len(b) > 0 {
+		p.Argv = strings.Split(strings.TrimSuffix(string(b), "\x00"), "\x00")
+	}
+	if b, err := os.ReadFile("/proc/" + name + "/environ"); err == nil {
+		applyEnv(&p, strings.Split(string(b), "\x00"))
+	}
+	return p, true
+}
+
+// listBelowLinux lists the live descendants of self that belong to the
+// current user, like listProcs. It reads every process's stat for the parent
+// and its owner, and the environment, command line and executable only for
+// the descendants.
+func listBelowLinux(self int) ([]TagProc, error) {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, err
+	}
+	var rows []procRow
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
 			continue
 		}
-		ppid, _ := strconv.Atoi(f[1])
-		p := TagProc{PID: pid, PPID: ppid, Start: f[19]}
-		if ticks, err := strconv.ParseUint(f[19], 10, 64); err == nil && !btime.IsZero() {
-			p.started = btime.Add(time.Duration(ticks) * time.Second / clockTicks)
+		u, ok := procUID(pid)
+		if !ok {
+			continue
 		}
-		p.Exe, _ = os.Readlink("/proc/" + e.Name() + "/exe")
-		if b, err := os.ReadFile("/proc/" + e.Name() + "/cmdline"); err == nil && len(b) > 0 {
-			p.Argv = strings.Split(strings.TrimSuffix(string(b), "\x00"), "\x00")
+		if ppid, ok := procParent(pid); ok {
+			rows = append(rows, procRow{pid: pid, ppid: ppid, uid: uint32(u)})
 		}
-		if b, err := os.ReadFile("/proc/" + e.Name() + "/environ"); err == nil {
-			applyEnv(&p, strings.Split(string(b), "\x00"))
+	}
+	btime := bootTime()
+	var out []TagProc
+	for _, pid := range walkBelow(rows, self, uint32(os.Getuid())) {
+		if p, ok := readProc(pid, btime); ok {
+			out = append(out, p)
 		}
-		out = append(out, p)
 	}
 	return out, nil
 }

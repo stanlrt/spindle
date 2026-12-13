@@ -290,13 +290,30 @@ func supervise(ctx context.Context, jobsDir, id string) (int, error) {
 	cmd.Stdout = log
 	cmd.Stderr = log
 	ownGroup(cmd)
+	// The supervisor adopts double-forked and setsid descendants, so Stop and
+	// the sampler find them.
+	if supervisorAdopts {
+		if err := setSubreaper(true); err != nil {
+			fmt.Fprintf(log, "spindle: subreaper: %v\n", err)
+		}
+	}
 	started, code, err := startChild(jobsDir, id, cmd, log)
 	if err != nil || !started {
 		return code, err
 	}
 
-	stopSampler := startSampler(cmd.Process.Pid, cmd.Process.Pid)
+	stopSampler := startSupervisorSampler(os.Getpid(), id)
+	stopReaper := func() {}
+	if supervisorAdopts {
+		stopReaper = startReaper(cmd.Process.Pid)
+	}
 	waitErr := cmd.Wait()
+	stopReaper()
+	var leftovers []ProcRef
+	if supervisorAdopts {
+		reapRest()
+		leftovers = listLeftovers(job, cmd.Process.Pid)
+	}
 	sampled := stopSampler()
 	code = exitStatus(cmd.ProcessState)
 	if waitErr != nil && cmd.ProcessState == nil {
@@ -304,7 +321,18 @@ func supervise(ctx context.Context, jobsDir, id string) (int, error) {
 	}
 	peak, cpu := usage(cmd.ProcessState)
 	peak = max(peak, sampled)
-	return code, endJob(jobsDir, id, code, peak, cpu)
+	return code, endJob(jobsDir, id, code, peak, cpu, leftovers...)
+}
+
+// listLeftovers names the processes still running below the supervisor after
+// the main child exited. Nothing is killed here: they stay for `done` and the
+// sweep.
+func listLeftovers(job Job, mainPID int) []ProcRef {
+	procs, err := listBelow(os.Getpid())
+	if err != nil {
+		return nil
+	}
+	return leftoverRefs(procs, os.Getpid(), mainPID, job)
 }
 
 // markStoppedIfCancelled reports whether job id is stopped. When ctx is
@@ -362,18 +390,19 @@ func startChild(jobsDir, id string, cmd *exec.Cmd, log *os.File) (started bool, 
 	return true, 0, nil
 }
 
-// endJob records the exit of job id.
-func endJob(jobsDir, id string, code int, peakRSSKB int64, cpuSeconds float64) error {
+// endJob records the exit of job id, with the processes left running below
+// the supervisor.
+func endJob(jobsDir, id string, code int, peakRSSKB int64, cpuSeconds float64, leftovers ...ProcRef) error {
 	unlock, err := lockJob(jobsDir, id)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	return endJobLocked(jobsDir, id, code, peakRSSKB, cpuSeconds)
+	return endJobLocked(jobsDir, id, code, peakRSSKB, cpuSeconds, leftovers...)
 }
 
 // endJobLocked is endJob for a caller that already holds the job lock.
-func endJobLocked(jobsDir, id string, code int, peakRSSKB int64, cpuSeconds float64) error {
+func endJobLocked(jobsDir, id string, code int, peakRSSKB int64, cpuSeconds float64, leftovers ...ProcRef) error {
 	rec, err := readRecord(jobsDir, id)
 	if err != nil {
 		return err
@@ -383,6 +412,9 @@ func endJobLocked(jobsDir, id string, code int, peakRSSKB int64, cpuSeconds floa
 	rec.ExitCode = &code
 	rec.PeakRSSKB = peakRSSKB
 	rec.CPUSeconds = cpuSeconds
+	if len(leftovers) > 0 {
+		rec.Leftovers = leftovers
+	}
 	return writeRecord(jobsDir, rec)
 }
 
@@ -523,12 +555,30 @@ func Stop(jobsDir, id string) error {
 	if procStart(rec.PID) != rec.ChildStart {
 		// The recorded PID now belongs to something else, or the child is gone.
 		// Never signal it; mark the job only.
-		return update(jobsDir, id, func(j *Job) { j.Stopped = true })
+		if err := update(jobsDir, id, func(j *Job) { j.Stopped = true }); err != nil {
+			return err
+		}
+		return killJobProcs(jobsDir, rec)
 	}
-	if err := terminateChild(rec); err != nil {
+	termErr := terminateChild(rec)
+	if err := errors.Join(termErr, killJobProcs(jobsDir, rec)); err != nil {
 		return fmt.Errorf("jobs: stop %s: %w", id, err)
 	}
 	return finishStop(jobsDir, id)
+}
+
+// killJobProcs ends the job's own processes that outlive its process group:
+// its live descendants (below the supervisor, setsid and double-forked ones
+// included), its recorded leftovers, and every process carrying its tag. It
+// follows the group kill, so a descendant that left the group is still
+// found. The supervisor itself is spared, so it can record the end. A
+// process of another alive job (a nested job) is never touched.
+func killJobProcs(jobsDir string, rec Job) error {
+	skip := func(p TagProc) bool {
+		return p.PID == rec.SupervisorPID && startOf(&p) == rec.SupervisorStart
+	}
+	_, err := killTagged(jobsDir, Selector{Run: rec.Run, Job: rec.ID}, stopGraceLimit, skip)
+	return err
 }
 
 // stopBeforeChild ends a job whose child has not started: it terminates the

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"runtime"
 	"strconv"
 	"strings"
@@ -209,4 +210,86 @@ func waitGroupGone(pgid int, limit time.Duration) bool {
 		time.Sleep(groupPoll)
 	}
 	return true
+}
+
+// setSubreaper marks this process as a child subreaper (on) or clears the
+// mark (off), so double-forked and setsid descendants reparent to it. Only
+// Linux has the mechanism; tag_linux.go replaces this no-op.
+var setSubreaper = func(on bool) error { return nil }
+
+// reapZombies reaps every zombie child of self except mainPID, by pid. It
+// never waits on -1: the main child's status belongs to the supervisor's own
+// wait, which records the exit code and peak memory. Linux only.
+func reapZombies(self, mainPID int) {
+	if runtime.GOOS != "linux" {
+		return
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return
+	}
+	want := strconv.Itoa(self)
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid == mainPID || pid == self {
+			continue
+		}
+		f, err := readStat(pid)
+		if err != nil || len(f) < 2 || f[0] != "Z" || f[1] != want {
+			continue
+		}
+		var ws syscall.WaitStatus
+		for {
+			_, err := syscall.Wait4(pid, &ws, syscall.WNOHANG, nil)
+			if err != syscall.EINTR {
+				break
+			}
+		}
+	}
+}
+
+// reapRest reaps every remaining zombie child until none is left. Call it
+// only after the main child's wait has returned.
+func reapRest() {
+	var ws syscall.WaitStatus
+	for {
+		pid, err := syscall.Wait4(-1, &ws, syscall.WNOHANG, nil)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil || pid <= 0 {
+			return
+		}
+	}
+}
+
+// startReaper reaps reparented zombies on every SIGCHLD while the main child
+// runs, never touching mainPID. The returned stop function ends the
+// goroutine and waits for it.
+func startReaper(mainPID int) (stop func()) {
+	if runtime.GOOS != "linux" {
+		return func() {}
+	}
+	self := os.Getpid()
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGCHLD)
+	quit := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		reapZombies(self, mainPID)
+		for {
+			select {
+			case <-quit:
+				return
+			case <-ch:
+				reapZombies(self, mainPID)
+			}
+		}
+	}()
+	return func() {
+		signal.Stop(ch)
+		close(quit)
+		<-done
+	}
 }

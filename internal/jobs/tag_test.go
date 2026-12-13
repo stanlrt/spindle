@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -867,5 +868,309 @@ func TestJobDirsAndTokenAgree(t *testing.T) {
 	dirs, tok, err := jobDirsAndToken(repo)
 	if err != nil || !strings.HasPrefix(tok, "run-r9-") || !strings.Contains(dirs[0], "r9") {
 		t.Errorf("dirs=%v tok=%q err=%v", dirs, tok, err)
+	}
+}
+
+// adopt records a process a job started (a deliberate orphan): the cleanup
+// kills it by recorded pid and start token, and TestMain fails the run when
+// it is still alive after the tests.
+func adopt(t *testing.T, pid int) *proc {
+	t.Helper()
+	p := &proc{pid: pid, start: procStart(pid), done: make(chan struct{})}
+	spawnedMu.Lock()
+	spawned = append(spawned, p)
+	spawnedMu.Unlock()
+	t.Cleanup(func() {
+		if procStart(p.pid) == p.start {
+			syscall.Kill(p.pid, syscall.SIGKILL)
+		}
+		if !gone(p) {
+			t.Errorf("adopted process %d outlived the test", p.pid)
+		}
+	})
+	return p
+}
+
+func pidsOf(procs []TagProc) []int {
+	var out []int
+	for _, p := range procs {
+		out = append(out, p.PID)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func TestTaggedFindsDescendants(t *testing.T) {
+	dir, run := newJobsDir(t), uniqueRun(t)
+	alive, sup := aliveJob(t, dir, "jde1", run, "s")
+	stale := alive
+	stale.ID, stale.SupervisorStart = "jde2", "wrong"
+	writeJob(t, dir, stale)
+	lp := spawn(t, nil, "sleep", uniqueSleep())
+	endedJob(t, dir, "jde3", run, "s2", time.Now(), lp.ref())
+	table := []TagProc{
+		{PID: sup.pid, PPID: 1, Start: sup.start},
+		{PID: 9001, PPID: sup.pid, Start: "a"},
+		{PID: 9002, PPID: 9001, Start: "b"},
+		{PID: 9003, PPID: sup.pid, Start: "c", Run: run, Step: "Y", Job: "jother"}, // nested supervisor
+		{PID: 9004, PPID: 9003, Start: "d"},
+		{PID: 9005, PPID: 9999, Start: "e"},
+		{PID: lp.pid, PPID: 1, Start: lp.start},
+		{PID: 9011, PPID: lp.pid, Start: "f"}, // spawned by a leftover later
+		{PID: 9012, PPID: 9011, Start: "g", Run: "other-run", Job: "jz"},
+	}
+	fakeTable(t, &table)
+	got := func(id string) []int {
+		procs, err := Tagged(dir, Selector{Run: run, Job: id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pidsOf(procs)
+	}
+	if g := got("jde1"); !slices.Equal(g, []int{9001, 9002}) {
+		t.Errorf("descendants of the alive supervisor = %v, want [9001 9002]", g)
+	}
+	if g := got("jde2"); len(g) != 0 {
+		t.Errorf("descendants of a supervisor with another start token = %v, want none", g)
+	}
+	want := []int{lp.pid, 9011}
+	slices.Sort(want)
+	if g := got("jde3"); !slices.Equal(g, want) {
+		t.Errorf("leftover and its descendants = %v, want %v", g, want)
+	}
+}
+
+func TestLeftoverRefsSkipsOtherJobsAndMainChild(t *testing.T) {
+	j := Job{ID: "jx", Run: "r"}
+	procs := []TagProc{
+		{PID: 101, PPID: 100, Start: "m"},
+		{PID: 102, PPID: 100, Start: "s2"},
+		{PID: 103, PPID: 102, Start: "s3", Job: "jx", Run: "r"},
+		{PID: 104, PPID: 100, Start: "s4", Job: "jother", Run: "r"},
+		{PID: 105, PPID: 104, Start: "s5"},
+		{PID: 106, PPID: 1, Start: "s6"},
+	}
+	got := leftoverRefs(procs, 100, 101, j)
+	want := []ProcRef{{PID: 102, Start: "s2"}, {PID: 103, Start: "s3"}}
+	if !slices.Equal(got, want) {
+		t.Errorf("leftovers = %+v, want %+v", got, want)
+	}
+}
+
+func TestSplitTreeExcludesNestedJobs(t *testing.T) {
+	procs := []TagProc{
+		{PID: 101, PPID: 100},
+		{PID: 102, PPID: 100, Job: "jn"},
+		{PID: 103, PPID: 101},
+		{PID: 104, PPID: 103, Job: "jn"},
+		{PID: 105, PPID: 104},
+		{PID: 106, PPID: 100},
+		{PID: 107, PPID: 106, Job: "jn"},
+		{PID: 108, PPID: 106, Job: "jx"},
+		{PID: 109, PPID: 1},
+	}
+	include, nested := splitTree(procs, 100, "jx")
+	if !slices.Equal(include, []int{101, 106}) || !slices.Equal(nested, []int{104, 107}) {
+		t.Errorf("include=%v nested=%v, want [101 106] and [104 107]", include, nested)
+	}
+}
+
+// The roots of the descent come from the table snapshot: a supervisor that
+// died after the snapshot still has its descendants found.
+func TestTaggedRootsComeFromSnapshot(t *testing.T) {
+	dir, run := newJobsDir(t), uniqueRun(t)
+	job, sup := aliveJob(t, dir, "jrs1", run, "s")
+	table := []TagProc{
+		{PID: sup.pid, PPID: 1, Start: sup.start},
+		{PID: 9201, PPID: sup.pid, Start: "a"},
+	}
+	fakeTable(t, &table)
+	procLister = func() ([]TagProc, error) {
+		snap := slices.Clone(table)
+		sup.stop() // the supervisor exits right after the snapshot
+		return snap, nil
+	}
+	procs, err := Tagged(dir, Selector{Run: run, Job: job.ID})
+	if err != nil || !slices.Equal(pidsOf(procs), []int{9201}) {
+		t.Errorf("Tagged = %v, %v; want [9201]", pidsOf(procs), err)
+	}
+}
+
+// A job that ends while the table is read has recorded its leftovers by the
+// time the records are read, so the table must be read first.
+func TestTaggedReadsTableBeforeRecords(t *testing.T) {
+	dir, run := newJobsDir(t), uniqueRun(t)
+	job, sup := aliveJob(t, dir, "jro1", run, "s")
+	// The table is read after the supervisor exited: the child has been
+	// reparented and no supervisor row remains.
+	table := []TagProc{{PID: 9301, PPID: 1, Start: "k"}}
+	fakeTable(t, &table)
+	procLister = func() ([]TagProc, error) {
+		sup.stop()
+		endedJob(t, dir, job.ID, run, "s", time.Now(), ProcRef{PID: 9301, Start: "k"})
+		return slices.Clone(table), nil
+	}
+	procs, err := Tagged(dir, Selector{Run: run, Job: job.ID})
+	if err != nil || !slices.Equal(pidsOf(procs), []int{9301}) {
+		t.Errorf("Tagged = %v, %v; want [9301]", pidsOf(procs), err)
+	}
+}
+
+func TestSweepEndsDescendantsOfLeftover(t *testing.T) {
+	dir, run := newJobsDir(t), uniqueRun(t)
+	lp := spawn(t, nil, "sleep", uniqueSleep())
+	endedJob(t, dir, "jsw1", run, "s", time.Now(), lp.ref())
+	aliveJob(t, dir, "jother", run, "o") // a nested job: its subtree is not jsw1's
+	table := []TagProc{
+		{PID: lp.pid, PPID: 1, Start: lp.start},
+		{PID: 9101, PPID: lp.pid, Start: "c"},
+		{PID: 9103, PPID: 9101, Start: "e"},
+		{PID: 9102, PPID: lp.pid, Start: "d", Run: run, Job: "jother"},
+		{PID: 9104, PPID: 9102, Start: "f"},
+	}
+	s, _ := fakeTable(t, &table)
+	if _, err := SweepTagged(dir, run, nil, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(s.list)
+	want := []string{fmt.Sprintf("%d:15", lp.pid), "9101:15", "9103:15"}
+	slices.Sort(want)
+	if !slices.Equal(s.list, want) {
+		t.Errorf("signals = %v, want %v", s.list, want)
+	}
+}
+
+// Stop spares the job's own supervisor, so it can record the end.
+func TestKillJobProcsSparesSupervisor(t *testing.T) {
+	dir, run := newJobsDir(t), uniqueRun(t)
+	job, sup := aliveJob(t, dir, "jks9", run, "s")
+	table := []TagProc{
+		{PID: sup.pid, PPID: 1, Start: sup.start, Run: run, Step: "s", Job: job.ID},
+		{PID: 9401, PPID: sup.pid, Start: "a"},
+	}
+	s, _ := fakeTable(t, &table)
+	if err := killJobProcs(dir, job); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(s.list, []string{"9401:15"}) {
+		t.Errorf("signals = %v, want only the descendant", s.list)
+	}
+}
+
+// A group kill that fails still ends the job's other processes.
+func TestStopEndsTaggedWhenGroupTermFails(t *testing.T) {
+	dir, run := newJobsDir(t), uniqueRun(t)
+	dead := exec.Command("true")
+	if err := dead.Run(); err != nil {
+		t.Fatal(err)
+	}
+	job, _ := aliveJob(t, dir, "jtf1", run, "s")
+	job.PID, job.PGID, job.ChildStart = dead.Process.Pid, dead.Process.Pid, ""
+	writeJob(t, dir, job)
+	p := spawn(t, tags(run, "s", job.ID, ""), "sleep", uniqueSleep())
+	if err := Stop(dir, job.ID); err == nil {
+		t.Fatal("Stop succeeded, want the group kill error")
+	}
+	if !gone(p) {
+		t.Error("tagged process survived a failed group kill")
+	}
+}
+
+func TestSumTreeRSSSubtractsNestedJobs(t *testing.T) {
+	procs := []TagProc{
+		{PID: 101, PPID: 100},
+		{PID: 102, PPID: 101, Job: "jn"},
+		{PID: 103, PPID: 100},
+	}
+	rss := map[int]int64{101: 1000, 102: 400, 103: 50}
+	got, err := sumTreeRSS(procs, 100, "jx", func(pid int) (int64, error) {
+		if pid == 101 {
+			return rss[101] + rss[102], nil // a tree sum includes its nested child
+		}
+		return rss[pid], nil
+	})
+	if err != nil || got != 1050 {
+		t.Errorf("sum = %d, %v; want 1050", got, err)
+	}
+}
+
+func TestListBelowReturnsOnlyDescendants(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("linux listing")
+	}
+	p := spawn(t, nil, "sleep", uniqueSleep())
+	procs, err := listBelow(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := pidsOf(procs)
+	if !slices.Contains(got, p.pid) || slices.Contains(got, 1) || slices.Contains(got, os.Getpid()) {
+		t.Errorf("listBelow = %v", got)
+	}
+	for _, q := range procs {
+		if q.PID != p.pid && q.PPID != os.Getpid() && !slices.Contains(got, q.PPID) {
+			t.Errorf("process %d (parent %d) is not below the test process", q.PID, q.PPID)
+		}
+	}
+}
+
+// TestProcsBelowWalksOwnTaggedTree runs the default lister's walk over a
+// synthetic table on every OS. The job's own tagged main child and its
+// descendants are listed; a nested job's subtree is listed for the sampler
+// but kept out of the leftovers and subtracted by splitTree.
+func TestProcsBelowWalksOwnTaggedTree(t *testing.T) {
+	const self = 100
+	j := Job{ID: "j1", Run: "r1"}
+	row := func(pid, ppid int, job string) TagProc {
+		p := TagProc{PID: pid, PPID: ppid, Start: "s" + strconv.Itoa(pid), Job: job}
+		if job != "" {
+			p.Run = "r1"
+		}
+		return p
+	}
+	table := []TagProc{
+		row(1, 0, ""),
+		row(self, 1, "j1"),   // supervisor
+		row(101, self, "j1"), // own main child
+		row(102, 101, "j1"),  // descendant of the main child
+		row(103, 102, ""),    // untagged descendant
+		row(104, self, ""),   // reparented leftover
+		row(105, 104, ""),
+		row(200, 101, "j2"), // nested job's supervisor
+		row(201, 200, "j2"),
+		row(300, 1, "j1"), // not below self
+	}
+	got := pidsOf(procsBelow(table, self))
+	slices.Sort(got)
+	if want := []int{101, 102, 103, 104, 105, 200, 201}; !slices.Equal(got, want) {
+		t.Fatalf("procsBelow = %v, want %v", got, want)
+	}
+	below := procsBelow(table, self)
+	var left []int
+	for _, r := range leftoverRefs(below, self, 101, j) {
+		left = append(left, r.PID)
+	}
+	if want := []int{102, 103, 104, 105}; !slices.Equal(left, want) {
+		t.Errorf("leftoverRefs = %v, want %v", left, want)
+	}
+	include, nested := splitTree(below, self, j.ID)
+	if !slices.Equal(include, []int{101, 104}) || !slices.Equal(nested, []int{200}) {
+		t.Errorf("splitTree = %v, %v; want [101 104], [200]", include, nested)
+	}
+}
+
+// TestWalkBelowKeepsOnlyUserProcesses pins the uid filter of the Linux lister:
+// a process of another user, and what hangs below it, is neither listed nor
+// walked through, matching what listProcs keeps and what can be signalled.
+func TestWalkBelowKeepsOnlyUserProcesses(t *testing.T) {
+	rows := []procRow{
+		{pid: 101, ppid: 100, uid: 1000},
+		{pid: 102, ppid: 101, uid: 1000},
+		{pid: 110, ppid: 100, uid: 0},    // setuid program
+		{pid: 111, ppid: 110, uid: 1000}, // below it
+		{pid: 120, ppid: 1, uid: 1000},
+	}
+	if got := walkBelow(rows, 100, 1000); !slices.Equal(got, []int{101, 102}) {
+		t.Errorf("walkBelow = %v, want [101 102]", got)
 	}
 }

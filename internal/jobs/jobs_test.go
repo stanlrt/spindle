@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -87,6 +88,24 @@ func TestMain(m *testing.M) {
 		cmd.Env = append(os.Environ(), "SPINDLE_TEST_SUPERVISE=1")
 		return cmd, nil
 	}
+	// Nested-starter mode: start a job from inside a job, like a nested
+	// `spindle run`, record its id and exit.
+	if out := os.Getenv("SPINDLE_TEST_NESTED_OUT"); out != "" {
+		job, err := Start(os.Getenv("SPINDLE_TEST_NESTED"), "run-x", "inner",
+			[]string{"sleep", os.Getenv("SPINDLE_TEST_NESTED_SLEEP")}, "/", "tree", time.Minute)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.RemoveAll(base)
+			os.Exit(1)
+		}
+		os.WriteFile(out+".tmp", []byte(job.ID), 0o644)
+		os.Rename(out+".tmp", out)
+		os.RemoveAll(base)
+		os.Exit(0)
+	}
+	// In-process supervisors (tests) must not adopt or reap the test binary's
+	// own children; detached supervisors run in another process.
+	supervisorAdopts = false
 	code := m.Run()
 	if leaked := leakedSpawns(); len(leaked) > 0 {
 		fmt.Fprintf(os.Stderr, "jobs test: processes the tests started outlived them (killed by recorded pid): %v\n", leaked)
@@ -1099,5 +1118,244 @@ func TestCommandsReadJobs(t *testing.T) {
 	errOut.Reset()
 	if c := StopCommand().Run(ctx, []string{"jmissing1"}, &out, &errOut); c != 1 {
 		t.Errorf("stop unknown job exit %d, want 1", c)
+	}
+}
+
+// shJob starts a job whose command is script and returns it.
+func shJob(t *testing.T, dir, script string) Job {
+	return startJob(t, dir, time.Minute, "sh", "-c", script)
+}
+
+// awaitSleeper waits for a process running "sleep <arg>" and records it, so
+// the cleanup kills it by recorded pid and TestMain sees it if it leaks.
+func awaitSleeper(t *testing.T, arg string) *proc {
+	t.Helper()
+	var pid int
+	waitFor(t, "sleeper "+arg, func() bool {
+		procs, err := listProcs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range procs {
+			if len(p.Argv) == 2 && p.Argv[1] == arg && filepath.Base(p.Argv[0]) == "sleep" {
+				pid = p.PID
+				return true
+			}
+		}
+		return false
+	})
+	return adopt(t, pid)
+}
+
+func requireSubreaper(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("child subreaper is Linux only")
+	}
+}
+
+func parentOf(pid int) int {
+	f, err := readStat(pid)
+	if err != nil || len(f) < 2 {
+		return -1
+	}
+	n, _ := strconv.Atoi(f[1])
+	return n
+}
+
+// The orphan of a setsid double-fork reparents to the supervisor while the
+// job runs.
+func TestSubreaperAdoptsSetsidOrphan(t *testing.T) {
+	requireSubreaper(t)
+	dir := newJobsDir(t)
+	orphan, main := uniqueSleep(), uniqueSleep()
+	job := shJob(t, dir, "(setsid sleep "+orphan+" </dev/null >/dev/null 2>&1 &); sleep "+main)
+	p := awaitSleeper(t, orphan)
+	if !waitUntil(5*time.Second, func() bool { return parentOf(p.pid) == job.SupervisorPID }) {
+		t.Fatalf("orphan %d has parent %d, want supervisor %d", p.pid, parentOf(p.pid), job.SupervisorPID)
+	}
+}
+
+// A child that double-forks a short grandchild and exits 3 keeps its exit
+// status: reaping the grandchild never takes the main child's wait status.
+func TestExitStatusSurvivesGrandchildReaping(t *testing.T) {
+	requireSubreaper(t)
+	dir := newJobsDir(t)
+	job := shJob(t, dir, "(sleep 0.2 </dev/null >/dev/null 2>&1 &); sleep 0.4; exit 3")
+	got := waitEnded(t, dir, job.ID)
+	if got.ExitCode == nil || *got.ExitCode != 3 {
+		t.Fatalf("exit = %v, want 3", got.ExitCode)
+	}
+	if got.PeakRSSKB <= 0 {
+		t.Errorf("peak = %d KB, want > 0", got.PeakRSSKB)
+	}
+}
+
+// reapZombies takes the zombie children other than the main child and
+// leaves the main child's status for its own wait.
+func TestReapZombiesSparesMainChild(t *testing.T) {
+	requireSubreaper(t)
+	mainCmd := exec.Command("sh", "-c", "exit 3")
+	if err := mainCmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	otherCmd := exec.Command("sh", "-c", "exit 0")
+	if err := otherCmd.Start(); err != nil {
+		mainCmd.Wait()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { mainCmd.Wait(); otherCmd.Wait() })
+	mainPID, otherPID := mainCmd.Process.Pid, otherCmd.Process.Pid
+	waitFor(t, "both children to exit", func() bool { return zombie(mainPID) && zombie(otherPID) })
+	reapZombies(os.Getpid(), mainPID)
+	if _, err := readStat(otherPID); err == nil {
+		t.Errorf("zombie child %d was not reaped", otherPID)
+	}
+	if !zombie(mainPID) {
+		t.Fatalf("main child %d was reaped by the scan", mainPID)
+	}
+	var ee *exec.ExitError
+	if err := mainCmd.Wait(); !errors.As(err, &ee) || ee.ExitCode() != 3 {
+		t.Errorf("main child wait = %v, want exit 3", err)
+	}
+}
+
+// reapRest takes every remaining zombie child once the main child is done.
+func TestReapRestTakesRemainingZombies(t *testing.T) {
+	requireSubreaper(t)
+	c := exec.Command("sh", "-c", "exit 0")
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Wait() })
+	pid := c.Process.Pid
+	waitFor(t, "child to exit", func() bool { return zombie(pid) })
+	reapRest()
+	if _, err := readStat(pid); err == nil {
+		t.Errorf("zombie child %d remains after reapRest", pid)
+	}
+}
+
+// A setsid process that also drops the tags is found after the job ends,
+// through the leftovers the supervisor recorded.
+func TestLeftoversRecordedAndTagged(t *testing.T) {
+	requireSubreaper(t)
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid missing")
+	}
+	dir := newJobsDir(t)
+	arg := uniqueSleep()
+	job := shJob(t, dir, "setsid env -i sleep "+arg+" </dev/null >/dev/null 2>&1 & exit 0")
+	p := awaitSleeper(t, arg)
+	got := waitEnded(t, dir, job.ID)
+	if !slices.Contains(got.Leftovers, p.ref()) {
+		t.Fatalf("leftovers = %+v, want %+v", got.Leftovers, p.ref())
+	}
+	procs, err := Tagged(dir, Selector{Run: "run-x", Step: "step"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(procs, func(q TagProc) bool { return q.PID == p.pid }) {
+		t.Errorf("Tagged did not list leftover %d: %+v", p.pid, procs)
+	}
+}
+
+// A second job of the same step is untouched when the first ends.
+func TestSiblingJobUntouchedWhenFirstEnds(t *testing.T) {
+	requireSubreaper(t)
+	dir := newJobsDir(t)
+	longArg := uniqueSleep()
+	second := shJob(t, dir, "sleep "+longArg)
+	sib := awaitSleeper(t, longArg)
+	first := shJob(t, dir, "(setsid env -i sleep "+uniqueSleep()+" </dev/null >/dev/null 2>&1 &); exit 0")
+	ended := waitEnded(t, dir, first.ID)
+	if slices.Contains(ended.Leftovers, sib.ref()) {
+		t.Errorf("first job recorded the sibling's process as a leftover: %+v", ended.Leftovers)
+	}
+	for _, r := range ended.Leftovers {
+		adopt(t, r.PID)
+	}
+	rec, _ := Get(dir, second.ID)
+	if rec.Ended != nil || !sib.alive() || !Alive(rec) {
+		t.Errorf("second job disturbed: ended=%v sleeper alive=%v", rec.Ended, sib.alive())
+	}
+}
+
+// Stop kills the job's descendants, setsid and untagged ones included, and
+// nothing of a sibling job or of a nested job that is still alive.
+func TestStopEndsOwnDescendantsOnly(t *testing.T) {
+	requireSubreaper(t)
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid missing")
+	}
+	dir := newJobsDir(t)
+	sibArg, tagged, untagged, innerArg, main := uniqueSleep(), uniqueSleep(), uniqueSleep(), uniqueSleep(), uniqueSleep()
+	sibling := shJob(t, dir, "sleep "+sibArg)
+	sib := awaitSleeper(t, sibArg)
+	out := filepath.Join(dir, "inner-id")
+	t.Cleanup(func() {
+		if b, err := os.ReadFile(out); err == nil {
+			cleanupJob(t, dir, string(b))
+		}
+	})
+	quiet := " </dev/null >/dev/null 2>&1"
+	outer := shJob(t, dir, "(setsid sleep "+tagged+quiet+" &); (setsid env -i sleep "+untagged+quiet+" &); "+
+		"env SPINDLE_TEST_NESTED="+dir+" SPINDLE_TEST_NESTED_OUT="+out+" SPINDLE_TEST_NESTED_SLEEP="+innerArg+" "+
+		os.Args[0]+" -test.run='^$'; sleep "+main)
+	a, b := awaitSleeper(t, tagged), awaitSleeper(t, untagged)
+	var innerID string
+	waitFor(t, "inner job id", func() bool {
+		raw, err := os.ReadFile(out)
+		innerID = string(raw)
+		return err == nil && innerID != ""
+	})
+	inner := awaitSleeper(t, innerArg)
+	waitFor(t, "outer child recorded", func() bool { j, _ := Get(dir, outer.ID); return j.PID != 0 })
+	if err := Stop(dir, outer.ID); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if !gone(a) || !gone(b) {
+		t.Errorf("descendants alive after Stop: tagged=%v untagged=%v", a.alive(), b.alive())
+	}
+	rec, _ := Get(dir, innerID)
+	if !inner.alive() || !Alive(rec) {
+		t.Errorf("nested job disturbed: child alive=%v job alive=%v", inner.alive(), Alive(rec))
+	}
+	srec, _ := Get(dir, sibling.ID)
+	if !sib.alive() || !Alive(srec) {
+		t.Errorf("sibling job disturbed: alive=%v", sib.alive())
+	}
+}
+
+// A double-forked grandchild reparents to the supervisor, and its memory
+// counts toward the job's peak.
+func TestReparentedGrandchildMemoryCounted(t *testing.T) {
+	requireSubreaper(t)
+	dir := newJobsDir(t)
+	job := shJob(t, dir, "(setsid env SPINDLE_TEST_MEM=100 SPINDLE_TEST_HOLD_MS=2500 "+os.Args[0]+
+		" -test.run='^$' </dev/null >/dev/null 2>&1 &); sleep 3")
+	got := waitEnded(t, dir, job.ID)
+	if got.PeakRSSKB < 100*1024 {
+		t.Errorf("peak = %d KB, want above 102400", got.PeakRSSKB)
+	}
+}
+
+// An in-process supervisor leaves the test binary's other children alone:
+// it neither adopts nor reaps.
+func TestInProcessSuperviseDoesNotReapOtherChildren(t *testing.T) {
+	requireSubreaper(t)
+	c := exec.Command("sh", "-c", "exit 4")
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := c.Process.Pid
+	waitFor(t, "child to exit", func() bool { return zombie(pid) })
+	dir := newJobsDir(t)
+	id, done := superviseInProcess(t, dir, []string{"sleep", "0.2"}, time.Minute)
+	t.Cleanup(func() { checkGroupGone(t, dir, id) })
+	<-done
+	var ee *exec.ExitError
+	if err := c.Wait(); !errors.As(err, &ee) || ee.ExitCode() != 4 {
+		t.Errorf("wait = %v, want exit 4 (status stolen by the supervisor)", err)
 	}
 }

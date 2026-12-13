@@ -394,6 +394,13 @@ func selectProcs(jobsDir string, sel Selector) ([]TagProc, map[string]bool, erro
 	if sel.Job == "" && sel.Run == "" {
 		return nil, nil, errors.New("jobs: a step selector needs a run")
 	}
+	// The process table is read before the records: a job that ends in
+	// between has then recorded its leftovers, and one still running has
+	// its descendants in the table.
+	procs, err := procLister()
+	if err != nil {
+		return nil, nil, err
+	}
 	all, err := List(jobsDir)
 	if err != nil {
 		return nil, nil, err
@@ -407,20 +414,24 @@ func selectProcs(jobsDir string, sel Selector) ([]TagProc, map[string]bool, erro
 		chosen = append(chosen, j)
 		ids[j.ID] = true
 	}
-	procs, err := procLister()
-	if err != nil {
-		return nil, nil, err
+	desc := map[string]map[int]bool{}
+	for _, j := range chosen {
+		if roots := snapshotRoots(procs, j); len(roots) > 0 {
+			desc[j.ID] = descendantsOf(procs, roots, j)
+		}
 	}
 	var out []TagProc
 	for _, p := range procs {
-		if belongsTo(&p, sel, chosen) {
+		if belongsTo(&p, sel, chosen, desc) {
 			out = append(out, p)
 		}
 	}
 	return out, ids, nil
 }
 
-func belongsTo(p *TagProc, sel Selector, chosen []Job) bool {
+// belongsTo reports whether p is one of sel's processes. desc holds, per job
+// id, the pids that descend from the job's alive supervisor or live leftovers.
+func belongsTo(p *TagProc, sel Selector, chosen []Job, desc map[string]map[int]bool) bool {
 	for _, j := range chosen {
 		if p.Job == j.ID && p.Run == j.Run {
 			return true
@@ -434,6 +445,9 @@ func belongsTo(p *TagProc, sel Selector, chosen []Job) bool {
 			if ref.PID == p.PID && startOf(p) == ref.Start {
 				return true
 			}
+		}
+		if desc[j.ID][p.PID] {
+			return true
 		}
 	}
 	return sel.Job == "" && sel.Run != "" && p.Run == sel.Run && p.Step == sel.Step
@@ -452,12 +466,20 @@ func Tagged(jobsDir string, sel Selector) ([]TagProc, error) {
 // whose job is alive and outside the selection), waits up to grace, then
 // sends SIGKILL. It returns how many processes it signalled.
 func KillTagged(jobsDir string, sel Selector, grace time.Duration) (int, error) {
+	return killTagged(jobsDir, sel, grace, nil)
+}
+
+// killTagged is KillTagged that also spares the processes skip accepts.
+func killTagged(jobsDir string, sel Selector, grace time.Duration, skip func(TagProc) bool) (int, error) {
 	procs, ids, err := selectProcs(jobsDir, sel)
 	if err != nil {
 		return 0, err
 	}
 	var targets []TagProc
 	for _, p := range procs {
+		if skip != nil && skip(p) {
+			continue
+		}
 		if p.Job != "" && !ids[p.Job] {
 			if _, found, alive := jobLive(jobsDir, p.Job); found && alive {
 				continue
@@ -621,6 +643,16 @@ func SweepTagged(jobsDir, run string, steps map[string]StepEnd, runFinished bool
 	if err != nil {
 		return nil, err
 	}
+	// The later descendants of a recorded leftover belong to its job too,
+	// judged from this one table (a child that clears its environment).
+	descJob := map[int]leftRef{}
+	for _, r := range recs {
+		for pid := range descendantsOf(procs, snapshotLeftoverRoots(procs, r), r) {
+			if _, ok := descJob[pid]; !ok {
+				descJob[pid] = leftRef{id: r.ID, run: r.Run}
+			}
+		}
+	}
 
 	type member struct {
 		p     TagProc
@@ -656,6 +688,13 @@ func SweepTagged(jobsDir, run string, steps map[string]StepEnd, runFinished bool
 				rec := s.rec
 				m.p, m.job, m.live, belongs = p, &rec, s.live, true
 				break
+			}
+		}
+		if m.job == nil && p.Job == "" {
+			if l, ok := descJob[p.PID]; ok && l.run == run && (p.Run == "" || p.Run == run) {
+				s := lookup(l.id)
+				rec := s.rec
+				m.job, m.live, belongs = &rec, s.live, true
 			}
 		}
 		if !belongs {
@@ -721,3 +760,154 @@ func SweepTagged(jobsDir, run string, steps map[string]StepEnd, runFinished bool
 	}
 	return out, nil
 }
+
+// snapshotRoots returns the pids of j's supervisor and recorded leftovers
+// that are in the table snapshot with their recorded start tokens. Taking
+// the roots from the snapshot, not from a later liveness check, keeps a job
+// that ends between the two from losing its descendants.
+func snapshotRoots(procs []TagProc, j Job) []int {
+	var roots []int
+	for _, p := range procs {
+		start := ""
+		if p.PID == j.SupervisorPID || slices.ContainsFunc(j.Leftovers, func(r ProcRef) bool { return r.PID == p.PID }) {
+			start = startOf(&p)
+		}
+		if start == "" {
+			continue
+		}
+		if p.PID == j.SupervisorPID && start == j.SupervisorStart {
+			roots = append(roots, p.PID)
+			continue
+		}
+		if slices.Contains(j.Leftovers, ProcRef{PID: p.PID, Start: start}) {
+			roots = append(roots, p.PID)
+		}
+	}
+	return roots
+}
+
+// snapshotLeftoverRoots is snapshotRoots for the recorded leftovers only.
+func snapshotLeftoverRoots(procs []TagProc, j Job) []int {
+	j.SupervisorPID = 0
+	return snapshotRoots(procs, j)
+}
+
+// otherJob reports whether p carries the tag of a job or run other than j.
+func otherJob(p TagProc, j Job) bool {
+	return (p.Job != "" && p.Job != j.ID) || (p.Run != "" && p.Run != j.Run)
+}
+
+// descendantsOf returns the pids that descend from roots by parent chain
+// through procs, roots excluded. The walk never enters a process that carries
+// another job's or run's tag (a nested job's processes are not j's).
+func descendantsOf(procs []TagProc, roots []int, j Job) map[int]bool {
+	children := map[int][]TagProc{}
+	for _, p := range procs {
+		children[p.PPID] = append(children[p.PPID], p)
+	}
+	out := map[int]bool{}
+	queue := slices.Clone(roots)
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, c := range children[cur] {
+			if out[c.PID] || slices.Contains(roots, c.PID) || otherJob(c, j) {
+				continue
+			}
+			out[c.PID] = true
+			queue = append(queue, c.PID)
+		}
+	}
+	return out
+}
+
+// leftoverRefs lists the live descendants of the supervisor self, except the
+// main child, that can be named by pid and start token. Processes of another
+// job are not included.
+func leftoverRefs(procs []TagProc, self, mainPID int, j Job) []ProcRef {
+	var out []ProcRef
+	desc := descendantsOf(procs, []int{self}, j)
+	for _, p := range procs {
+		if !desc[p.PID] || p.PID == mainPID {
+			continue
+		}
+		if start := startOf(&p); start != "" {
+			out = append(out, ProcRef{PID: p.PID, Start: start})
+		}
+	}
+	slices.SortFunc(out, func(a, b ProcRef) int { return a.PID - b.PID })
+	return out
+}
+
+// listBelow lists the live processes that descend from self. Linux replaces
+// it with a lister that reads the environment of those processes only.
+var listBelow = func(self int) ([]TagProc, error) {
+	procs, err := listProcs()
+	if err != nil {
+		return nil, err
+	}
+	return procsBelow(procs, self), nil
+}
+
+// procsBelow returns the processes of procs that descend from self by plain
+// parent links, self excluded. It applies no tag filter: the job's own tagged
+// main child and a nested job's processes are both listed, so the sampler can
+// subtract a nested subtree it sees. splitTree and leftoverRefs apply the
+// job-aware rule to the result.
+func procsBelow(procs []TagProc, self int) []TagProc {
+	rows := make([]procRow, len(procs))
+	for i, p := range procs {
+		rows[i] = procRow{pid: p.PID, ppid: p.PPID}
+	}
+	below := map[int]bool{}
+	for _, pid := range walkBelow(rows, self, 0) {
+		below[pid] = true
+	}
+	var out []TagProc
+	for _, p := range procs {
+		if below[p.PID] {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// procRow is one process of a table walk: its pid, parent and owner uid.
+type procRow struct {
+	pid, ppid int
+	uid       uint32
+}
+
+// walkBelow returns the pids that descend from self by parent links through
+// the rows owned by uid, self excluded, in breadth-first order. A process of
+// another user is neither listed nor walked through, like listProcs, which
+// keeps only the user's processes: those are the ones that can be signalled.
+func walkBelow(rows []procRow, self int, uid uint32) []int {
+	children := map[int][]int{}
+	for _, r := range rows {
+		if r.uid == uid {
+			children[r.ppid] = append(children[r.ppid], r.pid)
+		}
+	}
+	var out []int
+	seen := map[int]bool{self: true}
+	queue := []int{self}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, c := range children[cur] {
+			if seen[c] {
+				continue
+			}
+			seen[c] = true
+			out = append(out, c)
+			queue = append(queue, c)
+		}
+	}
+	return out
+}
+
+// supervisorAdopts says whether a supervisor adopts and reaps orphaned
+// descendants. It is true except in the test binary, whose own children an
+// in-process supervisor must leave alone.
+var supervisorAdopts = true

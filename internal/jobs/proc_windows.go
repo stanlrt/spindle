@@ -89,3 +89,10 @@ func taskkill(pid int) error {
 	}
 	return nil
 }
+
+// Windows has no subreaper, so there is nothing to reap.
+func setSubreaper(on bool) error { return nil }
+
+func startReaper(mainPID int) (stop func()) { return func() {} }
+
+func reapRest() {}
