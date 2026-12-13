@@ -74,7 +74,7 @@ transport. Models plan, implement, review, fix, and talk to the human.
 | `spindle run -- <cmd>` | Launch a background job; record PID, start time, tree SHA, deadline. |
 | `spindle jobs` / `spindle stop <job>` | List jobs; stop one by its recorded PID. |
 | `spindle check` | Stop-hook entry point: non-zero with the ready steps if the agent must not end its turn. Reports only: writes nothing and runs no step. |
-| `spindle status` | Progress by estimated work, ETA range, cost, critical path (§3.9). |
+| `spindle status` | Progress as percent of weighted steps, running and next steps, cost so far (§3.9). |
 | `spindle models` | Effective model per role and the config layer that set it. |
 | `spindle bench` | Run the same plan under two configurations and compare tokens, cost, fix rounds, wall time (§13.1). |
 | `spindle handoff-out` / `spindle integrate <task>` | Implementer side / controller side of the handoff contract (§7). |
@@ -248,9 +248,12 @@ steps, produced/consumed symbols, path classes) and priced from this repo's
 logged history (median of similar steps by type, size, module), plus
 expected fix rounds from first-pass review rates. Remaining time follows the
 critical path of the step graph, not the sum. The estimate is re-computed
-after every step; output shows percent of estimated work, an ETA range and
-cost so far / to go. Cold start uses built-in defaults until about three runs
-of history exist.
+after every step. Status output shows percent of work (each step weighted
+by its estimated size; equal weights at cold start) and cost so far. No ETA
+is shown: step times vary too much (fix rounds, escalations, human and
+queue waits) for a time prediction to be trusted. Time estimates stay
+internal (critical path, bench) until logged predicted-vs-actual error
+shows they are reliable.
 
 Per-step metrics use OpenTelemetry GenAI semantic-convention names where
 they apply (`gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`,
@@ -266,7 +269,7 @@ Status reaches the human without being asked, driven by events and by the
 human's return, never by a timer:
 
 - **Statusline:** the engine rewrites `.spindle/status.json` atomically on
-  every state change (`percent`, `batch`, `running`, `next`, `eta`,
+  every state change (`percent`, `batch`, `running`, `next`,
   `needs_human`); `spindle status --line` renders it as one line. Spindle
   never replaces an existing statusline. `spindle install`: with no
   statusline, installs `spindle statusline` (minimal renderer); with any

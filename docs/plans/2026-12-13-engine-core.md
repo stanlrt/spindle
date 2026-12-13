@@ -98,7 +98,7 @@ corrected list); the writing-plans skill emits `risk` on every leaf.
 UI checks, CI watching, forge adapters, executors other than the shared tree,
 harness detection (`spindle init`), installer, templates and skills (order of
 work 3–6), rulings classification (§4.7, needs structured reports from step
-3), estimates (`spindle status` ETA), the run-flag config layer (§6), and the
+3), estimates (time predictions; no ETA is shown, spec §3.9), the run-flag config layer (§6), and the
 schema/infra final checks of §3.3 step 5 (configure them as class gates until
 then). Harness capabilities that this slice needs (advisor, resume) come from
 config keys with safe defaults.
