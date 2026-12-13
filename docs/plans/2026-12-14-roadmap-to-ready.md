@@ -180,7 +180,7 @@ day. **L** is 1.5–4M tokens and 1–3 days. These are guesses scaled from
 |---|---|---|---|---|
 | 0 | Finish engine-core: W1 round 3, W4 (shrunken), final gate, merge | in flight | – | fork flow |
 | 1a | **fuzz** PR: adapter seam and invariant fuzzer against the current engine | S | 0 | fork flow |
-| 1b | **claude-code-min** PR: 8 templates, 3 skills, CC plugin and hooks, statusline, build-from-source `install.sh`, run-state `schema` field with refuse-on-mismatch | M | 0 | fork flow, parallel with 1a |
+| 1b | **claude-code-min** PR: 8 templates, 3 skills, CC plugin and hooks, statusline, build-from-source `install.sh`, run-state `schema` field with refuse-on-mismatch, idle-job alert (no CPU and no output for N min sets a `status.json` alert naming what the job waits on) | M | 0 | fork flow, parallel with 1a |
 | R1 | **Usable on Claude Code**: install the pinned binary; one quick-mode shakedown run | S | 1a, 1b | spindle |
 | 2 | **statechart** PR, staged (section 6) | L | R1 | **spindle** |
 | 2b | **skills-rest** PR: brainstorming, finishing, debugging and TDD ports | M | R1 | spindle, separate worktree, parallel with 2 |
