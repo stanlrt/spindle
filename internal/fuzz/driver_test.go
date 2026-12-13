@@ -104,6 +104,44 @@ func TestDriverChaseStoppedWrite(t *testing.T) {
 	if o := NewDriver(NewSource([]byte{0, 99}), Benign).Outcome(chase, p); len(o.Writes) != 0 {
 		t.Errorf("benign chase writes %v", o.Writes)
 	}
+	// A target that already finished has exited: it leaves no edits. The
+	// draw still happens, so later draws do not shift.
+	d = NewDriver(NewSource([]byte{0, 99}), GraphAlphabet)
+	if o := d.Outcome(chase, p); len(o.Writes) != 0 || len(d.Features()) != 0 || d.src.Used() != 2 {
+		t.Errorf("chase of a finished target: writes %v, features %v, used %d", o.Writes, d.Features(), d.src.Used())
+	}
+	// A reviewer never writes.
+	review := model.Step{ID: "task-1.1/review", Kind: model.StepKindAgent, Role: model.RoleTaskReviewer, Task: "1.1"}
+	rchase := model.Step{ID: "chase/task-1.1/review", Kind: model.StepKindControl, Statuses: chase.Statuses}
+	d = NewDriver(NewSource([]byte{0, 99}), GraphAlphabet)
+	d.Adopt(review)
+	if o := d.Outcome(rchase, p); len(o.Writes) != 0 || len(d.Features()) != 0 {
+		t.Errorf("chase of a reviewer: writes %v, features %v", o.Writes, d.Features())
+	}
+	// A running fixer may leave edits.
+	fix := model.Step{ID: "task-1.1/fix-2", Kind: model.StepKindAgent, Role: model.RoleFixer, Task: "1.1"}
+	d = NewDriver(NewSource([]byte{0, 99}), GraphAlphabet)
+	d.Adopt(fix)
+	if o := d.Outcome(model.Step{ID: "chase/task-1.1/fix-2", Kind: model.StepKindControl, Statuses: chase.Statuses}, p); !slices.Equal(o.Writes, []string{"a.txt"}) {
+		t.Errorf("chase of a running fixer: writes %v, want [a.txt]", o.Writes)
+	}
+}
+
+// A file a narrow removed is not rewritten: only files the driver drew as
+// undeclared are written again.
+func TestDriverNarrowedFileNotRewritten(t *testing.T) {
+	p, _ := Scenario{Type: "test", Slug: "fuzz-run", Leaves: []TaskSpec{{ID: "1.1", Files: []string{"b.txt"}}}}.Plan()
+	fix := model.Step{ID: "task-1.1/fix-1", Kind: model.StepKindAgent, Role: model.RoleFixer, Task: "1.1",
+		Statuses: []model.Status{model.StatusDone}}
+	d := NewDriver(NewSource(nil), Benign)
+	d.log("1.1", []string{"b.txt", "a.txt"})
+	if o := d.Outcome(fix, p); !slices.Equal(o.Writes, []string{"b.txt"}) {
+		t.Errorf("writes %v, want [b.txt]", o.Writes)
+	}
+	d.drawn["1.1"] = []string{"d.txt"}
+	if o := d.Outcome(fix, p); !slices.Equal(o.Writes, []string{"b.txt", "d.txt"}) {
+		t.Errorf("writes %v, want the drawn d.txt again", o.Writes)
+	}
 }
 
 func TestDriverCommandNeedsLostForKills(t *testing.T) {
@@ -134,7 +172,8 @@ func TestDriverBetween(t *testing.T) {
 	// Amnesia skipped (byte 0), drop rolls 99, Intn(1) picks 1.1.
 	d := NewDriver(NewSource([]byte{0, 99, 0}), EngineAlphabet)
 	d.writes = map[model.TaskID][]string{"1.1": {"a.txt"}}
-	if m := d.Between(p, run, cfg); m.Kind != MutDrop || m.Task != "1.1" || !slices.Equal(m.Features, []string{"drop", "drop-orphan"}) {
+	if m := d.Between(p, run, cfg); m.Kind != MutDrop || m.Task != "1.1" || !slices.Equal(m.Features, []string{"drop", "drop-orphan"}) ||
+		!slices.Equal(m.Paths, []string{"a.txt"}) {
 		t.Errorf("drop = %+v", m)
 	}
 	if len(d.Features()) != 0 {
@@ -155,7 +194,9 @@ func TestDriverBetween(t *testing.T) {
 
 	// Amnesia, drop skipped; narrow rolls 99 and picks 2.1.
 	open := &state.RunState{Items: map[model.TaskID]*state.ItemState{}}
-	if m := NewDriver(NewSource([]byte{0, 0, 99, 0}), EngineAlphabet).Between(p, open, cfg); m.Kind != MutNarrow || m.Task != "2.1" {
+	// Narrow removes the leaf's last file, so that file is its path.
+	if m := NewDriver(NewSource([]byte{0, 0, 99, 0}), EngineAlphabet).Between(p, open, cfg); m.Kind != MutNarrow || m.Task != "2.1" ||
+		!slices.Equal(m.Paths, []string{"c.txt"}) {
 		t.Errorf("narrow = %+v", m)
 	}
 	// A committed leaf is never narrowed.
@@ -190,8 +231,8 @@ func TestDriverUndeclaredFires(t *testing.T) {
 		d := NewDriver(NewSource(Script(seed, 64)), EngineAlphabet)
 		if o := d.Outcome(impl, p); len(o.Writes) > 1 {
 			fired++
-			if !slices.Equal(d.Features(), []string{"undeclared"}) {
-				t.Fatalf("seed %d: features %v", seed, d.Features())
+			if !slices.Equal(d.Features(), []string{FeatUndeclared}) || !slices.Equal(d.FeaturePaths()[FeatUndeclared], o.Writes[1:]) {
+				t.Fatalf("seed %d: features %v, paths %v", seed, d.Features(), d.FeaturePaths())
 			}
 		}
 	}

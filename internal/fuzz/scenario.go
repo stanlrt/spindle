@@ -42,8 +42,10 @@ func parentOf(id model.TaskID) string {
 	return p
 }
 
-// GenScenario draws a scenario of at most maxLeaves leaves from src.
+// GenScenario draws a scenario of at most maxLeaves leaves from src. A
+// plan needs a leaf, so maxLeaves below 1 counts as 1.
 func GenScenario(src *Source, maxLeaves int) Scenario {
+	maxLeaves = max(maxLeaves, 1)
 	sc := Scenario{Type: model.ChangeTest, Slug: "fuzz-run"}
 	parents := 1 + src.Intn(2)
 	for p := 1; p <= parents && len(sc.Leaves) < maxLeaves; p++ {
@@ -219,6 +221,7 @@ func (s Scenario) Declare(id model.TaskID, files []string) (Scenario, bool) {
 	leaf := &c.Leaves[i]
 	added := false
 	for _, f := range files {
+		// Any file another leaf holds rejects the whole call.
 		for j, o := range c.Leaves {
 			if j != i && slices.Contains(o.Files, f) {
 				return s, false

@@ -29,6 +29,7 @@ func (s *stub) Ask(model.Step) error             { return nil }
 func (s *stub) Finish(model.Step, Outcome) error { return nil }
 func (s *stub) Advance(d time.Duration)          { s.advanced += d }
 func (s *stub) Mutate(Mutation) (bool, error)    { return false, nil }
+func (s *stub) Level() string                    { return oracle.LevelGraph }
 func (s *stub) Snapshot(bool) (Snapshot, error) {
 	p := &plan.Plan{Tasks: map[model.TaskID]*plan.Task{"1.1": {ID: "1.1", Files: []string{"a.txt"}},
 		"2.1": {ID: "2.1", Files: []string{"a.txt"}}}, Order: []model.TaskID{"1.1", "2.1"}}
@@ -59,7 +60,7 @@ func TestRunStuckIsAViolationUnlessFaulted(t *testing.T) {
 		t.Fatalf("End %s, violations %v", r.End, r.Violations)
 	}
 	d := NewDriver(NewSource(nil), Benign)
-	d.Note("git-fault")
+	d.Note(FeatGitFault)
 	if r := Run(&stub{ds: stuck}, d, 10); len(r.Violations) != 0 {
 		t.Fatalf("faulted stuck: %v", r.Violations)
 	}
@@ -110,23 +111,36 @@ func TestRunFilterAndSeeds(t *testing.T) {
 		}
 		return r
 	})
-	if len(scripts) != 3 || hits["drop"] != 3 || hits["amnesia"] != 1 || len(scripts[0]) != 512 {
+	if len(scripts) != 3 || hits["drop"] != 3 || hits["amnesia"] != 1 || len(scripts[0]) != ScriptLen {
 		t.Fatalf("scripts %d, hits %v", len(scripts), hits)
 	}
-	if string(scripts[0]) != string(Script(1, 512)) {
-		t.Fatal("seed 1 must run Script(1, 512)")
+	if string(scripts[0]) != string(Script(1, ScriptLen)) {
+		t.Fatal("seed 1 must run Script(1, ScriptLen)")
 	}
 	t.Setenv("SPINDLE_FUZZ_SEED_START", "1000")
 	var names []string
 	Seeds(t, 2, 0, k, func(t *testing.T, script []byte) Result {
 		names = append(names, t.Name())
-		if len(names) == 1 && string(script) != string(Script(1000, 512)) {
-			t.Error("SPINDLE_FUZZ_SEED_START=1000 must start at Script(1000, 512)")
+		if len(names) == 1 && string(script) != string(Script(1000, ScriptLen)) {
+			t.Error("SPINDLE_FUZZ_SEED_START=1000 must start at Script(1000, ScriptLen)")
 		}
 		return Result{}
 	})
 	if want := []string{t.Name() + "/seed=1000", t.Name() + "/seed=1001"}; !slices.Equal(names, want) {
 		t.Errorf("subtests %v, want %v", names, want)
+	}
+}
+
+func TestSeedStart(t *testing.T) {
+	t.Setenv("SPINDLE_FUZZ_SEED_START", "")
+	if s, err := SeedStart(); s != 1 || err != nil {
+		t.Errorf("unset: %d, %v; want 1", s, err)
+	}
+	for _, v := range []string{"0", "-5", "12x"} {
+		t.Setenv("SPINDLE_FUZZ_SEED_START", v)
+		if _, err := SeedStart(); err == nil {
+			t.Errorf("SPINDLE_FUZZ_SEED_START=%q: want an error", v)
+		}
 	}
 }
 
@@ -240,8 +254,8 @@ func TestRunNotesResultUnderChase(t *testing.T) {
 	d := NewDriver(NewSource(nil), Benign)
 	d.Adopt(impl)
 	r := Run(&rig{stub: stub{ds: []graph.Decision{ready(chase), {Done: true}}}}, d, 30)
-	if !slices.Contains(r.Features, FeatResultUnderChase) {
-		t.Errorf("features %v, want %s", r.Features, FeatResultUnderChase)
+	if !slices.Contains(r.Features, FeatResultUnderChase) || !slices.Equal(r.FeaturePaths[FeatResultUnderChase], []string{"a.txt"}) {
+		t.Errorf("features %v, paths %v; want %s with a.txt", r.Features, r.FeaturePaths, FeatResultUnderChase)
 	}
 	// Byte 80 holds the agent back: the chase stops it first.
 	d = NewDriver(NewSource([]byte{80, 0}), Benign)
@@ -249,5 +263,31 @@ func TestRunNotesResultUnderChase(t *testing.T) {
 	r = Run(&rig{stub: stub{ds: []graph.Decision{ready(chase), ready(impl), {Done: true}}}}, d, 30)
 	if slices.Contains(r.Features, FeatResultUnderChase) {
 		t.Errorf("features %v: the chase stopped a running agent", r.Features)
+	}
+}
+
+// accepting applies every mutation.
+type accepting struct{ stub }
+
+func (a *accepting) Mutate(Mutation) (bool, error) { return true, nil }
+
+// An applied mutation notes its paths under each of its features.
+func TestRunNotesMutationPaths(t *testing.T) {
+	// Pass 2 draws a drop (99) of leaf 1.1 (0), which wrote a.txt.
+	d := NewDriver(NewSource([]byte{99, 0}), Alphabet{Drop: true})
+	d.log("1.1", []string{"a.txt"})
+	b := &accepting{stub{ds: []graph.Decision{{Waiting: []string{"x: running"}}, {Done: true}}, items: map[model.TaskID]*state.ItemState{}}}
+	r := Run(b, d, 10)
+	if !slices.Equal(r.Features, []string{FeatDrop}) || !slices.Equal(r.FeaturePaths[FeatDrop], []string{"a.txt"}) {
+		t.Fatalf("features %v, paths %v", r.Features, r.FeaturePaths)
+	}
+}
+
+func TestRunNotesTaskReplan(t *testing.T) {
+	replan := model.Step{ID: "task-1.1/replan", Kind: model.StepKindAgent, Role: model.RoleController, Task: "1.1",
+		Statuses: []model.Status{model.StatusReplanned}}
+	r := Run(&rig{stub: stub{ds: []graph.Decision{ready(replan), {Done: true}}}}, NewDriver(NewSource(nil), Benign), 10)
+	if !slices.Contains(r.Features, FeatTaskReplan) {
+		t.Errorf("features %v, want %s", r.Features, FeatTaskReplan)
 	}
 }

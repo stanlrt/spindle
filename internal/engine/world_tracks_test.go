@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -77,20 +78,20 @@ func TestWorldTracksEngine(t *testing.T) {
 	done := false
 	for seed := uint64(1); seed <= 5; seed++ {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
-			script := fuzz.Script(seed, 512)
+			script := fuzz.Script(seed, fuzz.ScriptLen)
 			src := fuzz.NewSource(script)
-			b := newEngineBackend(t, fuzz.GenScenario(src, 3))
+			b := newEngineBackend(t, fuzz.GenScenario(src, engineLeaves))
 			cfg, _, err := config.Load(b.e.root)
 			if err != nil {
 				t.Fatal(err)
 			}
-			l2 := fuzz.Run(b, fuzz.NewDriver(src, fuzz.GraphAlphabet), 150)
+			l2 := fuzz.Run(b, fuzz.NewDriver(src, fuzz.GraphAlphabet), enginePasses)
 			wsrc := fuzz.NewSource(script)
-			w, err := fuzz.NewWorld(fuzz.GraphMachine{}, cfg, fuzz.GenScenario(wsrc, 3), b.start)
+			w, err := fuzz.NewWorld(fuzz.GraphMachine{}, cfg, fuzz.GenScenario(wsrc, engineLeaves), b.start)
 			if err != nil {
 				t.Fatal(err)
 			}
-			l1 := fuzz.Run(w, fuzz.NewDriver(wsrc, fuzz.GraphAlphabet), 150)
+			l1 := fuzz.Run(w, fuzz.NewDriver(wsrc, fuzz.GraphAlphabet), enginePasses)
 
 			for _, line := range l2.Trace {
 				for _, id := range strings.Fields(line) {
@@ -103,10 +104,13 @@ func TestWorldTracksEngine(t *testing.T) {
 			}
 			done = done || l2.End == fuzz.EndDone
 
-			if i := firstDiff(l2.Trace, l1.Trace); i >= 0 || l1.End != l2.End {
+			switch i := firstDiff(l2.Trace, l1.Trace); {
+			case i >= 0:
 				t.Errorf("engine %s, world %s; first differing pass %d: engine %q, world %q\nengine:\n%s\nworld:\n%s",
 					l2.End, l1.End, i, at(l2.Trace, i), at(l1.Trace, i),
 					strings.Join(l2.Trace, "\n"), strings.Join(l1.Trace, "\n"))
+			case l1.End != l2.End:
+				t.Errorf("same trace, but the engine ends %s and the world %s\ntrace:\n%s", l2.End, l1.End, strings.Join(l2.Trace, "\n"))
 			}
 			if ev, wv := sharedViolations(l2.Violations), sharedViolations(l1.Violations); !slices.Equal(ev, wv) {
 				t.Errorf("violations differ:\nengine:\n%s\nworld:\n%s", strings.Join(ev, "\n"), strings.Join(wv, "\n"))
@@ -117,7 +121,7 @@ func TestWorldTracksEngine(t *testing.T) {
 			t.Logf("end %s, %d passes, features %v, shared violations %v", l2.End, len(l2.Trace), l2.Features, sharedViolations(l2.Violations))
 		})
 	}
-	for name := range worldTracksPaths {
+	for _, name := range slices.Sorted(maps.Keys(worldTracksPaths)) {
 		if !reached[name] {
 			t.Errorf("no seed reaches a %s", name)
 		}

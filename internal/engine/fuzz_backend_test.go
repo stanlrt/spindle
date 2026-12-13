@@ -28,8 +28,16 @@ import (
 	"github.com/stanlrt/spindle/internal/state"
 )
 
-// fuzzRunStep is the Step of a backend violation about the run as a whole.
-const fuzzRunStep = "-"
+// The shape of an engine-level episode. TestWorldTracksEngine runs the
+// World on the same shape, so both levels must use these.
+const (
+	engineLeaves = 3
+	enginePasses = 150
+)
+
+// benignTwoLeaf is the benign two-leaf scenario: 2.1 shares a.txt with 1.1.
+var benignTwoLeaf = fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: []fuzz.TaskSpec{
+	{ID: "1.1", Files: []string{"a.txt"}}, {ID: "2.1", Files: []string{"a.txt", "b.txt"}}}}
 
 // engineBackend is the fuzz.Backend over the real engine.
 type engineBackend struct {
@@ -122,24 +130,33 @@ func wrapEnv(e *env, sc fuzz.Scenario) *engineBackend {
 func runEngineScript(t *testing.T, script []byte) fuzz.Result {
 	t.Helper()
 	src := fuzz.NewSource(script)
-	sc := fuzz.GenScenario(src, 3)
-	b := newEngineBackend(t, sc)
-	return fuzz.Run(b, fuzz.NewDriver(src, fuzz.EngineAlphabet), 150)
+	b := newEngineBackend(t, fuzz.GenScenario(src, engineLeaves))
+	return fuzz.Run(b, fuzz.NewDriver(src, fuzz.EngineAlphabet), enginePasses)
 }
 
-// replaySeed replays a corpus seed: engine:<f> from testdata/fuzz/FuzzEngine,
-// graph:<f> from the fuzz package's testdata/fuzz/FuzzGraph.
+// runEngineScriptStaleChecked is runEngineScript with every Snapshot's
+// Stale cross-checked against the engine's own gate staleness.
+func runEngineScriptStaleChecked(t *testing.T, script []byte) fuzz.Result {
+	t.Helper()
+	src := fuzz.NewSource(script)
+	b := newEngineBackend(t, fuzz.GenScenario(src, engineLeaves))
+	return fuzz.Run(staleChecked{b, t}, fuzz.NewDriver(src, fuzz.EngineAlphabet), enginePasses)
+}
+
+// replaySeed replays a corpus seed: engine:<f> from testdata/engine-seeds
+// (a script a SPINDLE_FUZZ_OUT run wrote), graph:<f> from the fuzz
+// package's testdata/fuzz/FuzzGraph.
 func replaySeed(t *testing.T, seed string) fuzz.Result {
 	t.Helper()
 	kind, name, _ := strings.Cut(seed, ":")
 	switch kind {
-	case "engine":
-		script, err := fuzz.ReadCorpus(filepath.Join(testdataDir, "fuzz", "FuzzEngine", name))
+	case oracle.LevelEngine:
+		script, err := fuzz.ReadCorpus(filepath.Join(testdataDir, "engine-seeds", name))
 		if err != nil {
 			t.Fatal(err)
 		}
 		return runEngineScript(t, script)
-	case "graph":
+	case oracle.LevelGraph:
 		script, err := fuzz.ReadCorpus(filepath.Join(testdataDir, "..", "..", "fuzz", "testdata", "fuzz", "FuzzGraph", name))
 		if err != nil {
 			t.Fatal(err)
@@ -148,7 +165,7 @@ func replaySeed(t *testing.T, seed string) fuzz.Result {
 		if err != nil {
 			t.Fatal(err)
 		}
-		r, err := fuzz.RunGraphScript(cfg, script, time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC))
+		r, err := fuzz.RunGraphScript(cfg, script)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -160,10 +177,13 @@ func replaySeed(t *testing.T, seed string) fuzz.Result {
 
 func (b *engineBackend) root() string { return b.e.root }
 
+// Level is oracle.LevelEngine.
+func (b *engineBackend) Level() string { return oracle.LevelEngine }
+
 func (b *engineBackend) statePath() string { return filepath.Join(b.store.Dir, "state.json") }
 
 func (b *engineBackend) queueV(inv, detail string) {
-	b.queue = append(b.queue, oracle.Violation{Invariant: inv, Step: fuzzRunStep, Detail: detail})
+	b.queue = append(b.queue, oracle.Violation{Invariant: inv, Step: oracle.RunStep, Detail: detail})
 }
 
 // Next runs Check, Next and CheckAsk on one clock and queues the check-*
@@ -191,7 +211,7 @@ func (b *engineBackend) Next() (graph.Decision, error) {
 		return graph.Decision{}, err
 	}
 	if len(cd.Ready) == 0 && len(d.Ready) > 0 {
-		b.queueV(oracle.CheckBlocks, "Check had no ready step; Next has "+strings.Join(readyOf(d), ", "))
+		b.queueV(oracle.CheckBlocks, "Check had no ready step; Next has "+strings.Join(oracle.ReadyIDs(d), ", "))
 	}
 	ids, err := CheckAsk(ctx, b.root(), o)
 	if err != nil {
@@ -231,14 +251,6 @@ func (b *engineBackend) Next() (graph.Decision, error) {
 		}
 	}
 	return d, nil
-}
-
-func readyOf(d graph.Decision) []string {
-	out := make([]string, len(d.Ready))
-	for i, a := range d.Ready {
-		out[i] = a.Step.ID
-	}
-	return out
 }
 
 // write writes each file as "<step> <n>" and records it in last.
@@ -350,7 +362,7 @@ func (b *engineBackend) finishAgent(ctx context.Context, s model.Step, o fuzz.Ou
 		body.WriteString("tests = \"true\"\n")
 	}
 	if o.Severity != "" {
-		cite := "a.txt"
+		cite := fuzz.FallbackCite
 		if pl, err := plan.ParseFile(b.planPath); err == nil {
 			if t := pl.Tasks[s.Task]; t != nil && len(t.Files) > 0 {
 				cite = t.Files[0]
@@ -506,7 +518,7 @@ func (b *engineBackend) Snapshot(done bool) (fuzz.Snapshot, error) {
 		return fuzz.Snapshot{}, err
 	}
 	if !bytes.Equal(raw, append(enc, '\n')) {
-		snap.Extra = append(snap.Extra, oracle.Violation{Invariant: oracle.RoundTrip, Step: fuzzRunStep,
+		snap.Extra = append(snap.Extra, oracle.Violation{Invariant: oracle.RoundTrip, Step: oracle.RunStep,
 			Detail: "state.json differs from the indented encoding of its load"})
 	}
 	for _, id := range sortedKeys(rs.Steps) {
@@ -542,7 +554,7 @@ func (b *engineBackend) Snapshot(done bool) (fuzz.Snapshot, error) {
 		for _, id := range pl.Leaves() {
 			if !slices.ContainsFunc(snap.Commits, func(c oracle.Commit) bool { return c.Task == id }) {
 				snap.Extra = append(snap.Extra, oracle.Violation{Invariant: oracle.TerminalPhase, Step: "task-" + string(id),
-					Detail: "plan leaf has no task commit at finish"})
+					Detail: engineOnlyTerminal})
 			}
 		}
 	}
@@ -660,14 +672,12 @@ func (b *engineBackend) lost(ctx context.Context) ([]string, error) {
 }
 
 func TestEngineBackendBenignRun(t *testing.T) {
-	sc := fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: []fuzz.TaskSpec{
-		{ID: "1.1", Files: []string{"a.txt"}}, {ID: "2.1", Files: []string{"a.txt", "b.txt"}}}}
-	b := newEngineBackend(t, sc)
-	r := fuzz.Run(b, fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign), 150)
+	b := newEngineBackend(t, benignTwoLeaf)
+	r := fuzz.Run(b, fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign), enginePasses)
 	if r.End != fuzz.EndDone {
 		t.Fatalf("end %s, %v\n%s", r.End, r.Violations, strings.Join(r.Trace, "\n"))
 	}
-	fuzz.Judge(t, r, fuzzBenignKnown(t))
+	fuzz.Judge(t, r, fuzz.MustLoadKnown(t, filepath.Join(testdataDir, "known-failing.txt")))
 	if n := strings.Count(b.e.git("log", "--format=%B"), "Spindle-Task: "); n != 2 {
 		t.Fatalf("%d task commits, want 2", n)
 	}
@@ -720,7 +730,7 @@ func TestEngineBackendStaleAgreesWithEngine(t *testing.T) {
 		{ID: "1.1", Files: []string{"a.txt"}}, {ID: "2.1", Files: []string{"b.txt", "c.txt"}}}}
 	b := newEngineBackend(t, sc)
 	c := staleChecked{b, t}
-	if r := fuzz.Run(c, fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign), 150); r.End != fuzz.EndDone {
+	if r := fuzz.Run(c, fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign), enginePasses); r.End != fuzz.EndDone {
 		t.Fatalf("end %s: %v", r.End, r.Violations)
 	}
 	snapStale := func(want bool) {
@@ -746,30 +756,4 @@ func TestEngineBackendStaleAgreesWithEngine(t *testing.T) {
 		t.Fatalf("drop: %v %v", ok, err)
 	}
 	snapStale(false)
-}
-
-func TestEngineBackendStaleAgreesOnFuzzedRuns(t *testing.T) {
-	for seed := 1; seed <= 4; seed++ {
-		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
-			src := fuzz.NewSource(fuzz.Script(uint64(seed), 512))
-			b := newEngineBackend(t, fuzz.GenScenario(src, 3))
-			r := fuzz.Run(staleChecked{b, t}, fuzz.NewDriver(src, fuzz.EngineAlphabet), 150)
-			t.Logf("end %s after %d passes, features %v", r.End, r.Passes, r.Features)
-			for _, v := range r.Violations {
-				t.Logf("  %s", v)
-			}
-		})
-	}
-}
-
-// fuzzBenignKnown is the known-failing entry the benign run hits: the engine
-// gap where CheckAsk ignores a running finish step. Task 11 adds the same
-// line to testdata/known-failing.txt.
-func fuzzBenignKnown(t *testing.T) oracle.KnownFailing {
-	t.Helper()
-	k, err := oracle.ParseKnownFailing("check-ask-finish | check-ask | - | no ids while finish | - | check-ask-finish\n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return k
 }

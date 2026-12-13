@@ -15,17 +15,28 @@ import (
 	"github.com/stanlrt/spindle/internal/state"
 )
 
+// faults maps each feature a pin's hand-made faults stand for to the paths
+// they left unowned.
+type faults map[string][]string
+
+// note records f on d.
+func (f faults) note(d *fuzz.Driver) {
+	for feat, paths := range f {
+		d.NotePaths(feat, paths...)
+	}
+}
+
 // autopilot finishes a running run benignly, adopting running agent steps.
-func autopilot(e *env, features ...string) fuzz.Result {
+func autopilot(e *env, f faults) fuzz.Result {
 	d := fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign)
-	d.Note(features...)
+	f.note(d)
 	_, rs := e.rs()
 	for _, id := range sortedKeys(rs.Steps) {
 		if r := rs.Steps[id]; r.State == state.StepRunning && r.Kind == model.StepKindAgent {
 			d.Adopt(model.Step{ID: r.ID, Kind: r.Kind, Role: r.Role, Task: r.Task, Statuses: r.Statuses})
 		}
 	}
-	return fuzz.Run(attachEngineBackend(e), d, 150)
+	return fuzz.Run(attachEngineBackend(e), d, enginePasses)
 }
 
 // dropTo is dropTask2 without its last pass, so a pin can act between the
@@ -40,9 +51,42 @@ func dropTo(e *env, write func()) {
 	e.write("plan.md", planText("feat", "demo", r3parent("1"), r3leaf("1.1", "b.txt"), r3parent("3"), r3leaf("3.1", "a.txt")))
 }
 
-// engineSeed replays the engine episode of fuzz.Script(seed, 512).
+// engineSeed replays the engine episode of fuzz.Script(seed, ScriptLen).
+// A driver or generator change can reshape the episode, so a stale seed
+// pin may mean drift rather than a fix.
 func engineSeed(seed uint64) func(t *testing.T) fuzz.Result {
-	return func(t *testing.T) fuzz.Result { return runEngineScript(t, fuzz.Script(seed, 512)) }
+	return func(t *testing.T) fuzz.Result { return runEngineScript(t, fuzz.Script(seed, fuzz.ScriptLen)) }
+}
+
+// driveTo finishes every ready step of b benignly, with the outcomes in
+// override for their steps, until each override has run. It fails t when
+// an override never becomes ready.
+func driveTo(t *testing.T, b *engineBackend, override map[string]fuzz.Outcome) {
+	t.Helper()
+	benign := fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign)
+	for pass := 0; pass < 20 && len(override) > 0; pass++ {
+		d, err := b.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, err := b.Snapshot(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range d.Ready {
+			o, ok := override[a.Step.ID]
+			if !ok {
+				o = benign.Outcome(a.Step, snap.Plan)
+			}
+			delete(override, a.Step.ID)
+			if err := b.Finish(a.Step, o); err != nil {
+				t.Fatalf("finish %s: %v", a.Step.ID, err)
+			}
+		}
+	}
+	if len(override) > 0 {
+		t.Fatalf("steps never ready: %v", slices.Sorted(maps.Keys(override)))
+	}
 }
 
 // chaseAfterDone starts the sequential-final-checks stall with both final
@@ -69,7 +113,7 @@ var pinned = map[string]func(t *testing.T) fuzz.Result{
 		e.reportFor(fix, writerDone)
 		e.mustDone("final/fix-1", "", DoneOpts{})
 		e.mustDone("chase/final/fix-1", model.StatusStopped, DoneOpts{})
-		return autopilot(e, fuzz.FeatResultUnderChase)
+		return autopilot(e, faults{fuzz.FeatResultUnderChase: {"a.txt"}})
 	},
 	// D1, review shape: final/refactor passes while its chase is out; the
 	// chase record stays running, so finish becomes ready next to it.
@@ -81,59 +125,53 @@ var pinned = map[string]func(t *testing.T) fuzz.Result{
 		e.step(e.next(), "chase/final/refactor")
 		e.reportFor(refactor, reviewPass)
 		e.mustDone("final/refactor", "", DoneOpts{})
-		return autopilot(e, fuzz.FeatResultUnderChase)
+		return autopilot(e, faults{fuzz.FeatResultUnderChase: nil})
 	},
-	"D2":   engineSeed(41),
-	"W1-b": engineSeed(18),
+	// D2: a drop re-emits plan-review, the harness starts it, and in the
+	// same pass task-<id>/replan finishes replanned and deletes the running
+	// plan-review, so it is ready again while the first one is out.
+	"D2": engineSeed(41),
+	// W1-b: task 1.1 declares [b.txt, a.txt] and writes both; a narrow
+	// removes a.txt, so the task commit takes b.txt only and no leaf owns
+	// a.txt.
+	"W1-b": func(t *testing.T) fuzz.Result {
+		sc := fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: []fuzz.TaskSpec{{ID: "1.1", Files: []string{"b.txt", "a.txt"}}}}
+		b := newEngineBackend(t, sc)
+		driveTo(t, b, map[string]fuzz.Outcome{
+			"task-1.1/implement": {Status: model.StatusDone, Writes: []string{"b.txt", "a.txt"}},
+		})
+		if ok, err := b.Mutate(fuzz.Mutation{Kind: fuzz.MutNarrow, Task: "1.1"}); err != nil || !ok {
+			t.Fatalf("narrow: %v %v", ok, err)
+		}
+		d := fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign)
+		faults{fuzz.FeatNarrow: {"a.txt"}}.note(d)
+		return fuzz.Run(b, d, enginePasses)
+	},
 	// W1-N3: task-1.1/code-check fails and task-1.1/fix-1 writes b.txt plus
 	// the undeclared c.txt. Only implement results are promoted, so c.txt
 	// never reaches a task review or the task commit.
 	"W1-N3": func(t *testing.T) fuzz.Result {
 		sc := fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: []fuzz.TaskSpec{{ID: "1.1", Files: []string{"b.txt"}}}}
 		b := newEngineBackend(t, sc)
-		benign := fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign)
-		override := map[string]fuzz.Outcome{
+		driveTo(t, b, map[string]fuzz.Outcome{
 			"task-1.1/implement":  {Status: model.StatusDone, Writes: []string{"b.txt"}},
 			"task-1.1/code-check": {Exit: 1},
 			"task-1.1/fix-1":      {Status: model.StatusDone, Writes: []string{"b.txt", "c.txt"}},
-		}
-		for pass := 0; pass < 20 && len(override) > 0; pass++ {
-			d, err := b.Next()
-			if err != nil {
-				t.Fatal(err)
-			}
-			snap, err := b.Snapshot(false)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, a := range d.Ready {
-				o, ok := override[a.Step.ID]
-				if !ok {
-					o = benign.Outcome(a.Step, snap.Plan)
-				}
-				delete(override, a.Step.ID)
-				if err := b.Finish(a.Step, o); err != nil {
-					t.Fatalf("finish %s: %v", a.Step.ID, err)
-				}
-			}
-		}
-		if len(override) > 0 {
-			t.Fatalf("steps never ready: %v", slices.Sorted(maps.Keys(override)))
-		}
+		})
 		d := fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign)
-		d.Note("undeclared")
-		return fuzz.Run(b, d, 150)
+		faults{fuzz.FeatUndeclared: {"c.txt"}, fuzz.FeatUndeclaredFix: {"c.txt"}}.note(d)
+		return fuzz.Run(b, d, enginePasses)
 	},
 	"W1-a": func(t *testing.T) fuzz.Result {
 		e := newEnv(t)
 		e.dropTask2(func() { e.write("c.txt", "C\n") }, r3parent("3"), r3leaf("3.1", "a.txt"))
-		return autopilot(e, "drop", "drop-orphan")
+		return autopilot(e, faults{fuzz.FeatDrop: {"c.txt"}, fuzz.FeatDropOrphan: {"c.txt"}})
 	},
 	"W1-N1": func(t *testing.T) fuzz.Result {
 		e := newEnv(t)
 		dropTo(e, func() { e.write("b.txt", "B\n"); e.write("c.txt", "C\n") })
 		e.agentDone(e.next(), "plan-review", reviewPass)
-		return autopilot(e, "undeclared", "drop")
+		return autopilot(e, faults{fuzz.FeatUndeclared: {"c.txt"}, fuzz.FeatDrop: {"b.txt", "c.txt"}})
 	},
 	"W1-N2": func(t *testing.T) fuzz.Result {
 		e := newEnv(t)
@@ -149,20 +187,34 @@ var pinned = map[string]func(t *testing.T) fuzz.Result{
 			t.Fatal(err)
 		}
 		e.agentDone(d, "plan-review", reviewPass)
-		return autopilot(e, "drop", "git-fault")
+		return autopilot(e, faults{fuzz.FeatDrop: {"a.txt"}, fuzz.FeatGitFault: nil})
 	},
-	// The benign two-leaf run: CheckAsk returns no ids while finish runs.
+	// The benign two-leaf run (task-9-report.md): CheckAsk returns no ids
+	// while finish runs. It repeats TestEngineBackendBenignRun's episode;
+	// the duplicate run is cheap.
 	"check-ask-finish": func(t *testing.T) fuzz.Result {
-		sc := fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: []fuzz.TaskSpec{
-			{ID: "1.1", Files: []string{"a.txt"}}, {ID: "2.1", Files: []string{"a.txt", "b.txt"}}}}
-		return fuzz.Run(newEngineBackend(t, sc), fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign), 150)
+		return fuzz.Run(newEngineBackend(t, benignTwoLeaf), fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign), enginePasses)
 	},
 }
+
+// matchKey is what Match compares of an entry. Entries with one key cannot
+// be told apart by any violation.
+func matchKey(e oracle.KnownEntry) string {
+	return e.Invariant + "|" + strings.Join(e.Features, "+") + "|" + e.Detail
+}
+
+// seedPinned holds the pins that replay a fuzz seed, not a hand-made
+// scenario.
+var seedPinned = map[string]bool{"D2": true}
 
 func TestKnownFailingStillFail(t *testing.T) {
 	k, err := oracle.LoadKnownFailing(filepath.Join(testdataDir, "known-failing.txt"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	keys := map[string]string{}
+	for _, e := range k {
+		keys[e.ID] = matchKey(e)
 	}
 	for _, entry := range k {
 		t.Run(entry.ID, func(t *testing.T) {
@@ -175,15 +227,28 @@ func TestKnownFailingStillFail(t *testing.T) {
 			default:
 				t.Fatalf("%s has seed - and no pinned scenario", entry.ID)
 			}
+			// The reproducing violation must match this entry and no entry
+			// with another match key, so another defect cannot keep this
+			// line alive.
 			for _, v := range r.Violations {
-				if slices.Contains(k.Match(v, r.Features), entry.ID) {
-					t.Logf("still fails: %s", v)
-					return
+				ids := k.Match(v, r.Facts())
+				if !slices.Contains(ids, entry.ID) {
+					continue
 				}
+				others := slices.DeleteFunc(ids, func(id string) bool { return keys[id] == keys[entry.ID] })
+				if len(others) > 0 {
+					t.Logf("confounded: %s also matches %v", v, others)
+					continue
+				}
+				t.Logf("still fails: %s", v)
+				return
 			}
-			t.Errorf("STALE ENTRY %s (ref: %s): it no longer reproduces a %s violation (end %s, violations %v); "+
-				"the defect looks fixed, so remove its line from testdata/known-failing.txt and its pinned scenario, if any",
-				entry.ID, entry.Ref, entry.Invariant, r.End, r.Violations)
+			hint := "the defect looks fixed, so remove its line from testdata/known-failing.txt and its pinned scenario, if any"
+			if entry.Seed != "-" || seedPinned[entry.ID] {
+				hint = "the defect looks fixed, or the seed drifted after a driver or generator change: re-pin it before deleting the line"
+			}
+			t.Errorf("STALE ENTRY %s (ref: %s): it no longer reproduces a %s violation that only it explains (end %s, violations %v); %s",
+				entry.ID, entry.Ref, entry.Invariant, r.End, r.Violations, hint)
 		})
 	}
 	for _, id := range slices.Sorted(maps.Keys(pinned)) {

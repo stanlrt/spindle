@@ -16,6 +16,32 @@ type KnownEntry struct {
 	Ref           string
 }
 
+// The backend levels an episode runs at. A seeded entry matches only
+// episodes of its seed's level.
+const (
+	LevelEngine = "engine"
+	LevelGraph  = "graph"
+)
+
+// level is the level e's seed scopes it to, or "" for a seedless entry.
+func (e KnownEntry) level() string {
+	lvl, _, _ := strings.Cut(e.Seed, ":")
+	if lvl == "-" {
+		return ""
+	}
+	return lvl
+}
+
+// Facts is what an episode noted, which an entry is matched against.
+type Facts struct {
+	// Features are the noted features.
+	Features []string
+	// Paths maps a feature to the paths its faults left unowned.
+	Paths map[string][]string
+	// Level is the backend level the episode ran at.
+	Level string
+}
+
 // KnownFailing is the parsed known-failing list, in file order.
 type KnownFailing []KnownEntry
 
@@ -56,8 +82,11 @@ func ParseKnownFailing(src string) (KnownFailing, error) {
 		}
 		if f[2] != "-" {
 			e.Features = strings.Split(f[2], "+")
+			if slices.Contains(e.Features, "") {
+				return nil, fmt.Errorf("line %d: features %q have an empty segment", n, f[2])
+			}
 		}
-		if e.Seed != "-" && !strings.HasPrefix(e.Seed, "engine:") && !strings.HasPrefix(e.Seed, "graph:") {
+		if lvl, file, _ := strings.Cut(e.Seed, ":"); e.Seed != "-" && (lvl != LevelEngine && lvl != LevelGraph || file == "") {
 			return nil, fmt.Errorf("line %d: seed %q must be -, engine:<file> or graph:<file>", n, e.Seed)
 		}
 		if seen[e.ID] {
@@ -69,25 +98,81 @@ func ParseKnownFailing(src string) (KnownFailing, error) {
 	return out, nil
 }
 
-// Match returns, in file order, the ids of the entries whose invariant is
-// v's, whose features all appear in features, and whose detail is "*" or a
-// substring of v.Detail.
-func (k KnownFailing) Match(v Violation, features []string) []string {
-	var ids []string
+// Match returns, in file order, the ids of the entries that match v under
+// f. An entry matches when its invariant is v's, its seed's level (if any)
+// is f.Level, every feature of it is in f.Features, and its detail is "*"
+// or a substring of "<step>: <detail>" of v.
+//
+// A stuck violation that lists its uncommitted paths is scoped further: an
+// entry matches only when its features' paths in f.Paths hold one of those
+// paths, and the violation matches at all only when the matching entries'
+// paths together hold every one of them. So a fault in one task cannot mask
+// a stuck run another task caused.
+func (k KnownFailing) Match(v Violation, f Facts) []string {
+	var matched []KnownEntry
+	text := v.Step + ": " + v.Detail
 	for _, e := range k {
-		if e.Invariant != v.Invariant || (e.Detail != "*" && !strings.Contains(v.Detail, e.Detail)) {
+		if e.Invariant != v.Invariant || (e.Detail != "*" && !strings.Contains(text, e.Detail)) {
 			continue
 		}
-		ok := true
-		for _, f := range e.Features {
-			if !slices.Contains(features, f) {
-				ok = false
-				break
+		if lvl := e.level(); lvl != "" && lvl != f.Level {
+			continue
+		}
+		if !allIn(e.Features, f.Features) {
+			continue
+		}
+		matched = append(matched, e)
+	}
+	paths := UncommittedPaths(v)
+	var ids []string
+	covered := map[string]bool{}
+	for _, e := range matched {
+		if len(paths) == 0 {
+			ids = append(ids, e.ID)
+			continue
+		}
+		hit := false
+		for _, feat := range e.Features {
+			for _, p := range f.Paths[feat] {
+				if slices.Contains(paths, p) {
+					covered[p] = true
+					hit = true
+				}
 			}
 		}
-		if ok {
+		if hit {
 			ids = append(ids, e.ID)
 		}
 	}
+	for _, p := range paths {
+		if !covered[p] {
+			return nil
+		}
+	}
 	return ids
+}
+
+// uncommittedMarker precedes the path list in a stuck violation's detail.
+const uncommittedMarker = "uncommitted paths: "
+
+// UncommittedPaths returns the paths a stuck violation lists after
+// "uncommitted paths: ", or nil for any other violation.
+func UncommittedPaths(v Violation) []string {
+	if v.Invariant != Stuck {
+		return nil
+	}
+	_, rest, ok := strings.Cut(v.Detail, uncommittedMarker)
+	if !ok || rest == "" {
+		return nil
+	}
+	return strings.Split(rest, ", ")
+}
+
+func allIn(want, have []string) bool {
+	for _, w := range want {
+		if !slices.Contains(have, w) {
+			return false
+		}
+	}
+	return true
 }

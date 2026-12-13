@@ -5,6 +5,9 @@ on:
     - cron: "17 3 * * *"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: fuzz
   cancel-in-progress: false
@@ -47,13 +50,13 @@ jobs:
         run: |
           set -o pipefail
           go test ./internal/fuzz/ -run '^$' -fuzz '^FuzzGraph$' -fuzztime=10m -fuzzminimizetime=1s -timeout 20m 2>&1 | tee fuzz-out/fuzz-graph.log
+      # cancelled() also covers a job timeout.
       - name: Upload failing seeds and corpus
-        if: ${{ failure() }}
+        if: ${{ failure() || cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: fuzz-failures-${{ github.run_id }}
           path: |
             fuzz-out/
             internal/fuzz/testdata/fuzz/
-            internal/engine/testdata/fuzz/
           if-no-files-found: ignore

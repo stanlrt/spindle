@@ -9,7 +9,10 @@
 //   - Ask: the record half of Ask.
 //
 // Statechart stage 5 moves this glue into chart actions; the list above
-// names what moves. Promotion, drift, replans, sweeps, briefs, metrics and
+// names what moves. The World also calls graph.StartTier (Next, Finish) and
+// graph.PendingWaves (runCommit) directly, outside the Machine, so a
+// statechart Machine still gets the graph package's tier and final-wave
+// rules until those move behind Machine too. Promotion, drift, replans, sweeps, briefs, metrics and
 // the ledger are not mirrored: the graph alphabet never changes the plan or
 // writes an undeclared file, and the ledger events Apply returns are dropped.
 package fuzz
@@ -48,10 +51,21 @@ const (
 	// worldTick is how far each Next, Finish and Ask moves the clock, as the
 	// engine tests' env.opts does.
 	worldTick = time.Minute
-	// worldCite is the path a reviewer finding cites when its step has no
-	// leaf file.
-	worldCite = "a.txt"
 )
+
+// FallbackCite is the path a reviewer finding cites when its step has no
+// leaf file. Both backends cite it, so their review scopes agree.
+const FallbackCite = "a.txt"
+
+// The shape of a graph-level episode.
+const (
+	graphLeaves = 4
+	graphPasses = 300
+)
+
+// GraphStart is the clock a graph-level episode starts at, so every replay
+// of a script runs the same episode.
+var GraphStart = time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)
 
 // World is the graph-level Backend: a Machine over an in-memory run whose
 // tree is a map from path to content version.
@@ -95,16 +109,16 @@ func ConfigFor(dir string) (*config.Config, error) {
 	return cfg, nil
 }
 
-// RunGraphScript runs one graph-level episode: the scenario and then the
-// driver draw from one Source over script.
-func RunGraphScript(cfg *config.Config, script []byte, start time.Time) (Result, error) {
+// RunGraphScript runs one graph-level episode from GraphStart: the scenario
+// and then the driver draw from one Source over script.
+func RunGraphScript(cfg *config.Config, script []byte) (Result, error) {
 	src := NewSource(script)
-	sc := GenScenario(src, 4)
-	w, err := NewWorld(GraphMachine{}, cfg, sc, start)
+	sc := GenScenario(src, graphLeaves)
+	w, err := NewWorld(GraphMachine{}, cfg, sc, GraphStart)
 	if err != nil {
 		return Result{}, err
 	}
-	return Run(w, NewDriver(src, GraphAlphabet), 300), nil
+	return Run(w, NewDriver(src, GraphAlphabet), graphPasses), nil
 }
 
 // NewWorld starts a run of sc's plan at time start (Start).
@@ -237,6 +251,9 @@ func (w *World) stamp() time.Time {
 	w.last = t
 	return t
 }
+
+// Level is oracle.LevelGraph.
+func (w *World) Level() string { return oracle.LevelGraph }
 
 // Advance moves the clock by d.
 func (w *World) Advance(d time.Duration) { w.now = w.now.Add(d) }
@@ -762,7 +779,7 @@ func (w *World) finishCommand(s model.Step, o Outcome) {
 }
 
 // reportOf is the report a step with outcome o hands in. A reviewer
-// finding cites the step's first leaf file, or worldCite.
+// finding cites the step's first leaf file, or FallbackCite.
 func (w *World) reportOf(rec *state.StepRecord, o Outcome) *report.Report {
 	rep := &report.Report{Status: o.Status}
 	if worldIsWriter(rec.Role) {
@@ -770,7 +787,7 @@ func (w *World) reportOf(rec *state.StepRecord, o Outcome) *report.Report {
 		rep.Tests = "true"
 	}
 	if o.Severity != "" {
-		cite := worldCite
+		cite := FallbackCite
 		if t := w.leaf(rec.Task); t != nil && len(t.Files) > 0 {
 			cite = t.Files[0]
 		}
@@ -942,7 +959,7 @@ func (w *World) Snapshot(done bool) (Snapshot, error) {
 	}
 	snap := Snapshot{Run: &rs, Plan: w.plan, Cfg: w.cfg, Stale: w.stale(), Commits: slices.Clone(w.commits)}
 	if !bytes.Equal(b1, b2) {
-		snap.Extra = append(snap.Extra, oracle.Violation{Invariant: oracle.RoundTrip, Step: runStep,
+		snap.Extra = append(snap.Extra, oracle.Violation{Invariant: oracle.RoundTrip, Step: oracle.RunStep,
 			Detail: "state does not survive a JSON round trip"})
 	}
 	if done {

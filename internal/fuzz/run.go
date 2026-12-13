@@ -48,11 +48,13 @@ type Backend interface {
 	Mutate(m Mutation) (bool, error)
 	// Snapshot returns the run; done is set once the run has finished.
 	Snapshot(done bool) (Snapshot, error)
+	// Level is the backend's level: oracle.LevelEngine or oracle.LevelGraph.
+	Level() string
 }
 
 var (
-	// ErrDropped reports a result the backend dropped. It never ends an
-	// episode.
+	// ErrDropped reports a result the backend dropped. It ends an episode
+	// only from the done snapshot, which has no retry.
 	ErrDropped = errors.New("fuzz: result dropped")
 	// ErrUnsupported reports a step the backend cannot finish.
 	ErrUnsupported = errors.New("fuzz: unsupported step")
@@ -78,8 +80,18 @@ type Result struct {
 	// Trace holds one line per pass: the sorted ready ids, space-joined.
 	Trace []string
 	// Features are the features the driver noted, sorted.
-	Features   []string
+	Features []string
+	// FeaturePaths maps a feature to the sorted paths its faults left
+	// unowned.
+	FeaturePaths map[string][]string
+	// Level is the backend's level.
+	Level      string
 	Violations []oracle.Violation
+}
+
+// Facts is what r noted, for matching known-failing entries.
+func (r Result) Facts() oracle.Facts {
+	return oracle.Facts{Features: r.Features, Paths: r.FeaturePaths, Level: r.Level}
 }
 
 const (
@@ -90,15 +102,38 @@ const (
 	maxHumans = 9
 	// holdBack is the chance in 100 that an in-flight step waits a pass.
 	holdBack = 30
-	// runStep is the Step of a violation about the run as a whole.
-	runStep = "-"
 	// stuckStep is the step a stuck run ends at.
 	stuckStep = "human/stuck"
 )
 
-// FeatResultUnderChase is noted when a step's result lands while its chase
-// is still out, so the chase reports on a step that already finished.
-const FeatResultUnderChase = "result-under-chase"
+// ScriptLen is the length of the script each seed of Seeds runs.
+const ScriptLen = 512
+
+// The features the driver and the loop note. A known-failing entry names
+// them, so a typo would silently stop it matching.
+const (
+	FeatAmnesia    = "amnesia"
+	FeatDrop       = "drop"
+	FeatDropOrphan = "drop-orphan"
+	FeatNarrow     = "narrow"
+	FeatGitFault   = "git-fault"
+	FeatUndeclared = "undeclared"
+	// FeatUndeclaredFix is noted with FeatUndeclared when the undeclared
+	// file is a task fixer's.
+	FeatUndeclaredFix = "undeclared-fix"
+	// FeatReplan is noted when the plan consultant asks for a replan.
+	FeatReplan = "replan"
+	// FeatTaskReplan is noted when a task-<id>/replan step finishes
+	// replanned.
+	FeatTaskReplan = "task-replan"
+	// FeatStoppedWrite is noted when a stopped chase leaves partial edits
+	// of its running writer target.
+	FeatStoppedWrite = "stopped-write"
+	// FeatResultUnderChase is noted when a step's result lands while its
+	// chase is still out, so the chase reports on a step that already
+	// finished.
+	FeatResultUnderChase = "result-under-chase"
+)
 
 // episode is the loop state of one Run.
 type episode struct {
@@ -114,8 +149,10 @@ type episode struct {
 // invariants after every pass.
 func Run(b Backend, d *Driver, maxPasses int) Result {
 	e := &episode{b: b, d: d, seen: map[string]bool{}}
+	e.r.Level = b.Level()
 	e.r.End = e.loop(maxPasses)
 	e.r.Features = d.Features()
+	e.r.FeaturePaths = d.FeaturePaths()
 	return e.r
 }
 
@@ -131,10 +168,12 @@ func (e *episode) loop(maxPasses int) End {
 			if m := e.d.Between(last.Plan, last.Run, last.Cfg); m.Kind != "" {
 				ok, err := e.b.Mutate(m)
 				if err != nil {
-					return e.fail(runStep, "mutate "+string(m.Kind), err)
+					return e.fail(oracle.RunStep, "mutate "+string(m.Kind), err)
 				}
 				if ok {
-					e.d.Note(m.Features...)
+					for _, f := range m.Features {
+						e.d.NotePaths(f, m.Paths...)
+					}
 					if m.Kind == MutAmnesia {
 						// The controller forgets only its agents: the engine
 						// chases only agent steps, humans answer on their own
@@ -151,21 +190,21 @@ func (e *episode) loop(maxPasses int) End {
 			continue
 		}
 		if err != nil {
-			return e.fail(runStep, "next", err)
+			return e.fail(oracle.RunStep, "next", err)
 		}
 		snap, err := e.b.Snapshot(false)
 		if errors.Is(err, ErrDropped) {
 			continue
 		}
 		if err != nil {
-			return e.fail(runStep, "snapshot", err)
+			return e.fail(oracle.RunStep, "snapshot", err)
 		}
 		last = snap
 		obs := oracle.Observation{Decision: dec, Run: snap.Run, Plan: snap.Plan, Cfg: snap.Cfg, Stale: snap.Stale}
 		e.add(oracle.CheckDecision(obs)...)
 		e.add(oracle.CheckCommits(snap.Commits)...)
 		e.add(snap.Extra...)
-		ready := sortedReady(dec)
+		ready := sortedCopy(oracle.ReadyIDs(dec))
 		e.r.Trace = append(e.r.Trace, strings.Join(ready, " "))
 
 		if dec.Done {
@@ -173,7 +212,7 @@ func (e *episode) loop(maxPasses int) End {
 			// CheckDone unrun, so it is a pass-error.
 			fin, err := e.b.Snapshot(true)
 			if err != nil {
-				return e.fail(runStep, "done snapshot (CheckDone not run)", err)
+				return e.fail(oracle.RunStep, "done snapshot (CheckDone not run)", err)
 			}
 			obs.Run, obs.Plan, obs.Cfg, obs.Stale = fin.Run, fin.Plan, fin.Cfg, fin.Stale
 			e.add(oracle.CheckCommits(fin.Commits)...)
@@ -204,12 +243,12 @@ func (e *episode) loop(maxPasses int) End {
 		}
 		prevKey = key
 		if streak >= stallPasses {
-			e.add(oracle.Violation{Invariant: oracle.Termination, Step: runStep,
+			e.add(oracle.Violation{Invariant: oracle.Termination, Step: oracle.RunStep,
 				Detail: fmt.Sprintf("no progress in %d passes; last trace %q", stallPasses, e.lastTrace())})
 			return EndBudget
 		}
 	}
-	e.add(oracle.Violation{Invariant: oracle.Termination, Step: runStep,
+	e.add(oracle.Violation{Invariant: oracle.Termination, Step: oracle.RunStep,
 		Detail: fmt.Sprintf("pass cap %d reached; last trace %q", maxPasses, e.lastTrace())})
 	return EndBudget
 }
@@ -236,7 +275,9 @@ func (e *episode) dispatch(dec graph.Decision, snap Snapshot) (End, bool) {
 		}
 		if s.ID == stuckStep && !stuck {
 			stuck = true
-			if !e.d.features["git-fault"] {
+			// A git-fault run may stop at human/stuck by design (plan
+			// decision 4), so its stuck is no violation.
+			if !e.d.features[FeatGitFault] {
 				detail := s.Reason
 				if detail == "" {
 					detail = "run ended at " + stuckStep
@@ -325,7 +366,11 @@ func (e *episode) finishInflight(snap Snapshot) (finished bool, end End, over bo
 			return finished, e.fail(s.ID, "finish", err), true
 		}
 		if err == nil && e.d.started["chase/"+s.ID] {
-			e.d.Note(FeatResultUnderChase)
+			e.d.NotePaths(FeatResultUnderChase, o.Writes...)
+			e.d.NotePaths(FeatResultUnderChase, e.d.writes[s.Task]...)
+		}
+		if err == nil && o.Status == model.StatusReplanned && isTaskReplan(s.ID) {
+			e.d.Note(FeatTaskReplan)
 		}
 		delete(e.d.started, s.ID)
 		finished = finished || err == nil
@@ -392,13 +437,9 @@ func implementLeaf(id string) (model.TaskID, bool) {
 	return model.TaskID(leaf), true
 }
 
-func sortedReady(d graph.Decision) []string {
-	out := make([]string, len(d.Ready))
-	for i, a := range d.Ready {
-		out[i] = a.Step.ID
-	}
-	slices.Sort(out)
-	return out
+// isTaskReplan reports a "task-<id>/replan" step id.
+func isTaskReplan(id string) bool {
+	return strings.HasPrefix(id, "task-") && strings.HasSuffix(id, "/replan")
 }
 
 func sortedCopy(s []string) []string {
@@ -408,10 +449,10 @@ func sortedCopy(s []string) []string {
 }
 
 // Filter splits r's violations into those the known-failing list matches
-// under r's features and the fresh ones.
+// under r's facts and the fresh ones.
 func Filter(r Result, k oracle.KnownFailing) (known, fresh []oracle.Violation) {
 	for _, v := range r.Violations {
-		if len(k.Match(v, r.Features)) > 0 {
+		if len(k.Match(v, r.Facts())) > 0 {
 			known = append(known, v)
 		} else {
 			fresh = append(fresh, v)
@@ -425,7 +466,7 @@ func Judge(t testing.TB, r Result, k oracle.KnownFailing) {
 	t.Helper()
 	known, fresh := Filter(r, k)
 	for _, v := range known {
-		t.Logf("known: %s (%s)", v, strings.Join(k.Match(v, r.Features), ", "))
+		t.Logf("known: %s (%s)", v, strings.Join(k.Match(v, r.Facts()), ", "))
 	}
 	if len(fresh) == 0 {
 		return
@@ -448,9 +489,8 @@ func MustLoadKnown(t testing.TB, path string) oracle.KnownFailing {
 }
 
 // Seeds runs n subtests seed=s..s+n-1, each judging run on Script(seed,
-// 512). s is SPINDLE_FUZZ_SEED_START when set to a positive integer, else 1,
-// so a scheduled run can try fresh seeds. A limit > 0 stops the loop once
-// that much time has passed. When
+// ScriptLen). s is SeedStart, so a scheduled run can try fresh seeds. A
+// limit > 0 stops the loop once that much time has passed. When
 // SPINDLE_FUZZ_OUT is set, a seed with a fresh violation writes its script
 // there as <test name>-seed-<n>. Seeds returns how many seeds noted each
 // feature.
@@ -459,14 +499,18 @@ func Seeds(t *testing.T, n int, limit time.Duration, k oracle.KnownFailing, run 
 	hits := map[string]int{}
 	name := strings.ReplaceAll(t.Name(), "/", "_")
 	start := time.Now()
-	first := SeedStart()
+	first, err := SeedStart()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("seeds %d..%d", first, first+n-1)
 	for seed := first; seed < first+n; seed++ {
 		if limit > 0 && time.Since(start) > limit {
 			t.Logf("time limit %v reached before seed %d", limit, seed)
 			break
 		}
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
-			script := Script(uint64(seed), 512)
+			script := Script(uint64(seed), ScriptLen)
 			r := run(t, script)
 			for _, f := range r.Features {
 				hits[f]++
@@ -487,11 +531,16 @@ func Seeds(t *testing.T, n int, limit time.Duration, k oracle.KnownFailing, run 
 	return hits
 }
 
-// SeedStart is the first seed Seeds runs: SPINDLE_FUZZ_SEED_START when it is
-// a positive integer, else 1.
-func SeedStart() int {
-	if k, err := strconv.Atoi(os.Getenv("SPINDLE_FUZZ_SEED_START")); err == nil && k > 0 {
-		return k
+// SeedStart is the first seed Seeds runs: SPINDLE_FUZZ_SEED_START, or 1
+// when it is unset. A set value that is not a positive integer is an error,
+// so a scheduled run never silently re-runs the per-PR seeds.
+func SeedStart() (int, error) {
+	v := os.Getenv("SPINDLE_FUZZ_SEED_START")
+	if v == "" {
+		return 1, nil
 	}
-	return 1
+	if k, err := strconv.Atoi(v); err == nil && k > 0 {
+		return k, nil
+	}
+	return 0, fmt.Errorf("fuzz: SPINDLE_FUZZ_SEED_START=%q is not a positive integer", v)
 }

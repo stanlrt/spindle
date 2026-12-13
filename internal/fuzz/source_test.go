@@ -2,6 +2,8 @@ package fuzz
 
 import (
 	"bytes"
+	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -48,16 +50,52 @@ func TestScriptDeterministic(t *testing.T) {
 func TestBudgetEnv(t *testing.T) {
 	t.Setenv("SPINDLE_FUZZ_SEEDS", "")
 	t.Setenv("SPINDLE_FUZZ_BUDGET", "")
-	if n, d := Budget(100, 10, false); n != 100 || d != 0 {
-		t.Fatalf("Budget = %d, %v; want 100, 0", n, d)
+	if n, d, err := Budget(100, 10, false); n != 100 || d != 0 || err != nil {
+		t.Fatalf("Budget = %d, %v, %v; want 100, 0", n, d, err)
 	}
-	if n, _ := Budget(100, 10, true); n != 10 {
+	if n, _, _ := Budget(100, 10, true); n != 10 {
 		t.Fatalf("short Budget = %d, want 10", n)
 	}
 	t.Setenv("SPINDLE_FUZZ_SEEDS", "7")
 	t.Setenv("SPINDLE_FUZZ_BUDGET", "5s")
-	if n, d := Budget(100, 10, true); n != 7 || d != 5*time.Second {
-		t.Fatalf("Budget with env = %d, %v; want 7, 5s", n, d)
+	if n, d, err := Budget(100, 10, true); n != 7 || d != 5*time.Second || err != nil {
+		t.Fatalf("Budget with env = %d, %v, %v; want 7, 5s", n, d, err)
+	}
+	for _, c := range [][2]string{{"0", ""}, {"-3", ""}, {"x", ""}, {"", "soon"}, {"", "-1s"}} {
+		t.Setenv("SPINDLE_FUZZ_SEEDS", c[0])
+		t.Setenv("SPINDLE_FUZZ_BUDGET", c[1])
+		if _, _, err := Budget(100, 10, false); err == nil {
+			t.Errorf("Budget with SEEDS=%q BUDGET=%q: want an error", c[0], c[1])
+		}
+	}
+}
+
+// Past one byte, Intn reads two bytes big endian.
+func TestSourceIntnTwoBytes(t *testing.T) {
+	if got := NewSource([]byte{0x01, 0x02}).Intn(1000); got != 0x0102%1000 {
+		t.Fatalf("Intn(1000) = %d, want %d", got, 0x0102%1000)
+	}
+}
+
+func TestReadCorpusRejects(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := ReadCorpus(filepath.Join(dir, "missing")); err == nil {
+		t.Error("a missing file must be an error")
+	}
+	for i, body := range []string{
+		"[]byte(\"x\")\n",
+		corpusHeader + "\n",
+		corpusHeader + "\nstring(\"x\")\n",
+		corpusHeader + "\n[]byte(x)\n",
+		corpusHeader + "\n[]byte(\"x\")\n[]byte(\"y\")\n",
+	} {
+		p := filepath.Join(dir, fmt.Sprint(i))
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadCorpus(p); err == nil {
+			t.Errorf("ReadCorpus(%q): want an error", body)
+		}
 	}
 }
 

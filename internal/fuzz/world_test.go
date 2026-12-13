@@ -5,7 +5,6 @@ import (
 	"os"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/jobs"
@@ -39,12 +38,10 @@ func worldConfig(t testing.TB) *config.Config {
 	return cfg
 }
 
-var t0 = time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)
-
 func TestWorldBenignRunsFinish(t *testing.T) {
 	for seed := uint64(1); seed <= 20; seed++ {
 		sc := GenScenario(NewSource(Script(seed, 128)), 4)
-		w, err := NewWorld(GraphMachine{}, worldConfig(t), sc, t0)
+		w, err := NewWorld(GraphMachine{}, worldConfig(t), sc, GraphStart)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -56,7 +53,7 @@ func TestWorldBenignRunsFinish(t *testing.T) {
 
 func TestWorldFailedCheckStartsFix(t *testing.T) {
 	sc := Scenario{Type: "test", Slug: "fuzz-run", Leaves: []TaskSpec{{ID: "1.1", Files: []string{"a.txt"}}}}
-	w, err := NewWorld(GraphMachine{}, worldConfig(t), sc, t0)
+	w, err := NewWorld(GraphMachine{}, worldConfig(t), sc, GraphStart)
 	if err != nil {
 		t.Fatal(err)
 	}

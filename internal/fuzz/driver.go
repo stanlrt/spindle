@@ -69,11 +69,14 @@ type Mutation struct {
 	By time.Duration
 	// Features are the features the loop notes once the mutation applies.
 	Features []string
+	// Paths are the paths the mutation leaves unowned; the loop notes them
+	// under each of Features.
+	Paths []string
 }
 
 // Driver is the fake harness: it picks every step outcome and mutation from
 // its Source. It holds the harness memory (in-flight steps, the write log per
-// task, noted features) and the oracle memory (started steps, dispatched
+// task, noted features and their paths) and the oracle memory (started steps, dispatched
 // leaves) that Run reads and updates.
 type Driver struct {
 	src *Source
@@ -85,6 +88,10 @@ type Driver struct {
 	writes map[model.TaskID][]string
 	// features is the set of noted features.
 	features map[string]bool
+	// paths maps a noted feature to the paths its faults left unowned.
+	paths map[string][]string
+	// drawn holds the undeclared files the driver drew for each task.
+	drawn map[model.TaskID][]string
 
 	// started holds the ids of steps started and not finished.
 	started map[string]bool
@@ -99,6 +106,8 @@ func NewDriver(src *Source, a Alphabet) *Driver {
 		a:          a,
 		writes:     map[model.TaskID][]string{},
 		features:   map[string]bool{},
+		paths:      map[string][]string{},
+		drawn:      map[model.TaskID][]string{},
 		started:    map[string]bool{},
 		dispatched: map[model.TaskID]bool{},
 	}
@@ -108,6 +117,16 @@ func NewDriver(src *Source, a Alphabet) *Driver {
 func (d *Driver) Note(features ...string) {
 	for _, f := range features {
 		d.features[f] = true
+	}
+}
+
+// NotePaths records feature and the paths its fault left unowned.
+func (d *Driver) NotePaths(feature string, paths ...string) {
+	d.Note(feature)
+	for _, p := range paths {
+		if !slices.Contains(d.paths[feature], p) {
+			d.paths[feature] = append(d.paths[feature], p)
+		}
 	}
 }
 
@@ -128,6 +147,15 @@ func (d *Driver) Features() []string {
 		out = append(out, f)
 	}
 	slices.Sort(out)
+	return out
+}
+
+// FeaturePaths returns a copy of the noted paths per feature, each sorted.
+func (d *Driver) FeaturePaths() map[string][]string {
+	out := make(map[string][]string, len(d.paths))
+	for f, ps := range d.paths {
+		out[f] = sortedCopy(ps)
+	}
 	return out
 }
 
@@ -202,10 +230,15 @@ func (d *Driver) Outcome(s model.Step, p *plan.Plan) Outcome {
 		o.Accept = !d.src.Chance(20)
 	case model.StepKindControl:
 		o.Status = d.pickStatus(s, controlRow)
-		if target, ok := strings.CutPrefix(s.ID, "chase/"); ok && o.Status == model.StatusStopped && d.a.Lost && d.src.Chance(30) {
+		// A stopped chase may leave partial edits, but only of a writer
+		// that is still running: a finished agent has exited, and a
+		// reviewer never writes. The draw comes first so the guard does
+		// not shift later draws.
+		if target, ok := strings.CutPrefix(s.ID, "chase/"); ok && o.Status == model.StatusStopped && d.a.Lost && d.src.Chance(30) &&
+			d.started[target] && isWriterStep(target) {
 			if files := d.targetFiles(target, p); len(files) > 0 {
 				o.Writes = files
-				d.Note("stopped-write")
+				d.Note(FeatStoppedWrite)
 				d.log(d.targetTask(target), files)
 			}
 		}
@@ -242,10 +275,10 @@ func (d *Driver) agent(s model.Step, p *plan.Plan) Outcome {
 			row = append(row, choice[model.Status]{model.StatusReplan, 15})
 		}
 		if o.Status = d.pickStatus(s, row); o.Status == model.StatusReplan {
-			d.Note("replan")
+			d.Note(FeatReplan)
 		}
 	case model.RoleController:
-		if strings.HasPrefix(s.ID, "task-") && strings.HasSuffix(s.ID, "/replan") {
+		if isTaskReplan(s.ID) {
 			o.Status = d.pickStatus(s, []choice[model.Status]{{model.StatusReplanned, 1}})
 		} else {
 			o.Status = d.pickStatus(s, []choice[model.Status]{{model.StatusDone, 1}})
@@ -258,7 +291,12 @@ func (d *Driver) agent(s model.Step, p *plan.Plan) Outcome {
 	if !o.Lost {
 		d.log(s.Task, o.Writes)
 		if fresh {
-			d.Note("undeclared")
+			f := o.Writes[len(o.Writes)-1]
+			d.drawn[s.Task] = append(d.drawn[s.Task], f)
+			d.NotePaths(FeatUndeclared, f)
+			if s.Role == model.RoleFixer {
+				d.NotePaths(FeatUndeclaredFix, f)
+			}
 		}
 	}
 	return o
@@ -296,10 +334,11 @@ func (d *Driver) writerFiles(s model.Step, p *plan.Plan) (files []string, fresh 
 		return nil, false
 	}
 	files = slices.Clone(t.Files)
-	// The task's earlier undeclared writes that no replan declared yet are
-	// written again, and no new file is drawn, so Declare can absorb them.
+	// The undeclared files the driver drew for the task that no replan
+	// declared yet are written again, and no new file is drawn, so Declare
+	// can absorb them. A file a narrow removed is not rewritten.
 	var pending []string
-	for _, f := range d.writes[s.Task] {
+	for _, f := range d.drawn[s.Task] {
 		if !slices.Contains(t.Files, f) {
 			pending = append(pending, f)
 		}
@@ -369,6 +408,13 @@ func (d *Driver) targetFiles(target string, p *plan.Plan) []string {
 	return nil
 }
 
+// isWriterStep reports an implement or fix step id: the steps whose agent
+// writes files.
+func isWriterStep(id string) bool {
+	last := id[strings.LastIndex(id, "/")+1:]
+	return last == "implement" || strings.HasPrefix(last, "fix-")
+}
+
 // log appends files to task's write log.
 func (d *Driver) log(task model.TaskID, files []string) {
 	if task == "" || len(files) == 0 {
@@ -385,7 +431,7 @@ func (d *Driver) log(task model.TaskID, files []string) {
 // kind is gated by its Alphabet flag, except advance.
 func (d *Driver) Between(p *plan.Plan, run *state.RunState, cfg *config.Config) Mutation {
 	if d.a.Amnesia && d.src.Chance(3) {
-		return Mutation{Kind: MutAmnesia, Features: []string{"amnesia"}}
+		return Mutation{Kind: MutAmnesia, Features: []string{FeatAmnesia}}
 	}
 	leaves := p.Leaves()
 	if d.a.Drop && len(leaves) >= 2 {
@@ -397,9 +443,9 @@ func (d *Driver) Between(p *plan.Plan, run *state.RunState, cfg *config.Config) 
 		}
 		if len(open) > 0 && d.src.Chance(8) {
 			id := open[d.src.Intn(len(open))]
-			m := Mutation{Kind: MutDrop, Task: id, Features: []string{"drop"}}
+			m := Mutation{Kind: MutDrop, Task: id, Features: []string{FeatDrop}, Paths: slices.Clone(d.writes[id])}
 			if d.orphans(p, run, id) {
-				m.Features = append(m.Features, "drop-orphan")
+				m.Features = append(m.Features, FeatDropOrphan)
 			}
 			return m
 		}
@@ -412,18 +458,17 @@ func (d *Driver) Between(p *plan.Plan, run *state.RunState, cfg *config.Config) 
 			}
 		}
 		if len(wide) > 0 && d.src.Chance(8) {
-			return Mutation{Kind: MutNarrow, Task: wide[d.src.Intn(len(wide))], Features: []string{"narrow"}}
+			// Scenario.Narrow removes the leaf's last file.
+			id := wide[d.src.Intn(len(wide))]
+			files := p.Tasks[id].Files
+			return Mutation{Kind: MutNarrow, Task: id, Features: []string{FeatNarrow}, Paths: files[len(files)-1:]}
 		}
 	}
 	if d.a.GitFault && len(run.PendingBases) > 0 && d.src.Chance(3) {
-		return Mutation{Kind: MutGitFault, Features: []string{"git-fault"}}
+		return Mutation{Kind: MutGitFault, Features: []string{FeatGitFault}}
 	}
 	if d.src.Chance(5) {
-		minutes := 1
-		if cfg != nil {
-			minutes += cfg.Deadlines.AgentMinutes
-		}
-		return Mutation{Kind: MutAdvance, By: time.Duration(minutes) * time.Minute}
+		return Mutation{Kind: MutAdvance, By: idleAdvance(cfg)}
 	}
 	return Mutation{}
 }

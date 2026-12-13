@@ -10,7 +10,9 @@ import (
 // Machine is the decision core the World drives: which steps are ready, and
 // how a finished step changes the run. Any implementation of the step graph
 // (the graph package today, a statechart later) plugs in here, so the same
-// fuzzer and oracle compare them.
+// fuzzer and oracle compare them. The seam speaks graph types on purpose
+// (graph.Input, graph.Decision): a statechart Machine adapts to them, so
+// the World and the oracle stay unchanged.
 type Machine interface {
 	// Decide returns the ready steps for in.
 	Decide(in graph.Input) graph.Decision

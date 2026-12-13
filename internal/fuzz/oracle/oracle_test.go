@@ -142,6 +142,8 @@ func TestCheckDecisionRules(t *testing.T) {
 		{"done human", obs(graph.Decision{Waiting: []string{"x: y"}}, committed, rec("human/q", state.StepDone, model.StatusAnswered)), ""},
 		{"finished with ready", func() Observation { o := obs(ready("x"), committed); o.Decision.Done = true; return o }(), NonEmpty},
 		{"finished", obs(graph.Decision{Done: true}, committed), ""},
+		// A finished run shows no wait lines, so a running human needs none.
+		{"finished with running human", obs(graph.Decision{Done: true}, committed, rec("human/q", state.StepRunning, "")), ""},
 		{"plain ready", obs(ready("task-1.1/implement"), map[model.TaskID]*state.ItemState{}), ""},
 	}
 	for _, c := range cases {

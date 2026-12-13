@@ -21,20 +21,69 @@ func TestParseKnownFailing(t *testing.T) {
 		t.Fatalf("Parse = %+v, %v", k, err)
 	}
 	stuck := Violation{Invariant: Stuck, Step: "human/stuck", Detail: "the tree has uncommitted paths: c.txt"}
-	if got := k.Match(stuck, []string{"drop", "drop-orphan"}); !slices.Equal(got, []string{"W1-a"}) {
+	c := map[string][]string{"drop": {"c.txt"}, "drop-orphan": {"c.txt"}, "undeclared": {"c.txt"}}
+	if got := k.Match(stuck, Facts{Features: []string{"drop", "drop-orphan"}, Paths: c}); !slices.Equal(got, []string{"W1-a"}) {
 		t.Errorf("drop-orphan match = %v", got)
 	}
-	if got := k.Match(stuck, []string{"drop", "undeclared"}); !slices.Equal(got, []string{"W1-N1"}) {
+	if got := k.Match(stuck, Facts{Features: []string{"drop", "undeclared"}, Paths: c}); !slices.Equal(got, []string{"W1-N1"}) {
 		t.Errorf("undeclared+drop match = %v", got)
 	}
-	if got := k.Match(stuck, []string{"undeclared"}); len(got) != 0 {
+	if got := k.Match(stuck, Facts{Features: []string{"undeclared"}, Paths: c}); len(got) != 0 {
 		t.Errorf("undeclared alone must not match: %v", got)
 	}
-	if got := k.Match(Violation{Invariant: PassError, Detail: "fatal: bad object"}, []string{"git-fault"}); !slices.Equal(got, []string{"W1-N2"}) {
+	if got := k.Match(Violation{Invariant: PassError, Detail: "fatal: bad object"}, Facts{Features: []string{"git-fault"}}); !slices.Equal(got, []string{"W1-N2"}) {
 		t.Errorf("git-fault match = %v", got)
 	}
-	if got := k.Match(Violation{Invariant: NonEmpty, Detail: "x"}, nil); !slices.Equal(got, []string{"G-1"}) {
+	if got := k.Match(Violation{Invariant: NonEmpty, Detail: "x"}, Facts{Level: LevelGraph}); !slices.Equal(got, []string{"G-1"}) {
 		t.Errorf("no-feature match = %v", got)
+	}
+	if got := k.Match(Violation{Invariant: NonEmpty, Detail: "x"}, Facts{Level: LevelEngine}); len(got) != 0 {
+		t.Errorf("a graph: entry must not match an engine episode: %v", got)
+	}
+}
+
+// A stuck violation matches only when the matched entries' fault paths hold
+// every uncommitted path it lists.
+func TestMatchScopesStuckToFaultPaths(t *testing.T) {
+	k, err := ParseKnownFailing(`A | stuck | drop-orphan | uncommitted paths | - | r
+B | stuck | narrow | uncommitted paths | - | r
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	both := []string{"drop-orphan", "narrow"}
+	stuck := func(paths string) Violation {
+		return Violation{Invariant: Stuck, Step: "human/stuck", Detail: "every check is green but the tree has uncommitted paths: " + paths}
+	}
+	for _, c := range []struct {
+		name  string
+		v     Violation
+		paths map[string][]string
+		want  []string
+	}{
+		{"one fault holds the path", stuck("a.txt"), map[string][]string{"drop-orphan": {"a.txt"}, "narrow": {"b.txt"}}, []string{"A"}},
+		{"no fault holds the path", stuck("c.txt"), map[string][]string{"drop-orphan": {"a.txt"}, "narrow": {"b.txt"}}, nil},
+		{"one path held, one not", stuck("a.txt, c.txt"), map[string][]string{"drop-orphan": {"a.txt"}}, nil},
+		{"two faults hold one path each", stuck("a.txt, b.txt"), map[string][]string{"drop-orphan": {"a.txt"}, "narrow": {"b.txt"}}, []string{"A", "B"}},
+		{"no path list: features alone", Violation{Invariant: Stuck, Detail: "uncommitted paths"}, nil, []string{"A", "B"}},
+	} {
+		if got := k.Match(c.v, Facts{Features: both, Paths: c.paths}); !slices.Equal(got, c.want) {
+			t.Errorf("%s: Match = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// The detail is matched against "<step>: <detail>", so it can pin the step.
+func TestMatchDetailSeesStep(t *testing.T) {
+	k, err := ParseKnownFailing("D | double-dispatch | - | plan-review: ready | - | r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := k.Match(Violation{Invariant: DoubleDispatch, Step: "plan-review", Detail: "ready while already started"}, Facts{}); !slices.Equal(got, []string{"D"}) {
+		t.Errorf("plan-review match = %v", got)
+	}
+	if got := k.Match(Violation{Invariant: DoubleDispatch, Step: "task-1.1/implement", Detail: "ready while already started"}, Facts{}); len(got) != 0 {
+		t.Errorf("another step must not match: %v", got)
 	}
 }
 
@@ -45,6 +94,10 @@ func TestParseKnownFailingRejects(t *testing.T) {
 		"a | stuck |  | x | - | r\n",
 		"a | stuck | drop | x | disk:f | r\n",
 		"a | stuck | drop | x | - | r\na | stuck | drop | y | - | r\n",
+		"a | stuck | a++b | x | - | r\n",
+		"a | stuck | x+ | x | - | r\n",
+		"a | stuck | drop | x | engine: | r\n",
+		"a | stuck | drop | x | graph: | r\n",
 	} {
 		if _, err := ParseKnownFailing(src); err == nil || !strings.Contains(err.Error(), "line ") {
 			t.Errorf("Parse(%q) error = %v, want a line error", src, err)

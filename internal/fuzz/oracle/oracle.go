@@ -40,8 +40,8 @@ const (
 	CheckAsk          = "check-ask"
 )
 
-// runStep is the Step of a violation about the run as a whole.
-const runStep = "-"
+// RunStep is the Step of a violation about the run as a whole.
+const RunStep = "-"
 
 // Invariants returns every invariant id in table order.
 func Invariants() []string {
@@ -60,8 +60,9 @@ func (v Violation) String() string {
 	return fmt.Sprintf("%s %s: %s", v.Invariant, v.Step, v.Detail)
 }
 
-// Observation is what one pass shows the oracle. Stale maps a step id to
-// whether its record is stale; an id missing from it is unknown.
+// Observation is what one pass shows the oracle. Run and Plan are
+// required. Cfg may be nil: the run then has no gates. Stale maps a step id
+// to whether its record is stale; an id missing from it is unknown.
 type Observation struct {
 	Decision graph.Decision
 	Run      *state.RunState
@@ -97,14 +98,14 @@ func CheckDecision(o Observation) []Violation {
 	d := o.Decision
 	switch {
 	case !d.Done && len(d.Ready) == 0 && len(d.Waiting) == 0:
-		add(NonEmpty, runStep, "unfinished run has no ready step and no wait line")
+		add(NonEmpty, RunStep, "unfinished run has no ready step and no wait line")
 	case d.Done && len(d.Ready) > 0:
-		add(NonEmpty, runStep, "finished run has ready steps %s", strings.Join(readyIDs(d), ", "))
+		add(NonEmpty, RunStep, "finished run has ready steps %s", strings.Join(ReadyIDs(d), ", "))
 	}
 	if len(d.Ready) > 0 && len(d.Waiting) > 0 {
-		add(ReadyXorWaiting, runStep, "ready %s while waiting %q", strings.Join(readyIDs(d), ", "), d.Waiting)
+		add(ReadyXorWaiting, RunStep, "ready %s while waiting %q", strings.Join(ReadyIDs(d), ", "), d.Waiting)
 	}
-	for _, id := range readyIDs(d) {
+	for _, id := range ReadyIDs(d) {
 		switch {
 		case strings.HasPrefix(id, gatePrefix):
 			for _, why := range finalBlockers(o) {
@@ -264,7 +265,8 @@ func liveIDs(run *state.RunState) []string {
 	return out
 }
 
-func readyIDs(d graph.Decision) []string {
+// ReadyIDs lists the ids of d's ready steps, in decision order.
+func ReadyIDs(d graph.Decision) []string {
 	out := make([]string, len(d.Ready))
 	for i, a := range d.Ready {
 		out[i] = a.Step.ID

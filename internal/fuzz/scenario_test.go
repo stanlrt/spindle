@@ -76,3 +76,24 @@ func TestDeclareAddsFiles(t *testing.T) {
 		t.Fatal("Declare took a file another leaf holds")
 	}
 }
+
+func TestGenScenarioDeterministic(t *testing.T) {
+	for seed := uint64(1); seed <= 20; seed++ {
+		a, b := GenScenario(NewSource(Script(seed, 64)), 4), GenScenario(NewSource(Script(seed, 64)), 4)
+		if a.PlanText() != b.PlanText() {
+			t.Fatalf("seed %d: two scenarios differ:\n%s\n---\n%s", seed, a.PlanText(), b.PlanText())
+		}
+	}
+}
+
+func TestGenScenarioNoLeavesAsked(t *testing.T) {
+	for _, n := range []int{0, -1} {
+		sc := GenScenario(NewSource(Script(1, 64)), n)
+		if len(sc.Leaves) != 1 {
+			t.Fatalf("maxLeaves %d: %d leaves, want 1", n, len(sc.Leaves))
+		}
+		if _, err := sc.Plan(); err != nil {
+			t.Fatalf("maxLeaves %d: %v", n, err)
+		}
+	}
+}

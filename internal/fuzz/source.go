@@ -29,7 +29,8 @@ func NewSource(script []byte) *Source {
 }
 
 // Intn returns a value in [0, n). It returns 0 when n <= 0.
-// For n <= 256 it consumes one byte; otherwise two (big endian).
+// For n <= 256 it consumes one byte; otherwise two (big endian), so n
+// should stay below 65536 or the high values are never drawn.
 func (s *Source) Intn(n int) int {
 	if n <= 0 {
 		return 0
@@ -77,27 +78,34 @@ func Script(seed uint64, n int) []byte {
 
 // Budget returns the number of seeds and the time limit for a run.
 // short selects shortSeeds instead of seeds. A non-empty SPINDLE_FUZZ_SEEDS
-// (decimal) overrides the count, and SPINDLE_FUZZ_BUDGET (time.ParseDuration)
-// sets the limit. Malformed values keep the default.
-func Budget(seeds, shortSeeds int, short bool) (n int, limit time.Duration) {
+// (a positive decimal) overrides the count, and SPINDLE_FUZZ_BUDGET (a
+// positive time.ParseDuration) sets the limit. A set value that is
+// malformed or not positive is an error, so a scheduled run never silently
+// falls back to the per-PR size.
+func Budget(seeds, shortSeeds int, short bool) (n int, limit time.Duration, err error) {
 	n = seeds
 	if short {
 		n = shortSeeds
 	}
 	if v := os.Getenv("SPINDLE_FUZZ_SEEDS"); v != "" {
-		if k, err := strconv.Atoi(v); err == nil {
-			n = k
+		k, err := strconv.Atoi(v)
+		if err != nil || k <= 0 {
+			return 0, 0, fmt.Errorf("fuzz: SPINDLE_FUZZ_SEEDS=%q is not a positive integer", v)
 		}
+		n = k
 	}
 	if v := os.Getenv("SPINDLE_FUZZ_BUDGET"); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			limit = d
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			return 0, 0, fmt.Errorf("fuzz: SPINDLE_FUZZ_BUDGET=%q is not a positive duration", v)
 		}
+		limit = d
 	}
-	return n, limit
+	return n, limit, nil
 }
 
-// ReadCorpus reads a go fuzz corpus file holding a single []byte value.
+// ReadCorpus reads a go fuzz corpus file holding a single []byte value. It
+// is strict: exactly the header line and one []byte(...) line.
 func ReadCorpus(path string) ([]byte, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
