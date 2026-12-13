@@ -237,7 +237,8 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 		if t == nil || rv == nil || it == nil {
 			return false, fmt.Errorf("commit %s: missing review or item", id)
 		}
-		same, err := p.repo.DiffQuiet(p.ctx, rv.Tree, cur, lit(t.Files)...)
+		files := keptFiles(t, it)
+		same, err := p.repo.DiffQuiet(p.ctx, rv.Tree, cur, lit(files)...)
 		if err != nil {
 			return false, err
 		}
@@ -250,7 +251,7 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 		if base == "" {
 			base = p.rs.BaseCommit
 		}
-		changed, err := p.repo.DiffNames(p.ctx, base, rv.Tree, lit(t.Files)...)
+		changed, err := p.repo.DiffNames(p.ctx, base, rv.Tree, lit(files)...)
 		if err != nil {
 			return false, err
 		}
@@ -262,6 +263,7 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 		if !done {
 			sha = p.priorCommit(tid)
 		}
+		it.Kept = nil
 		p.retirePending(t.Files)
 		p.afterCommit(rec, id, tid, sha, done, subject)
 		rec.Round = it.Rounds
@@ -423,7 +425,7 @@ func (p *pass) promotion(rec *state.StepRecord) error {
 	if err != nil {
 		return err
 	}
-	v := sizecheckPromote(changed, t.Files, other, lines, p.cfg)
+	v := sizecheckPromote(changed, keptFiles(t, it), other, lines, p.cfg)
 	if v.OK {
 		return nil
 	}

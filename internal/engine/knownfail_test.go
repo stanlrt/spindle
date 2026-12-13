@@ -99,22 +99,6 @@ func driveTo(t *testing.T, b *engineBackend, override map[string]fuzz.Outcome) {
 }
 
 var pinned = map[string]pin{
-	// W1-b: task 1.1 declares [b.txt, a.txt] and writes both; a narrow
-	// removes a.txt, so the task commit takes b.txt only and no leaf owns
-	// a.txt.
-	"W1-b": {run: func(t *testing.T) fuzz.Result {
-		sc := fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: []fuzz.TaskSpec{{ID: "1.1", Files: []string{"b.txt", "a.txt"}}}}
-		b := newEngineBackend(t, sc)
-		driveTo(t, b, map[string]fuzz.Outcome{
-			"task-1.1/implement": {Status: model.StatusDone, Writes: []string{"b.txt", "a.txt"}},
-		})
-		if ok, err := b.Mutate(fuzz.Mutation{Kind: fuzz.MutNarrow, Task: "1.1"}); err != nil || !ok {
-			t.Fatalf("narrow: %v %v", ok, err)
-		}
-		d := fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign)
-		faults{fuzz.FeatNarrow: {"a.txt"}}.note(d)
-		return fuzz.Run(b, d, enginePasses)
-	}},
 	"W1-a": {run: func(t *testing.T) fuzz.Result {
 		e := newEnv(t)
 		e.dropTask2(func() { e.write("c.txt", "C\n") }, r3parent("3"), r3leaf("3.1", "a.txt"))

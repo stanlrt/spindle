@@ -16,4 +16,3 @@ W1-a | stuck | drop-orphan | uncommitted paths | - | refactor-report.md "Known-f
 W1-N1 | stuck | undeclared+drop | uncommitted paths | - | refactor-report.md "Known-failing for the statechart PR": W1 N1
 W1-N2 | pass-error | git-fault | deadbeefdeadbeefdeadbeefdeadbeefdeadbeef | - | refactor-report.md "Known-failing for the statechart PR": W1 N2
 check-ask-finish | check-ask | - | no ids while finish | - | task-9-report.md: CheckAsk ignores a running finish step
-W1-b | stuck | narrow | uncommitted paths | - | triage-fuzz-finds.md W1 family: refactor-report.md W1 limit (b) (engine seeds 17 18 30 53 55 64 86)
