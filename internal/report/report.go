@@ -58,6 +58,7 @@ type Report struct {
 	Concerns     []string     `toml:"concerns"`
 	Findings     []Finding    `toml:"finding"`
 	Declined     []Declined   `toml:"declined"`
+	Friction     []string     `toml:"friction"`
 	Body         string       `toml:"-"`
 }
 
@@ -152,8 +153,21 @@ func checkStatus(s model.Status, allowed []model.Status) error {
 	return fmt.Errorf("status %s not allowed for this step (allowed: %s)", s, list)
 }
 
+// checkFriction requires each friction entry to be one non-empty line.
+func checkFriction(r *Report) error {
+	for i, e := range r.Friction {
+		if strings.TrimSpace(e) == "" || strings.ContainsAny(e, "\r\n") {
+			return fmt.Errorf("friction entry %d: one non-empty line", i+1)
+		}
+	}
+	return nil
+}
+
 func validateWriter(r *Report, allowed []model.Status) error {
 	if err := checkStatus(r.Status, allowed); err != nil {
+		return err
+	}
+	if err := checkFriction(r); err != nil {
 		return err
 	}
 	if len(r.Findings) > 0 {
@@ -171,6 +185,9 @@ func validateWriter(r *Report, allowed []model.Status) error {
 
 func validateReviewer(r *Report, allowed []model.Status) error {
 	if err := checkStatus(r.Status, allowed); err != nil {
+		return err
+	}
+	if err := checkFriction(r); err != nil {
 		return err
 	}
 	switch {
