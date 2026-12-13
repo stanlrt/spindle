@@ -713,6 +713,55 @@ func TestUserStatuslineMissingFile(t *testing.T) {
 	}
 }
 
+func TestStatuslineEmbedded(t *testing.T) {
+	t.Run("missing file", func(t *testing.T) {
+		t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+		if got, err := StatuslineEmbedded(); err != nil || got {
+			t.Fatalf("got %v, %v", got, err)
+		}
+	})
+	t.Run("true", func(t *testing.T) {
+		writeUser(t, "[statusline]\nembedded = true\n")
+		if _, _, err := Load(t.TempDir()); err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if got, err := StatuslineEmbedded(); err != nil || !got {
+			t.Fatalf("got %v, %v", got, err)
+		}
+	})
+	t.Run("absent", func(t *testing.T) {
+		writeUser(t, "[[statusline.wrapped]]\nsettings = \"/h/a.json\"\ncommand = \"x\"\n")
+		if got, err := StatuslineEmbedded(); err != nil || got {
+			t.Fatalf("got %v, %v", got, err)
+		}
+	})
+	t.Run("repo layer rejected", func(t *testing.T) {
+		writeUser(t, "")
+		repo := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repo, "spindle.toml"), []byte("[statusline]\nembedded = true\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := Load(repo); err == nil || !strings.Contains(err.Error(), "statusline: user config only") {
+			t.Fatalf("repo err = %v", err)
+		}
+	})
+	t.Run("with wrapped", func(t *testing.T) {
+		writeUser(t, "[statusline]\nembedded = true\n\n[[statusline.wrapped]]\nsettings = \"/h/a.json\"\ncommand = \"x\"\n")
+		if got, err := StatuslineEmbedded(); err != nil || !got {
+			t.Fatalf("embedded = %v, %v", got, err)
+		}
+		if got, err := UserStatusline(); err != nil || len(got) != 1 {
+			t.Fatalf("wrapped = %+v, %v", got, err)
+		}
+	})
+	t.Run("decode error", func(t *testing.T) {
+		writeUser(t, "[statusline]\nembedded = \"yes\"\n")
+		if _, err := StatuslineEmbedded(); err == nil {
+			t.Fatal("want error")
+		}
+	})
+}
+
 func TestStatuslineWrappedValidation(t *testing.T) {
 	for _, tc := range []struct{ body, want string }{
 		{"[[statusline.wrapped]]\nsettings = \"rel.json\"\ncommand = \"x\"\n", "statusline.wrapped[0]: settings must be an absolute path"},

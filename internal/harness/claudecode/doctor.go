@@ -15,9 +15,11 @@ import (
 // command and the statusline refresh interval. exe is resolved through
 // filepath.EvalSymlinks, as install does, before the statusline is compared.
 // hasWrapped reports whether the user file stores a wrapped statusline for a
-// settings path; nil skips that check. cmd/spindle supplies it, so this
-// package does not read spindle's config layout.
-func DoctorChecks(getenv func(string) string, home, exe string, hasWrapped func(settings string) bool) doctor.Check {
+// settings path; nil skips that check. embedded reports whether the user's own
+// statusline command embeds the spindle segment; nil means false. An error from
+// embedded is a warning and counts as not embedded. cmd/spindle supplies both,
+// so this package does not read spindle's config layout.
+func DoctorChecks(getenv func(string) string, home, exe string, hasWrapped func(settings string) bool, embedded func() (bool, error)) doctor.Check {
 	return func(repoRoot string) []doctor.Finding {
 		var out []doctor.Finding
 		files := SettingsFiles(getenv, home, repoRoot)
@@ -72,22 +74,43 @@ func DoctorChecks(getenv func(string) string, home, exe string, hasWrapped func(
 		}
 		bin, rest, ok := user.SpindleStatusline(self)
 		if !ok {
-			return append(out, doctor.Finding{Warn: true, Text: "the statusline does not show spindle; run spindle install"})
+			found, isEmbedded := embeddedFindings(user, embedded)
+			out = append(out, found...)
+			if !isEmbedded {
+				return append(out, doctor.Finding{Warn: true, Text: "the statusline does not show spindle; run spindle install"})
+			}
+			out = append(out, doctor.Finding{Text: "statusline shows spindle (embedded in your own statusline command)"})
+		} else {
+			if w := statuslineBinaryWarning(bin, self); w != "" {
+				return append(out, doctor.Finding{Warn: true, Text: w})
+			}
+			if settings, ok := wrappedSettings(rest); ok && hasWrapped != nil && !hasWrapped(settings) {
+				return append(out, doctor.Finding{Warn: true, Text: "the statusline wraps a stored command for " + settings +
+					", but the spindle user config has no [[statusline.wrapped]] entry for it; your own statusline is not shown"})
+			}
+			out = append(out, doctor.Finding{Text: "statusline shows spindle"})
 		}
-		if w := statuslineBinaryWarning(bin, self); w != "" {
-			return append(out, doctor.Finding{Warn: true, Text: w})
-		}
-		if settings, ok := wrappedSettings(rest); ok && hasWrapped != nil && !hasWrapped(settings) {
-			return append(out, doctor.Finding{Warn: true, Text: "the statusline wraps a stored command for " + settings +
-				", but the spindle user config has no [[statusline.wrapped]] entry for it; your own statusline is not shown"})
-		}
-		out = append(out, doctor.Finding{Text: "statusline shows spindle"})
 		if n, ok := user.StatusLineRefresh(); ok && n == DefaultRefreshSeconds {
 			out = append(out, doctor.Finding{Text: fmt.Sprintf(
 				"statusline re-runs every %d s (set by spindle install; undo: spindle doctor --fix statusline-refresh)", n)})
 		}
 		return out
 	}
+}
+
+// embeddedFindings reports whether the user's own command statusline embeds the
+// spindle segment, with the findings that go with that answer. It reads the
+// config only for a command statusline, so a config error is reported only when
+// it can change the result. nil embedded means false.
+func embeddedFindings(user *Settings, embedded func() (bool, error)) ([]doctor.Finding, bool) {
+	if _, cmdOK := user.CommandStatusline(); !cmdOK || embedded == nil {
+		return nil, false
+	}
+	e, err := embedded()
+	if err != nil {
+		return []doctor.Finding{{Warn: true, Text: "cannot read the spindle user config: " + err.Error()}}, false
+	}
+	return nil, e
 }
 
 // statuslineBinaryWarning is the warning for a statusline binary that is

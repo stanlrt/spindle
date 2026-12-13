@@ -25,9 +25,12 @@ type Env struct {
 	Home   string
 	Exe    string // absolute path of this binary
 	TTY    bool   // stdin is a terminal
-	In     io.Reader
-	Out    io.Writer
-	Claude func(args ...string) error // runs the harness CLI; nil when it is not on PATH
+	// StatuslineEmbedded: the user's statusline already embeds the spindle
+	// segment (statusline.embedded), so install leaves a foreign command alone.
+	StatuslineEmbedded bool
+	In                 io.Reader
+	Out                io.Writer
+	Claude             func(args ...string) error // runs the harness CLI; nil when it is not on PATH
 }
 
 // Options are the install flags.
@@ -99,7 +102,7 @@ func Run(e Env, o Options) error {
 	}
 
 	typ, old, has := s.StatusLine()
-	commandLine := !has || typ == "command" || typ == ""
+	commandLine := !has || claudecode.IsCommandType(typ)
 	wrapped := func() (string, error) {
 		qSettings, err := quote(settingsPath)
 		if err != nil {
@@ -125,6 +128,9 @@ func Run(e Env, o Options) error {
 			settingsW = true
 			changes = append(changes, "statusline: repoint to "+qExe)
 		}
+	case e.StatuslineEmbedded:
+		// The user's own command already shows spindle: keep it, wrap nothing.
+		notes = append(notes, "statusline embeds spindle (statusline.embedded); left as is")
 	default:
 		want, err := wrapped()
 		if err != nil {
@@ -330,7 +336,12 @@ func InstallCommand(claude func(ctx context.Context, stdout, stderr io.Writer) f
 				fmt.Fprintln(stderr, "spindle install:", err)
 				return 1
 			}
-			env := Env{Getenv: os.Getenv, Home: home, Exe: exe, In: os.Stdin, Out: stdout}
+			embedded, err := config.StatuslineEmbedded()
+			if err != nil {
+				fmt.Fprintln(stderr, "spindle install:", err)
+				return 1
+			}
+			env := Env{Getenv: os.Getenv, Home: home, Exe: exe, StatuslineEmbedded: embedded, In: os.Stdin, Out: stdout}
 			if fi, err := os.Stdin.Stat(); err == nil {
 				env.TTY = fi.Mode()&os.ModeCharDevice != 0
 			}
