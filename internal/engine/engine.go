@@ -501,6 +501,12 @@ func (p *pass) collect(all []jobs.Job) error {
 		if slices.ContainsFunc(js, jobs.Alive) {
 			continue
 		}
+		// A task or parent step is scoped by the plan. While the plan does
+		// not parse there is none, and an empty scope is the whole tree: a
+		// later pass with a plan collects the job instead.
+		if p.plan == nil && stepTask(s) != "" {
+			continue
+		}
 		after := p.collectedIdx(js, s)
 		var res *jobs.Job
 		for i := after + 1; i < len(js); i++ {
@@ -704,7 +710,9 @@ func (p *pass) facts() (graph.Input, error) {
 		in.JobState[j.ID] = jobs.State(j, p.now)
 		if jobs.Alive(j) {
 			in.JobAlive[j.ID] = true
-			if j.Tree != "" {
+			// A queued job has not started its command: it reads the tree
+			// when it starts, so a change made while it waits is never stale.
+			if j.Tree != "" && in.JobState[j.ID] != jobs.StateQueued {
 				sc, _ := p.scopeOf(&state.StepRecord{ID: j.Step, Task: stepTask(j.Step)}, nil)
 				s, err := stamp.Stale(p.ctx, p.repo, stamp.Stamp{Tree: j.Tree, Scope: p.stampScope(sc)}, tree)
 				if err != nil {

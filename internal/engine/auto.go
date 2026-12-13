@@ -73,18 +73,24 @@ func changeFolder(root, artDir, planPath string) (string, bool) {
 	return filepath.ToSlash(filepath.Join(artDir, rel)), true
 }
 
-// commitPlanFolder commits the change folder's changed files (commit mode).
-func (p *pass) commitPlanFolder(pl *plan.Plan) error {
+// commitPlan commits the live plan's changes (commit mode): the change
+// folder's changed files when the plan sits in one under artifacts.dir, else
+// the plan file alone. A plan outside the repo, a quick run's plan copy and a
+// plan the repo ignores are never committed.
+func (p *pass) commitPlan(pl *plan.Plan) error {
 	if p.cfg.Artifacts.Mode != "commit" {
 		return nil
 	}
-	folder, ok := changeFolder(p.root, p.cfg.Artifacts.Dir, p.rs.PlanPath)
+	path, ok := changeFolder(p.root, p.cfg.Artifacts.Dir, p.rs.PlanPath)
 	if !ok {
-		return nil
+		var err error
+		if path, ok, err = p.planFile(); err != nil || !ok {
+			return err
+		}
 	}
 	subject := p.cfg.Commit.Render(string(pl.Type), pl.Slug, "update plan for "+pl.Slug)
 	msg := p.message(subject, "")
-	sha, done, err := commitPaths(p, []string{folder}, msg)
+	sha, done, err := commitPaths(p, []string{path}, msg)
 	if err != nil {
 		return err
 	}
@@ -94,11 +100,37 @@ func (p *pass) commitPlanFolder(pl *plan.Plan) error {
 	return nil
 }
 
-// commitPlanFolderOrAsk commits the change folder. A commit that git or a
-// hook rejects is recorded as a failure Decide turns into
+// planFile returns the live plan file repo-relative (slash separated) when
+// the engine may commit it alone: not in quick mode, inside the repo and not
+// ignored by git. A check-ignore failure is returned as is.
+func (p *pass) planFile() (string, bool, error) {
+	if p.rs.Mode == "quick" {
+		return "", false, nil
+	}
+	rel, err := filepath.Rel(p.root, p.rs.PlanPath)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false, nil
+	}
+	rel = filepath.ToSlash(rel)
+	// check-ignore exits 0 for an ignored path, 1 for one it does not ignore
+	// and 128 on an error. It refuses literal pathspecs, so an inherited
+	// GIT_LITERAL_PATHSPECS is turned off.
+	_, err = p.repo.Run(p.ctx, []string{"GIT_LITERAL_PATHSPECS=0"}, "check-ignore", "-q", "--", rel)
+	if err == nil {
+		return "", false, nil
+	}
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 1 {
+		return "", false, err
+	}
+	return rel, true, nil
+}
+
+// commitPlanFolderOrAsk commits the plan's changes (commitPlan). A commit
+// that git or a hook rejects is recorded as a failure Decide turns into
 // human/auto-plan-commit; it never fails the pass or the done call.
 func (p *pass) commitPlanFolderOrAsk(pl *plan.Plan) error {
-	err := p.commitPlanFolder(pl)
+	err := p.commitPlan(pl)
 	if err == nil {
 		delete(p.rs.AutoFailures, graph.PlanCommitStep)
 		return nil
@@ -107,7 +139,7 @@ func (p *pass) commitPlanFolderOrAsk(pl *plan.Plan) error {
 		p.rs.AutoFailures = map[string]string{}
 	}
 	p.rs.AutoFailures[graph.PlanCommitStep] = err.Error()
-	p.note(graph.PlanCommitStep, "", "plan folder commit failed: %v", err)
+	p.note(graph.PlanCommitStep, "", "plan commit failed: %v", err)
 	return nil
 }
 
