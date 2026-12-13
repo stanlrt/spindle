@@ -1,0 +1,14 @@
+STEP task-2/implement
+kind: agent
+role: implementer
+model: haiku
+advisor: false
+resume: -
+template: implementer
+brief: <root>/.spindle/runs/20261213-000100-demo/briefs/task-2__implement__a2.md
+report: <root>/.spindle/runs/20261213-000100-demo/reports/task-2__implement__a2.md
+workers: 4
+reason: add context to brief
+deadline: 2026-12-13T00:45:00Z
+done: spindle done task-2/implement --agent-id <id> --input-tokens <n> --output-tokens <n>
+statuses: done done-with-concerns blocked-context blocked-reasoning blocked-design needs-context

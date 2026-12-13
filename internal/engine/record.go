@@ -1,0 +1,617 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/stanlrt/spindle/internal/ask"
+	"github.com/stanlrt/spindle/internal/graph"
+	"github.com/stanlrt/spindle/internal/jobs"
+	"github.com/stanlrt/spindle/internal/metrics"
+	"github.com/stanlrt/spindle/internal/model"
+	"github.com/stanlrt/spindle/internal/plan"
+	"github.com/stanlrt/spindle/internal/report"
+	"github.com/stanlrt/spindle/internal/review"
+	"github.com/stanlrt/spindle/internal/state"
+)
+
+// DoneOpts carries the optional arguments of Done.
+type DoneOpts struct {
+	ReportFile, AgentID, PlanPath string
+	InputTokens, OutputTokens     *int
+	Tokens                        *int
+}
+
+func isWriter(r model.Role) bool { return r == model.RoleImplementer || r == model.RoleFixer }
+
+// markRunning records every ready agent, human, control and finish step as
+// running, writes the briefs and fills the step's brief, report and workers.
+func (p *pass) markRunning(d *graph.Decision) error {
+	tree, err := p.snapshot()
+	if err != nil {
+		return err
+	}
+	for i := range d.Ready {
+		a := &d.Ready[i]
+		s := &a.Step
+		if s.Kind == model.StepKindCommand || s.Kind == model.StepKindAuto {
+			if s.Kind == model.StepKindCommand {
+				s.Workers = p.workerCount()
+			}
+			continue
+		}
+		// prev gives the attempt number and the fix-wave base tree; an
+		// archived record counts for those. Inputs fall back to the live
+		// record only: an archived attempt's inputs may belong to an old plan.
+		live := p.rs.Steps[s.ID]
+		prev := live
+		if prev == nil {
+			prev = p.lastArchived(s.ID)
+		}
+		rec := &state.StepRecord{ID: s.ID, Kind: s.Kind, Role: s.Role, Task: s.Task, State: stateRunning,
+			Statuses: s.Statuses, Model: s.Model, Started: p.stamp(), Deadline: s.Deadline,
+			Reason: s.Reason, BaseTree: tree, Attempt: 1, Inputs: a.Inputs}
+		if live != nil && len(rec.Inputs) == 0 {
+			rec.Inputs = live.Inputs
+		}
+		if prev != nil {
+			rec.Attempt = prev.Attempt + 1
+			// A re-emitted fix wave keeps the tree its first attempt started
+			// from, so the wave commit holds every attempt's edits.
+			if strings.HasPrefix(s.ID, "final/fix-") && prev.BaseTree != "" {
+				rec.BaseTree = prev.BaseTree
+			}
+		}
+		if len(a.Scope) > 0 {
+			rec.Scope = a.Scope
+		}
+		if t := p.leaf(s.Task); t != nil && strings.HasPrefix(s.ID, "task-") {
+			if len(rec.Scope) == 0 {
+				rec.Scope = lit(t.Files)
+			}
+			if s.ID == fmt.Sprintf("task-%s/implement", s.Task) && p.rs.Items[s.Task] == nil {
+				p.rs.Items[s.Task] = &state.ItemState{Tier: graph.StartTier(p.cfg, t)}
+			}
+			if it := p.rs.Items[s.Task]; it != nil {
+				rec.Round = it.Rounds
+				if isWriter(s.Role) {
+					rec.Tier = it.Tier
+				}
+				if s.ID == fmt.Sprintf("task-%s/implement", s.Task) && it.BaseTree == "" {
+					it.BaseTree = tree
+				}
+			}
+		} else if strings.HasPrefix(s.ID, "final/fix-") {
+			rec.Tier = 0
+		}
+		if s.Kind == model.StepKindAgent {
+			if err := p.writeBrief(a, rec, tree); err != nil {
+				return fmt.Errorf("%s: %w", s.ID, err)
+			}
+			if isWriter(s.Role) {
+				s.Workers = p.workerCount()
+			}
+		}
+		p.rs.Steps[s.ID] = rec
+	}
+	return p.save()
+}
+
+func (p *pass) workerCount() int {
+	if !p.workersN {
+		p.workersN = true
+		p.workers = 1
+		if smp, err := hostSample(); err == nil {
+			p.workers = workersFor(smp, p.cfg)
+		}
+	}
+	return p.workers
+}
+
+// writeBrief writes the brief (and review package) of an agent step and sets
+// the step's brief and report paths.
+func (p *pass) writeBrief(a *graph.Action, rec *state.StepRecord, tree string) error {
+	s := &a.Step
+	var parts []string
+	task := p.leaf(s.Task)
+	switch {
+	case (isWriter(s.Role) || s.Role == model.RoleTaskReviewer || s.Role == model.RolePlanConsultant) && task != nil:
+		text, err := review.Brief(p.ctx, p.repo, p.plan, s.Task, "")
+		if err != nil {
+			return err
+		}
+		parts = append(parts, strings.TrimRight(text, "\n"))
+	case s.Role == model.RolePlanReviewer:
+		parts = append(parts, "# Plan review\n\nPlan: "+p.rs.PlanPath)
+	default:
+		parts = append(parts, "# "+s.ID)
+	}
+	if s.Reason != "" {
+		parts = append(parts, "## Reason\n\n"+s.Reason)
+	}
+	if len(rec.Inputs) > 0 {
+		parts = append(parts, "## Inputs\n\n- "+strings.Join(rec.Inputs, "\n- "))
+	}
+	switch s.Role {
+	case model.RoleTaskReviewer, model.RoleFinalReviewer, model.RoleRefactorReviewer:
+		opts := review.PackageOptions{Base: p.rs.BaseCommit, Head: tree, Cap: max(p.cfg.Review.ContextCap, 1)}
+		if s.Role == model.RoleTaskReviewer && task != nil {
+			if it := p.rs.Items[s.Task]; it != nil && it.BaseTree != "" {
+				opts.Base = it.BaseTree
+			}
+			opts.Paths = lit(task.Files)
+		}
+		text, err := review.BuildPackage(p.ctx, p.repo, opts)
+		if err != nil {
+			return err
+		}
+		pkg := p.store.PackagePath(s.ID, rec.Attempt)
+		if err := os.WriteFile(pkg, []byte(text), 0o644); err != nil {
+			return err
+		}
+		parts = append(parts, "## Review package\n\n"+pkg)
+	}
+	path := p.store.BriefPath(s.ID, rec.Attempt)
+	if err := os.WriteFile(path, []byte(strings.Join(parts, "\n\n")+"\n"), 0o644); err != nil {
+		return err
+	}
+	s.Brief = path
+	if s.Role != model.RoleController {
+		s.Report = p.store.ReportPath(s.ID, rec.Attempt)
+	}
+	return nil
+}
+
+// Done records the result of a running step.
+func Done(ctx context.Context, repoRoot, stepID string, status model.Status, opts DoneOpts, o Options) error {
+	p, err := openPass(ctx, repoRoot, o, true)
+	if err != nil {
+		return err
+	}
+	defer p.close()
+	p.buffering = true
+	err = p.done(stepID, status, opts)
+	if err == nil || errors.Is(err, ErrResultDropped) {
+		p.flush()
+	}
+	return err
+}
+
+// ErrResultDropped is returned by Done when the plan changed the step's task
+// while the step ran: the result is not applied and the step is emitted again.
+var ErrResultDropped = errors.New("result dropped: the plan changed its task; the step will be emitted again")
+
+func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
+	var err error
+	rec := p.rs.Steps[stepID]
+	switch {
+	case rec == nil:
+		return fmt.Errorf("unknown step %s", stepID)
+	case rec.State != stateRunning:
+		return fmt.Errorf("step %s is not running", stepID)
+	case p.rs.Finished != nil:
+		return fmt.Errorf("run %s is finished", p.rs.ID)
+	}
+
+	var rep *report.Report
+	reportPath := ""
+	if rec.Kind == model.StepKindAgent && rec.Role != model.RoleController && rec.Role != "" {
+		reportPath = opts.ReportFile
+		if reportPath == "" {
+			reportPath = p.store.ReportPath(rec.ID, rec.Attempt)
+		}
+		reportPath, _ = filepath.Abs(reportPath)
+		if rep, err = report.ParseFile(reportPath); err != nil {
+			return err
+		}
+		if err := report.Validate(rep, rec.Role, rec.Statuses); err != nil {
+			return fmt.Errorf("%s: %w", reportPath, err)
+		}
+		if status != "" && status != rep.Status {
+			return fmt.Errorf("status %s does not match report status %s", status, rep.Status)
+		}
+		status = rep.Status
+	} else {
+		if status == "" {
+			return fmt.Errorf("step %s needs a status (%s)", stepID, statusList(rec.Statuses))
+		}
+		if len(rec.Statuses) > 0 && !slices.Contains(rec.Statuses, status) {
+			return fmt.Errorf("status %s not allowed for %s (allowed: %s)", status, stepID, statusList(rec.Statuses))
+		}
+	}
+
+	all, err := jobs.List(p.store.JobsDir())
+	if err != nil {
+		return err
+	}
+	for _, j := range all {
+		if j.Step == stepID && jobs.Alive(j) {
+			return fmt.Errorf("step %s has a live job %s (spindle stop %s)", stepID, j.ID, j.ID)
+		}
+	}
+	procs, err := jobs.Tagged(p.store.JobsDir(), jobs.Selector{Run: jobs.RunToken(p.root, p.rs.ID), Step: stepID})
+	if err != nil {
+		return err
+	}
+	if left := jobs.Unspared(procs, sparesOf(p.cfg)); len(left) > 0 {
+		pids := make([]string, len(left))
+		for i, l := range left {
+			pids[i] = strconv.Itoa(l.PID)
+		}
+		return fmt.Errorf("step %s still has processes: %s (spindle stop --step %s)", stepID, strings.Join(pids, ", "), stepID)
+	}
+
+	var answer *answerInfo
+	if strings.HasPrefix(stepID, "human/") {
+		if answer, err = p.checkAnswer(rec, opts.ReportFile); err != nil {
+			return err
+		}
+	}
+	if status == model.StatusReplanned && strings.HasSuffix(stepID, "/replan") {
+		if p.rs.Mode == "quick" && opts.PlanPath == "" {
+			return fmt.Errorf("step %s needs --plan <path> in quick mode", stepID)
+		}
+		if err := p.checkReplanPlan(opts.PlanPath); err != nil {
+			return err
+		}
+	}
+
+	// A result for a task the plan changed under it is dropped.
+	if strings.HasPrefix(stepID, "task-") && rec.Role != model.RoleController && rec.Kind == model.StepKindAgent {
+		t := p.leaf(rec.Task)
+		if t == nil || !slices.Equal(lit(t.Files), rec.Scope) {
+			p.note(stepID, rec.Task, "result of %s dropped: the plan changed its task", stepID)
+			p.archive(stepID)
+			if err := p.save(); err != nil {
+				return err
+			}
+			p.writeStatus(nil, nil)
+			return ErrResultDropped
+		}
+	}
+
+	tree, err := p.snapshot()
+	if err != nil {
+		return err
+	}
+	rec.State, rec.Status, rec.Ended, rec.Tree = stateDone, status, p.stamp(), tree
+	rec.AgentID = opts.AgentID
+	rec.InputTokens, rec.OutputTokens, rec.Tokens = opts.InputTokens, opts.OutputTokens, opts.Tokens
+	if reportPath != "" {
+		rec.Report = reportPath
+	}
+	if rec.Scope, err = p.scopeOf(rec, rep); err != nil {
+		return err
+	}
+	if answer != nil {
+		if err := p.recordAnswer(rec, answer); err != nil {
+			return err
+		}
+	}
+	p.finishRecord(rec, rep)
+
+	switch {
+	case stepID == fmt.Sprintf("task-%s/implement", rec.Task) && (status == model.StatusDone || status == model.StatusDoneWithConcerns) && p.plan != nil:
+		if err := p.promotion(rec); err != nil {
+			return err
+		}
+	case stepID == "plan-review" && status == model.StatusFixed:
+		if err := p.planReviewFixed(); err != nil {
+			return err
+		}
+	case status == model.StatusReplanned && strings.HasSuffix(stepID, "/replan"):
+		if err := p.replanned(rec, opts.PlanPath); err != nil {
+			return err
+		}
+	case strings.HasPrefix(stepID, "chase/"):
+		p.chased(strings.TrimPrefix(stepID, "chase/"), status)
+	case strings.HasPrefix(stepID, "job-") && (strings.HasSuffix(stepID, "/stop") || strings.HasSuffix(stepID, "/chase")) && status == model.StatusStopped:
+		id := strings.TrimSuffix(strings.TrimPrefix(stepID, "job-"), "/stop")
+		id = strings.TrimSuffix(id, "/chase")
+		if j, err := jobs.Get(p.store.JobsDir(), id); err == nil && jobs.Alive(j) {
+			if err := jobs.Stop(p.store.JobsDir(), id); err != nil {
+				return err
+			}
+		}
+	case strings.HasPrefix(stepID, "human/job-"):
+		js := jobsByStep(all)[strings.TrimPrefix(stepID, "human/job-")]
+		if len(js) > 0 {
+			rec.JobID = js[len(js)-1].ID
+		}
+	case stepID == "finish":
+		if err := p.finishRun(string(status), all); err != nil {
+			return err
+		}
+	}
+	if err := p.save(); err != nil {
+		return err
+	}
+	p.writeStatus(nil, nil)
+	return nil
+}
+
+func statusList(ss []model.Status) string {
+	out := make([]string, len(ss))
+	for i, s := range ss {
+		out[i] = string(s)
+	}
+	return strings.Join(out, " ")
+}
+
+type answerInfo struct {
+	file string
+	q    *ask.Question
+	a    *ask.Answer
+}
+
+// checkAnswer validates the answer file of a human step before any write.
+func (p *pass) checkAnswer(rec *state.StepRecord, file string) (*answerInfo, error) {
+	if file == "" {
+		return nil, fmt.Errorf("human step %s needs --file (the answer file)", rec.ID)
+	}
+	if rec.Question == "" {
+		return nil, fmt.Errorf("human step %s has no question (ask with spindle ask --step %s)", rec.ID, rec.ID)
+	}
+	q, err := ask.ParseFile(rec.Question)
+	if err != nil {
+		return nil, err
+	}
+	a, err := ask.ParseAnswerFile(file)
+	if err != nil {
+		return nil, err
+	}
+	if err := ask.CheckAnswer(q, a); err != nil {
+		return nil, err
+	}
+	return &answerInfo{file: file, q: q, a: a}, nil
+}
+
+func (p *pass) recordAnswer(rec *state.StepRecord, ai *answerInfo) error {
+	b, err := os.ReadFile(ai.file)
+	if err != nil {
+		return err
+	}
+	dst := p.store.AnswerPath(rec.ID, rec.Attempt)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(dst, b, 0o644); err != nil {
+		return err
+	}
+	rec.Report = dst
+	text := "open"
+	if ai.a.Choice != nil {
+		text = ai.q.Options[*ai.a.Choice-1].Label
+	}
+	if n := strings.TrimSpace(ai.a.Note); n != "" {
+		text += " — " + n
+	}
+	p.rs.Answers[rec.ID] = text
+	p.ledger(state.LedgerEvent{Kind: state.KindAnswer, Step: rec.ID, Task: rec.Task, Text: ai.q.ID + ": " + text})
+	return nil
+}
+
+// planReviewFixed handles `done plan-review fixed` (reading 9).
+func (p *pass) planReviewFixed() error {
+	h, err := planHash(p.rs.PlanPath)
+	if err != nil || h == p.rs.PlanHash {
+		return err
+	}
+	if err := p.adoptPlan(h); err != nil {
+		return err
+	}
+	delete(p.rs.Steps, "size-check")
+	delete(p.rs.Steps, "batches")
+	p.rs.Batches = nil
+	p.ledger(state.LedgerEvent{Kind: state.KindReplan, Step: "plan-review", Text: "plan review fixes"})
+	p.loadPlan()
+	return nil
+}
+
+// checkReplanPlan parses and validates the plan a replan hands over, before
+// anything is written.
+func (p *pass) checkReplanPlan(planPath string) error {
+	path := p.rs.PlanPath
+	if planPath != "" {
+		abs, err := filepath.Abs(planPath)
+		if err != nil {
+			return err
+		}
+		path = abs
+	}
+	pl, err := plan.ParseFile(path)
+	if err != nil {
+		return err
+	}
+	if errs := pl.Validate(limitsOf(p.cfg)); len(errs) > 0 {
+		return errJoin(errs)
+	}
+	return nil
+}
+
+// replanned handles `done task-<id>/replan replanned`.
+func (p *pass) replanned(rec *state.StepRecord, planPath string) error {
+	if planPath != "" {
+		abs, err := filepath.Abs(planPath)
+		if err != nil {
+			return err
+		}
+		p.rs.PlanPath = abs
+	}
+	pl, err := plan.ParseFile(p.rs.PlanPath)
+	if err != nil {
+		return err
+	}
+	if errs := pl.Validate(limitsOf(p.cfg)); len(errs) > 0 {
+		return errJoin(errs)
+	}
+	h, err := planHash(p.rs.PlanPath)
+	if err != nil {
+		return err
+	}
+	if err := p.adoptPlan(h); err != nil {
+		return err
+	}
+	if len(pl.Leaves()) > 1 {
+		p.rs.Mode = "plan"
+	}
+	for _, id := range []string{"size-check", "batches", "plan-review"} {
+		delete(p.rs.Steps, id)
+	}
+	p.rs.Batches = nil
+	p.rs.PlanReviews = 0
+	tid := string(rec.Task)
+	for _, key := range sortedKeys(p.rs.Steps) {
+		if archived(key) {
+			continue
+		}
+		if strings.HasPrefix(key, "task-"+tid+"/") || key == "human/consultant-"+tid || key == "human/context-"+tid {
+			p.archive(key)
+		}
+	}
+	p.ledger(state.LedgerEvent{Kind: state.KindReplan, Step: rec.ID, Task: rec.Task, Text: "replanned task " + tid})
+	p.loadPlan()
+	// A leaf that keeps its id gets the start tier of its current risk tags,
+	// as on its first emission.
+	if it, t := p.rs.Items[rec.Task], p.leaf(rec.Task); it != nil && !it.Committed && t != nil && len(t.Children) == 0 {
+		it.Tier = graph.StartTier(p.cfg, t)
+	}
+	return nil
+}
+
+func sortedKeys(m map[string]*state.StepRecord) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// chased handles the result of a chase step for the agent step it names.
+func (p *pass) chased(target string, status model.Status) {
+	t := p.rs.Steps[target]
+	if t == nil {
+		return
+	}
+	switch status {
+	case model.StatusStopped:
+		p.archive(target)
+		p.note(target, t.Task, "%s stopped by chase; it is emitted again", target)
+	case model.StatusAnswered:
+		t.Deadline = p.now.Add(time.Duration(p.cfg.Deadlines.AgentMinutes) * time.Minute)
+	}
+}
+
+// finishRun ends the run: summary, stop alive jobs, sweep every leftover.
+func (p *pass) finishRun(outcome string, all []jobs.Job) error {
+	end := p.stamp()
+	p.rs.Finished = &end
+	p.rs.Outcome = outcome
+	if err := p.writeSummary(end); err != nil {
+		return err
+	}
+	for _, j := range all {
+		if jobs.Alive(j) {
+			if err := jobs.Stop(p.store.JobsDir(), j.ID); err != nil {
+				return err
+			}
+			p.note(j.Step, "", "stopped job %s at run end", j.ID)
+		}
+	}
+	_, err := jobs.SweepTagged(p.store.JobsDir(), jobs.RunToken(p.root, p.rs.ID), nil, true, nil)
+	return err
+}
+
+func (p *pass) writeSummary(end time.Time) error {
+	rs := p.rs
+	s := metrics.RunSummary{Run: rs.ID, Label: rs.Label, Mode: rs.Mode, PlanPath: rs.PlanPath, Branch: rs.Branch,
+		Outcome: rs.Outcome, Started: rs.Created, Finished: end}
+	if p.plan != nil {
+		s.Tasks = len(p.plan.Leaves())
+	}
+	for key, r := range rs.Steps {
+		if archived(key) {
+			continue
+		}
+		if r.State == stateDone {
+			s.Steps++
+		}
+		if strings.Contains(key, "/fix-") {
+			s.FixRounds++
+		}
+	}
+	if evs, err := p.store.ReadLedger(); err == nil {
+		for _, ev := range evs {
+			if ev.Kind == state.KindEscalation {
+				s.Escalations++
+			}
+		}
+	}
+	entries, _, _ := metrics.ReadAll(p.root)
+	var cost float64
+	priced := false
+	for _, e := range entries {
+		if e.Run != rs.ID {
+			continue
+		}
+		if e.InputTokens != nil {
+			s.InputTokens += *e.InputTokens
+		}
+		if e.OutputTokens != nil {
+			s.OutputTokens += *e.OutputTokens
+		}
+		if e.TotalTokens != nil {
+			s.TotalTokens += *e.TotalTokens
+		}
+		if e.CostUSD != nil {
+			cost += *e.CostUSD
+			priced = true
+		}
+	}
+	if priced {
+		s.CostUSD = &cost
+	}
+	return metrics.WriteRunSummary(p.root, s)
+}
+
+// archive moves a live record to the next free <id>@r<n> key, so its attempt
+// number and base tree survive and the graph still sees the step's work. A
+// running record ends as stale: nothing runs under an archived key.
+func (p *pass) archive(id string) {
+	r := p.rs.Steps[id]
+	if r == nil {
+		return
+	}
+	if r.State == stateRunning {
+		r.State, r.Ended = stateStale, p.stamp()
+	}
+	n := 1
+	for k := range p.rs.Steps {
+		if rest, ok := strings.CutPrefix(k, id+archiveMarker); ok {
+			if v, err := strconv.Atoi(rest); err == nil {
+				n = max(n, v+1)
+			}
+		}
+	}
+	p.rs.Steps[id+archiveMarker+strconv.Itoa(n)] = r
+	delete(p.rs.Steps, id)
+}
+
+// lastArchived returns the archived record of id with the highest attempt.
+func (p *pass) lastArchived(id string) *state.StepRecord {
+	var best *state.StepRecord
+	for k, r := range p.rs.Steps {
+		if strings.HasPrefix(k, id+archiveMarker) && (best == nil || r.Attempt > best.Attempt) {
+			best = r
+		}
+	}
+	return best
+}

@@ -1,0 +1,5 @@
+STEP job-<job>/chase
+kind: control
+reason: queued 31 min: low memory
+done: spindle done job-<job>/chase <status>
+statuses: stopped answered

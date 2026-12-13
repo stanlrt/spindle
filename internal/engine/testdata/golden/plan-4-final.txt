@@ -1,0 +1,25 @@
+STEP final/review
+kind: agent
+role: final_reviewer
+model: opus
+advisor: false
+resume: -
+template: final-reviewer
+brief: <root>/.spindle/runs/20261213-000100-demo/briefs/final__review.md
+report: <root>/.spindle/runs/20261213-000100-demo/reports/final__review.md
+deadline: 2026-12-13T00:50:00Z
+done: spindle done final/review --agent-id <id> --input-tokens <n> --output-tokens <n>
+statuses: pass pass-minor fail
+
+STEP final/refactor
+kind: agent
+role: refactor_reviewer
+model: opus
+advisor: false
+resume: -
+template: refactor-reviewer
+brief: <root>/.spindle/runs/20261213-000100-demo/briefs/final__refactor.md
+report: <root>/.spindle/runs/20261213-000100-demo/reports/final__refactor.md
+deadline: 2026-12-13T00:50:00Z
+done: spindle done final/refactor --agent-id <id> --input-tokens <n> --output-tokens <n>
+statuses: pass pass-minor fail

@@ -1,0 +1,164 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"path/filepath"
+	"strconv"
+
+	"github.com/stanlrt/spindle/internal/cli"
+	"github.com/stanlrt/spindle/internal/graph"
+	"github.com/stanlrt/spindle/internal/model"
+	"github.com/stanlrt/spindle/internal/state"
+)
+
+func noRunMessage(w io.Writer, name string) {
+	fmt.Fprintf(w, "spindle %s: no active run (start one with spindle start <plan.md>)\n", name)
+}
+
+// StartCommand is `spindle start <plan.md> [--quick] [--label L] [--new]`.
+func StartCommand() cli.Command {
+	return cli.Command{Name: "start", Summary: "start a run for a plan", Run: func(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+		fs := flag.NewFlagSet("start", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		quick := fs.Bool("quick", false, "quick mode: a one-task plan")
+		label := fs.String("label", "", "label the run (for bench compare)")
+		replace := fs.Bool("new", false, "abandon an unfinished active run")
+		pos, err := parseInterspersed(fs, args)
+		if err != nil {
+			return 2
+		}
+		if len(pos) != 1 {
+			fmt.Fprintln(stderr, "usage: spindle start <plan.md> [--quick] [--label L] [--new]")
+			return 2
+		}
+		root, err := cwdRoot()
+		if err != nil {
+			fmt.Fprintf(stderr, "spindle start: %v\n", err)
+			return 1
+		}
+		st, err := Start(ctx, root, pos[0], *quick, *label, *replace, Options{})
+		if err != nil {
+			fmt.Fprintf(stderr, "spindle start: %v\n", err)
+			return 1
+		}
+		fmt.Fprintf(stdout, "started run %s\n", filepath.Base(st.Dir))
+		return 0
+	}}
+}
+
+func decide(ctx context.Context, name string, args []string, stdout, stderr io.Writer, f func(context.Context, string, Options) (graph.Decision, error), exitReady bool) int {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	asJSON := fs.Bool("json", false, "print JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	root, err := cwdRoot()
+	if err != nil {
+		fmt.Fprintf(stderr, "spindle %s: %v\n", name, err)
+		return 1
+	}
+	d, err := f(ctx, root, Options{})
+	if errors.Is(err, state.ErrNoRun) {
+		if exitReady {
+			return 0
+		}
+		noRunMessage(stderr, name)
+		return 1
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "spindle %s: %v\n", name, err)
+		return 1
+	}
+	if *asJSON {
+		WriteJSON(stdout, d)
+	} else {
+		WriteText(stdout, d)
+	}
+	if exitReady && len(d.Ready) > 0 {
+		return 2
+	}
+	return 0
+}
+
+// NextCommand is `spindle next [--json]`.
+func NextCommand() cli.Command {
+	return cli.Command{Name: "next", Summary: "print every ready step", Run: func(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+		return decide(ctx, "next", args, stdout, stderr, Next, false)
+	}}
+}
+
+// CheckCommand is `spindle check`: exit 2 with the ready steps, else 0.
+func CheckCommand() cli.Command {
+	return cli.Command{Name: "check", Summary: "stop hook: exit 2 while a step is ready (writes nothing)", Run: func(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+		return decide(ctx, "check", args, stdout, stderr, Check, true)
+	}}
+}
+
+// DoneCommand is `spindle done <step> [<status>] [--file F] ...`.
+func DoneCommand() cli.Command {
+	return cli.Command{Name: "done", Summary: "record a step result", Run: func(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+		fs := flag.NewFlagSet("done", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		file := fs.String("file", "", "report or answer file")
+		agent := fs.String("agent-id", "", "the subagent's handle")
+		in := fs.String("input-tokens", "", "input tokens")
+		out := fs.String("output-tokens", "", "output tokens")
+		total := fs.String("tokens", "", "total tokens when the split is unknown")
+		planPath := fs.String("plan", "", "the new plan (replan steps)")
+		pos, err := parseInterspersed(fs, args)
+		if err != nil || len(pos) < 1 || len(pos) > 2 {
+			if err == nil {
+				fmt.Fprintln(stderr, "usage: spindle done <step> [<status>] [--file F] [--agent-id ID] [--input-tokens N] [--output-tokens N] [--tokens N] [--plan P]")
+			}
+			return 2
+		}
+		opts := DoneOpts{ReportFile: *file, AgentID: *agent, PlanPath: *planPath}
+		for _, t := range []struct {
+			name, v string
+			dst     **int
+		}{{"input-tokens", *in, &opts.InputTokens}, {"output-tokens", *out, &opts.OutputTokens}, {"tokens", *total, &opts.Tokens}} {
+			if t.v == "" {
+				continue
+			}
+			n, err := strconv.Atoi(t.v)
+			if err != nil || n < 0 {
+				fmt.Fprintf(stderr, "spindle done: --%s %q is not a count\n", t.name, t.v)
+				return 2
+			}
+			*t.dst = &n
+		}
+		var status model.Status
+		if len(pos) == 2 {
+			status = model.Status(pos[1])
+			if !status.Valid() {
+				fmt.Fprintf(stderr, "spindle done: unknown status %q\n", pos[1])
+				return 2
+			}
+		}
+		root, err := cwdRoot()
+		if err != nil {
+			fmt.Fprintf(stderr, "spindle done: %v\n", err)
+			return 1
+		}
+		err = Done(ctx, root, pos[0], status, opts, Options{})
+		if errors.Is(err, ErrResultDropped) {
+			fmt.Fprintf(stdout, "%s: %v\n", pos[0], err)
+			return 0
+		}
+		if err != nil {
+			if errors.Is(err, state.ErrNoRun) {
+				noRunMessage(stderr, "done")
+			} else {
+				fmt.Fprintf(stderr, "spindle done: %v\n", err)
+			}
+			return 1
+		}
+		fmt.Fprintf(stdout, "recorded %s\n", pos[0])
+		return 0
+	}}
+}
