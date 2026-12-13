@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -56,6 +57,7 @@ type rawTask struct {
 	Test            string   `toml:"test"`
 	IntegrationTest string   `toml:"integration_test"`
 	OpenQuestions   []string `toml:"open_questions"`
+	Risk            []string `toml:"risk"`
 }
 
 // Parse parses a plan. name is used in error messages as name:line.
@@ -200,17 +202,32 @@ func addTask(p *Plan, name string, lines []string, h heading, end int, fences []
 		}
 	}
 
+	risk, err := parseRisk(name, lines, blocks[0], raw.Risk)
+	if err != nil {
+		return err
+	}
+
+	var files []string
+	for _, f := range raw.Files {
+		c, bad := cleanFile(f)
+		if bad != "" {
+			return errAt(name, bl, fmt.Sprintf("task %s: %s", id, bad))
+		}
+		files = append(files, c)
+	}
+
 	t := &Task{
 		ID:              id,
 		Title:           h.title,
 		Depth:           depth,
 		Parent:          parent,
-		Files:           raw.Files,
+		Files:           files,
 		Produces:        raw.Produces,
 		Consumes:        raw.Consumes,
 		Test:            raw.Test,
 		IntegrationTest: raw.IntegrationTest,
 		OpenQuestions:   raw.OpenQuestions,
+		Risk:            risk,
 		Section:         strings.Join(lines[h.idx:end], "\n"),
 		SectionLines:    end - h.idx,
 		HeadingLine:     line,
@@ -223,6 +240,54 @@ func addTask(p *Plan, name string, lines []string, h heading, end int, fences []
 		pt.Children = append(pt.Children, id)
 	}
 	return nil
+}
+
+// parseRisk checks the risk tags of one spindle-task block against the fixed
+// vocabulary and rejects repeats. Errors point at the risk key's line.
+func parseRisk(name string, lines []string, f fence, tags []string) ([]model.RiskTag, error) {
+	var out []model.RiskTag
+	seen := map[model.RiskTag]bool{}
+	at := keyLine(lines, f, "risk")
+	for _, s := range tags {
+		t := model.RiskTag(s)
+		switch {
+		case !t.Valid():
+			return nil, errAt(name, at, fmt.Sprintf("risk: unknown tag %q (allowed: %s)", s, joinRiskTags(model.RiskTags())))
+		case seen[t]:
+			return nil, errAt(name, at, fmt.Sprintf("risk: duplicate tag %q", s))
+		}
+		seen[t] = true
+		out = append(out, t)
+	}
+	return out, nil
+}
+
+func joinRiskTags(tags []model.RiskTag) string {
+	parts := make([]string, len(tags))
+	for i, t := range tags {
+		parts[i] = string(t)
+	}
+	return strings.Join(parts, ", ")
+}
+
+// cleanFile normalizes one files entry to a slash-separated path relative to
+// the repo root. It returns a non-empty reason when the entry cannot name a
+// file inside the repo.
+func cleanFile(f string) (string, string) {
+	switch {
+	case strings.Contains(f, `\`):
+		return "", fmt.Sprintf("file %q uses a backslash; use forward slashes", f)
+	case path.IsAbs(f):
+		return "", fmt.Sprintf("file %q is absolute; use a path relative to the repo root", f)
+	}
+	c := path.Clean(f)
+	switch {
+	case c == ".":
+		return "", fmt.Sprintf("file %q names the repo root, not a file", f)
+	case c == ".." || strings.HasPrefix(c, "../"):
+		return "", fmt.Sprintf("file %q escapes the repo root", f)
+	}
+	return c, ""
 }
 
 // scan finds task headings and fenced blocks outside other fences.

@@ -35,26 +35,29 @@ func VagueSymbol(s string) bool {
 // Validate checks the whole tree against l and returns every problem found.
 func (p *Plan) Validate(l Limits) []error {
 	var errs []error
-	add := func(format string, args ...any) {
-		errs = append(errs, fmt.Errorf(format, args...))
+	add := func(tasks []model.TaskID, format string, args ...any) {
+		errs = append(errs, &Problem{Tasks: tasks, Msg: fmt.Sprintf(format, args...)})
 	}
 
 	for _, id := range p.Order {
 		t := p.Tasks[id]
 		if t.Depth > l.MaxDepth {
-			add("task %s: depth %d exceeds limit %d", id, t.Depth, l.MaxDepth)
+			add([]model.TaskID{id}, "task %s: depth %d exceeds limit %d", id, t.Depth, l.MaxDepth)
 		}
 		if len(t.Children) > l.MaxChildren {
-			add("task %s: %d children exceed limit %d", id, len(t.Children), l.MaxChildren)
+			add([]model.TaskID{id}, "task %s: %d children exceed limit %d", id, len(t.Children), l.MaxChildren)
 		}
 		if len(t.Children) > 0 && declaresLeafFields(t) {
-			add("task %s: parent declares files, produces, consumes or test; only leaves declare them", id)
+			add([]model.TaskID{id}, "task %s: parent declares files, produces, consumes or test; only leaves declare them", id)
+		}
+		if len(t.Children) > 0 && len(t.Risk) > 0 {
+			add([]model.TaskID{id}, "task %s: parent declares risk", id)
 		}
 	}
 
 	leaves := p.Leaves()
 	if len(leaves) > l.MaxLeaves {
-		add("plan has %d leaves, limit %d", len(leaves), l.MaxLeaves)
+		add(nil, "plan has %d leaves, limit %d", len(leaves), l.MaxLeaves)
 	}
 
 	var symOrder []string
@@ -69,7 +72,7 @@ func (p *Plan) Validate(l Limits) []error {
 	}
 	for _, sym := range symOrder {
 		if ids := producers[sym]; len(ids) > 1 {
-			add("symbol %s produced by more than one leaf: %s", sym, joinIDs(ids))
+			add(ids, "symbol %s produced by more than one leaf: %s", sym, joinIDs(ids))
 		}
 	}
 
@@ -80,7 +83,7 @@ func (p *Plan) Validate(l Limits) []error {
 			key := string(t.Parent) + "\x00" + path.Clean(f)
 			prev, ok := owners[key]
 			if ok && prev != id {
-				add("siblings %s and %s both declare file %s", prev, id, f)
+				add([]model.TaskID{prev, id}, "siblings %s and %s both declare file %s", prev, id, f)
 				continue
 			}
 			owners[key] = id
@@ -91,12 +94,12 @@ func (p *Plan) Validate(l Limits) []error {
 		t := p.Tasks[id]
 		for _, sym := range t.Produces {
 			if VagueSymbol(sym) {
-				add("task %s: produces %q is a theme, not a symbol", id, sym)
+				add([]model.TaskID{id}, "task %s: produces %q is a theme, not a symbol", id, sym)
 			}
 		}
 		for _, sym := range t.Consumes {
 			if VagueSymbol(sym) {
-				add("task %s: consumes %q is a theme, not a symbol", id, sym)
+				add([]model.TaskID{id}, "task %s: consumes %q is a theme, not a symbol", id, sym)
 			}
 		}
 	}
@@ -117,7 +120,7 @@ func (p *Plan) Validate(l Limits) []error {
 	return errs
 }
 
-func reportCycles(leaves []model.TaskID, adj map[model.TaskID][]model.TaskID, add func(string, ...any)) {
+func reportCycles(leaves []model.TaskID, adj map[model.TaskID][]model.TaskID, add func([]model.TaskID, string, ...any)) {
 	const (
 		unvisited = iota
 		onStack
@@ -146,7 +149,7 @@ func reportCycles(leaves []model.TaskID, adj map[model.TaskID][]model.TaskID, ad
 				for i, c := range cycle {
 					parts[i] = string(c)
 				}
-				add("dependency cycle: %s", strings.Join(parts, " -> "))
+				add(dedupeIDs(cycle), "dependency cycle: %s", strings.Join(parts, " -> "))
 			}
 		}
 		stack = stack[:len(stack)-1]
@@ -170,6 +173,17 @@ func uniq(in []string) []string {
 		if !seen[s] {
 			seen[s] = true
 			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// dedupeIDs returns ids without repeats, keeping first occurrences in order.
+func dedupeIDs(ids []model.TaskID) []model.TaskID {
+	var out []model.TaskID
+	for _, id := range ids {
+		if !containsID(out, id) {
+			out = append(out, id)
 		}
 	}
 	return out

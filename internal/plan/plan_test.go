@@ -24,7 +24,7 @@ func TestParseValidFixtures(t *testing.T) {
 	for _, file := range []string{
 		"valid-3-level.md", "quick-one-task.md", "prose-ignored-fences.md",
 		"prose-bold-fields.md", "prose-tilde-fences.md", "ok-cousins.md",
-		"prose-inline-backticks.md", "prose-indented-closer.md",
+		"prose-inline-backticks.md", "prose-indented-closer.md", "ok-risk.md",
 	} {
 		t.Run(file, func(t *testing.T) {
 			p := parseFixture(t, file)
@@ -70,6 +70,23 @@ func TestParseValidPlanDetails(t *testing.T) {
 	}
 	if !strings.HasPrefix(p.Preamble, "# Engine core plan") || strings.Contains(p.Preamble, "## Task") {
 		t.Errorf("Preamble = %q", p.Preamble)
+	}
+}
+
+func TestParseCleansFiles(t *testing.T) {
+	p := parseFixture(t, "ok-file-paths.md")
+	if got := fmt.Sprint(p.Tasks["1"].Files); got != "[a.go internal/x/y.go]" {
+		t.Errorf("Files = %s, want [a.go internal/x/y.go]", got)
+	}
+}
+
+func TestParseRisk(t *testing.T) {
+	p := parseFixture(t, "ok-risk.md")
+	if got := fmt.Sprint(p.Tasks["1"].Risk); got != "[concurrency security]" {
+		t.Errorf("Risk of 1 = %s, want [concurrency security]", got)
+	}
+	if got := len(p.Tasks["2"].Risk); got != 0 {
+		t.Errorf("Risk of 2 has %d tags, want none when the key is absent", got)
 	}
 }
 
@@ -127,6 +144,13 @@ func TestParseErrors(t *testing.T) {
 		{"err-empty-string.md", 10, "task 1: empty string in files"},
 		{"err-empty-produces.md", 10, "task 1: empty string in produces"},
 		{"err-empty-consumes.md", 10, "task 1: empty string in consumes"},
+		{"err-file-abs.md", 10, `task 1: file "/abs.go" is absolute; use a path relative to the repo root`},
+		{"err-file-dotdot.md", 10, `task 1: file "../x.go" escapes the repo root`},
+		{"err-file-escape.md", 10, `task 1: file "a/../../x.go" escapes the repo root`},
+		{"err-file-dot.md", 10, `task 1: file "." names the repo root, not a file`},
+		{"err-file-backslash.md", 10, `task 1: file "internal\\x.go" uses a backslash; use forward slashes`},
+		{"err-risk-unknown.md", 14, `risk: unknown tag "perf" (allowed: concurrency, process-control, security, parsing-semantics, cross-module-invariant, data-migration)`},
+		{"err-risk-dup.md", 14, `risk: duplicate tag "security"`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.file, func(t *testing.T) {
@@ -143,26 +167,46 @@ func TestParseErrors(t *testing.T) {
 }
 
 func TestValidateErrors(t *testing.T) {
+	ids := func(in ...string) []model.TaskID {
+		var out []model.TaskID
+		for _, s := range in {
+			out = append(out, model.TaskID(s))
+		}
+		return out
+	}
 	tests := []struct {
 		file   string
 		limits Limits
-		wants  []string
+		wants  []Problem
 	}{
-		{"val-depth.md", Limits{MaxDepth: 2, MaxChildren: 7, MaxLeaves: 10}, []string{"task 1.1.1: depth 3 exceeds limit 2"}},
-		{"val-children.md", Limits{MaxDepth: 3, MaxChildren: 2, MaxLeaves: 10}, []string{"task 1: 3 children exceed limit 2"}},
-		{"val-leaves.md", Limits{MaxDepth: 3, MaxChildren: 7, MaxLeaves: 2}, []string{"plan has 3 leaves, limit 2"}},
-		{"val-parent-files.md", okLimits, []string{"task 1: parent declares files, produces, consumes or test; only leaves declare them"}},
-		{"val-parent-test.md", okLimits, []string{"task 1: parent declares files, produces, consumes or test; only leaves declare them"}},
-		{"val-dup-producer.md", okLimits, []string{"symbol core.Thing produced by more than one leaf: 1, 2"}},
-		{"val-sibling-file.md", okLimits, []string{"siblings 1 and 2 both declare file internal/x/x.go"}},
-		{"val-nested-sibling.md", okLimits, []string{"siblings 1.1 and 1.2 both declare file x.go"}},
-		{"val-cycle.md", okLimits, []string{"dependency cycle: 1 -> 2 -> 1"}},
-		{"val-self-loop.md", okLimits, []string{"dependency cycle: 1 -> 1"}},
-		{"val-vague.md", okLimits, []string{`task 1: consumes "related theme" is a theme, not a symbol`}},
-		{"val-multi.md", Limits{MaxDepth: 2, MaxChildren: 7, MaxLeaves: 10}, []string{
-			"task 1.1.1: depth 3 exceeds limit 2",
-			"siblings 2 and 3 both declare file shared.go",
-			`task 1.1.1: produces "related theme" is a theme, not a symbol`,
+		{"val-depth.md", Limits{MaxDepth: 2, MaxChildren: 7, MaxLeaves: 10}, []Problem{
+			{ids("1.1.1"), "task 1.1.1: depth 3 exceeds limit 2"}}},
+		{"val-children.md", Limits{MaxDepth: 3, MaxChildren: 2, MaxLeaves: 10}, []Problem{
+			{ids("1"), "task 1: 3 children exceed limit 2"}}},
+		{"val-leaves.md", Limits{MaxDepth: 3, MaxChildren: 7, MaxLeaves: 2}, []Problem{
+			{nil, "plan has 3 leaves, limit 2"}}},
+		{"val-parent-files.md", okLimits, []Problem{
+			{ids("1"), "task 1: parent declares files, produces, consumes or test; only leaves declare them"}}},
+		{"val-parent-test.md", okLimits, []Problem{
+			{ids("1"), "task 1: parent declares files, produces, consumes or test; only leaves declare them"}}},
+		{"val-dup-producer.md", okLimits, []Problem{
+			{ids("1", "2"), "symbol core.Thing produced by more than one leaf: 1, 2"}}},
+		{"val-sibling-file.md", okLimits, []Problem{
+			{ids("1", "2"), "siblings 1 and 2 both declare file internal/x/x.go"}}},
+		{"val-nested-sibling.md", okLimits, []Problem{
+			{ids("1.1", "1.2"), "siblings 1.1 and 1.2 both declare file x.go"}}},
+		{"val-cycle.md", okLimits, []Problem{
+			{ids("1", "2"), "dependency cycle: 1 -> 2 -> 1"}}},
+		{"val-self-loop.md", okLimits, []Problem{
+			{ids("1"), "dependency cycle: 1 -> 1"}}},
+		{"val-parent-risk.md", okLimits, []Problem{
+			{ids("1"), "task 1: parent declares risk"}}},
+		{"val-vague.md", okLimits, []Problem{
+			{ids("1"), `task 1: consumes "related theme" is a theme, not a symbol`}}},
+		{"val-multi.md", Limits{MaxDepth: 2, MaxChildren: 7, MaxLeaves: 10}, []Problem{
+			{ids("1.1.1"), "task 1.1.1: depth 3 exceeds limit 2"},
+			{ids("2", "3"), "siblings 2 and 3 both declare file shared.go"},
+			{ids("1.1.1"), `task 1.1.1: produces "related theme" is a theme, not a symbol`},
 		}},
 	}
 	for _, tt := range tests {
@@ -173,8 +217,15 @@ func TestValidateErrors(t *testing.T) {
 				t.Fatalf("Validate() = %v, want %d error(s)", errs, len(tt.wants))
 			}
 			for i, want := range tt.wants {
-				if errs[i].Error() != want {
-					t.Errorf("error %d =\n  %q\nwant\n  %q", i, errs[i], want)
+				pr, ok := errs[i].(*Problem)
+				if !ok {
+					t.Fatalf("error %d is %T, want *Problem", i, errs[i])
+				}
+				if pr.Msg != want.Msg {
+					t.Errorf("error %d =\n  %q\nwant\n  %q", i, pr.Msg, want.Msg)
+				}
+				if fmt.Sprint(pr.Tasks) != fmt.Sprint(want.Tasks) {
+					t.Errorf("error %d Tasks = %v, want %v", i, pr.Tasks, want.Tasks)
 				}
 			}
 		})

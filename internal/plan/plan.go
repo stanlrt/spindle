@@ -16,6 +16,8 @@ type Task struct {
 	Test            string
 	IntegrationTest string
 	OpenQuestions   []string
+	// Risk lists the risk tags a leaf declares; empty when the key is absent.
+	Risk []model.RiskTag
 	// Section is the raw text of the task's own section: the heading and the
 	// spindle-task block, up to the next task heading of any depth.
 	Section string
@@ -55,3 +57,14 @@ func (p *Plan) Leaves() []model.TaskID {
 	}
 	return out
 }
+
+// Problem is one validation finding. Tasks lists the task IDs its message
+// names, in the order the message names them; it is empty for a finding
+// about the plan as a whole.
+type Problem struct {
+	Tasks []model.TaskID
+	Msg   string
+}
+
+// Error returns Msg.
+func (p *Problem) Error() string { return p.Msg }
