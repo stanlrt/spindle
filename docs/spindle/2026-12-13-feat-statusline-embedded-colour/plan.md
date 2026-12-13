@@ -205,7 +205,7 @@ matches render.go.
 
 ```spindle-task
 id = "3.1"
-files = ["docs/specs/2026-12-13-spindle-design.md", "README.md"]
+files = ["docs/specs/2026-12-13-spindle-design.md", "README.md", "docs/spindle/2026-12-13-feat-statusline-embedded-colour/spec.md"]
 produces = []
 consumes = []
 test = "go test -p 1 ./internal/status/"
