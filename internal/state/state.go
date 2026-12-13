@@ -154,6 +154,9 @@ type ItemState struct {
 	BaseTree string `json:"base_tree"`
 	// Replan is the reason for a replan; empty means none.
 	Replan string `json:"replan"`
+	// Kept lists files a plan edit removed from this writing leaf while they
+	// hold its pending changes.
+	Kept []string `json:"kept,omitempty"`
 }
 
 // Store addresses one run. Root is the repository root; Dir is the run
