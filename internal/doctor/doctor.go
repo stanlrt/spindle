@@ -1,0 +1,121 @@
+// Package doctor is the spindle doctor core: it prints the install and run
+// findings, then the findings of each harness adapter's checks, and runs the
+// named repairs. The core names no harness.
+package doctor
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	"github.com/stanlrt/spindle/internal/cli"
+	"github.com/stanlrt/spindle/internal/gitx"
+	"github.com/stanlrt/spindle/internal/state"
+)
+
+// Finding is one doctor line: "warn: <Text>" or "ok: <Text>".
+type Finding struct {
+	Warn bool
+	Text string
+}
+
+// Check is a harness adapter's checks for the repo at repoRoot ("" outside a repo).
+type Check func(repoRoot string) []Finding
+
+// Fix is a named repair the user runs with `spindle doctor --fix <Name>`.
+type Fix struct {
+	Name, Summary string
+	Run           func(w io.Writer) error
+}
+
+// Env is what the core checks run against.
+type Env struct {
+	RepoRoot, Exe string
+}
+
+// Run prints the core findings, then each check's, and returns 0 with no
+// warning, 1 otherwise.
+func Run(e Env, w io.Writer, checks ...Check) int {
+	warned := false
+	emit := func(f Finding) {
+		kind := "ok"
+		if f.Warn {
+			kind = "warn"
+			warned = true
+		}
+		fmt.Fprintf(w, "%s: %s\n", kind, f.Text)
+	}
+
+	emit(Finding{Text: "spindle " + e.Exe})
+	if e.RepoRoot != "" {
+		s, err := state.Active(e.RepoRoot)
+		switch {
+		case errors.Is(err, state.ErrNoRun):
+		case err != nil:
+			emit(Finding{Warn: true, Text: err.Error()})
+		default:
+			if rs, err := s.Load(); err != nil {
+				emit(Finding{Warn: true, Text: err.Error()})
+			} else {
+				emit(Finding{Text: "run " + rs.ID + " readable"})
+			}
+		}
+	}
+	for _, check := range checks {
+		for _, f := range check(e.RepoRoot) {
+			emit(f)
+		}
+	}
+	if warned {
+		return 1
+	}
+	return 0
+}
+
+// DoctorCommand is `spindle doctor [--fix NAME]`. --fix runs that fix and
+// exits 0 on success, 1 on its error; an unknown name lists the fix names
+// and exits 2.
+func DoctorCommand(checks []Check, fixes []Fix) cli.Command {
+	return cli.Command{
+		Name:    "doctor",
+		Summary: "report broken or conflicting installs and runs; --fix NAME repairs one",
+		Run: func(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+			if len(args) == 0 {
+				e := Env{Exe: exePath()}
+				if repo, err := gitx.Open("."); err == nil {
+					e.RepoRoot = repo.Root
+				}
+				return Run(e, stdout, checks...)
+			}
+			if len(args) != 2 || args[0] != "--fix" {
+				fmt.Fprintln(stderr, "usage: spindle doctor [--fix NAME]")
+				return 2
+			}
+			names := make([]string, 0, len(fixes))
+			for _, f := range fixes {
+				if f.Name == args[1] {
+					if err := f.Run(stdout); err != nil {
+						fmt.Fprintf(stderr, "spindle doctor: fix %s: %v\n", f.Name, err)
+						return 1
+					}
+					return 0
+				}
+				names = append(names, f.Name)
+			}
+			fmt.Fprintf(stderr, "spindle doctor: unknown fix %q; fixes: %s\n", args[1], strings.Join(names, ", "))
+			return 2
+		},
+	}
+}
+
+// exePath is the running binary's path, or "" when the OS does not say.
+func exePath() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	return exe
+}
