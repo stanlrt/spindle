@@ -33,12 +33,13 @@ const (
 	KindNote       = "note"
 	KindQuestion   = "question"
 	KindAnswer     = "answer"
+	KindFriction   = "friction"
 )
 
 var ledgerKinds = []string{
 	KindEscalation, KindPromotion, KindConsultant, KindMinor,
 	KindReplan, KindPlanDrift, KindCommit, KindNote,
-	KindQuestion, KindAnswer,
+	KindQuestion, KindAnswer, KindFriction,
 }
 
 const ledgerFile = "ledger.jsonl"
@@ -199,11 +200,16 @@ func ledgerMain(_ context.Context, args []string, stdout, stderr io.Writer) int 
 	fl.SetOutput(stderr)
 	md := fl.Bool("md", false, "render the ledger as markdown")
 	runID := fl.String("run", "", "run id (default: the current run)")
+	friction := fl.Bool("friction", false, "print only friction events, one per line")
 	if err := fl.Parse(args); err != nil {
 		return 2
 	}
 	if fl.NArg() != 0 {
 		fmt.Fprintf(stderr, "spindle: ledger takes no positional arguments\n")
+		return 2
+	}
+	if *friction && *md {
+		fmt.Fprintf(stderr, "spindle: --friction and --md do not combine\n")
 		return 2
 	}
 	repo, err := gitx.Open(".")
@@ -239,6 +245,15 @@ func ledgerMain(_ context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 	if *md {
 		fmt.Fprint(stdout, RenderLedgerMarkdown(evs))
+		return 0
+	}
+	if *friction {
+		for _, ev := range evs {
+			if ev.Kind != KindFriction {
+				continue
+			}
+			fmt.Fprintf(stdout, "%s %s: %s\n", ev.Time.UTC().Format(time.RFC3339), ev.Step, ev.Text)
+		}
 		return 0
 	}
 	for _, ev := range evs {
