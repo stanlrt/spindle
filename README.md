@@ -35,5 +35,13 @@ claude plugin disable superpowers-custom@superpowers-custom
 claude plugin disable superpowers@<marketplace>
 ```
 
+## Your own statusline
+
+To show the spindle segment in your own statusline, run `spindle statusline`
+inside it. Give it the harness stdin JSON on stdin and the window width in
+`COLUMNS`. Empty output means no line (no run is active). Then set
+`[statusline] embedded = true` in `~/.config/spindle/config.toml`: install
+leaves your statusline command alone and doctor accepts it.
+
 Built on ideas from [obra/superpowers](https://github.com/obra/superpowers)
 (MIT, © Jesse Vincent and the superpowers authors).
