@@ -406,9 +406,13 @@ files with tiny diffs; a new algorithm in two files can be large.
     and the task review receives the finding "declared mechanical, mean
     churn N" as an important finding to judge;
   - for `logic`: above `review_diff_lines` (default 300) the task review is
-    told to review in depth (a review-depth hint, not a promotion); the
-    task is promoted (§4.1) only above `max_diff_lines` (default 800) or
-    when its review fails twice.
+    told to review in depth (a review-depth hint, not a promotion). Diff
+    size never promotes a task: the seams run raised the cap to 1000, then
+    2000 lines, and each cap still split finished, good work. The task is
+    promoted (§4.1) only when its review fails twice, it touches an
+    ungrantable file (S11.4), or it reports BLOCKED for a design reason.
+    `max_diff_lines` is removed (a config migration warning names
+    `review_diff_lines`).
 - Promotion keeps finished work: the split leaves inherit the written
   files by S8.2 ordering, not by moving code between files.
 
