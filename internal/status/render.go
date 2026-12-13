@@ -153,13 +153,18 @@ func (l line) cut(n int) line {
 // fit cuts l to width, ending with "..." when it can. A width of 0 means no
 // limit.
 func (l line) fit(width int) line {
-	if width <= 0 || termwidth.Width(l.plain()) <= width {
+	if l.fits(width) {
 		return l
 	}
 	if width > 3 {
 		return append(l.cut(width-3), seg{"...", ""})
 	}
 	return l.cut(width)
+}
+
+// fits reports whether l fits in width columns. A width of 0 means no limit.
+func (l line) fits(width int) bool {
+	return width <= 0 || termwidth.Width(l.plain()) <= width
 }
 
 // joinLine joins parts with sep.
@@ -252,7 +257,7 @@ func normalLine(s *Snapshot, t tier, g glyphs, env LineEnv) string {
 			parts = append(parts, cost)
 		}
 		out = joinLine(parts, sep)
-		if env.Width <= 0 || termwidth.Width(out.plain()) <= env.Width {
+		if out.fits(env.Width) {
 			return out.paint(env.Color)
 		}
 	}
@@ -266,19 +271,17 @@ func headLine(s *Snapshot, t tier, g glyphs, frame int, bar bool) line {
 	pc := percentCode(s.Percent)
 	pct := seg{fmt.Sprintf("%d%%", s.Percent), pc}
 	l := line{{g.spin(frame), ansiCyan}}
+	cells := barCellsMedium
 	switch t {
 	case tierNarrow:
 		return append(l, seg{" ", ""}, pct)
 	case tierWide:
 		l = append(l, seg{" spindle ", ""})
-	default:
+		cells = barCellsWide
+	case tierMedium:
 		l = append(l, seg{" ", ""})
 	}
 	if bar {
-		cells := 5
-		if t == tierWide {
-			cells = 10
-		}
 		n := min(max((s.Percent*cells+50)/100, 0), cells)
 		l = append(l, seg{strings.Repeat(g.filled, n), pc}, seg{strings.Repeat(g.empty, cells-n), ansiGrey}, seg{" ", ""})
 	}
@@ -297,6 +300,12 @@ func percentCode(p int) string {
 		return ansiGrey
 	}
 }
+
+// Bar widths in cells: wide and medium tiers. Narrow has no bar.
+const (
+	barCellsWide   = 10
+	barCellsMedium = 5
+)
 
 // maxRepeatGlyphs is the most glyphs a kind repeats before it shows a count.
 const maxRepeatGlyphs = 5
