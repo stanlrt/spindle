@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
@@ -131,5 +132,59 @@ func TestPriceTOMLKeysJSON(t *testing.T) {
 	}
 	if string(b) != `{"input":1.5,"output":7}` {
 		t.Errorf("Price JSON = %s", b)
+	}
+}
+
+func TestStepWorkersJSON(t *testing.T) {
+	zero, err := json.Marshal(Step{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(zero), "workers") {
+		t.Errorf("zero Workers not omitted: %s", zero)
+	}
+
+	in := Step{Workers: 3}
+	b, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != `{"workers":3}` {
+		t.Errorf("Workers JSON = %s, want {\"workers\":3}", b)
+	}
+	var out Step
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Workers != 3 {
+		t.Errorf("round trip Workers = %d, want 3", out.Workers)
+	}
+}
+
+func TestRiskTagValid(t *testing.T) {
+	for _, tag := range []RiskTag{"concurrency", "process-control", "security",
+		"parsing-semantics", "cross-module-invariant", "data-migration"} {
+		if !tag.Valid() {
+			t.Errorf("RiskTag(%q).Valid() = false, want true", tag)
+		}
+	}
+	for _, tag := range []RiskTag{"", "perf"} {
+		if tag.Valid() {
+			t.Errorf("RiskTag(%q).Valid() = true, want false", tag)
+		}
+	}
+}
+
+func TestRiskTagsOrder(t *testing.T) {
+	want := []RiskTag{"concurrency", "process-control", "security",
+		"parsing-semantics", "cross-module-invariant", "data-migration"}
+	got := RiskTags()
+	if len(got) != len(want) {
+		t.Fatalf("RiskTags() = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("RiskTags()[%d] = %q, want %q", i, got[i], want[i])
+		}
 	}
 }

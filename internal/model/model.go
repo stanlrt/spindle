@@ -174,4 +174,33 @@ type Step struct {
 	Deadline time.Time `json:"deadline,omitzero"`
 	Statuses []Status  `json:"statuses,omitempty"`
 	Reason   string    `json:"reason,omitempty"`
+	Workers  int       `json:"workers,omitempty"`
+}
+
+// RiskTag names a review-risk category a task can declare.
+type RiskTag string
+
+const (
+	RiskConcurrency          RiskTag = "concurrency"
+	RiskProcessControl       RiskTag = "process-control"
+	RiskSecurity             RiskTag = "security"
+	RiskParsingSemantics     RiskTag = "parsing-semantics"
+	RiskCrossModuleInvariant RiskTag = "cross-module-invariant"
+	RiskDataMigration        RiskTag = "data-migration"
+)
+
+// RiskTags returns every risk tag, in the order used in error messages.
+func RiskTags() []RiskTag {
+	return []RiskTag{RiskConcurrency, RiskProcessControl, RiskSecurity,
+		RiskParsingSemantics, RiskCrossModuleInvariant, RiskDataMigration}
+}
+
+// Valid reports whether t is a known risk tag.
+func (t RiskTag) Valid() bool {
+	for _, r := range RiskTags() {
+		if t == r {
+			return true
+		}
+	}
+	return false
 }
