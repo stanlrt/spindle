@@ -163,7 +163,7 @@ a tight width with colour on; ASCII fallback with colour off.
 
 ```spindle-task
 id = "2.1"
-files = ["internal/status/status.go", "internal/status/render.go", "internal/status/status_test.go", "internal/status/w1_test.go", "internal/status/render_idle_test.go", "internal/statusline/statusline_test.go", "internal/status/testdata/golden/"]
+files = ["internal/status/status.go", "internal/status/render.go", "internal/status/status_test.go", "internal/status/w1_test.go", "internal/status/render_idle_test.go", "internal/statusline/statusline_test.go", "internal/status/testdata/golden/line-ascii-wide.txt", "internal/status/testdata/golden/line-color-late.txt", "internal/status/testdata/golden/line-color-needs-you.txt", "internal/status/testdata/golden/line-medium-late.txt", "internal/status/testdata/golden/line-medium-needs-you.txt", "internal/status/testdata/golden/line-medium.txt", "internal/status/testdata/golden/line-narrow-needs-you.txt", "internal/status/testdata/golden/line-narrow-queued.txt", "internal/status/testdata/golden/line-narrow.txt", "internal/status/testdata/golden/line-unknown-width.txt", "internal/status/testdata/golden/line-wide-needs-you.txt", "internal/status/testdata/golden/line-wide.txt"]
 produces = []
 consumes = []
 test = "go test -p 1 ./internal/status/ ./internal/statusline/"
