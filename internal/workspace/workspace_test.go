@@ -208,6 +208,33 @@ func TestHistoryPathCreatesNothingHistoryDirCreates(t *testing.T) {
 	}
 }
 
+func TestHistoryDirEnsuresWorkspaceGitignoreInMain(t *testing.T) {
+	main := newRepo(t)
+	wt := filepath.Join(t.TempDir(), "wt")
+	runGit(t, main, "worktree", "add", "-q", "-b", "side", wt)
+	wt, err := filepath.EvalSymlinks(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, from := range []string{main, wt} {
+		if _, err := HistoryDir(from); err != nil {
+			t.Fatalf("HistoryDir(%s): %v", from, err)
+		}
+		if _, err := os.Stat(filepath.Join(main, Dir, ".gitignore")); err != nil {
+			t.Errorf("HistoryDir(%s) did not Ensure main .gitignore: %v", from, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(wt, Dir)); !os.IsNotExist(err) {
+		t.Errorf("worktree got its own %s dir: %v", Dir, err)
+	}
+	status := runGit(t, main, "status", "--porcelain")
+	for _, line := range strings.Split(status, "\n") {
+		if strings.Contains(line, Dir) {
+			t.Errorf("git status in main shows %q", line)
+		}
+	}
+}
+
 func TestHistoryPathBareRepoIsError(t *testing.T) {
 	gitEnv(t)
 	bare := t.TempDir()
@@ -262,7 +289,7 @@ func TestArtifactDirNaming(t *testing.T) {
 }
 
 func TestArtifactDirLocalMode(t *testing.T) {
-	root := t.TempDir()
+	root := newRepo(t)
 	a := Artifacts{Mode: "local", Dir: "ignored/for/local"}
 	day := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
 	got, err := ArtifactDir(root, a, day, model.ChangeFix, "bug")
@@ -272,6 +299,55 @@ func TestArtifactDirLocalMode(t *testing.T) {
 	want := filepath.Join(root, Dir, "artifacts", "2026-01-02-fix-bug")
 	if got != want {
 		t.Errorf("local mode = %q, want %q", got, want)
+	}
+}
+
+func TestArtifactDirLocalModeFromWorktreeUsesMainCheckout(t *testing.T) {
+	main := newRepo(t)
+	wt := filepath.Join(t.TempDir(), "wt")
+	runGit(t, main, "worktree", "add", "-q", "-b", "side", wt)
+	wt, err := filepath.EvalSymlinks(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := Artifacts{Mode: "local", Dir: "ignored/for/local"}
+	day := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	got, err := ArtifactDir(wt, a, day, model.ChangeFix, "bug")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(main, Dir, "artifacts", "2026-01-02-fix-bug")
+	if got != want {
+		t.Errorf("local mode from worktree = %q, want %q", got, want)
+	}
+	if fi, err := os.Stat(got); err != nil || !fi.IsDir() {
+		t.Errorf("artifact dir not created in main checkout: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(wt, Dir)); !os.IsNotExist(err) {
+		t.Errorf("worktree got its own %s dir: %v", Dir, err)
+	}
+}
+
+func TestArtifactDirCommitModeFromWorktreeStaysInWorktree(t *testing.T) {
+	main := newRepo(t)
+	wt := filepath.Join(t.TempDir(), "wt")
+	runGit(t, main, "worktree", "add", "-q", "-b", "side", wt)
+	wt, err := filepath.EvalSymlinks(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := Artifacts{Mode: "commit", Dir: "docs/plans"}
+	day := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	got, err := ArtifactDir(wt, a, day, model.ChangeFeat, "engine-core")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(wt, "docs/plans", "2026-01-02-feat-engine-core")
+	if got != want {
+		t.Errorf("commit mode from worktree = %q, want %q", got, want)
+	}
+	if _, err := os.Stat(filepath.Join(main, Dir)); !os.IsNotExist(err) {
+		t.Errorf("commit mode wrote %s in main checkout (err=%v)", Dir, err)
 	}
 }
 

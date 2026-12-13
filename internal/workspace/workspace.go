@@ -85,10 +85,10 @@ func CurrentRunDir(root string) (dir string, ok bool, err error) {
 	return filepath.Join(abs, Dir, "runs", id), true, nil
 }
 
-// HistoryPath returns the history directory path of the main checkout,
-// which survives worktree removal: <main>/.spindle/history/. It creates
-// nothing and the directory may not exist.
-func HistoryPath(root string) (string, error) {
+// mainCheckout returns the main checkout of the repository containing root:
+// the parent of the common git dir, which is the same from every linked
+// worktree. It errors on a bare repository.
+func mainCheckout(root string) (string, error) {
 	bare, err := gitOut(root, "rev-parse", "--is-bare-repository")
 	if err != nil {
 		return "", err
@@ -100,19 +100,31 @@ func HistoryPath(root string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(filepath.Dir(common), Dir, "history"), nil
+	return filepath.Dir(common), nil
+}
+
+// HistoryPath returns the history directory path of the main checkout,
+// which survives worktree removal: <main>/.spindle/history/. It creates
+// nothing and the directory may not exist.
+func HistoryPath(root string) (string, error) {
+	main, err := mainCheckout(root)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(main, Dir, "history"), nil
 }
 
 // HistoryDir returns HistoryPath(root), creating the workspace and the
 // history directory on demand.
 func HistoryDir(root string) (string, error) {
-	hist, err := HistoryPath(root)
+	main, err := mainCheckout(root)
 	if err != nil {
 		return "", err
 	}
-	if _, err := Ensure(filepath.Dir(filepath.Dir(hist))); err != nil {
+	if _, err := Ensure(main); err != nil {
 		return "", err
 	}
+	hist := filepath.Join(main, Dir, "history")
 	if err := os.MkdirAll(hist, 0o755); err != nil {
 		return "", fmt.Errorf("workspace: create history: %w", err)
 	}
@@ -132,8 +144,9 @@ func gitOut(root string, args ...string) (string, error) {
 
 // ArtifactDir creates and returns a new artifact directory named
 // <YYYY-MM-DD>-<type>-<slug> (day in UTC). A name that already exists gets
-// the suffix -2, -3, ... (first free). Commit mode uses <root>/<a.Dir>; local
-// mode uses <root>/.spindle/artifacts.
+// the suffix -2, -3, ... (first free). Commit mode uses <root>/<a.Dir>, so
+// a linked worktree writes into its own tree. Local mode uses
+// <main checkout>/.spindle/artifacts, so every worktree shares one copy.
 func ArtifactDir(root string, a Artifacts, day time.Time, typ model.ChangeType, slug string) (string, error) {
 	if !typ.Valid() {
 		return "", fmt.Errorf("workspace: invalid change type %q", typ)
@@ -153,10 +166,14 @@ func ArtifactDir(root string, a Artifacts, day time.Time, typ model.ChangeType, 
 		}
 		base = filepath.Join(abs, a.Dir)
 	case "local":
-		if _, err := Ensure(abs); err != nil {
+		mainDir, err := mainCheckout(abs)
+		if err != nil {
 			return "", err
 		}
-		base = filepath.Join(abs, Dir, "artifacts")
+		if _, err := Ensure(mainDir); err != nil {
+			return "", err
+		}
+		base = filepath.Join(mainDir, Dir, "artifacts")
 	default:
 		return "", fmt.Errorf("workspace: artifacts mode must be commit or local, got %q", a.Mode)
 	}
