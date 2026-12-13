@@ -1348,7 +1348,7 @@ Decisions:
   decision. A step whose record is `running` is never in `Ready`; it is in
   `Waiting`.
 - `Apply(run *state.RunState, rec *state.StepRecord, rep *report.Report,
-  cfg *config.Config) []state.LedgerEvent`: the only code that changes
+  cfg *config.Config, files []string) []state.LedgerEvent` (files: the leaf's plan task Files, nil without a leaf): the only code that changes
   `ItemState`, `MinorFindings`, `FixWaves` and `PlanReviews`. `rep` is the
   parsed report (nil for command, auto, human, control and finish steps).
   Pure; returns ledger events (kinds `escalation`, `consultant`, `minor`)
@@ -2138,7 +2138,7 @@ Decisions:
   which includes untagged leftovers its jobs recorded: `step <id> still has
   processes: <pid list> (spindle stop --step <id>)`). Records `Ended`,
   `Status`, `Tree` (snapshot), `Scope` (rule above) and the token fields;
-  calls `graph.Apply(run, rec, rep, cfg)` and appends its ledger events;
+  calls `graph.Apply(run, rec, rep, cfg, files)` (files = the leaf's plan task `Files`, nil when the step has no leaf) and appends its ledger events;
   runs the promotion check after implement `done`. When it first creates
   an item's `ItemState` (at the item's first implement emission, with
   `BaseTree`), it sets `Tier = graph.StartTier(cfg, task')`, where `task'`
