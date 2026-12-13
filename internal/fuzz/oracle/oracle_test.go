@@ -1,0 +1,183 @@
+package oracle
+
+import (
+	"testing"
+
+	"github.com/stanlrt/spindle/internal/config"
+	"github.com/stanlrt/spindle/internal/graph"
+	"github.com/stanlrt/spindle/internal/model"
+	"github.com/stanlrt/spindle/internal/plan"
+	"github.com/stanlrt/spindle/internal/state"
+)
+
+func obs(d graph.Decision, items map[model.TaskID]*state.ItemState, recs ...*state.StepRecord) Observation {
+	p := &plan.Plan{Tasks: map[model.TaskID]*plan.Task{
+		"1.1": {ID: "1.1", Files: []string{"a.txt"}}, "2.1": {ID: "2.1", Files: []string{"a.txt", "b.txt"}}},
+		Order: []model.TaskID{"1.1", "2.1"}}
+	run := &state.RunState{Mode: "quick", Steps: map[string]*state.StepRecord{}, Items: items}
+	for _, r := range recs {
+		run.Steps[r.ID] = r
+	}
+	return Observation{Decision: d, Run: run, Plan: p, Cfg: &config.Config{}, Stale: map[string]bool{}}
+}
+
+func ready(ids ...string) graph.Decision {
+	var d graph.Decision
+	for _, id := range ids {
+		d.Ready = append(d.Ready, graph.Action{Step: model.Step{ID: id}})
+	}
+	return d
+}
+
+func has(vs []Violation, inv string) bool {
+	for _, v := range vs {
+		if v.Invariant == inv {
+			return true
+		}
+	}
+	return false
+}
+
+func TestCheckDecision(t *testing.T) {
+	committed := map[model.TaskID]*state.ItemState{"1.1": {Committed: true}, "2.1": {Committed: true}}
+	human := &state.StepRecord{ID: "human/q", State: state.StepRunning, Kind: model.StepKindHuman}
+	cases := []struct {
+		name string
+		o    Observation
+		want string
+	}{
+		{"empty", obs(graph.Decision{}, committed), NonEmpty},
+		{"both", func() Observation {
+			o := obs(ready("x"), committed)
+			o.Decision.Waiting = []string{"y: running"}
+			return o
+		}(), ReadyXorWaiting},
+		{"gate with minor", func() Observation {
+			o := obs(ready("gate/lint"), committed)
+			o.Run.MinorFindings = []string{"r.md"}
+			return o
+		}(), GatesAfterReviews},
+		{"finish early", obs(ready("finish"), map[model.TaskID]*state.ItemState{"1.1": {Committed: true}}), FinishClean},
+		{"silent human", obs(graph.Decision{Waiting: []string{"other: running"}}, committed, human), HumanVisible},
+	}
+	for _, c := range cases {
+		if got := CheckDecision(c.o); !has(got, c.want) {
+			t.Errorf("%s: got %v, want %s", c.name, got, c.want)
+		}
+	}
+	if got := CheckDecision(obs(ready("finish"), committed)); len(got) != 0 {
+		t.Errorf("clean quick finish: %v", got)
+	}
+}
+
+func TestCheckCommitsAndDone(t *testing.T) {
+	got := CheckCommits([]Commit{{Task: "1.1", SHA: "a", MatchesReview: true}, {Task: "1.1", SHA: "b", MatchesReview: false}})
+	if !has(got, DoubleCommit) || !has(got, ReviewedCommit) {
+		t.Errorf("CheckCommits = %v", got)
+	}
+	o := obs(graph.Decision{Done: true}, map[model.TaskID]*state.ItemState{"1.1": {Committed: true}})
+	if got := CheckDone(o, []string{"c.txt"}); !has(got, TerminalPhase) || !has(got, LostWork) {
+		t.Errorf("CheckDone = %v", got)
+	}
+}
+
+func rec(id string, st state.StepState, status model.Status) *state.StepRecord {
+	return &state.StepRecord{ID: id, State: st, Status: status}
+}
+
+func TestCheckDecisionRules(t *testing.T) {
+	committed := map[model.TaskID]*state.ItemState{"1.1": {Committed: true}, "2.1": {Committed: true}}
+	pass := rec("final/review", state.StepDone, model.StatusPass)
+	lint := rec("gate/lint", state.StepDone, model.StatusPass)
+	withGate := func(o Observation) Observation {
+		o.Cfg.Gates = map[string][]config.Gate{"always": {{Name: "lint", Cmd: "make lint"}}}
+		return o
+	}
+	inPlan := func(o Observation) Observation { o.Run.Mode = "plan"; return o }
+	cases := []struct {
+		name string
+		o    Observation
+		want string // "" means no violation
+	}{
+		{"plan mode needs final review", inPlan(obs(ready("finish"), committed)), FinishClean},
+		{"plan mode final review passes", inPlan(obs(ready("finish"), committed, pass)), ""},
+		{"pass-minor counts", inPlan(obs(ready("gate/lint"), committed, rec("final/review", state.StepDone, model.StatusPassMinor))), ""},
+		{"failed review", inPlan(obs(ready("gate/lint"), committed, rec("final/review", state.StepDone, model.StatusFail))), GatesAfterReviews},
+		{"running review", inPlan(obs(ready("gate/lint"), committed, rec("final/review", state.StepRunning, ""))), GatesAfterReviews},
+		{"stale review", func() Observation {
+			o := inPlan(obs(ready("finish"), committed, pass))
+			o.Stale["final/review"] = true
+			return o
+		}(), FinishClean},
+		{"known fresh review", func() Observation {
+			o := inPlan(obs(ready("finish"), committed, pass))
+			o.Stale["final/review"] = false
+			return o
+		}(), ""},
+		{"live refactor must pass", obs(ready("finish"), committed, rec("final/refactor", state.StepDone, model.StatusFail)), FinishClean},
+		{"archived refactor ignored", obs(ready("finish"), committed, rec("final/refactor@r1", state.StepDone, model.StatusFail)), ""},
+		{"fix wave running", obs(ready("gate/lint"), committed, rec("final/fix-1", state.StepRunning, "")), GatesAfterReviews},
+		{"archived fix wave ignored", obs(ready("gate/lint"), committed, rec("final/fix-1@r1", state.StepRunning, "")), ""},
+		{"gate uncommitted leaf", obs(ready("gate/lint"), map[model.TaskID]*state.ItemState{"2.1": {Committed: true}}), GatesAfterReviews},
+		{"always gate missing", withGate(obs(ready("finish"), committed)), FinishClean},
+		{"always gate failed", withGate(obs(ready("finish"), committed, rec("gate/lint", state.StepDone, model.StatusFail))), FinishClean},
+		{"always gate stale", func() Observation {
+			o := withGate(obs(ready("finish"), committed, lint))
+			o.Stale["gate/lint"] = true
+			return o
+		}(), FinishClean},
+		{"always gate passes", withGate(obs(ready("finish"), committed, lint)), ""},
+		{"finish with running agent", obs(ready("finish"), committed, rec("task-1.1/review", state.StepRunning, "")), FinishClean},
+		{"finish with running human and finish", obs(ready("finish"), committed,
+			rec("human/q", state.StepRunning, ""), rec("finish", state.StepRunning, "")), ""},
+		{"finish with minor findings", func() Observation {
+			o := obs(ready("finish"), committed)
+			o.Run.MinorFindings = []string{"r.md"}
+			return o
+		}(), FinishClean},
+		{"human with wait line", obs(graph.Decision{Waiting: []string{"human/q: waiting for answer"}}, committed,
+			rec("human/q", state.StepRunning, "")), ""},
+		{"human prefix of other id", obs(graph.Decision{Waiting: []string{"human/q2: waiting for answer"}}, committed,
+			rec("human/q", state.StepRunning, "")), HumanVisible},
+		{"done human", obs(graph.Decision{Waiting: []string{"x: y"}}, committed, rec("human/q", state.StepDone, model.StatusAnswered)), ""},
+		{"finished with ready", func() Observation { o := obs(ready("x"), committed); o.Decision.Done = true; return o }(), NonEmpty},
+		{"finished", obs(graph.Decision{Done: true}, committed), ""},
+		{"plain ready", obs(ready("task-1.1/implement"), map[model.TaskID]*state.ItemState{}), ""},
+	}
+	for _, c := range cases {
+		got := CheckDecision(c.o)
+		switch {
+		case c.want == "" && len(got) != 0:
+			t.Errorf("%s: got %v, want none", c.name, got)
+		case c.want != "" && !has(got, c.want):
+			t.Errorf("%s: got %v, want %s", c.name, got, c.want)
+		}
+	}
+}
+
+func TestCheckSortedAndFormat(t *testing.T) {
+	if got := (Violation{Invariant: LostWork, Step: "finish", Detail: "x"}).String(); got != "lost-work finish: x" {
+		t.Errorf("String = %q", got)
+	}
+	got := CheckCommits([]Commit{{Task: "2.1", SHA: "c"}, {Task: "1.1", SHA: "a", MatchesReview: true}, {Task: "1.1", SHA: "b", MatchesReview: true}})
+	want := []string{"double-commit task-1.1/commit: 2 task commits: a, b", "reviewed-commit task-2.1/commit: commit c does not hold the reviewed content"}
+	if len(got) != len(want) {
+		t.Fatalf("CheckCommits = %v", got)
+	}
+	for i := range want {
+		if got[i].String() != want[i] {
+			t.Errorf("CheckCommits[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+	o := obs(graph.Decision{Done: true}, map[model.TaskID]*state.ItemState{})
+	vs := CheckDone(o, nil)
+	if len(vs) != 2 || vs[0].Step != "task-1.1" || vs[1].Step != "task-2.1" || has(vs, LostWork) {
+		t.Errorf("CheckDone = %v", vs)
+	}
+	if vs := CheckDone(obs(graph.Decision{Done: true}, map[model.TaskID]*state.ItemState{"1.1": {Committed: true}, "2.1": {Committed: true}}), nil); len(vs) != 0 {
+		t.Errorf("clean CheckDone = %v", vs)
+	}
+	if n := len(Invariants()); n != 19 {
+		t.Errorf("Invariants() has %d ids, want 19", n)
+	}
+}
