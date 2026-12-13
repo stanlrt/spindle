@@ -1,0 +1,20 @@
+---
+name: using-spindle
+description: Use when starting any session in a repository, before any code change, plan, review or question to the user
+---
+
+# Using spindle
+
+spindle decides every mechanical choice: step order, models, checks and commits. You judge the work: what to build, whether it is right, and what to ask.
+
+Pick the entry point:
+
+- Code change with a clear scope: run `spindle new --quick <type> <slug>`, write the one-task plan, then follow the `spindle` skill (the loop).
+- Larger work: follow the writing-plans skill.
+- Active run (check with `spindle status`): follow the `spindle` skill (the loop).
+
+Questions to the user go through `spindle ask` with the `question` template. Do not use a blocking question tool while work is ready.
+
+Never pick a model, a batch or a test scope yourself. `spindle next` prints them.
+
+When the user asks for progress, show the output of `spindle status`.
