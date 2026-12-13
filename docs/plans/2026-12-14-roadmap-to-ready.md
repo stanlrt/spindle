@@ -502,3 +502,9 @@ commands and carry over as they are.
   behaviour on Claude Code (Stop blocking, PreToolUse on the question tool,
   statusline JSON) is listed as "to confirm" in §10.2. Confirming it is the
   first acceptance check of claude-code-min.
+
+## User decisions (2026-12-14)
+1. "Ready" = Claude Code + Codex + agy (users move between them as models ship). Claude Code alone = R1.
+2. Remote-VM executor: needed ASAP (target next day), own PR, built with spindle itself (dogfood: controller drives `spindle next/done` on the engine, fork templates as stopgap until the R1 skills land). Worktree executor after.
+3. Fuzzer (randomized invariant testing of Decide/Apply) as its own PR, then the staged statechart without the job lifecycle (A2 separate).
+4. Opus start rung for internal/{engine,graph,jobs} (config path override).
