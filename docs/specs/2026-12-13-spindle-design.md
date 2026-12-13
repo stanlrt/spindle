@@ -436,6 +436,25 @@ axi (needs Node and Chrome) with consent. Without any browser, accurate
 previews and UI checks fall back to human-in-the-loop confirmation; never
 silently skipped.
 
+### 5.6 Questions to the human
+
+Every skill that asks the human a question (brainstorming, pre-flight,
+needs-human steps, finishing triage) uses one shared question template
+(`templates/question.md`):
+
+- Ask only real decisions (§1.1 principle 7). A question carries its
+  context in plain words, so it reads alone.
+- Each option states what it means for the human, its pros, its cons, and
+  its consequences per dimension that applies: user experience, security,
+  performance, cost, maintenance, reversibility. Technical detail appears
+  only when the question is about that detail.
+- The recommended option comes first and says why.
+- Wording follows the ASD-STE100 writing rules (one meaning per word, active
+  voice, one idea per sentence, short sentences), adapted from
+  danyuchn/asd-ste100-skill (MIT, credited in the README).
+- The plan reviewer and the question template's own check reject a question
+  that lists options without consequences.
+
 ## 6. Models and configuration
 
 Config layers, last wins: built-in defaults → user file → repo file →
