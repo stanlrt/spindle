@@ -1,6 +1,6 @@
 # Run safety (B0+)
 
-**Spec:** `docs/specs/2026-12-15-dogfood-designs.md` S0.2 (`done` reads the report; per-step fact file), S2.1, S2.2, S2.3, S6.1, S6.2 (subagent background and watcher denies, pipe deny), S6.3, S6.5, S6.6, S7.1 (writer cap stopgap only), S9, S10 (outside the chart); fuzz defects D1, D2, W1-N3, W1-b (`.spindle/notes/triage-fuzz-finds.md`); seams gaps 56, 57, 58, 65, 68, 72; K8 dispatch agent type (`.spindle/notes/bug-classes.md`); fix-pr gap 1.
+**Spec:** `docs/specs/2026-12-15-dogfood-designs.md` S0.2 (`done` reads the report; per-step fact file), S2.1, S2.2, S2.3, S6.1, S6.2 (subagent background and watcher denies, pipe deny), S6.3, S6.5, S6.6, S7.1 (writer cap stopgap only), S9, S10 (outside the chart); run binding by owner (user gap: a controller whose cwd is the main checkout finds no run in a worktree); fuzz defects D1, D2, W1-N3, W1-b (`.spindle/notes/triage-fuzz-finds.md`); seams gaps 56, 57, 58, 65, 68, 72; K8 dispatch agent type (`.spindle/notes/bug-classes.md`); fix-pr gap 1.
 **Goal:** The binary built from this plan keeps a run safe to drive: output the controller cannot lose, waits without watchers, step ids nobody types, reports checked when an agent stops, at most a few writers at once, and the four engine defects the fuzzer pins fixed.
 
 ```spindle-run
@@ -8,7 +8,7 @@ type = "fix"
 slug = "run-traps"
 ```
 
-Required repo config for this run: `[thresholds] max_files = 5, max_diff_lines = 2000`. Leaves above 3 files: 2.3, 4.3, 5.1, 6.1, 7.1, 7.2, 7.3, 8.1, 8.2.
+Required repo config for this run: `[thresholds] max_files = 5, max_diff_lines = 2000`. Leaves above 3 files: 2.3, 4.3, 5.1, 6.1, 7.1, 7.2, 7.3, 8.1, 8.2, 9.1, 9.2.
 
 Base: main at `cfb8378` or later (seams merged). One Go package dir per leaf, except 5.1 (`internal/fuzz/world.go` changes with the engine, because `TestWorldTracksEngine` compares both levels on chase seeds) and leaves that change a testdata file of another package. Leaves that share a file sit in different parents and are ordered by a symbol edge. Engine goldens and stall expectations do not change: `WriteText` stays the decision dump they pin, and the CLI prints with the new `WriteNext`. The binary that runs this plan has no `spindle wait`: check `spindle jobs` in the foreground, then read `spindle logs <job>`. Each leaf ends with its exact `spindle run` line.
 
@@ -30,6 +30,7 @@ Base: main at `cfb8378` or later (seams merged). One Go package dir per leaf, ex
 | `state.StepFacts` | 5.3 |
 | `engine.endMootChase` | 5.1 |
 | `engine.archiveRunningPlanReview` | 6.1 |
+| `engine.frictionEvents` | 3.3 |
 | `engine.commitPlan` | 6.2 |
 | `graph.HoldWriters` | 7.2 |
 | `config.Machine.MaxWriters` | 7.3 |
@@ -42,6 +43,10 @@ Base: main at `cfb8378` or later (seams merged). One Go package dir per leaf, ex
 | `engine.RegisterStopDecoder` | 8.3 |
 | `engine.stopGuardNotes` | 8.3 |
 | `engine.stepLiveWork` | 8.3 |
+| `runbind.Bind` | 9.1 |
+| `runbind.Unbind` | 9.1 |
+| `runbind.Find` | 9.1 |
+| `runbind.OtherRuns` | 9.1 |
 
 ## Task 1: Jobs: wait and the run guard
 
@@ -226,7 +231,7 @@ spindle run --step task-3.2/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$P
 Decisions (`internal/engine/record.go`):
 - Status from the report: unchanged (record.go:229-240 already reads it and refuses a mismatch; keep its message, engine_test.go:897 pins it).
 - S0.2: without `--agent-id` or token flags, `done` takes them from `Store.ReadFacts(step)`; a given flag that differs from a stored fact is refused: `--tokens <n> does not match the observed <m>`.
-- Each `Friction` entry becomes one `state.KindFriction` ledger event; `writeSummary` sets the new field `metrics.RunSummary.Friction []string` (json tag `friction,omitempty`) to `<step>: <text>` per friction event of the run.
+- `frictionEvents(rec *state.StepRecord, rep *report.Report) []state.LedgerEvent`: each `Friction` entry becomes one `state.KindFriction` ledger event; `writeSummary` sets the new field `metrics.RunSummary.Friction []string` (json tag `friction,omitempty`) to `<step>: <text>` per friction event of the run.
 - `writeBrief` ends implementer and fixer briefs of a leaf with `## Run` and the exact line `graph.RunLine(<step id>, p.cfg.Commands.ShellArgv(runtime.GOOS), <leaf test>)`, then `Copy this line; never type a step id.`
 - `done` replaces its inline job and tagged-process loops (record.go:244-262) with `stepLiveWork`; the messages do not change.
 - `markRunning`: a brief that cannot be built writes a ledger note `brief for <id> not built: <err>` before the error returns.
@@ -236,7 +241,7 @@ Review Focus: a controller step still needs a status; single quotes in the test 
 ```spindle-task
 id = "3.3"
 files = ["internal/engine/record.go", "internal/engine/done_report_test.go", "internal/metrics/summary.go"]
-produces = []
+produces = ["engine.frictionEvents"]
 consumes = ["report.Report.Friction", "state.KindFriction", "state.StepFacts", "engine.archiveRunningPlanReview", "graph.RunLine", "engine.stepLiveWork"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestDoneReport|TestBrief"'
 risk = ["parsing-semantics"]
@@ -591,3 +596,85 @@ risk = []
 ```
 
 spindle run --step task-8.5/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/harness'
+
+## Task 9: Run binding by owner
+
+```spindle-task
+id = "9"
+integration_test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/runbind ./internal/engine ./internal/shellcheck ./internal/status ./internal/statusline'
+```
+
+### Task 9.1: `internal/runbind`
+
+Decisions (new package; imports `jobs`, `state`, `gitx`, `workspace`):
+- The owner is resolved as jobs resolve it: `jobs.Owner()` (the adapter-registered owner variable, accepted only as an ancestor; then the session leader's parent). The binding file is `<workspace.HostDir()>/owners/<pid>-<start token>`, JSON `{"root": "<worktree root>", "run_dir": "<abs run dir>"}`, written atomically.
+- `Bind(root, runDir string) error`: no owner is a no-op. `Unbind(runDir string) error` removes every binding that points at `runDir`.
+- `Find(cwd string) (root string, ok bool, err error)`: first the caller's own binding: valid when its run dir exists and the run's `state.json` has no `finished`; an invalid one is removed. Then the cwd walk-up (`gitx.Open(cwd)` and `workspace.CurrentRunDir`). Each call removes bindings whose owner is dead (`jobs.PIDAlive` with the start token).
+- `OtherRuns(root string) ([]Other, error)`, `type Other struct { Worktree, Run, Phase string }`: each `git worktree list --porcelain` entry other than `root` whose `.spindle/status.json` says `active`.
+Tests (`bind_test.go`, `others_test.go`): `TestFindFromOtherCwd` (bound owner, cwd in another checkout, finds the run root), `TestFindIgnoresDeadOwner` (and removes the file), `TestFindIgnoresFinishedRun`, `TestUnbind`, `TestOtherRuns` (two worktrees, one active).
+Review Focus: a pid reused with another start token; HostDir missing; a binding whose worktree was removed; concurrent Bind and Find.
+
+```spindle-task
+id = "9.1"
+files = ["internal/runbind/bind.go", "internal/runbind/others.go", "internal/runbind/bind_test.go", "internal/runbind/others_test.go"]
+produces = ["runbind.Bind", "runbind.Unbind", "runbind.Find", "runbind.OtherRuns"]
+consumes = []
+test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/runbind'
+risk = ["process-control", "concurrency", "security"]
+```
+
+spindle run --step task-9.1/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/runbind'
+
+### Task 9.2: Engine: bind at start, unbind at finish, discovery
+
+Decisions:
+- `Start` (engine.go) keeps the cwd's own repo root (never the binding, so a new run starts where it is asked) and calls `runbind.Bind(root, store.Dir)` after the run exists; a bind error is a ledger note, not a failure.
+- `finishRun` (record.go) calls `runbind.Unbind(p.store.Dir)`.
+- `cwdRoot` (new.go) returns `runbind.Find(cwd)` when it finds a run, else the cwd repo root as today. Every engine command that uses it (`check`, `check-ask`, `next`, `done`, `wait`, `ask`) then reaches the bound run from any cwd.
+Tests (`bind_engine_test.go`): start writes a binding; `check` from a second checkout with the same owner sees the run; finish removes the binding; `start` from another checkout ignores the binding.
+Review Focus: `start --new` replacing a bound run; quick mode; a test owner env that is not an ancestor binds nothing.
+
+```spindle-task
+id = "9.2"
+files = ["internal/engine/engine.go", "internal/engine/record.go", "internal/engine/new.go", "internal/engine/bind_engine_test.go"]
+produces = []
+consumes = ["runbind.Bind", "runbind.Unbind", "runbind.Find", "graph.HoldWriters", "engine.frictionEvents"]
+test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestBindEngine|TestStartQuick|TestStall"'
+risk = ["cross-module-invariant", "process-control"]
+```
+
+spindle run --step task-9.2/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestBindEngine|TestStartQuick|TestStall"'
+
+### Task 9.3: `check-shell` finds the bound run
+
+Decisions: `runActive` (shellcheck/command.go) uses `runbind.Find(cwd)` and the found run's state instead of `gitx.Open(".")` plus `state.Active`.
+Tests (`bind_shell_test.go`): a raw flock from another checkout is denied while the bound run is active.
+Review Focus: the check stays inside its time budget; no binding and no repo allows.
+
+```spindle-task
+id = "9.3"
+files = ["internal/shellcheck/command.go", "internal/shellcheck/bind_shell_test.go"]
+produces = []
+consumes = ["runbind.Find", "shellcheck.RegisterCallDecoder"]
+test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/shellcheck'
+risk = ["security"]
+```
+
+spindle run --step task-9.3/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/shellcheck'
+
+### Task 9.4: `status` and the statusline find the bound run
+
+Decisions: `status.FindRoot(dir)` tries the caller's binding first (`runbind.Find(dir)`), then its walk-up for a status file; the statusline uses `FindRoot`, so it follows. When `status` finds no run, it prints one line per `runbind.OtherRuns` entry: `run <id> is active in <worktree> (<phase>): cd <worktree>`.
+Tests (`bind_status_test.go`): status from another checkout shows the bound run; no run lists the other worktree with the cd hint.
+Review Focus: statusline output unchanged when no binding exists; a status file from a finished run.
+
+```spindle-task
+id = "9.4"
+files = ["internal/status/command.go", "internal/status/bind_status_test.go"]
+produces = []
+consumes = ["runbind.Find", "runbind.OtherRuns"]
+test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/status ./internal/statusline'
+risk = []
+```
+
+spindle run --step task-9.4/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/status ./internal/statusline'
