@@ -22,6 +22,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/plan"
 )
 
@@ -173,4 +174,39 @@ func TestBatchesCommandExitCodes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDepsPlanOrder(t *testing.T) {
+	mk := func(id string, produces, consumes []string) *plan.Task {
+		return &plan.Task{ID: model.TaskID(id), Produces: produces, Consumes: consumes}
+	}
+	p := &plan.Plan{Tasks: map[model.TaskID]*plan.Task{}}
+	for _, task := range []*plan.Task{
+		mk("1", []string{"B"}, nil),
+		mk("2", []string{"A"}, nil),
+		mk("3", []string{"A"}, nil),
+		mk("4", nil, []string{"A", "B"}),
+		mk("5", nil, nil),
+	} {
+		p.Tasks[task.ID] = task
+		p.Order = append(p.Order, task.ID)
+	}
+	deps := Deps(p)
+	if got, want := deps["4"], []model.TaskID{"1", "2", "3"}; !slices.Equal(got, want) {
+		t.Errorf("deps[4] = %v, want %v", got, want)
+	}
+	if len(deps["5"]) != 0 || len(deps["1"]) != 0 {
+		t.Errorf("deps = %v", deps)
+	}
+	res, err := Compute(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := [][]model.TaskID{{"1", "2", "3", "5"}, {"4"}}; !equalBatches(res.Batches, want) {
+		t.Errorf("batches = %v, want %v", res.Batches, want)
+	}
+}
+
+func equalBatches(a, b [][]model.TaskID) bool {
+	return slices.EqualFunc(a, b, func(x, y []model.TaskID) bool { return slices.Equal(x, y) })
 }

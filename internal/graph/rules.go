@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/stanlrt/spindle/internal/batches"
 	"github.com/stanlrt/spindle/internal/jobs"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/pathclass"
@@ -82,17 +83,42 @@ type walker struct {
 	phase RunPhase
 	// queued lists command steps waiting on a queued job, for the alert.
 	queued []Alert
+	// held maps files to the work holding them, set by scheduleLeaves.
+	held map[string][]holder
 }
 
 func (w *walker) result() Decision {
-	if len(w.ready) == 0 && len(w.waiting) == 0 {
+	switch {
+	case len(w.ready) > 0:
+	case len(w.waiting) == 0:
 		w.emit(w.humanAction("human/stuck", w.stuckReason()))
+	case !w.anyInFlight():
+		// Every wait is a scheduling hold (a file mutex or a producer)
+		// that nothing in flight can release: never wait forever on holds.
+		w.emit(w.humanAction("human/stuck", "no step is ready and nothing is running; blocked by: "+strings.Join(w.waiting, "; ")))
 	}
 	d := Decision{Ready: w.ready, Waiting: w.waiting, Phase: w.phase, Alert: w.alert(), Progress: w.progress()}
 	if len(d.Ready) > 0 {
 		d.Waiting = nil
 	}
 	return d
+}
+
+// anyInFlight reports a live running record (a pending question included)
+// or an alive job: something that can still change the run without the
+// human.
+func (w *walker) anyInFlight() bool {
+	for _, id := range sortedIDs(w.in.Run.Steps) {
+		if r := w.in.Run.Steps[id]; r.State == stateRunning && r.Kind != model.StepKindCommand {
+			return true
+		}
+	}
+	for _, j := range w.in.Jobs {
+		if w.in.JobAlive[j.ID] {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *walker) stuckReason() string {
@@ -477,16 +503,6 @@ func (w *walker) batchesStep() bool {
 	return true
 }
 
-func (w *walker) batchList() [][]model.TaskID {
-	if len(w.in.Run.Batches) > 0 {
-		return w.in.Run.Batches
-	}
-	if w.in.Batches != nil && len(w.in.Batches.Batches) > 0 {
-		return w.in.Batches.Batches
-	}
-	return [][]model.TaskID{w.in.Plan.Leaves()}
-}
-
 func (w *walker) committed(id model.TaskID) bool {
 	it := w.in.Run.Items[id]
 	return it != nil && it.Committed
@@ -494,16 +510,7 @@ func (w *walker) committed(id model.TaskID) bool {
 
 // tasks runs rules 6 and 7. It reports whether every task is done.
 func (w *walker) tasks() bool {
-	for _, batch := range w.batchList() {
-		if slices.ContainsFunc(batch, func(id model.TaskID) bool { return !w.committed(id) }) {
-			for _, id := range batch {
-				if t := w.in.Plan.Tasks[id]; t != nil {
-					w.leaf(id, t)
-				}
-			}
-			break
-		}
-	}
+	w.scheduleLeaves()
 	all := true
 	for _, id := range w.in.Plan.Order {
 		if t := w.in.Plan.Tasks[id]; t.Parent == "" && !w.taskDone(t) {
@@ -585,7 +592,12 @@ func (w *walker) parentDone(p *plan.Task) bool {
 		if nfix+1 > w.in.Cfg.Thresholds.MaxFixRounds {
 			w.emit(w.humanAction("human/parent-"+string(p.ID), fmt.Sprintf("parent %s check still fails after %d fixes", p.ID, nfix)))
 		} else {
-			w.emit(fixStep(nfix + 1))
+			scope := w.leafFiles(p)
+			if name, path := w.sharedFile(p.ID, scope, w.held); name != "" {
+				w.wait(fmt.Sprintf("parent-%s: waits for %s (shared file %s)", p.ID, name, path))
+			} else {
+				w.emit(fixStep(nfix + 1))
+			}
 		}
 	default:
 		w.emit(check)
@@ -1086,4 +1098,189 @@ func (w *walker) reviewsPassed() bool {
 		return false
 	}
 	return !pathclass.CodeChanged(w.in.BranchClasses) || w.unitDone(finalRefactor, passedStatuses)
+}
+
+// scheduleLeaves is rule 6: it visits the uncommitted leaves longest
+// remaining dependency chain first, then in plan order, so Ready keeps that
+// order. There is no batch barrier. A leaf without an implement record
+// starts once every leaf producing a symbol it consumes has committed and no
+// running work, running parent fix or earlier-started leaf holds a file it
+// declares. Once it has writer work (hasWork) it proceeds whatever happens to
+// its producers later.
+func (w *walker) scheduleLeaves() {
+	p := w.in.Plan
+	deps := batches.Deps(p)
+	chain := w.chainLengths(deps)
+	var order []model.TaskID
+	for _, id := range p.Leaves() {
+		if !w.committed(id) {
+			order = append(order, id)
+		}
+	}
+	slices.SortStableFunc(order, func(a, b model.TaskID) int { return chain[b] - chain[a] })
+
+	held := w.runningFiles()
+	w.held = held
+	for _, id := range order {
+		t := p.Tasks[id]
+		if t == nil {
+			continue
+		}
+		if w.item(id, t).Replan != "" || w.hasWork(id) {
+			w.leaf(id, t)
+			continue
+		}
+		if prod, sym := w.missingProducer(id, t, deps); prod != "" {
+			w.wait(fmt.Sprintf("task-%s: waits for task-%s (consumes %s)", id, prod, sym))
+			continue
+		}
+		if name, path := w.sharedFile(id, t.Files, held); name != "" {
+			w.wait(fmt.Sprintf("task-%s: waits for %s (shared file %s)", id, name, path))
+			continue
+		}
+		before := len(w.ready)
+		w.leaf(id, t)
+		if len(w.ready) > before {
+			for _, f := range t.Files {
+				held[f] = append(held[f], holder{"task-" + string(id), id})
+			}
+		}
+	}
+}
+
+// missingProducer returns the first leaf in plan order producing a symbol t
+// consumes that has not committed, and the first such symbol t consumes.
+func (w *walker) missingProducer(id model.TaskID, t *plan.Task, deps map[model.TaskID][]model.TaskID) (model.TaskID, string) {
+	for _, prod := range deps[id] {
+		if w.committed(prod) {
+			continue
+		}
+		for _, sym := range t.Consumes {
+			if slices.Contains(w.in.Plan.Tasks[prod].Produces, sym) {
+				return prod, sym
+			}
+		}
+	}
+	return "", ""
+}
+
+// holder is one claim on a file: the display name and the task whose work
+// holds it (a leaf never waits on itself or an ancestor).
+type holder struct {
+	name string
+	task model.TaskID
+}
+
+// sharedFile returns the holder of the first path of files, in sorted order,
+// that another task holds. A holder that is id or an ancestor of id is
+// skipped: the leaf and its descendants inherit that work.
+func (w *walker) sharedFile(id model.TaskID, files []string, held map[string][]holder) (name, path string) {
+	for _, f := range slices.Sorted(slices.Values(files)) {
+		for _, h := range held[f] {
+			if !w.coversTask(h.task, id) {
+				return h.name, f
+			}
+		}
+	}
+	return "", ""
+}
+
+// hasWork reports that a task may have uncommitted writer work in the tree: a
+// live or archived (@r) implement or fix record of it, or a BaseTree.
+func (w *walker) hasWork(id model.TaskID) bool {
+	if it := w.in.Run.Items[id]; it != nil && it.BaseTree != "" {
+		return true
+	}
+	pre := fmt.Sprintf("task-%s/", id)
+	for sid := range w.in.Run.Steps {
+		if strings.HasPrefix(sid, pre+"implement") || strings.HasPrefix(sid, pre+"fix-") {
+			return true
+		}
+	}
+	return false
+}
+
+// settled reports, without emitting anything, that a leaf has committed or
+// that every leaf under a split task has.
+func (w *walker) settled(t *plan.Task) bool {
+	if len(t.Children) == 0 {
+		return w.committed(t.ID)
+	}
+	for _, c := range t.Children {
+		if ct := w.in.Plan.Tasks[c]; ct == nil || !w.settled(ct) {
+			return false
+		}
+	}
+	return true
+}
+
+// runningFiles maps each file held by running work to its holders, in order:
+// every uncommitted task (leaf or split task) with writer work holds
+// leafFiles(task) until it commits (a split task: until all its leaves have),
+// then each parent whose fix step runs holds its Scope. A task dropped from
+// the plan holds nothing: the plan leaves declaring its files inherit its
+// work, and the mutex between plan leaves serialises them.
+func (w *walker) runningFiles() map[string][]holder {
+	held := map[string][]holder{}
+	hold := func(files []string, h holder) {
+		for _, f := range files {
+			if !slices.Contains(held[f], h) {
+				held[f] = append(held[f], h)
+			}
+		}
+	}
+	p := w.in.Plan
+	for _, id := range p.Order {
+		if t := p.Tasks[id]; t != nil && w.hasWork(id) && !w.settled(t) {
+			hold(w.leafFiles(t), holder{"task-" + string(id), id})
+		}
+	}
+	for _, id := range p.Order {
+		t := p.Tasks[id]
+		if t == nil || len(t.Children) == 0 {
+			continue
+		}
+		pre := "parent-" + string(id) + "/fix-"
+		for _, sid := range sortedIDs(w.in.Run.Steps) {
+			if w.in.Run.Steps[sid].State == stateRunning && strings.HasPrefix(sid, pre) {
+				hold(w.leafFiles(t), holder{"parent-" + string(id), id})
+				break
+			}
+		}
+	}
+	return held
+}
+
+// chainLengths returns, for each uncommitted leaf, the number of uncommitted
+// leaves on the longest produce/consume path starting at it, itself included.
+func (w *walker) chainLengths(deps map[model.TaskID][]model.TaskID) map[model.TaskID]int {
+	consumers := map[model.TaskID][]model.TaskID{}
+	for _, id := range w.in.Plan.Leaves() {
+		for _, prod := range deps[id] {
+			consumers[prod] = append(consumers[prod], id)
+		}
+	}
+	chain := map[model.TaskID]int{}
+	visiting := map[model.TaskID]bool{}
+	var length func(id model.TaskID) int
+	length = func(id model.TaskID) int {
+		if w.committed(id) || visiting[id] {
+			return 0
+		}
+		if n, ok := chain[id]; ok {
+			return n
+		}
+		visiting[id] = true
+		best := 0
+		for _, c := range consumers[id] {
+			best = max(best, length(c))
+		}
+		visiting[id] = false
+		chain[id] = best + 1
+		return best + 1
+	}
+	for _, id := range w.in.Plan.Leaves() {
+		length(id)
+	}
+	return chain
 }

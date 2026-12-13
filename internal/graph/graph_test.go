@@ -242,10 +242,10 @@ func TestDecideLeaf(t *testing.T) {
 			setItem(in, "1", state.ItemState{Committed: true})
 			put(in, rec("task-1/review", model.StatusFail, 7))
 		}, []string{"task-2/implement"}, nil, nil},
-		{"later batch waits for the earlier one", func(in *Input) {
+		{"a later batch does not wait for the earlier one", func(in *Input) {
 			in.Plan = mkPlan(leaf("1", "a.go"), leaf("2", "b.go"))
 			in.Run.Batches = [][]model.TaskID{{"1"}, {"2"}}
-		}, []string{"task-1/implement"}, nil, nil},
+		}, []string{"task-1/implement", "task-2/implement"}, nil, nil},
 		{"a batch runs its leaves together", func(in *Input) {
 			in.Plan = mkPlan(leaf("1", "a.go"), leaf("2", "b.go"))
 			in.Run.Batches = [][]model.TaskID{{"1", "2"}}

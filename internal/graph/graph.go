@@ -44,6 +44,7 @@ type Input struct {
 	// quick-mode verdict. A missing verdict counts as OK.
 	LeafChecks map[model.TaskID]sizecheck.Verdict
 	QuickCheck *sizecheck.Verdict
+	// Batches is informational: no rule reads it.
 	Batches    *batches.Result
 	PlanErrors []error
 	// DirtyPaths lists uncommitted paths outside Run.StartDirty.
