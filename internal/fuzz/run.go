@@ -366,10 +366,11 @@ func (e *episode) finishInflight(snap Snapshot) (finished bool, end End, over bo
 			return finished, e.fail(s.ID, "finish", err), true
 		}
 		if err == nil && e.d.started["chase/"+s.ID] {
+			// Only the result that landed under the chase: the writes
+			// the chased step made, not its task's earlier ones.
 			e.d.NotePaths(FeatResultUnderChase, o.Writes...)
-			e.d.NotePaths(FeatResultUnderChase, e.d.writes[s.Task]...)
 		}
-		if err == nil && o.Status == model.StatusReplanned && isTaskReplan(s.ID) {
+		if _, ok := TaskReplanID(s.ID); err == nil && ok && o.Status == model.StatusReplanned {
 			e.d.Note(FeatTaskReplan)
 		}
 		delete(e.d.started, s.ID)
@@ -437,9 +438,17 @@ func implementLeaf(id string) (model.TaskID, bool) {
 	return model.TaskID(leaf), true
 }
 
-// isTaskReplan reports a "task-<id>/replan" step id.
-func isTaskReplan(id string) bool {
-	return strings.HasPrefix(id, "task-") && strings.HasSuffix(id, "/replan")
+// TaskReplanID parses a "task-<id>/replan" step id into its task id.
+func TaskReplanID(id string) (model.TaskID, bool) {
+	rest, ok := strings.CutPrefix(id, "task-")
+	if !ok {
+		return "", false
+	}
+	task, ok := strings.CutSuffix(rest, "/replan")
+	if !ok || task == "" {
+		return "", false
+	}
+	return model.TaskID(task), true
 }
 
 func sortedCopy(s []string) []string {

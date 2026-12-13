@@ -123,7 +123,7 @@ func (k KnownFailing) Match(v Violation, f Facts) []string {
 		}
 		matched = append(matched, e)
 	}
-	paths := UncommittedPaths(v)
+	paths := uncommittedPaths(v)
 	var ids []string
 	covered := map[string]bool{}
 	for _, e := range matched {
@@ -155,9 +155,9 @@ func (k KnownFailing) Match(v Violation, f Facts) []string {
 // uncommittedMarker precedes the path list in a stuck violation's detail.
 const uncommittedMarker = "uncommitted paths: "
 
-// UncommittedPaths returns the paths a stuck violation lists after
+// uncommittedPaths returns the paths a stuck violation lists after
 // "uncommitted paths: ", or nil for any other violation.
-func UncommittedPaths(v Violation) []string {
+func uncommittedPaths(v Violation) []string {
 	if v.Invariant != Stuck {
 		return nil
 	}

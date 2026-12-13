@@ -22,7 +22,7 @@ D1-g153 | finish-clean | result-under-chase | chase/ | graph:seed-153 | triage-f
 D1-g323 | stuck | result-under-chase | uncommitted paths | graph:seed-323 | triage-fuzz-finds.md D1 (graph seed 323; the World mirrors chased())
 D1-g622 | stuck | result-under-chase | uncommitted paths | graph:seed-622 | triage-fuzz-finds.md D1 (graph seed 622; the World mirrors chased())
 D1-g975 | stuck | result-under-chase | uncommitted paths | graph:seed-975 | triage-fuzz-finds.md D1 (graph seed 975; the World mirrors chased())
-D1-g2006665 | pass-error | result-under-chase | finish: run fuzz is finished | graph:seed-2006665 | triage-fuzz-finds.md D1 (graph seed 2006665, also 2006719): the stopped chase re-emits its done target after finish ran, and its result lands on a finished run
+D1-reemit | pass-error | result-under-chase | finish: run fuzz is finished | graph:seed-2006665 | triage-fuzz-finds.md D1: the stopped chase re-emits its done target after finish ran, and its result lands on a finished run; any final step can be re-emitted, so the detail leaves the step out (graph seeds 2006665, 2006719; 2006719 replays through the FuzzGraph corpus)
 D2 | double-dispatch | drop+task-replan | plan-review: ready while already started | - | triage-fuzz-finds.md D2: replanned() deletes a running plan-review (engine seed 41)
 W1-b | stuck | narrow | uncommitted paths | - | triage-fuzz-finds.md W1 family: refactor-report.md W1 limit (b) (engine seeds 17 18 30 53 55 64 86)
 W1-N3 | stuck | undeclared-fix | uncommitted paths | - | triage-fuzz-finds.md W1 family: fixer-written undeclared file never promoted (engine seed 77)

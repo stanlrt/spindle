@@ -126,21 +126,18 @@ func wrapEnv(e *env, sc fuzz.Scenario) *engineBackend {
 }
 
 // runEngineScript runs one engine-level episode: the scenario and then the
-// driver draw from one Source over script.
-func runEngineScript(t *testing.T, script []byte) fuzz.Result {
+// driver draw from one Source over script. With checkStale, every
+// Snapshot's Stale is cross-checked against the engine's own gate
+// staleness.
+func runEngineScript(t *testing.T, script []byte, checkStale bool) fuzz.Result {
 	t.Helper()
 	src := fuzz.NewSource(script)
-	b := newEngineBackend(t, fuzz.GenScenario(src, engineLeaves))
+	eb := newEngineBackend(t, fuzz.GenScenario(src, engineLeaves))
+	var b fuzz.Backend = eb
+	if checkStale {
+		b = staleChecked{eb, t}
+	}
 	return fuzz.Run(b, fuzz.NewDriver(src, fuzz.EngineAlphabet), enginePasses)
-}
-
-// runEngineScriptStaleChecked is runEngineScript with every Snapshot's
-// Stale cross-checked against the engine's own gate staleness.
-func runEngineScriptStaleChecked(t *testing.T, script []byte) fuzz.Result {
-	t.Helper()
-	src := fuzz.NewSource(script)
-	b := newEngineBackend(t, fuzz.GenScenario(src, engineLeaves))
-	return fuzz.Run(staleChecked{b, t}, fuzz.NewDriver(src, fuzz.EngineAlphabet), enginePasses)
 }
 
 // replaySeed replays a corpus seed: engine:<f> from testdata/engine-seeds
@@ -155,7 +152,7 @@ func replaySeed(t *testing.T, seed string) fuzz.Result {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return runEngineScript(t, script)
+		return runEngineScript(t, script, false)
 	case oracle.LevelGraph:
 		script, err := fuzz.ReadCorpus(filepath.Join(testdataDir, "..", "..", "fuzz", "testdata", "fuzz", "FuzzGraph", name))
 		if err != nil {
@@ -337,8 +334,7 @@ func (b *engineBackend) finishAgent(ctx context.Context, s model.Step, o fuzz.Ou
 		return err
 	}
 	if s.Role == model.RoleController {
-		if strings.HasPrefix(s.ID, "task-") && strings.HasSuffix(s.ID, "/replan") {
-			task := model.TaskID(strings.TrimSuffix(strings.TrimPrefix(s.ID, "task-"), "/replan"))
+		if task, ok := fuzz.TaskReplanID(s.ID); ok {
 			reason := ""
 			if it := rs.Items[task]; it != nil {
 				reason = it.Replan

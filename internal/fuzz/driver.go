@@ -278,7 +278,7 @@ func (d *Driver) agent(s model.Step, p *plan.Plan) Outcome {
 			d.Note(FeatReplan)
 		}
 	case model.RoleController:
-		if isTaskReplan(s.ID) {
+		if _, ok := TaskReplanID(s.ID); ok {
 			o.Status = d.pickStatus(s, []choice[model.Status]{{model.StatusReplanned, 1}})
 		} else {
 			o.Status = d.pickStatus(s, []choice[model.Status]{{model.StatusDone, 1}})

@@ -54,8 +54,17 @@ func dropTo(e *env, write func()) {
 // engineSeed replays the engine episode of fuzz.Script(seed, ScriptLen).
 // A driver or generator change can reshape the episode, so a stale seed
 // pin may mean drift rather than a fix.
-func engineSeed(seed uint64) func(t *testing.T) fuzz.Result {
-	return func(t *testing.T) fuzz.Result { return runEngineScript(t, fuzz.Script(seed, fuzz.ScriptLen)) }
+func engineSeed(seed uint64) pin {
+	return pin{seed: true, run: func(t *testing.T) fuzz.Result {
+		return runEngineScript(t, fuzz.Script(seed, fuzz.ScriptLen), false)
+	}}
+}
+
+// pin reproduces a known-failing entry. seed marks a pin that replays a
+// fuzz seed rather than a hand-made scenario.
+type pin struct {
+	run  func(t *testing.T) fuzz.Result
+	seed bool
 }
 
 // driveTo finishes every ready step of b benignly, with the outcomes in
@@ -98,11 +107,11 @@ func chaseAfterDone(t *testing.T) (e *env, d graph.Decision, pastDeadline func()
 	return e, e.next(), func() { e.clock = stallNow.Add(300 * time.Minute) }
 }
 
-var pinned = map[string]func(t *testing.T) fuzz.Result{
+var pinned = map[string]pin{
 	// D1, fix-wave shape: final/fix-1 writes a.txt and is done before its
 	// chase reports stopped; the stopped chase archives the done wave, so no
 	// final commit takes a.txt.
-	"D1-stuck": func(t *testing.T) fuzz.Result {
+	"D1-stuck": {run: func(t *testing.T) fuzz.Result {
 		e, d, late := chaseAfterDone(t)
 		e.agentDone(d, "final/review", finalFail)
 		e.agentDone(d, "final/refactor", reviewPass)
@@ -114,10 +123,10 @@ var pinned = map[string]func(t *testing.T) fuzz.Result{
 		e.mustDone("final/fix-1", "", DoneOpts{})
 		e.mustDone("chase/final/fix-1", model.StatusStopped, DoneOpts{})
 		return autopilot(e, faults{fuzz.FeatResultUnderChase: {"a.txt"}})
-	},
+	}},
 	// D1, review shape: final/refactor passes while its chase is out; the
 	// chase record stays running, so finish becomes ready next to it.
-	"D1-finish": func(t *testing.T) fuzz.Result {
+	"D1-finish": {run: func(t *testing.T) fuzz.Result {
 		e, d, late := chaseAfterDone(t)
 		e.agentDone(d, "final/review", reviewPass)
 		refactor := e.step(d, "final/refactor")
@@ -126,7 +135,7 @@ var pinned = map[string]func(t *testing.T) fuzz.Result{
 		e.reportFor(refactor, reviewPass)
 		e.mustDone("final/refactor", "", DoneOpts{})
 		return autopilot(e, faults{fuzz.FeatResultUnderChase: nil})
-	},
+	}},
 	// D2: a drop re-emits plan-review, the harness starts it, and in the
 	// same pass task-<id>/replan finishes replanned and deletes the running
 	// plan-review, so it is ready again while the first one is out.
@@ -134,7 +143,7 @@ var pinned = map[string]func(t *testing.T) fuzz.Result{
 	// W1-b: task 1.1 declares [b.txt, a.txt] and writes both; a narrow
 	// removes a.txt, so the task commit takes b.txt only and no leaf owns
 	// a.txt.
-	"W1-b": func(t *testing.T) fuzz.Result {
+	"W1-b": {run: func(t *testing.T) fuzz.Result {
 		sc := fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: []fuzz.TaskSpec{{ID: "1.1", Files: []string{"b.txt", "a.txt"}}}}
 		b := newEngineBackend(t, sc)
 		driveTo(t, b, map[string]fuzz.Outcome{
@@ -146,11 +155,11 @@ var pinned = map[string]func(t *testing.T) fuzz.Result{
 		d := fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign)
 		faults{fuzz.FeatNarrow: {"a.txt"}}.note(d)
 		return fuzz.Run(b, d, enginePasses)
-	},
+	}},
 	// W1-N3: task-1.1/code-check fails and task-1.1/fix-1 writes b.txt plus
 	// the undeclared c.txt. Only implement results are promoted, so c.txt
 	// never reaches a task review or the task commit.
-	"W1-N3": func(t *testing.T) fuzz.Result {
+	"W1-N3": {run: func(t *testing.T) fuzz.Result {
 		sc := fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: []fuzz.TaskSpec{{ID: "1.1", Files: []string{"b.txt"}}}}
 		b := newEngineBackend(t, sc)
 		driveTo(t, b, map[string]fuzz.Outcome{
@@ -161,19 +170,19 @@ var pinned = map[string]func(t *testing.T) fuzz.Result{
 		d := fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign)
 		faults{fuzz.FeatUndeclared: {"c.txt"}, fuzz.FeatUndeclaredFix: {"c.txt"}}.note(d)
 		return fuzz.Run(b, d, enginePasses)
-	},
-	"W1-a": func(t *testing.T) fuzz.Result {
+	}},
+	"W1-a": {run: func(t *testing.T) fuzz.Result {
 		e := newEnv(t)
 		e.dropTask2(func() { e.write("c.txt", "C\n") }, r3parent("3"), r3leaf("3.1", "a.txt"))
 		return autopilot(e, faults{fuzz.FeatDrop: {"c.txt"}, fuzz.FeatDropOrphan: {"c.txt"}})
-	},
-	"W1-N1": func(t *testing.T) fuzz.Result {
+	}},
+	"W1-N1": {run: func(t *testing.T) fuzz.Result {
 		e := newEnv(t)
 		dropTo(e, func() { e.write("b.txt", "B\n"); e.write("c.txt", "C\n") })
 		e.agentDone(e.next(), "plan-review", reviewPass)
 		return autopilot(e, faults{fuzz.FeatUndeclared: {"c.txt"}, fuzz.FeatDrop: {"b.txt", "c.txt"}})
-	},
-	"W1-N2": func(t *testing.T) fuzz.Result {
+	}},
+	"W1-N2": {run: func(t *testing.T) fuzz.Result {
 		e := newEnv(t)
 		dropTo(e, func() { e.write("a.txt", "x\n") })
 		d := e.next()
@@ -188,13 +197,13 @@ var pinned = map[string]func(t *testing.T) fuzz.Result{
 		}
 		e.agentDone(d, "plan-review", reviewPass)
 		return autopilot(e, faults{fuzz.FeatDrop: {"a.txt"}, fuzz.FeatGitFault: nil})
-	},
+	}},
 	// The benign two-leaf run (task-9-report.md): CheckAsk returns no ids
 	// while finish runs. It repeats TestEngineBackendBenignRun's episode;
 	// the duplicate run is cheap.
-	"check-ask-finish": func(t *testing.T) fuzz.Result {
+	"check-ask-finish": {run: func(t *testing.T) fuzz.Result {
 		return fuzz.Run(newEngineBackend(t, benignTwoLeaf), fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign), enginePasses)
-	},
+	}},
 }
 
 // matchKey is what Match compares of an entry. Entries with one key cannot
@@ -202,10 +211,6 @@ var pinned = map[string]func(t *testing.T) fuzz.Result{
 func matchKey(e oracle.KnownEntry) string {
 	return e.Invariant + "|" + strings.Join(e.Features, "+") + "|" + e.Detail
 }
-
-// seedPinned holds the pins that replay a fuzz seed, not a hand-made
-// scenario.
-var seedPinned = map[string]bool{"D2": true}
 
 func TestKnownFailingStillFail(t *testing.T) {
 	k, err := oracle.LoadKnownFailing(filepath.Join(testdataDir, "known-failing.txt"))
@@ -219,11 +224,12 @@ func TestKnownFailingStillFail(t *testing.T) {
 	for _, entry := range k {
 		t.Run(entry.ID, func(t *testing.T) {
 			var r fuzz.Result
-			switch pin := pinned[entry.ID]; {
+			p, pinnedOK := pinned[entry.ID]
+			switch {
 			case entry.Seed != "-":
 				r = replaySeed(t, entry.Seed)
-			case pin != nil:
-				r = pin(t)
+			case pinnedOK:
+				r = p.run(t)
 			default:
 				t.Fatalf("%s has seed - and no pinned scenario", entry.ID)
 			}
@@ -244,7 +250,7 @@ func TestKnownFailingStillFail(t *testing.T) {
 				return
 			}
 			hint := "the defect looks fixed, so remove its line from testdata/known-failing.txt and its pinned scenario, if any"
-			if entry.Seed != "-" || seedPinned[entry.ID] {
+			if entry.Seed != "-" || p.seed {
 				hint = "the defect looks fixed, or the seed drifted after a driver or generator change: re-pin it before deleting the line"
 			}
 			t.Errorf("STALE ENTRY %s (ref: %s): it no longer reproduces a %s violation that only it explains (end %s, violations %v); %s",

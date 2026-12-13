@@ -26,11 +26,10 @@ func TestEngineProperty(t *testing.T) {
 		t.Fatal(err)
 	}
 	k := fuzz.MustLoadKnown(t, filepath.Join(testdataDir, "known-failing.txt"))
-	run := runEngineScriptStaleChecked
-	if os.Getenv("SPINDLE_FUZZ_SEEDS") != "" {
-		run = runEngineScript
-	}
-	hits := fuzz.Seeds(t, n, limit, k, run)
+	checkStale := os.Getenv("SPINDLE_FUZZ_SEEDS") == ""
+	hits := fuzz.Seeds(t, n, limit, k, func(t *testing.T, script []byte) fuzz.Result {
+		return runEngineScript(t, script, checkStale)
+	})
 	t.Logf("feature hits over %d seeds: %v", n, hits)
 	if testing.Short() {
 		return
