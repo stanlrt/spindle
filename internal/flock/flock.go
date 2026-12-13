@@ -71,3 +71,40 @@ func Lock(path string, timeout time.Duration) (unlock func(), err error) {
 		time.Sleep(retry)
 	}
 }
+
+// TryLock takes an exclusive kernel lock on path without waiting. ok is
+// false when another holder has it (another process, or another goroutine
+// of this process). The file is opened close-on-exec, created once and
+// never removed; unlock closes it. The kernel drops the lock when the
+// holder dies.
+func TryLock(path string) (unlock func(), ok bool, err error) {
+	gate := gateFor(path)
+	select {
+	case gate <- struct{}{}:
+	default:
+		return nil, false, nil
+	}
+	release := func() { <-gate }
+	// os.OpenFile sets O_CLOEXEC, so child processes do not inherit the lock.
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		release()
+		return nil, false, fmt.Errorf("flock: open lock %s: %w", path, err)
+	}
+	locked, err := tryLockFile(f)
+	if err != nil {
+		f.Close()
+		release()
+		return nil, false, fmt.Errorf("flock: lock %s: %w", path, err)
+	}
+	if !locked {
+		f.Close()
+		release()
+		return nil, false, nil
+	}
+	return func() {
+		unlockFile(f)
+		f.Close()
+		release()
+	}, true, nil
+}
