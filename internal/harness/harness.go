@@ -7,6 +7,7 @@ import (
 
 	"github.com/stanlrt/spindle/internal/harness/claudecode"
 	"github.com/stanlrt/spindle/internal/jobs"
+	"github.com/stanlrt/spindle/internal/shellcheck"
 )
 
 // OwnerEnv returns the owner variables of every built-in harness adapter,
@@ -18,9 +19,11 @@ func OwnerEnv() []string {
 	return slices.Compact(out)
 }
 
-// Install registers OwnerEnv with the job layer (jobs.RegisterOwnerEnv).
-// cmd/spindle calls it at init. It loads no config: the kill guard must not
-// depend on a config file that may be broken.
+// Install registers OwnerEnv with the job layer (jobs.RegisterOwnerEnv) and
+// the Claude Code payload decoder with the shell check
+// (shellcheck.RegisterDecoder). cmd/spindle calls it at init. It loads no
+// config: the kill guard must not depend on a config file that may be broken.
 func Install() {
 	jobs.RegisterOwnerEnv(OwnerEnv()...)
+	shellcheck.RegisterDecoder(claudecode.ShellCommand)
 }
