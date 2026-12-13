@@ -59,6 +59,10 @@ var Admit func(ctx context.Context, j *Job) error
 // runs longer than onExitWait is abandoned, so it never blocks recording.
 var OnExit func(j *Job)
 
+// startHook, when non-nil, is called by Start while it holds the job lock,
+// after the supervisor started and before its pid is recorded. Tests only.
+var startHook func(jobsDir, id string)
+
 // onExitWait bounds how long the supervisor waits for OnExit.
 const onExitWait = 2 * time.Second
 
@@ -76,7 +80,9 @@ func defaultSupervisorCommand(jobsDir, id string) (*exec.Cmd, error) {
 // Job is one supervised command. Its record is <jobsDir>/<ID>.json.
 type Job struct {
 	ID              string        `json:"id"`
+	Run             string        `json:"run"`
 	Step            string        `json:"step"`
+	Owner           string        `json:"owner,omitempty"`
 	Argv            []string      `json:"argv"`
 	Signature       string        `json:"signature"`
 	Dir             string        `json:"dir"`
@@ -99,23 +105,31 @@ type Job struct {
 	Stopped         bool          `json:"stopped"`
 	Error           string        `json:"error,omitempty"`
 	Log             string        `json:"log"`
+	// Leftovers are the processes the supervisor recorded when the child
+	// exited: the sweep and KillTagged match them by pid and start token.
+	Leftovers []ProcRef `json:"leftovers,omitempty"`
 }
 
 // Start records a new job, starts its supervisor detached and returns at once.
 // deadline is the job's budget. Start itself accepts zero, which means no
-// deadline, but `spindle run` rejects a non-positive deadline. The record's
+// deadline, but `spindle run` rejects a non-positive deadline. run is the run
+// token (see RunToken); the job's environment carries it, the step, the job id
+// and the owner (see Owner). The record's
 // Deadline stays zero until the child starts; the supervisor then sets it to
 // start + budget, so queue time does not use the budget up.
-func Start(jobsDir, step string, argv []string, dir, tree string, deadline time.Duration) (*Job, error) {
+func Start(jobsDir, run, step string, argv []string, dir, tree string, deadline time.Duration) (*Job, error) {
 	if len(argv) == 0 {
 		return nil, errors.New("jobs: start needs a command")
 	}
 	if err := os.MkdirAll(jobsDir, 0o755); err != nil {
 		return nil, fmt.Errorf("jobs: create %s: %w", jobsDir, err)
 	}
+	owner := ownerString(Owner())
 	job, err := createRecord(jobsDir, func(id string) Job {
 		return Job{
 			ID:        id,
+			Run:       run,
+			Owner:     owner,
 			Step:      step,
 			Argv:      argv,
 			Signature: signature(argv, dir),
@@ -142,8 +156,23 @@ func Start(jobsDir, step string, argv []string, dir, tree string, deadline time.
 		return nil, fmt.Errorf("jobs: open %s: %w", os.DevNull, err)
 	}
 	defer null.Close()
+	// The supervisor carries its own job's tags, so a nested job's supervisor
+	// is never taken for the outer job's process.
+	env := cmd.Env
+	if env == nil {
+		env = os.Environ()
+	}
+	cmd.Env = tagEnv(env, job)
 	cmd.Stdin = null
 	detach(cmd)
+	// The job lock is held from the supervisor's start until its pid is
+	// recorded, so a sweep never sees a starting job as not alive.
+	unlock, err := lockJob(jobsDir, id)
+	if err != nil {
+		os.Remove(recordPath(jobsDir, id))
+		return nil, err
+	}
+	defer unlock()
 	if err := cmd.Start(); err != nil {
 		os.Remove(recordPath(jobsDir, id))
 		return nil, fmt.Errorf("jobs: start supervisor: %w", err)
@@ -151,21 +180,17 @@ func Start(jobsDir, step string, argv []string, dir, tree string, deadline time.
 	pid := cmd.Process.Pid
 	_ = cmd.Process.Release()
 	start := procStart(pid)
-	// The supervisor may already be writing the record, so retry briefly
-	// rather than leave its pid unrecorded.
-	var uerr error
-	for attempt := 0; attempt < 3; attempt++ {
-		uerr = update(jobsDir, id, func(j *Job) {
-			j.SupervisorPID = pid
-			j.SupervisorStart = start
-		})
-		if uerr == nil {
-			break
-		}
-		time.Sleep(lockPoll)
+	if startHook != nil {
+		startHook(jobsDir, id)
 	}
-	if uerr != nil {
-		return nil, uerr
+	rec, err := readRecord(jobsDir, id)
+	if err != nil {
+		return nil, err
+	}
+	rec.SupervisorPID = pid
+	rec.SupervisorStart = start
+	if err := writeRecord(jobsDir, rec); err != nil {
+		return nil, err
 	}
 	job.SupervisorPID = pid
 	job.SupervisorStart = start
@@ -261,6 +286,7 @@ func supervise(ctx context.Context, jobsDir, id string) (int, error) {
 
 	cmd := exec.Command(job.Argv[0], job.Argv[1:]...)
 	cmd.Dir = job.Dir
+	cmd.Env = tagEnv(os.Environ(), job)
 	cmd.Stdout = log
 	cmd.Stderr = log
 	ownGroup(cmd)
@@ -488,6 +514,12 @@ func Stop(jobsDir, id string) error {
 	}
 	unlock()
 
+	if procStart(rec.PID) == rec.ChildStart {
+		if g := newGuard(); g.refusesPID(rec.PID) || g.refusesPID(rec.PGID) {
+			g.log(rec.PID)
+			return fmt.Errorf("jobs: stop %s: refused to signal %d (owner or ancestor)", id, rec.PID)
+		}
+	}
 	if procStart(rec.PID) != rec.ChildStart {
 		// The recorded PID now belongs to something else, or the child is gone.
 		// Never signal it; mark the job only.
@@ -503,6 +535,10 @@ func Stop(jobsDir, id string) error {
 // recorded supervisor, if one still runs, and records the end.
 func stopBeforeChild(jobsDir, id string, rec Job) error {
 	if supervisorAlive(rec) {
+		if g := newGuard(); g.refusesPID(rec.SupervisorPID) {
+			g.log(rec.SupervisorPID)
+			return fmt.Errorf("jobs: stop %s: refused to signal %d (owner or ancestor)", id, rec.SupervisorPID)
+		}
 		if err := terminateSupervisor(rec); err != nil {
 			return fmt.Errorf("jobs: stop %s: %w", id, err)
 		}

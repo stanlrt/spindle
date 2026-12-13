@@ -517,3 +517,62 @@ func TestModelsCommand(t *testing.T) {
 		t.Errorf("bad flag exit = %d, want 2", code)
 	}
 }
+
+func TestProcessesSpareDefaultEmpty(t *testing.T) {
+	setUser(t, "")
+	cfg, _ := mustLoad(t, repoWith(t, ""))
+	if len(cfg.Processes.Spare) != 0 {
+		t.Errorf("Processes.Spare = %v, want empty", cfg.Processes.Spare)
+	}
+}
+
+func TestProcessesSpareUserFile(t *testing.T) {
+	setUser(t, `
+[[processes.spare]]
+exe = "/usr/bin/java"
+arg = "org.gradle.launcher.daemon"
+
+[[processes.spare]]
+exe = "/usr/bin/sccache"
+`)
+	cfg, _ := mustLoad(t, repoWith(t, ""))
+	want := []SpareEntry{
+		{Exe: "/usr/bin/java", Arg: "org.gradle.launcher.daemon"},
+		{Exe: "/usr/bin/sccache"},
+	}
+	if !reflect.DeepEqual(cfg.Processes.Spare, want) {
+		t.Errorf("Processes.Spare = %+v, want %+v", cfg.Processes.Spare, want)
+	}
+}
+
+func TestProcessesSpareRepoFileIsError(t *testing.T) {
+	setUser(t, "")
+	body := "[[processes.spare]]\nexe = \"/usr/bin/java\"\n"
+	for name, root := range map[string]string{
+		"spindle.toml": repoWith(t, body),
+		".superpowers/spindle.toml": func() string {
+			r := repoWith(t, "")
+			writeFile(t, filepath.Join(r, workspace.Dir, "spindle.toml"), body)
+			return r
+		}(),
+	} {
+		_, _, err := Load(root)
+		if err == nil || !strings.Contains(err.Error(), "processes: user config only") {
+			t.Errorf("%s: error = %v, want it to contain %q", name, err, "processes: user config only")
+		}
+	}
+}
+
+func TestProcessesSpareExeMustBeAbsolute(t *testing.T) {
+	for name, body := range map[string]string{
+		"relative": "[[processes.spare]]\nexe = \"java\"\n",
+		"empty":    "[[processes.spare]]\nexe = \"\"\n",
+		"missing":  "[[processes.spare]]\narg = \"x\"\n",
+	} {
+		setUser(t, body)
+		_, _, err := Load(repoWith(t, ""))
+		if err == nil || !strings.Contains(err.Error(), "processes.spare: exe must be an absolute path") {
+			t.Errorf("%s: error = %v, want %q", name, err, "processes.spare: exe must be an absolute path")
+		}
+	}
+}

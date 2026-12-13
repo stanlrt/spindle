@@ -32,6 +32,20 @@ type Config struct {
 	Commit    Commit
 	Prices    map[string]model.Price
 	Artifacts workspace.Artifacts
+	Processes Processes
+}
+
+// SpareEntry names a process the step-end sweep and `spindle done` spare. Exe
+// is an absolute executable path; Arg, when set, must be a substring of one
+// argv word (a daemon on a shared interpreter is named by its main class).
+type SpareEntry struct {
+	Exe string `toml:"exe"`
+	Arg string `toml:"arg"`
+}
+
+// Processes holds process-sweep settings. They come from the user file only.
+type Processes struct {
+	Spare []SpareEntry `toml:"spare"`
 }
 
 // Capabilities records what the harness supports. The defaults are false until

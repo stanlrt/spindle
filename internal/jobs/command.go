@@ -106,7 +106,7 @@ func runMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "spindle run: %v\n", err)
 		return 1
 	}
-	dirs, err := jobDirs(repo.Root)
+	dirs, run, err := jobDirsAndToken(repo.Root)
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle run: %v\n", err)
 		return 1
@@ -116,7 +116,7 @@ func runMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "spindle run: %v\n", err)
 		return 1
 	}
-	job, err := Start(dirs[0], *step, argv, wd, tree, *deadline)
+	job, err := Start(dirs[0], run, *step, argv, wd, tree, *deadline)
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle run: %v\n", err)
 		return 1
@@ -240,22 +240,27 @@ func jobsMain(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 }
 
 func stopMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	pos, err := parseArgs(newFlagSet("stop", stderr), args)
-	if err != nil || len(pos) != 1 {
-		fmt.Fprintln(stderr, "usage: spindle stop <job-id>")
+	flags := newFlagSet("stop", stderr)
+	step := flags.String("step", "", "stop every job and tagged process of this step")
+	pos, err := parseArgs(flags, args)
+	if err != nil || (*step == "") == (len(pos) != 1) || (*step != "" && len(pos) != 0) {
+		fmt.Fprintln(stderr, "usage: spindle stop <job-id> | spindle stop --step <step-id>")
 		return 2
 	}
-	id := pos[0]
 	repo, _, err := openHere()
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle stop: %v\n", err)
 		return 1
 	}
-	dirs, err := jobDirs(repo.Root)
+	dirs, run, err := jobDirsAndToken(repo.Root)
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle stop: %v\n", err)
 		return 1
 	}
+	if *step != "" {
+		return stopStep(run, dirs, *step, stdout, stderr)
+	}
+	id := pos[0]
 	dir, job, err := findJob(dirs, id)
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle stop: %v\n", err)
@@ -271,6 +276,36 @@ func stopMain(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	} else {
 		fmt.Fprintf(stdout, "job %s already ended\n", id)
 	}
+	return 0
+}
+
+// stopStep stops every alive job of step, then kills the tagged processes the
+// step left behind.
+func stopStep(run string, dirs []string, step string, stdout, stderr io.Writer) int {
+	stopped := 0
+	for _, d := range dirs {
+		js, err := List(d)
+		if err != nil {
+			fmt.Fprintf(stderr, "spindle stop: %v\n", err)
+			return 1
+		}
+		for _, j := range js {
+			if j.Step != step || !Alive(j) {
+				continue
+			}
+			if err := Stop(d, j.ID); err != nil {
+				fmt.Fprintf(stderr, "spindle stop: %v\n", err)
+				return 1
+			}
+			stopped++
+		}
+	}
+	killed, err := KillTagged(dirs[0], Selector{Run: run, Step: step}, 5*time.Second)
+	if err != nil {
+		fmt.Fprintf(stderr, "spindle stop: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "stopped step %s: %d jobs, %d leftover processes\n", step, stopped, killed)
 	return 0
 }
 
@@ -363,19 +398,27 @@ func openHere() (*gitx.Repo, string, error) {
 // The scratch directory is always last, so jobs started before a run began
 // stay visible.
 func jobDirs(root string) ([]string, error) {
+	dirs, _, err := jobDirsAndToken(root)
+	return dirs, err
+}
+
+// jobDirsAndToken is jobDirs plus the run token, both derived from one read
+// of the current run, so a run that becomes current in between cannot split
+// them.
+func jobDirsAndToken(root string) ([]string, string, error) {
 	scratch, err := workspace.Scratch(root)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	dirs := []string{filepath.Join(scratch, "jobs")}
 	run, ok, err := workspace.CurrentRunDir(root)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	if ok {
-		dirs = append([]string{filepath.Join(run, "jobs")}, dirs...)
+	if !ok {
+		return dirs, RunToken(root, ""), nil
 	}
-	return dirs, nil
+	return append([]string{filepath.Join(run, "jobs")}, dirs...), RunToken(root, filepath.Base(run)), nil
 }
 
 // findJob returns the directory and record of job id, searching dirs in order.

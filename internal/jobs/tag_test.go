@@ -1,0 +1,871 @@
+//go:build unix
+
+package jobs
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/stanlrt/spindle/internal/flock"
+	"github.com/stanlrt/spindle/internal/workspace"
+)
+
+// proc is a process this test started: it is signalled by its recorded pid
+// only, and the cleanup checks that none remains.
+type proc struct {
+	pid   int
+	start string
+	exe   string
+	done  chan struct{}
+}
+
+var sleepSeq int
+
+// uniqueSleep returns a sleep duration argument no other process uses.
+// It is short (30 s), so a leak can never outlive a session.
+func uniqueSleep() string {
+	sleepSeq++
+	return fmt.Sprintf("30.%d%03d", os.Getpid(), sleepSeq)
+}
+
+// spawned records every process spawn started; TestMain fails when one is
+// still alive after the tests.
+var (
+	spawnedMu sync.Mutex
+	spawned   []*proc
+)
+
+// leakedSpawns kills (by recorded pid and group, start token checked) and
+// returns the pids of recorded test processes that are still alive.
+func leakedSpawns() []int {
+	spawnedMu.Lock()
+	defer spawnedMu.Unlock()
+	var leaked []int
+	for _, p := range spawned {
+		if p.alive() {
+			leaked = append(leaked, p.pid)
+			p.killGroup()
+		}
+	}
+	return leaked
+}
+
+// killGroup kills the process group the test created for p, only while p's
+// pid still has its recorded start token.
+func (p *proc) killGroup() {
+	if p.pid > 1 && procStart(p.pid) == p.start {
+		syscall.Kill(-p.pid, syscall.SIGKILL)
+	}
+}
+
+// reapJobProcs kills, by recorded pid and start token, every process tagged
+// with job id (leftovers that escaped the job's own group, such as setsid
+// children). It is a cleanup, so it works even when the test failed early.
+// A job id is millisecond-derived and other worktrees reuse it, so the match
+// needs the run token as well.
+func reapJobProcs(t *testing.T, run, id string) {
+	t.Helper()
+	procs, _ := procLister()
+	for _, p := range procs {
+		if p.Job == id && p.Run == run && p.PID > 1 && procStart(p.PID) == p.Start {
+			syscall.Kill(p.PID, syscall.SIGKILL)
+			if !waitPIDGone(p.PID, 5*time.Second) {
+				t.Errorf("tagged process %d of %s remains", p.PID, id)
+			}
+		}
+	}
+}
+
+// spawn starts argv with extra environment and registers a cleanup that kills
+// the recorded pid and fails when it outlives the test.
+func spawn(t *testing.T, env []string, argv ...string) *proc {
+	t.Helper()
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Env = append(os.Environ(), env...)
+	// Own process group, so cleanup kills the child and its descendants.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	p := &proc{pid: cmd.Process.Pid, done: make(chan struct{})}
+	spawnedMu.Lock()
+	spawned = append(spawned, p)
+	spawnedMu.Unlock()
+	p.start = procStart(p.pid)
+	if exe, err := os.Readlink("/proc/" + strconv.Itoa(p.pid) + "/exe"); err == nil {
+		p.exe = exe
+	} else if path, err := exec.LookPath(argv[0]); err == nil {
+		p.exe, _ = filepath.EvalSymlinks(path)
+	}
+	go func() { cmd.Wait(); close(p.done) }()
+	t.Cleanup(func() {
+		select {
+		case <-p.done:
+		default:
+			p.killGroup()
+			cmd.Process.Kill()
+		}
+		select {
+		case <-p.done:
+		case <-time.After(5 * time.Second):
+			t.Errorf("process %d outlived the test", p.pid)
+		}
+	})
+	return p
+}
+
+// stop kills the recorded pid and waits for it.
+func (p *proc) stop() {
+	if procStart(p.pid) == p.start {
+		syscall.Kill(p.pid, syscall.SIGKILL)
+	}
+	<-p.done
+}
+
+func (p *proc) alive() bool { return PIDAlive(p.pid, p.start) }
+
+func (p *proc) ref() ProcRef { return ProcRef{PID: p.pid, Start: p.start} }
+
+func tags(run, step, job, owner string) []string {
+	return []string{"SPINDLE_RUN=" + run, "SPINDLE_STEP=" + step, "SPINDLE_JOB=" + job, "SPINDLE_OWNER=" + owner}
+}
+
+func uniqueRun(t *testing.T) string {
+	return fmt.Sprintf("t-%d-%d", os.Getpid(), time.Now().UnixNano())
+}
+
+// endedJob writes an ended job record.
+func endedJob(t *testing.T, dir, id, run, step string, started time.Time, leftovers ...ProcRef) Job {
+	t.Helper()
+	ended := started.Add(time.Second)
+	code := 0
+	j := Job{ID: id, Run: run, Step: step, Started: started, Ended: &ended, ExitCode: &code, Leftovers: leftovers, Log: filepath.Join(dir, id+".log")}
+	writeJob(t, dir, j)
+	return j
+}
+
+// aliveJob writes a record of a running job whose supervisor is a sleep
+// process of this test.
+func aliveJob(t *testing.T, dir, id, run, step string) (Job, *proc) {
+	t.Helper()
+	sup := spawn(t, nil, "sleep", uniqueSleep())
+	j := Job{ID: id, Run: run, Step: step, Started: time.Now(), SupervisorPID: sup.pid, SupervisorStart: sup.start, Log: filepath.Join(dir, id+".log")}
+	writeJob(t, dir, j)
+	return j, sup
+}
+
+func gone(p *proc) bool { return waitUntil(5*time.Second, func() bool { return !p.alive() }) }
+
+func TestRunToken(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	if RunToken(a, "r1") == RunToken(b, "r1") {
+		t.Error("two roots with one run id share a token")
+	}
+	if tok := RunToken(a, "r1"); !strings.HasPrefix(tok, "run-r1-") || len(tok) != len("run-r1-")+12 {
+		t.Errorf("token = %q", tok)
+	}
+	if !strings.HasPrefix(RunToken(a, ""), "scratch-") {
+		t.Errorf("scratch token = %q", RunToken(a, ""))
+	}
+	if RunToken(a, "scratch") == RunToken(a, "") {
+		t.Error("run id scratch equals the scratch token")
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(a, link); err != nil {
+		t.Fatal(err)
+	}
+	if RunToken(link, "r1") != RunToken(a, "r1") {
+		t.Error("symlinked root gives a different token")
+	}
+}
+
+func TestTagEnvReplacesInherited(t *testing.T) {
+	env := tagEnv([]string{"A=1", "SPINDLE_RUN=old", "SPINDLE_JOB=oldj", "SPINDLE_STEP=olds", "SPINDLE_OWNER=1:x"},
+		Job{ID: "jn", Run: "r", Step: ""})
+	got := strings.Join(env, "|")
+	if got != "A=1|SPINDLE_RUN=r|SPINDLE_STEP=|SPINDLE_JOB=jn" {
+		t.Errorf("env = %q (stale owner must be dropped when the job has none)", got)
+	}
+}
+
+func TestParseProcArgs2(t *testing.T) {
+	var b bytes.Buffer
+	b.Write([]byte{2, 0, 0, 0}) // little-endian argc on the test hosts
+	if nativeBig() {
+		b.Reset()
+		b.Write([]byte{0, 0, 0, 2})
+	}
+	b.WriteString("/bin/sleep\x00\x00\x00sleep\x0030\x00SPINDLE_RUN=r\x00A=b\x00\x00")
+	exe, argv, env := parseProcArgs2(b.Bytes())
+	if exe != "/bin/sleep" || !slices.Equal(argv, []string{"sleep", "30"}) || !slices.Equal(env, []string{"SPINDLE_RUN=r", "A=b"}) {
+		t.Errorf("got %q %q %q", exe, argv, env)
+	}
+	var p TagProc
+	applyEnv(&p, env)
+	if p.Run != "r" {
+		t.Errorf("run tag = %q", p.Run)
+	}
+}
+
+func nativeBig() bool {
+	return binary.NativeEndian.Uint16([]byte{0, 1}) == 1
+}
+
+func TestStartTagsSupervisorAndChild(t *testing.T) {
+	dir := newJobsDir(t)
+	t.Setenv("SPINDLE_RUN", "old")
+	t.Setenv("SPINDLE_JOB", "oldjob")
+	out := filepath.Join(t.TempDir(), "env")
+	old := SupervisorCommand
+	SupervisorCommand = func(jobsDir, id string) (*exec.Cmd, error) {
+		return exec.Command("sh", "-c", "env > "+out), nil
+	}
+	t.Cleanup(func() { SupervisorCommand = old })
+	job, err := Start(dir, "run-x", "stepA", []string{"true"}, dir, "tree", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "supervisor env file", func() bool { b, _ := os.ReadFile(out); return bytes.Contains(b, []byte("SPINDLE_JOB=")) })
+	b, _ := os.ReadFile(out)
+	for _, want := range []string{"SPINDLE_RUN=run-x", "SPINDLE_STEP=stepA", "SPINDLE_JOB=" + job.ID} {
+		if !bytes.Contains(b, []byte(want+"\n")) {
+			t.Errorf("supervisor env lacks %q:\n%s", want, b)
+		}
+	}
+	if bytes.Contains(b, []byte("SPINDLE_RUN=old")) || bytes.Contains(b, []byte("oldjob")) {
+		t.Errorf("inherited tags survived:\n%s", b)
+	}
+}
+
+func TestChildEnvCarriesTags(t *testing.T) {
+	dir := newJobsDir(t)
+	t.Setenv("SPINDLE_RUN", "old")
+	job := startJob(t, dir, time.Minute, "sh", "-c", `echo "$SPINDLE_RUN|$SPINDLE_STEP|$SPINDLE_JOB"`)
+	ended := waitEnded(t, dir, job.ID)
+	b, _ := os.ReadFile(ended.Log)
+	if want := "run-x|step|" + job.ID + "\n"; string(b) != want {
+		t.Errorf("child saw %q, want %q", b, want)
+	}
+	if ended.Owner != job.Owner || ended.Run != "run-x" {
+		t.Errorf("record owner/run = %q/%q", ended.Owner, ended.Run)
+	}
+}
+
+func TestTaggedFindsSetsidLeftover(t *testing.T) {
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("setsid missing")
+	}
+	dir := newJobsDir(t)
+	arg := uniqueSleep()
+	job := startJob(t, dir, time.Minute, "sh", "-c", "setsid sleep "+arg+" </dev/null >/dev/null 2>&1 &")
+	t.Cleanup(func() { reapJobProcs(t, "run-x", job.ID) })
+	var found TagProc
+	waitFor(t, "leftover sleeper in Tagged", func() bool {
+		procs, err := Tagged(dir, Selector{Run: "run-x", Step: "step"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range procs {
+			if len(p.Argv) == 2 && p.Argv[1] == arg {
+				found = p
+				return true
+			}
+		}
+		return false
+	})
+	t.Cleanup(func() {
+		if procStart(found.PID) == found.Start {
+			syscall.Kill(found.PID, syscall.SIGKILL)
+		}
+		if !waitPIDGone(found.PID, 5*time.Second) {
+			t.Errorf("sleeper %d remains", found.PID)
+		}
+	})
+	if found.Job != job.ID || found.Run != "run-x" || found.Step != "step" || found.Owner != job.Owner {
+		t.Errorf("tags = %+v, want job %s owner %q", found, job.ID, job.Owner)
+	}
+}
+
+func TestTaggedSelectors(t *testing.T) {
+	dir := newJobsDir(t)
+	run := uniqueRun(t)
+	endedJob(t, dir, "ja1", run, "s", time.Now())
+	endedJob(t, dir, "jb1", run, "s", time.Now())
+	a := spawn(t, tags(run, "s", "ja1", ""), "sleep", uniqueSleep())
+	b := spawn(t, tags(run, "s", "jb1", ""), "sleep", uniqueSleep())
+	pids := func(sel Selector) []int {
+		procs, err := Tagged(dir, sel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []int
+		for _, p := range procs {
+			out = append(out, p.PID)
+		}
+		return out
+	}
+	if got := pids(Selector{Run: run, Job: "ja1"}); !slices.Equal(got, []int{a.pid}) {
+		t.Errorf("job a selection = %v, want [%d]", got, a.pid)
+	}
+	got := pids(Selector{Run: run, Step: "s"})
+	if !slices.Contains(got, a.pid) || !slices.Contains(got, b.pid) || len(got) != 2 {
+		t.Errorf("step selection = %v, want %d and %d", got, a.pid, b.pid)
+	}
+	if _, err := Tagged(dir, Selector{Run: run}); err == nil || !strings.Contains(err.Error(), "selector needs a step or a job") {
+		t.Errorf("empty selector error = %v", err)
+	}
+}
+
+func TestTaggedLeftoverByStartToken(t *testing.T) {
+	dir := newJobsDir(t)
+	run := uniqueRun(t)
+	untagged := spawn(t, nil, "sleep", uniqueSleep())
+	endedJob(t, dir, "jl1", run, "s", time.Now(), untagged.ref())
+	endedJob(t, dir, "jl2", run, "s", time.Now(), ProcRef{PID: untagged.pid, Start: "wrong"})
+	if procs, _ := Tagged(dir, Selector{Run: run, Job: "jl1"}); len(procs) != 1 || procs[0].PID != untagged.pid {
+		t.Errorf("leftover with its token not found: %+v", procs)
+	}
+	if procs, _ := Tagged(dir, Selector{Run: run, Job: "jl2"}); len(procs) != 0 {
+		t.Errorf("leftover with a wrong token found: %+v", procs)
+	}
+}
+
+// ownerOf runs the test binary in owner mode with a clean environment.
+func ownerOf(t *testing.T, extra []string, wrap ...string) int {
+	t.Helper()
+	var env []string
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(name, "SPINDLE_") || slices.Contains(ownerVars, name) {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env, "SPINDLE_TEST_PRINT_OWNER=1")
+	env = append(env, extra...)
+	argv := append(slices.Clone(wrap), os.Args[0], "-test.run=^$")
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Env = env
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("owner helper: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil {
+		t.Fatalf("owner helper output %q", out)
+	}
+	return pid
+}
+
+func TestOwnerHarnessVarAncestorWins(t *testing.T) {
+	if got := ownerOf(t, []string{"CLAUDE_PID=" + strconv.Itoa(os.Getpid())}); got != os.Getpid() {
+		t.Errorf("owner = %d, want ancestor %d", got, os.Getpid())
+	}
+}
+
+func TestOwnerHarnessVarNonAncestorIgnored(t *testing.T) {
+	other := spawn(t, nil, "sleep", uniqueSleep())
+	base := ownerOf(t, nil)
+	if got := ownerOf(t, []string{"CLAUDE_PID=" + strconv.Itoa(other.pid)}); got == other.pid || got != base {
+		t.Errorf("owner = %d, want baseline %d (non-ancestor must be ignored)", got, base)
+	}
+}
+
+func TestOwnerSessionLeaderParent(t *testing.T) {
+	for _, tool := range []string{"flock", "setsid"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip(tool + " missing")
+		}
+	}
+	lock := filepath.Join(t.TempDir(), "lock")
+	got := ownerOf(t, nil, "setsid", "sh", "-c", `exec flock "$0" "$@"`, lock)
+	if got != os.Getpid() {
+		t.Errorf("owner = %d, want the session leader's parent %d (not flock)", got, os.Getpid())
+	}
+}
+
+func TestOwnerSessionLeaderIsSelfGivesNone(t *testing.T) {
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "SPINDLE_") && !strings.HasPrefix(kv, "CLAUDE_PID=") {
+			env = append(env, kv)
+		}
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	cmd.Env = append(env, "SPINDLE_TEST_PRINT_OWNER=1")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(out)) != "0" {
+		t.Errorf("owner = %q, want none", out)
+	}
+}
+
+func TestOwnerInheritedLiveAndStale(t *testing.T) {
+	live := spawn(t, nil, "sleep", uniqueSleep())
+	if got := ownerOf(t, []string{"SPINDLE_OWNER=" + ownerString(live.pid, live.start)}); got != live.pid {
+		t.Errorf("live inherited owner: got %d want %d", got, live.pid)
+	}
+	dead := spawn(t, nil, "true")
+	<-dead.done
+	stale := ownerString(dead.pid, dead.start)
+	if got := ownerOf(t, []string{"SPINDLE_OWNER=" + stale, "CLAUDE_PID=" + strconv.Itoa(os.Getpid())}); got != os.Getpid() {
+		t.Errorf("stale inherited owner not ignored: got %d, want %d", got, os.Getpid())
+	}
+}
+
+func TestSweepScenarios(t *testing.T) {
+	now := time.Now()
+	ended := now // the step record's end
+	steps := func(running bool) map[string]StepEnd {
+		return map[string]StepEnd{"s1": {Running: running, Ended: ended}}
+	}
+	deadOwner := func() string {
+		d := spawn(t, nil, "true")
+		<-d.done
+		return ownerString(d.pid, d.start)
+	}
+
+	t.Run("kills a process of an ended job that started before the step ended", func(t *testing.T) {
+		dir, run := newJobsDir(t), uniqueRun(t)
+		endedJob(t, dir, "jk1", run, "s1", now.Add(-10*time.Second))
+		p := spawn(t, tags(run, "s1", "jk1", ""), "sleep", uniqueSleep())
+		got, err := SweepTagged(dir, run, steps(false), false, nil)
+		if err != nil || got["s1"] != 1 || !gone(p) {
+			t.Errorf("got %v, %v; alive=%v", got, err, p.alive())
+		}
+	})
+	t.Run("spares a re-run job started after the step ended", func(t *testing.T) {
+		dir, run := newJobsDir(t), uniqueRun(t)
+		endedJob(t, dir, "jk2", run, "s1", ended.Add(time.Second))
+		p := spawn(t, tags(run, "s1", "jk2", ""), "sleep", uniqueSleep())
+		got, _ := SweepTagged(dir, run, steps(false), false, nil)
+		if len(got) != 0 || !p.alive() {
+			t.Errorf("got %v, alive=%v", got, p.alive())
+		}
+	})
+	t.Run("spares every process of an alive job, dead owner, run finished", func(t *testing.T) {
+		dir, run := newJobsDir(t), uniqueRun(t)
+		aliveJob(t, dir, "jk3", run, "s1")
+		p := spawn(t, tags(run, "s1", "jk3", deadOwner()), "sleep", uniqueSleep())
+		got, _ := SweepTagged(dir, run, steps(false), true, nil)
+		if len(got) != 0 || !p.alive() {
+			t.Errorf("got %v, alive=%v", got, p.alive())
+		}
+	})
+	t.Run("kills a process of an ended job with a dead owner", func(t *testing.T) {
+		dir, run := newJobsDir(t), uniqueRun(t)
+		endedJob(t, dir, "jk4", run, "s1", now)
+		p := spawn(t, tags(run, "s1", "jk4", deadOwner()), "sleep", uniqueSleep())
+		got, _ := SweepTagged(dir, run, steps(true), false, nil)
+		if got["s1"] != 1 || !gone(p) {
+			t.Errorf("got %v, alive=%v", got, p.alive())
+		}
+	})
+	t.Run("ownerless job: leftovers survive while it is alive, die once it ended", func(t *testing.T) {
+		dir, run := newJobsDir(t), "scratch-"+uniqueRun(t)
+		alive, sup := aliveJob(t, dir, "jk5", run, "")
+		p := spawn(t, tags(run, "", "jk5", ""), "sleep", uniqueSleep())
+		got, _ := SweepTagged(dir, run, nil, false, nil)
+		if len(got) != 0 || !p.alive() {
+			t.Errorf("process of an alive ownerless job swept: %v alive=%v", got, p.alive())
+		}
+		// The job ends: supervisor gone, record ended.
+		sup.stop()
+		_ = alive
+		endedJob(t, dir, "jk5", run, "", now.Add(-time.Hour))
+		got, _ = SweepTagged(dir, run, nil, false, nil)
+		if got[""] != 1 || !gone(p) {
+			t.Errorf("ownerless leftover of an ended job not swept: %v alive=%v", got, p.alive())
+		}
+	})
+	t.Run("spare entry spares until the run finishes; arg mismatch is killed", func(t *testing.T) {
+		dir, run := newJobsDir(t), uniqueRun(t)
+		endedJob(t, dir, "jk7", run, "s1", now.Add(-10*time.Second))
+		arg := uniqueSleep()
+		keep := spawn(t, tags(run, "s1", "jk7", ""), "sleep", arg)
+		other := spawn(t, tags(run, "s1", "jk7", ""), "sleep", uniqueSleep())
+		spare := []Spare{{Exe: keep.exe, Arg: arg}}
+		got, _ := SweepTagged(dir, run, steps(false), false, spare)
+		if !gone(other) || !keep.alive() || got["s1"] != 1 {
+			t.Errorf("got %v keepAlive=%v otherAlive=%v", got, keep.alive(), other.alive())
+		}
+		got, _ = SweepTagged(dir, run, steps(false), true, spare)
+		if !gone(keep) || got["s1"] != 1 {
+			t.Errorf("run finished: got %v keepAlive=%v", got, keep.alive())
+		}
+	})
+	t.Run("a spared daemon's descendants are spared too", func(t *testing.T) {
+		dir, run := newJobsDir(t), uniqueRun(t)
+		endedJob(t, dir, "jk8", run, "s1", now.Add(-10*time.Second))
+		arg := uniqueSleep()
+		// The daemon: a shell named by its argument, with a worker child.
+		daemon := spawn(t, tags(run, "s1", "jk8", ""), "sh", "-c", "sleep "+arg+" & wait", "daemon-"+arg)
+		var worker TagProc
+		waitFor(t, "worker", func() bool {
+			procs, _ := Tagged(dir, Selector{Run: run, Job: "jk8"})
+			for _, p := range procs {
+				if p.PPID == daemon.pid && len(p.Argv) == 2 && p.Argv[0] == "sleep" {
+					worker = p
+					return true
+				}
+			}
+			return false
+		})
+		t.Cleanup(func() {
+			if procStart(worker.PID) == worker.Start {
+				syscall.Kill(worker.PID, syscall.SIGKILL)
+			}
+		})
+		spare := []Spare{{Exe: daemon.exe, Arg: "daemon-" + arg}}
+		all, _ := Tagged(dir, Selector{Run: run, Job: "jk8"})
+		if left := Unspared(all, spare); len(left) != 0 {
+			t.Errorf("Unspared kept %+v", left)
+		}
+		got, _ := SweepTagged(dir, run, steps(false), false, spare)
+		if len(got) != 0 || !daemon.alive() || procStart(worker.PID) != worker.Start {
+			t.Errorf("got %v daemonAlive=%v", got, daemon.alive())
+		}
+		SweepTagged(dir, run, steps(false), true, spare)
+		if !gone(daemon) || !waitPIDGone(worker.PID, 5*time.Second) {
+			t.Error("run finished did not end daemon and worker")
+		}
+	})
+}
+
+func TestNestedJobSurvivesOuterSweepAndKill(t *testing.T) {
+	dir, run := newJobsDir(t), uniqueRun(t)
+	// Inner job: alive; its supervisor and child carry the inner tag.
+	inner, sup := aliveJob(t, dir, "jin1", run, "Y")
+	child := spawn(t, tags(run, "Y", inner.ID, ""), "sleep", uniqueSleep())
+	supTagged := spawn(t, tags(run, "Y", inner.ID, ""), "sleep", uniqueSleep())
+	_ = sup
+	// Outer job ended and recorded both as leftovers (reparented to its
+	// subreaper), then its step ended.
+	endedJob(t, dir, "jout1", run, "X", time.Now().Add(-10*time.Second), child.ref(), supTagged.ref())
+	got, err := SweepTagged(dir, run, map[string]StepEnd{"X": {Ended: time.Now()}}, false, nil)
+	if err != nil || len(got) != 0 || !child.alive() || !supTagged.alive() {
+		t.Fatalf("sweep: %v %v child=%v sup=%v", got, err, child.alive(), supTagged.alive())
+	}
+	if procs, _ := Tagged(dir, Selector{Run: run, Job: "jout1"}); len(procs) != 0 {
+		t.Errorf("outer job selection took the inner job's processes: %+v", procs)
+	}
+	if n, _ := KillTagged(dir, Selector{Run: run, Job: "jout1"}, time.Second); n != 0 || !child.alive() {
+		t.Errorf("KillTagged signalled %d, child alive=%v", n, child.alive())
+	}
+}
+
+func TestKillTaggedSkipsAliveJobOutsideSelection(t *testing.T) {
+	dir, run := newJobsDir(t), uniqueRun(t)
+	endedJob(t, dir, "jks1", run, "build", time.Now())
+	aliveJob(t, dir, "jks2", run, "other")
+	victim := spawn(t, tags(run, "build", "jks1", ""), "sleep", uniqueSleep())
+	keep := spawn(t, tags(run, "build", "jks2", ""), "sleep", uniqueSleep())
+	n, err := KillTagged(dir, Selector{Run: run, Step: "build"}, time.Second)
+	if err != nil || n != 1 || !gone(victim) || !keep.alive() {
+		t.Errorf("n=%d err=%v victimAlive=%v keepAlive=%v", n, err, victim.alive(), keep.alive())
+	}
+}
+
+func TestUnsparedDropsSpareAndHelper(t *testing.T) {
+	procs := []TagProc{
+		{PID: 1001, Exe: "/usr/bin/java", Argv: []string{"java", "org.GradleDaemon"}},
+		{PID: 1002, Exe: "/usr/bin/java", Argv: []string{"java", "Other"}},
+		{PID: 1003, Exe: "/opt/c/chrome_crashpad_handler"},
+		{PID: 1004, Exe: "/usr/bin/sleep"},
+	}
+	got := Unspared(procs, []Spare{{Exe: "/usr/bin/java", Arg: "GradleDaemon"}})
+	var pids []int
+	for _, p := range got {
+		pids = append(pids, p.PID)
+	}
+	if !slices.Equal(pids, []int{1002, 1004}) {
+		t.Errorf("kept %v, want [1002 1004]", pids)
+	}
+}
+
+// fakeTable replaces the process lister and the signal path. It returns the
+// signals sent.
+type sent struct {
+	mu   sync.Mutex
+	list []string
+}
+
+func (s *sent) add(p TagProc, sig syscall.Signal) {
+	s.mu.Lock()
+	s.list = append(s.list, fmt.Sprintf("%d:%d", p.PID, sig))
+	s.mu.Unlock()
+}
+
+func fakeTable(t *testing.T, table *[]TagProc) (*sent, *bytes.Buffer) {
+	t.Helper()
+	oldList, oldSend, oldAlive, oldLog := procLister, sendSignal, procAlive, guardLog
+	s := &sent{}
+	logBuf := &bytes.Buffer{}
+	procLister = func() ([]TagProc, error) { return slices.Clone(*table), nil }
+	sendSignal = func(p TagProc, sig syscall.Signal) error { s.add(p, sig); return nil }
+	procAlive = func(TagProc) bool { return false }
+	guardLog = logBuf
+	t.Cleanup(func() { procLister, sendSignal, procAlive, guardLog = oldList, oldSend, oldAlive, oldLog })
+	return s, logBuf
+}
+
+func TestGuardRefusesOwnerAndSelf(t *testing.T) {
+	dir, run := newJobsDir(t), uniqueRun(t)
+	endedJob(t, dir, "jg1", run, "a", time.Now())
+	owner := spawn(t, nil, "sleep", uniqueSleep())
+	self := TagProc{PID: os.Getpid(), Start: procStart(os.Getpid()), Run: run, Step: "a", Job: "jg1"}
+	own := TagProc{PID: owner.pid, Start: owner.start, Run: run, Step: "a", Job: "jg1", Owner: ownerString(owner.pid, owner.start)}
+	table := []TagProc{self, own}
+	s, logBuf := fakeTable(t, &table)
+	n, err := KillTagged(dir, Selector{Run: run, Step: "a"}, time.Millisecond)
+	if err != nil || n != 0 || len(s.list) != 0 {
+		t.Errorf("n=%d err=%v signals=%v", n, err, s.list)
+	}
+	for _, pid := range []int{os.Getpid(), owner.pid} {
+		if want := fmt.Sprintf("refused to signal %d (owner or ancestor)", pid); !strings.Contains(logBuf.String(), want) {
+			t.Errorf("log lacks %q: %q", want, logBuf)
+		}
+	}
+	got, _ := SweepTagged(dir, run, nil, true, nil)
+	if len(got) != 0 || len(s.list) != 0 {
+		t.Errorf("sweep signalled %v %v", got, s.list)
+	}
+}
+
+func TestSharedHelperSparedWhileOtherStepRuns(t *testing.T) {
+	dir, run := newJobsDir(t), uniqueRun(t)
+	past := time.Now().Add(-time.Minute)
+	handler := TagProc{PID: 4000001, Start: "1", Run: run, Step: "a", Job: "jgone", Exe: "/opt/x/chrome_crashpad_handler", started: past}
+	chrome := TagProc{PID: 4000002, Start: "1", Run: run, Step: "b", Job: "jgone2", Exe: "/opt/x/chrome", started: past}
+	untagged := TagProc{PID: 4000003, Start: "1", Exe: "/opt/x/chrome_crashpad_handler", started: past}
+	table := []TagProc{handler, chrome, untagged}
+	s, _ := fakeTable(t, &table)
+	steps := map[string]StepEnd{"a": {Ended: time.Now()}, "b": {Running: true}}
+
+	got, err := SweepTagged(dir, run, steps, false, nil)
+	if err != nil || len(got) != 0 || len(s.list) != 0 {
+		t.Fatalf("handler not spared: %v %v %v", got, err, s.list)
+	}
+	steps["b"] = StepEnd{Ended: time.Now()}
+	got, _ = SweepTagged(dir, run, steps, false, nil)
+	if got["a"] != 1 || got["b"] != 1 {
+		t.Errorf("got %v, want a and b killed", got)
+	}
+	for _, e := range s.list {
+		if strings.HasPrefix(e, "4000003:") {
+			t.Errorf("untagged process signalled: %v", s.list)
+		}
+	}
+}
+
+func TestStopStepEndsTaggedLeftover(t *testing.T) {
+	repo := newRepoHere(t)
+	scratch, err := workspace.Scratch(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(scratch, "jobs")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run := RunToken(repo, "")
+	endedJob(t, dir, "jst1", run, "build", time.Now())
+	p := spawn(t, tags(run, "build", "jst1", ""), "sleep", uniqueSleep())
+	var out, errOut bytes.Buffer
+	if c := StopCommand().Run(t.Context(), []string{"--step", "build"}, &out, &errOut); c != 0 {
+		t.Fatalf("exit %d: %s", c, errOut.String())
+	}
+	if !gone(p) || !strings.Contains(out.String(), "1 leftover") {
+		t.Errorf("out=%q alive=%v", out.String(), p.alive())
+	}
+	if c := StopCommand().Run(t.Context(), []string{}, &out, &errOut); c != 2 {
+		t.Errorf("stop without args exit %d, want 2", c)
+	}
+}
+
+func TestGuardProtectsOwnerAndItsAncestors(t *testing.T) {
+	dir, run := newJobsDir(t), uniqueRun(t)
+	endedJob(t, dir, "jg2", run, "a", time.Now())
+	arg := uniqueSleep()
+	sh := spawn(t, nil, "sh", "-c", "sleep "+arg+" & wait")
+	t.Setenv("SPINDLE_OWNER", ownerString(sh.pid, sh.start))
+	if pid, _ := Owner(); pid != sh.pid {
+		t.Fatalf("Owner() = %d, want %d", pid, sh.pid)
+	}
+	// Owner fields are empty: only Owner() of this process protects them.
+	table := []TagProc{
+		{PID: sh.pid, Start: sh.start, Run: run, Step: "a", Job: "jg2"},
+		{PID: os.Getppid(), Start: procStart(os.Getppid()), Run: run, Step: "a", Job: "jg2"},
+	}
+	s, logBuf := fakeTable(t, &table)
+	if n, _ := KillTagged(dir, Selector{Run: run, Step: "a"}, time.Millisecond); n != 0 {
+		t.Errorf("KillTagged signalled %d", n)
+	}
+	SweepTagged(dir, run, nil, true, nil)
+	if len(s.list) != 0 {
+		t.Errorf("signals sent: %v", s.list)
+	}
+	if want := fmt.Sprintf("refused to signal %d", sh.pid); !strings.Contains(logBuf.String(), want) {
+		t.Errorf("log lacks %q: %q", want, logBuf)
+	}
+}
+
+func TestStartHoldsJobLockUntilSupervisorRecorded(t *testing.T) {
+	dir := newJobsDir(t)
+	var held bool
+	old := startHook
+	var wait chan struct{}
+	startHook = func(jobsDir, id string) {
+		// flock.Lock blocks while Start holds the job lock.
+		wait = make(chan struct{})
+		go func() {
+			if unlock, err := flock.Lock(lockPath(jobsDir, id), 10*time.Second); err == nil {
+				unlock()
+			}
+			close(wait)
+		}()
+		select {
+		case <-wait:
+			held = false
+		case <-time.After(200 * time.Millisecond):
+			held = true
+		}
+		rec, _ := readRecord(jobsDir, id)
+		if rec.SupervisorPID != 0 {
+			t.Error("hook runs before the supervisor is recorded")
+		}
+	}
+	t.Cleanup(func() { startHook = old })
+	job := startJob(t, dir, time.Minute, "sleep", uniqueSleep())
+	<-wait
+	if !held {
+		t.Error("job lock was not held while the supervisor start was unrecorded")
+	}
+	if got, _ := Get(dir, job.ID); got.SupervisorPID == 0 {
+		t.Error("supervisor not recorded")
+	}
+}
+
+func TestStopRefusedByGuardIsAnErrorAndKeepsJob(t *testing.T) {
+	dir := newJobsDir(t)
+	// The protected pid is a sleeper of this test, named as the owner; the
+	// real parent of the test is never a target.
+	victim := spawn(t, nil, "sleep", uniqueSleep())
+	t.Setenv("SPINDLE_OWNER", ownerString(victim.pid, victim.start))
+	writeJob(t, dir, Job{ID: "jrf1", SupervisorPID: victim.pid, SupervisorStart: victim.start, PID: victim.pid, PGID: victim.pid, ChildStart: victim.start, Started: time.Now(), Log: filepath.Join(dir, "jrf1.log")})
+	var buf bytes.Buffer
+	old := guardLog
+	guardLog = &buf
+	t.Cleanup(func() { guardLog = old })
+	err := Stop(dir, "jrf1")
+	if err == nil || !strings.Contains(err.Error(), "refused") {
+		t.Errorf("Stop error = %v, want a refusal", err)
+	}
+	if j, _ := Get(dir, "jrf1"); j.Stopped {
+		t.Error("refused job was marked stopped")
+	}
+	if !victim.alive() {
+		t.Error("guarded process was signalled")
+	}
+	// A child pid that changed owner is not a refusal.
+	writeJob(t, dir, Job{ID: "jrf2", PID: victim.pid, PGID: victim.pid, ChildStart: "other", Started: time.Now(), Log: filepath.Join(dir, "jrf2.log")})
+	if err := Stop(dir, "jrf2"); err != nil {
+		t.Errorf("reused pid: %v", err)
+	}
+	if !victim.alive() {
+		t.Error("reused pid was signalled")
+	}
+}
+
+func TestReapJobProcsMatchesRunAndJob(t *testing.T) {
+	mine := spawn(t, tags("run-a", "s", "jsame1", ""), "sleep", uniqueSleep())
+	other := spawn(t, tags("run-b", "s", "jsame1", ""), "sleep", uniqueSleep())
+	reapJobProcs(t, "run-a", "jsame1")
+	if !gone(mine) {
+		t.Error("process of the job's own run not reaped")
+	}
+	if !other.alive() {
+		t.Error("process of another run with the same job id was killed")
+	}
+}
+
+func TestSweepLeftoverRequiresOwnRun(t *testing.T) {
+	dir, run := newJobsDir(t), uniqueRun(t)
+	p := spawn(t, []string{"SPINDLE_RUN=" + run + "-other"}, "sleep", uniqueSleep())
+	endedJob(t, dir, "jlr1", run, "s", time.Now().Add(-time.Minute), p.ref())
+	got, _ := SweepTagged(dir, run, nil, true, nil)
+	if len(got) != 0 || !p.alive() {
+		t.Errorf("process of another run swept: %v", got)
+	}
+}
+
+func TestSweepDoesNotLockForeignJobs(t *testing.T) {
+	dir, run := newJobsDir(t), uniqueRun(t)
+	spawn(t, tags(run, "s", "jforeign9", ""), "sleep", uniqueSleep())
+	SweepTagged(dir, run, nil, false, nil)
+	if _, err := os.Stat(lockPath(dir, "jforeign9")); err == nil {
+		t.Error("lock file created for a job without a record")
+	}
+}
+
+func TestSignalProcReportsUndelivered(t *testing.T) {
+	live := spawn(t, nil, "sleep", uniqueSleep())
+	if err := signalProc(TagProc{PID: live.pid, Start: "reused"}, syscall.SIGTERM); !errors.Is(err, errNotSignalled) || !live.alive() {
+		t.Errorf("wrong start token: err=%v alive=%v", err, live.alive())
+	}
+	dead := spawn(t, nil, "true")
+	<-dead.done
+	if err := signalProc(TagProc{PID: dead.pid, Start: dead.start}, syscall.SIGTERM); !errors.Is(err, errNotSignalled) {
+		t.Errorf("gone process: err=%v", err)
+	}
+}
+
+func TestSweepGuardUsesJobOwnerForLeftovers(t *testing.T) {
+	dir, run := newJobsDir(t), uniqueRun(t)
+	owner := spawn(t, nil, "sleep", uniqueSleep())
+	j := endedJob(t, dir, "jo1", run, "a", time.Now(), ProcRef{PID: owner.pid, Start: owner.start})
+	j.Owner = ownerString(owner.pid, owner.start)
+	writeJob(t, dir, j)
+	table := []TagProc{{PID: owner.pid, Start: owner.start}} // untagged leftover
+	s, _ := fakeTable(t, &table)
+	SweepTagged(dir, run, nil, true, nil)
+	if len(s.list) != 0 {
+		t.Errorf("job owner signalled: %v", s.list)
+	}
+}
+
+func TestSelectorStepNeedsRun(t *testing.T) {
+	if _, err := Tagged(newJobsDir(t), Selector{Step: "s"}); err == nil {
+		t.Error("step selector without a run accepted")
+	}
+}
+
+func TestJobDirsAndTokenAgree(t *testing.T) {
+	repo := newRepoHere(t)
+	runDir := filepath.Join(repo, workspace.Dir, "runs", "r9")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, workspace.Dir, workspace.CurrentFile), []byte("r9\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dirs, tok, err := jobDirsAndToken(repo)
+	if err != nil || !strings.HasPrefix(tok, "run-r9-") || !strings.Contains(dirs[0], "r9") {
+		t.Errorf("dirs=%v tok=%q err=%v", dirs, tok, err)
+	}
+}

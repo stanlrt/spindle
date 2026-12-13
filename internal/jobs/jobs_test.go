@@ -28,6 +28,12 @@ import (
 var testBase string
 
 func TestMain(m *testing.M) {
+	// Close every inherited descriptor above stderr in children: the shell
+	// that wrapped `go test` in a lock hands it down, and a child that kept it
+	// would hold the lock after the test ended.
+	for fd := 3; fd < 256; fd++ {
+		syscall.CloseOnExec(fd)
+	}
 	// Supervisor mode: the test binary re-executed by startJob runs Supervise
 	// and exits, running no tests. The variable is removed first, so the job's
 	// child does not inherit it.
@@ -60,6 +66,13 @@ func TestMain(m *testing.M) {
 		time.Sleep(time.Minute)
 		os.Exit(0)
 	}
+	// Owner mode: print Owner() and exit.
+	if os.Getenv("SPINDLE_TEST_PRINT_OWNER") == "1" {
+		pid, start := Owner()
+		fmt.Printf("%d\n", pid)
+		_ = start
+		os.Exit(0)
+	}
 	if os.Getenv("SPINDLE_TEST_MEM") != "" {
 		memHolderMain()
 	}
@@ -75,6 +88,10 @@ func TestMain(m *testing.M) {
 		return cmd, nil
 	}
 	code := m.Run()
+	if leaked := leakedSpawns(); len(leaked) > 0 {
+		fmt.Fprintf(os.Stderr, "jobs test: processes the tests started outlived them (killed by recorded pid): %v\n", leaked)
+		code = 1
+	}
 	os.RemoveAll(base)
 	os.Exit(code)
 }
@@ -92,7 +109,7 @@ func newJobsDir(t *testing.T) string {
 // cleanup that stops it and checks that no recorded process survived.
 func startJob(t *testing.T, jobsDir string, deadline time.Duration, argv ...string) Job {
 	t.Helper()
-	job, err := Start(jobsDir, "step", argv, jobsDir, "tree-sha", deadline)
+	job, err := Start(jobsDir, "run-x", "step", argv, jobsDir, "tree-sha", deadline)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -655,7 +672,7 @@ func TestQueuedJobHasNoDeadline(t *testing.T) {
 
 func TestStartLeavesDeadlineZero(t *testing.T) {
 	jobsDir := newJobsDir(t)
-	job, err := Start(jobsDir, "s", []string{"sh", "-c", "sleep 30"}, jobsDir, "t", time.Hour)
+	job, err := Start(jobsDir, "run-x", "s", []string{"sh", "-c", "sleep 30"}, jobsDir, "t", time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}

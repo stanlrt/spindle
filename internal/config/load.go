@@ -43,6 +43,7 @@ type layer struct {
 	Commit       Commit                    `toml:"commit"`
 	Prices       map[string]model.Price    `toml:"prices"`
 	Artifacts    workspace.Artifacts       `toml:"artifacts"`
+	Processes    Processes                 `toml:"processes"`
 }
 
 // layerEscalation decodes [escalation]. Tags stay strings until apply checks
@@ -74,7 +75,7 @@ func Load(repoRoot string) (*Config, []Source, error) {
 	}
 	chosen := map[srcKey]string{}
 
-	if err := c.applyData(builtinLayer, defaultsTOML, chosen); err != nil {
+	if err := c.applyData(builtinLayer, defaultsTOML, chosen, false); err != nil {
 		return nil, nil, err
 	}
 
@@ -87,7 +88,7 @@ func Load(repoRoot string) (*Config, []Source, error) {
 		filepath.Join(repoRoot, "spindle.toml"),
 		filepath.Join(repoRoot, workspace.Dir, "spindle.toml"),
 	}
-	for _, path := range paths {
+	for i, path := range paths {
 		data, err := os.ReadFile(path)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
@@ -95,7 +96,7 @@ func Load(repoRoot string) (*Config, []Source, error) {
 		if err != nil {
 			return nil, nil, fmt.Errorf("config: read %s: %w", path, err)
 		}
-		if err := c.applyData(path, data, chosen); err != nil {
+		if err := c.applyData(path, data, chosen, i == 0); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -126,14 +127,15 @@ func sources(chosen map[srcKey]string) []Source {
 }
 
 // applyData decodes one layer, merges it into c, rejects keys nothing
-// consumed, and validates the merged result.
-func (c *Config) applyData(name string, data []byte, chosen map[srcKey]string) error {
+// consumed, and validates the merged result. user is true only for the user
+// file layer, the one layer allowed to set [processes].
+func (c *Config) applyData(name string, data []byte, chosen map[srcKey]string, user bool) error {
 	var l layer
 	md, err := toml.Decode(string(data), &l)
 	if err != nil {
 		return fmt.Errorf("%s: %w", name, err)
 	}
-	if err := c.apply(name, &l, &md, chosen); err != nil {
+	if err := c.apply(name, &l, &md, chosen, user); err != nil {
 		return fmt.Errorf("%s: %w", name, err)
 	}
 	if undecoded := md.Undecoded(); len(undecoded) > 0 {
@@ -152,7 +154,10 @@ func pick[T any](md *toml.MetaData, dst *T, src T, key ...string) {
 	}
 }
 
-func (c *Config) apply(name string, l *layer, md *toml.MetaData, chosen map[srcKey]string) error {
+func (c *Config) apply(name string, l *layer, md *toml.MetaData, chosen map[srcKey]string, user bool) error {
+	if !user && md.IsDefined("processes") {
+		return errors.New("processes: user config only")
+	}
 	pick(md, &c.Harness, l.Harness, "harness")
 
 	pick(md, &c.Capabilities.Advisor, l.Capabilities.Advisor, "capabilities", "advisor")
@@ -244,6 +249,12 @@ func (c *Config) apply(name string, l *layer, md *toml.MetaData, chosen map[srcK
 
 	pick(md, &c.Artifacts.Mode, l.Artifacts.Mode, "artifacts", "mode")
 	pick(md, &c.Artifacts.Dir, l.Artifacts.Dir, "artifacts", "dir")
+	for _, e := range l.Processes.Spare {
+		if !filepath.IsAbs(e.Exe) {
+			return errors.New("processes.spare: exe must be an absolute path")
+		}
+	}
+	pick(md, &c.Processes.Spare, l.Processes.Spare, "processes", "spare")
 	return nil
 }
 
