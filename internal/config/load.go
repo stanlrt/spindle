@@ -60,9 +60,10 @@ type layerMachine struct {
 	SystemdScope   *bool    `toml:"systemd_scope"`
 }
 
-// layerStatusline decodes [[statusline.wrapped]].
+// layerStatusline decodes [[statusline.wrapped]] and statusline.embedded.
 type layerStatusline struct {
-	Wrapped []WrappedStatusline `toml:"wrapped"`
+	Wrapped  []WrappedStatusline `toml:"wrapped"`
+	Embedded bool                `toml:"embedded"`
 }
 
 // layerEscalation decodes [escalation]. Tags stay strings until apply checks
@@ -223,27 +224,48 @@ func WrappedCommand(settings string) (command string, ok bool, err error) {
 // in file order; readers take the last match. A missing file returns nil, nil.
 // It reads no other layer and ignores every other key (Load checks those).
 func UserStatusline() ([]WrappedStatusline, error) {
-	path, err := UserFile()
+	sl, path, err := userStatuslineLayer()
 	if err != nil {
 		return nil, err
 	}
+	if err := checkWrapped(sl.Wrapped); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return sl.Wrapped, nil
+}
+
+// StatuslineEmbedded reports statusline.embedded in the user file: the user's
+// own status line already embeds the spindle segment. A missing file or an
+// absent key returns false, nil. It reads no other layer.
+func StatuslineEmbedded() (bool, error) {
+	sl, _, err := userStatuslineLayer()
+	if err != nil {
+		return false, err
+	}
+	return sl.Embedded, nil
+}
+
+// userStatuslineLayer reads and decodes the [statusline] table of the user
+// file, returning the file path too. A missing file returns the zero layer.
+func userStatuslineLayer() (layerStatusline, string, error) {
+	path, err := UserFile()
+	if err != nil {
+		return layerStatusline{}, "", err
+	}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+		return layerStatusline{}, path, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("config: read %s: %w", path, err)
+		return layerStatusline{}, path, fmt.Errorf("config: read %s: %w", path, err)
 	}
 	var l struct {
 		Statusline layerStatusline `toml:"statusline"`
 	}
 	if _, err := toml.Decode(string(data), &l); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return layerStatusline{}, path, fmt.Errorf("%s: %w", path, err)
 	}
-	if err := checkWrapped(l.Statusline.Wrapped); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
-	}
-	return l.Statusline.Wrapped, nil
+	return l.Statusline, path, nil
 }
 
 // checkWrapped validates [[statusline.wrapped]] entries.
