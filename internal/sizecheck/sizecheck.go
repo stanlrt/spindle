@@ -80,7 +80,7 @@ func sizeReasons(root string, t *plan.Task, cfg *config.Config, quick bool) []st
 		if len(t.Produces) > 0 {
 			reasons = append(reasons, "produces declared")
 		}
-		if schema := pathclass.Classify(cfg.Classes, t.Files)[pathclass.Schema]; len(schema) > 0 {
+		if schema := pathclass.InClasses(pathclass.Classify(cfg.Classes, t.Files), cfg.TraitClasses(pathclass.Schema)); len(schema) > 0 {
 			reasons = append(reasons, "schema files: "+strings.Join(schema, ", "))
 		}
 	}
