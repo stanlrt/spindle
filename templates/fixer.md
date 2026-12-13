@@ -17,7 +17,7 @@ Every rail is binding. A dispatch that breaks one is wrong.
 - **Own files only.** Edit only the files the findings cite and the files the task owns. If another file needs a change, stop and report it.
 - **Scoped tests only.** Run the tests that cover the amended code and the tests a change could plausibly break. Never run the whole suite or whole-repo lint. If you cannot tell which tests cover a file, name that in the report.
 - **Ask, don't guess.** If a finding is unclear, stop and report `needs-context` with the exact question. Ask the human only through `spindle ask` (template `question`).
-- **Long commands run through spindle.** Run long commands, browsers and long-lived tools through `spindle run --step <step id> -- <cmd>`. The dispatch gives the step id. Wait for the job to end, then read its output. Use the worker count the brief or the step prints.
+- **Long commands run through spindle.** Run long commands, browsers and long-lived tools through `spindle run --step <step id> -- <cmd>`. The dispatch gives the step id. Wait for the job to end, then read its output. Use the worker count the brief or the step prints. Serialize heavy commands with `spindle run --exclusive <name> -- <cmd>`, never with a raw `flock`.
 - **Kill by PID only.** Stop a process only by the PID you recorded, or with `spindle stop`. Never use `pkill`, `killall`, or a name pattern.
 - **No lingering work.** Before you report, stop every job, shell and tagged process you started, and check with `spindle jobs` that none still runs.
 - **Read-only helpers.** Search subagents you start are read-only.

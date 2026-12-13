@@ -22,8 +22,8 @@ var (
 		statuses []model.Status
 		phrases  []string
 	}{
-		"implementer":       {model.RoleImplementer, writer, []string{"spindle run --step", "spindle ask", "Do not commit"}},
-		"fixer":             {model.RoleFixer, writer, []string{"spindle run --step", "spindle ask", "Do not commit"}},
+		"implementer":       {model.RoleImplementer, writer, []string{"spindle run --step", "spindle ask", "Do not commit", "--exclusive"}},
+		"fixer":             {model.RoleFixer, writer, []string{"spindle run --step", "spindle ask", "Do not commit", "--exclusive"}},
 		"task-reviewer":     {model.RoleTaskReviewer, reviewer, []string{"Do not re-run", "[[declined]]"}},
 		"final-reviewer":    {model.RoleFinalReviewer, reviewer, []string{"Do not re-run", "[[declined]]"}},
 		"refactor-reviewer": {model.RoleRefactorReviewer, reviewer, []string{"[[declined]]"}},
