@@ -8,7 +8,7 @@ type = "fix"
 slug = "run-traps"
 ```
 
-Required repo config for this run: `[thresholds] max_files = 5, max_diff_lines = 2000`. Leaves above 3 files: 2.3, 5.1, 6.1, 7.1, 7.3, 8.1, 8.2.
+Required repo config for this run: `[thresholds] max_files = 5, max_diff_lines = 2000`. Leaves above 3 files: 2.3, 4.3, 5.1, 6.1, 7.1, 7.2, 7.3, 8.1, 8.2.
 
 Base: main at `cfb8378` or later (seams merged). One Go package dir per leaf, except 5.1 (`internal/fuzz/world.go` changes with the engine, because `TestWorldTracksEngine` compares both levels on chase seeds) and leaves that change a testdata file of another package. Leaves that share a file sit in different parents and are ordered by a symbol edge. Engine goldens and stall expectations do not change: `WriteText` stays the decision dump they pin, and the CLI prints with the new `WriteNext`. The binary that runs this plan has no `spindle wait`: check `spindle jobs` in the foreground, then read `spindle logs <job>`. Each leaf ends with its exact `spindle run` line.
 
@@ -20,15 +20,18 @@ Base: main at `cfb8378` or later (seams merged). One Go package dir per leaf, ex
 | `engine.WriteNext` | 2.1 |
 | `engine.NextFormat` | 2.1 |
 | `engine.WriteCheck` | 2.1 |
+| `engine.writeNextStep` | 2.1 |
 | `graph.Decision.JobLines` | 2.3 |
 | `graph.Decision.Held` | 2.3 |
+| `graph.RunLine` | 2.3 |
 | `report.Report.Friction` | 3.1 |
 | `state.KindFriction` | 3.2 |
 | `state.ItemState.Kept` | 5.3 |
 | `state.StepFacts` | 5.3 |
 | `engine.endMootChase` | 5.1 |
 | `engine.archiveRunningPlanReview` | 6.1 |
-| `engine.commitAdoptedPlan` | 6.2 |
+| `engine.commitPlan` | 6.2 |
+| `graph.HoldWriters` | 7.2 |
 | `config.Machine.MaxWriters` | 7.3 |
 | `config.Config.AgentType` | 7.3 |
 | `shellcheck.Call` | 8.1 |
@@ -37,6 +40,8 @@ Base: main at `cfb8378` or later (seams merged). One Go package dir per leaf, ex
 | `claudecode.AgentStop` | 8.2 |
 | `engine.AgentStopMain` | 8.3 |
 | `engine.RegisterStopDecoder` | 8.3 |
+| `engine.stopGuardNotes` | 8.3 |
+| `engine.stepLiveWork` | 8.3 |
 
 ## Task 1: Jobs: wait and the run guard
 
@@ -115,6 +120,7 @@ integration_test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=
 Decisions (`internal/engine/output.go`; `WriteText` unchanged):
 - `type NextFormat struct { AgentType, AgentDoneFlags, Wake string }`. Zero values: no agent-type line, `AgentDoneFlags = "--agent-id <id> --tokens <n>"`, `Wake = "start spindle wait in the background, then end the turn"`. `WriteNext(w io.Writer, d graph.Decision, f NextFormat)`.
 - Block order: `STEP <id>`, `kind`, `role`, `model`, `effort` (when set), `agent type: <AgentType>` (non-controller agent steps, when set), then the prompt between `--- prompt (pass verbatim) ---` and `--- end prompt ---`: `<id>`, `Run spindle template <template> and follow it.`, `Brief: <brief>`, `Report: <report> (write this file before you hand back)`. Then `brief`, `report`, `done`, then `advisor`, `resume`, `template`, `run`, `workers`, `reason`, `deadline`, `statuses`.
+- The per-step block is `writeNextStep(w io.Writer, s model.Step, f NextFormat)`; `WriteNext` calls it.
 - Never an empty `brief:`; an empty brief prints `brief: not built; run spindle next`.
 - `done`: non-controller agent `spindle done <id> <AgentDoneFlags>`; controller `spindle done <id> <status>`; human and command lines as today.
 - Control steps add `next:` lines per status: queued `job-<id>/chase`: `answered: the job stays queued and its queue clock restarts`, `stopped: the job stops; its step runs again later as an infrastructure exit`; `job-<id>/stop`: `stopped: the job stops; the engine records it`; `chase/<step>`: `answered: the agent keeps its step and gets a new deadline`, `stopped: the step is archived and emitted again`.
@@ -128,7 +134,7 @@ Review Focus: only WAIT prints no `printed:`; a controller step has no prompt; H
 ```spindle-task
 id = "2.1"
 files = ["internal/engine/output.go", "internal/engine/output_next_test.go"]
-produces = ["engine.WriteNext", "engine.NextFormat", "engine.WriteCheck"]
+produces = ["engine.WriteNext", "engine.NextFormat", "engine.WriteCheck", "engine.writeNextStep"]
 consumes = ["graph.Decision.JobLines", "graph.Decision.Held"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestWriteNext|TestWriteCheck|TestQuickRunGolden|TestPlanRunGolden"'
 risk = []
@@ -140,7 +146,7 @@ spindle run --step task-2.1/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$P
 
 Decisions:
 - `next` text output uses `WriteNext` with `NextFormat{AgentType: cfg.AgentType(cfg.Harness)}`; `--json` unchanged. `check` uses `WriteCheck` (exit codes unchanged). `check --agent-stop` calls `AgentStopMain(ctx, stdin, stderr)` and returns its code.
-- `next <id>...` (`reprint.go`, `Reprint(ctx context.Context, root string, ids []string, w io.Writer) int`): no lock, writes nothing, reads `state.Active` + `Load`. A live running record prints `RUNNING since <started, RFC3339 UTC>: do not dispatch again unless the agent is lost`, then its block (model, prompt with template `strings.ReplaceAll(role, "_", "-")`, brief `Store.BriefPath(id, attempt)`, report, done line). A step `Check` lists as ready prints only `<id>: ready, not dispatched: run spindle next`. A done or archived record prints `STEP <id>`, `state`, `status`, `brief`, `report`, `job` when set. Unknown: `<id>: unknown step`. Ends with `printed:`. Exit 1 when any id is unknown.
+- `next <id>...` (`reprint.go`, `Reprint(ctx context.Context, root string, ids []string, w io.Writer) int`): no lock, writes nothing, reads `state.Active` + `Load`. A live running record prints `RUNNING since <started, RFC3339 UTC>: do not dispatch again unless the agent is lost`, then `writeNextStep` over a `model.Step` built from the record. The template is the role with underscores replaced by hyphens, the brief is `Store.BriefPath(id, attempt)`, and the report and model come from the record. A step `Check` lists as ready prints only `<id>: ready, not dispatched: run spindle next`. A done or archived record prints `STEP <id>`, `state`, `status`, `brief`, `report`, `job` when set. Unknown: `<id>: unknown step`. Ends with `printed:`. Exit 1 when any id is unknown.
 Tests (`reprint_test.go`): running, ready, done, unknown; a held run lock does not block it; state unchanged; template per role matches the graph's; `check --agent-stop` passes stdin through.
 Review Focus: no prompt for a ready step; archived `@r<n>` ids; `--json` with ids exits 2.
 
@@ -148,7 +154,7 @@ Review Focus: no prompt for a ready step; archived `@r<n>` ids; `--json` with id
 id = "2.2"
 files = ["internal/engine/command.go", "internal/engine/reprint.go", "internal/engine/reprint_test.go"]
 produces = []
-consumes = ["engine.WriteNext", "engine.NextFormat", "engine.WriteCheck", "engine.AgentStopMain", "config.Config.AgentType"]
+consumes = ["engine.WriteNext", "engine.NextFormat", "engine.WriteCheck", "engine.writeNextStep", "engine.AgentStopMain", "config.Config.AgentType"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestReprint|TestStall"'
 risk = ["concurrency"]
 ```
@@ -160,6 +166,7 @@ spindle run --step task-2.2/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$P
 Decisions (`internal/graph`):
 - `type JobLine struct { Step, Job string; Deadline time.Time; Queued bool; Reason, Idle string }`, `Decision.JobLines []JobLine`: the command branch of `emit` appends one wherever it writes a queued, idle or running wait line. `Waiting` strings do not change.
 - `Decision.Held []string`: filled by the engine (7.2); graph never sets it.
+- Export `RunLine(step string, shell []string, cmd string) string`, which returns `spindle run --step <step> -- ` plus `shellLine`; `walker.command` uses it.
 - Gap 58: the stale `job-<id>/stop` reason becomes `stale: files in the job's scope changed since its tree <first 8 of j.Tree>` (update the pin in `control_test.go`).
 Tests (`joblines_test.go`): one JobLine each for queued, idle and running jobs; none for agent steps; the stop reason.
 Review Focus: a step seen twice adds one JobLine; a dead job adds none; `next --json` gains no field.
@@ -167,7 +174,7 @@ Review Focus: a step seen twice adds one JobLine; a dead job adds none; `next --
 ```spindle-task
 id = "2.3"
 files = ["internal/graph/graph.go", "internal/graph/rules.go", "internal/graph/joblines_test.go", "internal/graph/control_test.go"]
-produces = ["graph.Decision.JobLines", "graph.Decision.Held"]
+produces = ["graph.Decision.JobLines", "graph.Decision.Held", "graph.RunLine"]
 consumes = []
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph'
 risk = []
@@ -217,19 +224,20 @@ spindle run --step task-3.2/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$P
 ### Task 3.3: `done` reads the report and the facts; run line in briefs
 
 Decisions (`internal/engine/record.go`):
-- No status argument: status and concerns come from the report. A restated status that differs is refused: `status <given> does not match the report (<report status>); run done without a status`.
+- Status from the report: unchanged (record.go:229-240 already reads it and refuses a mismatch; keep its message, engine_test.go:897 pins it).
 - S0.2: without `--agent-id` or token flags, `done` takes them from `Store.ReadFacts(step)`; a given flag that differs from a stored fact is refused: `--tokens <n> does not match the observed <m>`.
-- Each `Friction` entry becomes one `state.KindFriction` ledger event; `writeSummary` appends `## Friction` when any exist.
-- `writeBrief` ends implementer and fixer briefs of a leaf with `## Run` and the exact line `spindle run --step <step id> -- <[commands] shell argv, each word single-quoted> '<leaf test>'`, then `Copy this line; never type a step id.`
+- Each `Friction` entry becomes one `state.KindFriction` ledger event; `writeSummary` sets the new field `metrics.RunSummary.Friction []string` (json tag `friction,omitempty`) to `<step>: <text>` per friction event of the run.
+- `writeBrief` ends implementer and fixer briefs of a leaf with `## Run` and the exact line `graph.RunLine(<step id>, p.cfg.Commands.ShellArgv(runtime.GOOS), <leaf test>)`, then `Copy this line; never type a step id.`
+- `done` replaces its inline job and tagged-process loops (record.go:244-262) with `stepLiveWork`; the messages do not change.
 - `markRunning`: a brief that cannot be built writes a ledger note `brief for <id> not built: <err>` before the error returns.
-Tests (`done_report_test.go`): status omitted, matching and mismatched; facts used and a mismatch refused; friction events and summary; the run line; the brief-failure note.
+Tests (`done_report_test.go`): facts used and a mismatch refused; friction events and summary; the run line; the brief-failure note.
 Review Focus: a controller step still needs a status; single quotes in the test command; facts with split versus total tokens.
 
 ```spindle-task
 id = "3.3"
-files = ["internal/engine/record.go", "internal/engine/done_report_test.go"]
+files = ["internal/engine/record.go", "internal/engine/done_report_test.go", "internal/metrics/summary.go"]
 produces = []
-consumes = ["report.Report.Friction", "state.KindFriction", "state.StepFacts", "engine.archiveRunningPlanReview"]
+consumes = ["report.Report.Friction", "state.KindFriction", "state.StepFacts", "engine.archiveRunningPlanReview", "graph.RunLine", "engine.stepLiveWork"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestDoneReport|TestBrief"'
 risk = ["parsing-semantics"]
 ```
@@ -277,6 +285,22 @@ risk = []
 
 spindle run --step task-4.2/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./templates ./skills'
 
+### Task 4.3: Reviewer templates
+
+Decisions: `templates/task-reviewer.md`, `final-reviewer.md`, `refactor-reviewer.md`, `plan-reviewer.md`, `plan-consultant.md`: add one line saying the report file is mandatory and overrides any rule to return findings in the hand-back. Add an optional `friction = [...]` to the front matter example. Keep the phrases `templates_test.go` requires; name no harness or product.
+Review Focus: each report example still parses; no banned names.
+
+```spindle-task
+id = "4.3"
+files = ["templates/task-reviewer.md", "templates/final-reviewer.md", "templates/refactor-reviewer.md", "templates/plan-reviewer.md", "templates/plan-consultant.md"]
+produces = []
+consumes = []
+test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./templates'
+risk = []
+```
+
+spindle run --step task-4.3/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./templates'
+
 ## Task 5: Chase and minor-finding defects
 
 ```spindle-task
@@ -290,7 +314,7 @@ Decisions:
 - `record.go` `chased(target, stopped)` archives the target only when it is `StepRunning`; else note `<target> already finished; chase ignored`. New `endMootChase(p *pass, target string)`: recording `done` for an agent step archives a running `chase/<target>` (stale); a late `done chase/<target>` fails `step chase/<target> is not running`.
 - `internal/fuzz/world.go` mirrors both: `World.chased` and `World.Finish`.
 - Delete `D1-stuck`, `D1-finish`, `D1-g153`, `D1-g323`, `D1-g622`, `D1-g975`, `D1-reemit` from `known-failing.txt` and their `pinned` entries in `knownfail_test.go`.
-Tests (`d1_test.go`): `TestChaseAfterDoneWave` and `TestChaseAfterDoneReview` (triage repros: no archived done wave; no running chase next to `finish`).
+Tests (`d1_test.go`): `TestChaseAfterDoneWave` and `TestChaseAfterDoneReview` (the `D1-stuck` and `D1-finish` pinned scenarios, knownfail_test.go:114-141: no archived done wave; no running chase next to `finish`).
 Review Focus: a chase `answered` after its target finished; `TestWorldTracksEngine` still passes; no other known-failing line goes stale.
 
 ```spindle-task
@@ -369,17 +393,17 @@ spindle run --step task-6.1/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$P
 
 ### Task 6.2: Gaps 57, 58 and 65 in the pass
 
-Decisions (`internal/engine/engine.go`):
+Decisions (`internal/engine/engine.go`, `auto.go`):
 - Gap 58: an alive job whose state is queued is never stale.
 - Gap 57: `scopeOf` already gives `parent-*` the subtree's files, so write the failing test first: after `parent-<id>/check` passes, a change outside the subtree leaves it current, and a queued check job is not stopped as stale. Likely cause: the gap-58 path; other candidate: a record collected while `p.plan` was nil (empty scope). Fix what the test shows, in `engine.go`; a cause in `graph/rules.go` is reported `blocked-design`.
-- Gap 65: `adoptPlan` calls new `commitAdoptedPlan(pl)`: the change folder as today when the plan sits in one, else the plan file alone (same message; failure goes to `human/auto-plan-commit` as today).
+- Gap 65: rename `commitPlanFolder` (auto.go:77; its one caller is auto.go:101) to `commitPlan`. When `changeFolder` finds no folder, it commits the plan file alone (repo-relative `p.rs.PlanPath`, same subject, commit mode only). `commitPlanFolderOrAsk` keeps its failure path to `human/auto-plan-commit`, so `adoptPlan` and the record.go:350 retry both get the change.
 Tests (`pass_gaps_test.go`): queued job not stale; parent check stays current; a commit after drift, after `done plan-review fixed`, after a replan, and for a plan outside the artifacts dir.
 Review Focus: a job leaving the queue on this pass; nested parents; quick mode.
 
 ```spindle-task
 id = "6.2"
-files = ["internal/engine/engine.go", "internal/engine/pass_gaps_test.go"]
-produces = ["engine.commitAdoptedPlan"]
+files = ["internal/engine/engine.go", "internal/engine/auto.go", "internal/engine/pass_gaps_test.go"]
+produces = ["engine.commitPlan"]
 consumes = []
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestPassGaps|TestStall|TestPlanRunGolden"'
 risk = ["cross-module-invariant"]
@@ -399,7 +423,7 @@ files = ["internal/jobs/jobs.go", "internal/jobs/restamp_test.go", "internal/job
 produces = []
 consumes = []
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/jobs'
-risk = ["process-control", "concurrency"]
+risk = ["process-control", "concurrency", "cross-module-invariant"]
 ```
 
 spindle run --step task-6.3/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/jobs'
@@ -417,14 +441,14 @@ Decisions:
 - `inherit.go`: `releaseOrphans(pl)` also compares each writing leaf (item with `BaseTree`, not committed) in the old `p.plan` with `pl`: a file the leaf no longer declares, that changed since its `BaseTree` and differs from HEAD, and that no other leaf of `pl` declares, joins `ItemState.Kept` (ledger note `task <id> keeps <file> until it commits`).
 - `keptFiles(t, it)` = declared files plus `Kept`. `auto.go` task commits use it for the review-tree comparison and the commit paths; the commit clears `Kept`. `promotion` passes it as `Declared`.
 - Delete `W1-b` from `known-failing.txt` and its `pinned` entry.
-Tests (`w1b_test.go`): the triage seed-18 shape commits `a.txt` with task 1.1; an unchanged narrowed file is not kept.
+Tests (`w1b_test.go`): the shape of the `W1-b` pinned scenario (knownfail_test.go:143-161) commits `a.txt` with task 1.1; an unchanged narrowed file is not kept.
 Review Focus: a narrowed file another leaf now declares; a narrowed leaf whose running result is dropped and re-run; quick mode.
 
 ```spindle-task
 id = "7.1"
 files = ["internal/engine/inherit.go", "internal/engine/auto.go", "internal/engine/w1b_test.go", "internal/engine/knownfail_test.go", "internal/engine/testdata/known-failing.txt"]
 produces = []
-consumes = ["state.ItemState.Kept", "engine.archiveRunningPlanReview"]
+consumes = ["state.ItemState.Kept", "engine.archiveRunningPlanReview", "engine.commitPlan"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestW1|TestKnownFailingStillFail"'
 risk = ["cross-module-invariant"]
 ```
@@ -433,22 +457,23 @@ spindle run --step task-7.1/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$P
 
 ### Task 7.2: Writer cap stopgap
 
-Decisions (`internal/engine/admitw.go`, called in `runPass` after `graph.Decide` and before `markRunning`, so `check` sees the same result):
-- `holdWriters(d *graph.Decision, rs *state.RunState, max int)`: running writers = live running implement and fix records. Ready writer steps (role implementer or fixer) beyond `max - running`, in printed order, move from `d.Ready` to `d.Held` as `<id>: writer admission: <n> running, max_writers <max>`. `max` = `cfg.Machine.MaxWriters`, else 2.
+Decisions (`internal/graph/admitw.go`: `HoldWriters(d *Decision, rs *state.RunState, max int)`. `runPass` calls it after `graph.Decide` and before `markRunning`, so `check` sees the same result. The fuzz `World` (internal/fuzz/world.go:355) calls it after its own Decide with `cfg.Machine.MaxWriters`, else 2):
+- `HoldWriters`: running writers = live running implement and fix records. Ready writer steps (role implementer or fixer) beyond `max - running`, in printed order, move from `d.Ready` to `d.Held` as `<id>: writer admission: <n> running, max_writers <max>`. `max` = `cfg.Machine.MaxWriters`, else 2.
+- `runPass` calls `p.stopGuardNotes()` when `p.mark`, before `graph.Decide`.
 - With no ready step left and any held step, the decision is WAIT (every held step waits on a running writer, S7.1); `check` exits 0.
-Tests (`admitw_test.go`): three ready implements with one running and max 2 hold two; held steps are not marked running; WAIT with only held steps; non-writer steps are never held.
+Tests (`internal/graph/admitw_test.go`): three ready implements with one running and max 2 hold two; held steps are not marked running; WAIT with only held steps; non-writer steps are never held.
 Review Focus: a fixer for a task whose writer is running; a held step that becomes ready next pass keeps its order.
 
 ```spindle-task
 id = "7.2"
-files = ["internal/engine/admitw.go", "internal/engine/admitw_test.go", "internal/engine/engine.go"]
-produces = []
-consumes = ["graph.Decision.Held", "config.Machine.MaxWriters", "engine.commitAdoptedPlan"]
-test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestHoldWriters|TestStall|TestPlanRunGolden"'
+files = ["internal/graph/admitw.go", "internal/graph/admitw_test.go", "internal/engine/engine.go", "internal/fuzz/world.go"]
+produces = ["graph.HoldWriters"]
+consumes = ["graph.Decision.Held", "config.Machine.MaxWriters", "engine.commitPlan", "engine.endMootChase", "engine.stopGuardNotes"]
+test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph ./internal/engine ./internal/fuzz -short -run "TestHoldWriters|TestStall|TestPlanRunGolden|TestWorldTracksEngine|TestWorld"'
 risk = ["concurrency", "cross-module-invariant"]
 ```
 
-spindle run --step task-7.2/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestHoldWriters|TestStall|TestPlanRunGolden"'
+spindle run --step task-7.2/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph ./internal/engine ./internal/fuzz -short -run "TestHoldWriters|TestStall|TestPlanRunGolden|TestWorldTracksEngine|TestWorld"'
 
 ### Task 7.3: `max_writers` and the dispatch agent type
 
@@ -464,7 +489,7 @@ files = ["internal/config/config.go", "internal/config/sections.go", "internal/c
 produces = ["config.Machine.MaxWriters", "config.Config.AgentType"]
 consumes = []
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/config'
-risk = ["platform-specific"]
+risk = []
 ```
 
 spindle run --step task-7.3/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/config'
@@ -519,13 +544,15 @@ spindle run --step task-8.2/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$P
 Decisions (`internal/engine/agentstop.go`):
 - `type StopDecoder func(payload []byte) (step, agentID string, f state.StepFacts, background []string, ok bool)`; `RegisterStopDecoder(d StopDecoder)`.
 - `AgentStopMain(ctx context.Context, stdin io.Reader, stderr io.Writer) int` reads at most 1 MB. It returns 0 (allow) on any error, no run, no decoder, or a step that is not a running agent step. A payload with no step while agent steps run creates `<run dir>/stop-guard/no-step-<unix nanos>`. With a known step it always writes the facts (`WriteFacts`). It returns 2 with the reason on stderr when the report is missing or does not parse (`write <report> as your template says, front matter first`), when a job or tagged process of the step is alive (lists them; `run spindle stop --step <step> or spindle wait <job>`), or when `background` is non-empty. The count lives in `stop-guard/<step file>`; the third stop is allowed and creates `<step file>.gaveup`. No engine lock.
-Tests (`agentstop_test.go`): each block reason, the third stop allowed, fail-open cases, facts written.
+- `(p *pass) stopGuardNotes()` in agentstop.go: for each `.gaveup` and `no-step-*` file under `<run dir>/stop-guard/`, write one ledger note and remove the file. The notes are `stop guard gave up on <step> after two blocks` and `an agent stopped with no step id while agent steps ran`. It runs only when `p.mark`.
+- `stepLiveWork(store *state.Store, root, runID string, cfg *config.Config, step string) (jobIDs []string, pids []int, err error)` holds the step-liveness rule (alive jobs; tagged processes minus spares); `AgentStopMain` uses it.
+Tests (`agentstop_test.go`): each block reason, the third stop allowed, fail-open cases, facts written, notes written and files removed by the next marking pass.
 Review Focus: a payload for a finished run; bad front matter; two stops at once.
 
 ```spindle-task
 id = "8.3"
 files = ["internal/engine/agentstop.go", "internal/engine/agentstop_test.go"]
-produces = ["engine.AgentStopMain", "engine.RegisterStopDecoder"]
+produces = ["engine.AgentStopMain", "engine.RegisterStopDecoder", "engine.stopGuardNotes", "engine.stepLiveWork"]
 consumes = ["state.StepFacts"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run TestAgentStop'
 risk = ["process-control", "concurrency", "security"]
