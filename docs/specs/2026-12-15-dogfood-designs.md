@@ -416,12 +416,14 @@ harness wakes a session only for its own events.
   adapter wires its own mechanism (all UNVERIFIED in detail until the
   adapter's smoke test):
 
-| Harness | Wake mechanism |
+| Harness | Wake mechanism (researched 2026-12-13) |
 |---|---|
-| Claude Code | async rewake mode of the Stop hook (exit 2 wakes the idle session) |
-| OpenCode | plugin on the session-idle event runs `spindle wait`, then appends a synthetic message |
-| Codex, agy, Copilot CLI | the blocking stop hook runs `spindle wait` up to its hook timeout, then continues the turn with `run spindle next` (Codex/Copilot `block`, agy `continue`) |
-| Cursor | stop hook `followup_message` after a bounded `spindle wait` |
+| Claude Code | Stop hook with `"asyncRewake": true`: runs in the background, exit 2 wakes the idle session and its stderr arrives as a system reminder (documented). The hook `timeout` still applies (default 600 s), so the hook runs `spindle wait --timeout <hook timeout − 30 s>` and the next Stop re-arms it |
+| Copilot CLI | `notification` hook on `agent_idle`: runs a bounded `spindle wait`, then returns `additionalContext`, which "can trigger further agent processing if the session is idle" (documented; `timeoutSec` default 30, raised by the adapter). Fallback: `agentStop` `block` (max 8 in a row) |
+| OpenCode | V2 server `POST /api/session/{id}/synthetic` "starts the agent" (documented); the adapter's plugin runs `spindle wait` on `session.idle` and posts it. V1: `client.session.prompt` from the plugin (waking an idle session UNVERIFIED) |
+| Codex | no async wake (an async hook "doesn't start a new turn"). A blocking Stop hook (`decision: block`) runs `spindle wait` up to its raised `timeout` (default 600 s), then continues the turn with `run spindle next` |
+| agy | no async wake. A blocking Stop hook (`decision: continue`, guarded by `continuationActive`) runs `spindle wait` up to its raised timeout (default 30 s) |
+| Cursor (Grok Build) | no async wake. A blocking stop hook returns `followup_message` after a bounded `spindle wait`; at most `loop_limit` (default 5) follow-ups per script |
 | any other | the fallback above; with no background shells, a foreground `spindle wait` loop under the shell's time bound |
 
 ### S6.6 Loop skill
