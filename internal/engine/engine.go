@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -910,6 +911,12 @@ func artifactBase(root string, cfg *config.Config) (string, error) {
 	return filepath.Join(root, cfg.Artifacts.Dir), nil
 }
 
+// runDirGone reports that dir does not exist.
+func runDirGone(dir string) bool {
+	_, err := os.Stat(dir)
+	return errors.Is(err, fs.ErrNotExist)
+}
+
 // Start begins a run for the plan at planPath.
 func Start(ctx context.Context, repoRoot, planPath string, quick bool, label string, replace bool, o Options) (*state.Store, error) {
 	repo, err := gitx.Open(repoRoot)
@@ -956,10 +963,26 @@ func Start(ctx context.Context, repoRoot, planPath string, quick bool, label str
 	defer unlockStart()
 
 	// An unfinished active run is replaced or refused; it is abandoned only
-	// once every step that can fail has passed.
+	// once every step that can fail has passed. An active run whose state
+	// cannot be read is refused, never replaced, with or without --new. A
+	// current-run pointer to a run directory that no longer exists counts as
+	// no run.
 	abandonOld := false
-	if old, err := state.Active(root); err == nil {
-		if ors, err := old.Load(); err == nil && ors.Finished == nil {
+	old, err := state.Active(root)
+	switch {
+	case errors.Is(err, state.ErrNoRun):
+	case err != nil:
+		ptr := filepath.Join(root, workspace.Dir, workspace.CurrentFile)
+		return nil, fmt.Errorf("%w; repair %s, or remove it if no run is active, then start again", err, ptr)
+	default:
+		ors, err := old.Load()
+		switch {
+		case err != nil && errors.Is(err, fs.ErrNotExist) && runDirGone(old.Dir):
+			// The run directory is gone: no run.
+		case err != nil:
+			return nil, fmt.Errorf("active run %s: %w; repair %s, or move that run directory aside, then start again",
+				filepath.Base(old.Dir), err, filepath.Join(old.Dir, "state.json"))
+		case ors.Finished == nil:
 			if !replace {
 				return nil, fmt.Errorf("run %s is active and unfinished (use --new to abandon it)", ors.ID)
 			}

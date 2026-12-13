@@ -143,6 +143,9 @@ func (p *pass) writeBrief(a *graph.Action, rec *state.StepRecord, tree string) e
 	if len(rec.Inputs) > 0 {
 		parts = append(parts, "## Inputs\n\n- "+strings.Join(rec.Inputs, "\n- "))
 	}
+	if s.Role != model.RoleController {
+		parts = append(parts, searchSection(p.cfg.HarnessCaps(p.cfg.Harness).NestedSearch))
+	}
 	switch s.Role {
 	case model.RoleTaskReviewer, model.RoleFinalReviewer, model.RoleRefactorReviewer:
 		opts := review.PackageOptions{Base: p.rs.BaseCommit, Head: tree, Cap: max(p.cfg.Review.ContextCap, 1)}
@@ -174,6 +177,16 @@ func (p *pass) writeBrief(a *graph.Action, rec *state.StepRecord, tree string) e
 		s.Report = p.store.ReportPath(s.ID, rec.Attempt)
 	}
 	return nil
+}
+
+// searchSection is the brief section that tells an agent whether it may start
+// read-only search subagents (spec section 10.3, nested_search). The spindle
+// loop skill names both texts.
+func searchSection(nested bool) string {
+	if nested {
+		return "## Search\n\nYou may start read-only search subagents. Each returns file:line findings only. A search subagent never writes files, runs builds or reviews."
+	}
+	return "## Context (controller search)\n\nDo not start subagents. The controller searched the code before dispatch; its file:line findings follow."
 }
 
 // Done records the result of a running step.
