@@ -1,0 +1,411 @@
+// Package claudecode adapts spindle to Claude Code: settings files, plugin
+// identifiers and the harness CLI strings.
+package claudecode
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/stanlrt/spindle/internal/state"
+)
+
+const PluginKey = "spindle@spindle"
+const AllowRule = "Bash(spindle *)"
+
+var LegacyPlugins = []string{"superpowers", "superpowers-custom"}
+
+// DefaultRefreshSeconds is the statusLine.refreshInterval install sets when
+// the user has none. Change the default here only.
+const DefaultRefreshSeconds = 15
+
+// SettingsPath is $CLAUDE_CONFIG_DIR/settings.json, else <home>/.claude/settings.json.
+func SettingsPath(getenv func(string) string, home string) string {
+	if d := getenv("CLAUDE_CONFIG_DIR"); d != "" {
+		return filepath.Join(d, "settings.json")
+	}
+	return filepath.Join(home, ".claude", "settings.json")
+}
+
+// SettingsFiles is SettingsPath, then <repoRoot>/.claude/settings.json and
+// <repoRoot>/.claude/settings.local.json; repoRoot "" gives only the first.
+func SettingsFiles(getenv func(string) string, home, repoRoot string) []string {
+	files := []string{SettingsPath(getenv, home)}
+	if repoRoot != "" {
+		files = append(files,
+			filepath.Join(repoRoot, ".claude", "settings.json"),
+			filepath.Join(repoRoot, ".claude", "settings.local.json"))
+	}
+	return files
+}
+
+// DisableHint is the command that disables the plugin key.
+func DisableHint(key string) string { return "claude plugin disable " + key }
+
+// MarketplaceAddArgs are the claude arguments that add a marketplace source.
+func MarketplaceAddArgs(src string) []string { return []string{"plugin", "marketplace", "add", src} }
+
+// InstallArgs are the claude arguments that install the spindle plugin.
+func InstallArgs() []string { return []string{"plugin", "install", PluginKey} }
+
+// LegacyKeys lists the enabled keys whose part before '@' is in LegacyPlugins, sorted.
+func LegacyKeys(enabled map[string]bool) []string {
+	var out []string
+	for key, on := range enabled {
+		if !on {
+			continue
+		}
+		name, _, _ := strings.Cut(key, "@")
+		for _, l := range LegacyPlugins {
+			if name == l {
+				out = append(out, key)
+				break
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+type member struct {
+	key string
+	val json.RawMessage
+}
+
+// object is a JSON object that keeps member order.
+type object []member
+
+func parseObject(raw []byte) (object, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return nil, errors.New("not a JSON object")
+	}
+	obj := object{}
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
+			return nil, err
+		}
+		obj = append(obj, member{kt.(string), v})
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, err
+	}
+	if _, err := dec.Token(); err == nil {
+		return nil, errors.New("trailing data after JSON object")
+	}
+	return obj, nil
+}
+
+func (o object) get(key string) (json.RawMessage, bool) {
+	for i := len(o) - 1; i >= 0; i-- {
+		if o[i].key == key {
+			return o[i].val, true
+		}
+	}
+	return nil, false
+}
+
+func (o *object) set(key string, val json.RawMessage) {
+	for i := len(*o) - 1; i >= 0; i-- {
+		if (*o)[i].key == key {
+			(*o)[i].val = val
+			return
+		}
+	}
+	*o = append(*o, member{key, val})
+}
+
+func (o *object) remove(key string) {
+	for i := len(*o) - 1; i >= 0; i-- {
+		if (*o)[i].key == key {
+			*o = append((*o)[:i], (*o)[i+1:]...)
+			return
+		}
+	}
+}
+
+func (o object) marshal() []byte {
+	var b bytes.Buffer
+	b.WriteByte('{')
+	for i, m := range o {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		k, _ := json.Marshal(m.key)
+		b.Write(k)
+		b.WriteByte(':')
+		b.Write(m.val)
+	}
+	b.WriteByte('}')
+	return b.Bytes()
+}
+
+// Settings is one Claude Code settings.json, edited in place.
+type Settings struct {
+	Path string
+	root object
+}
+
+// Load reads path; a missing file is an empty object.
+func Load(path string) (*Settings, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return &Settings{Path: path, root: object{}}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("claudecode: read %s: %w", path, err)
+	}
+	root, err := parseObject(data)
+	if err != nil {
+		return nil, fmt.Errorf("claudecode: %s: %w", path, err)
+	}
+	s := &Settings{Path: path, root: root}
+	if err := s.checkTypes(); err != nil {
+		return nil, fmt.Errorf("claudecode: %s: %w", path, err)
+	}
+	return s, nil
+}
+
+// checkTypes rejects the members spindle edits when they have the wrong type
+// (null counts as absent), so a save never replaces user data.
+func (s *Settings) checkTypes() error {
+	for _, key := range []string{"permissions", "statusLine", "enabledPlugins"} {
+		raw, ok := s.root.get(key)
+		if !ok || isNull(raw) {
+			continue
+		}
+		o, err := parseObject(raw)
+		if err != nil {
+			return fmt.Errorf("%q is not an object", key)
+		}
+		if key == "permissions" {
+			if a, ok := o.get("allow"); ok && !isNull(a) {
+				var list []json.RawMessage
+				if json.Unmarshal(a, &list) != nil {
+					return errors.New(`"permissions.allow" is not an array`)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func isNull(raw json.RawMessage) bool { return string(bytes.TrimSpace(raw)) == "null" }
+
+// Save writes the file atomically, indented with two spaces. An existing
+// file keeps its mode; a new file gets 0644. A symlinked file is written
+// through the link, so the link survives; a dangling link is an error and
+// nothing is written.
+func (s *Settings) Save() error {
+	var out bytes.Buffer
+	if err := json.Indent(&out, s.root.marshal(), "", "  "); err != nil {
+		return fmt.Errorf("claudecode: %s: %w", s.Path, err)
+	}
+	out.WriteByte('\n')
+	target, perm := s.Path, os.FileMode(0o644)
+	if _, err := os.Lstat(s.Path); err == nil {
+		resolved, err := filepath.EvalSymlinks(s.Path)
+		if err != nil {
+			return fmt.Errorf("claudecode: %s: resolve link: %w", s.Path, err)
+		}
+		fi, err := os.Stat(resolved)
+		if err != nil {
+			return fmt.Errorf("claudecode: %s: %w", s.Path, err)
+		}
+		target, perm = resolved, fi.Mode().Perm()
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("claudecode: %s: %w", s.Path, err)
+	} else if err := os.MkdirAll(filepath.Dir(s.Path), 0o755); err != nil {
+		return fmt.Errorf("claudecode: %w", err)
+	}
+	if err := state.WriteFileAtomicMode(filepath.Dir(target), filepath.Base(target), out.Bytes(), perm); err != nil {
+		return fmt.Errorf("claudecode: %s: %w", s.Path, err)
+	}
+	return nil
+}
+
+// sub returns the named member as an object; ok is false when it is absent or
+// not an object.
+func (s *Settings) sub(key string) (object, bool) {
+	raw, ok := s.root.get(key)
+	if !ok {
+		return nil, false
+	}
+	o, err := parseObject(raw)
+	if err != nil {
+		return nil, false
+	}
+	return o, true
+}
+
+func (s *Settings) setSub(key string, o object) { s.root.set(key, o.marshal()) }
+
+func (s *Settings) allowList() []json.RawMessage {
+	perms, ok := s.sub("permissions")
+	if !ok {
+		return nil
+	}
+	raw, ok := perms.get("allow")
+	if !ok {
+		return nil
+	}
+	var list []json.RawMessage
+	if json.Unmarshal(raw, &list) != nil {
+		return nil
+	}
+	return list
+}
+
+// HasAllow reports whether permissions.allow contains rule.
+func (s *Settings) HasAllow(rule string) bool {
+	for _, raw := range s.allowList() {
+		var v string
+		if json.Unmarshal(raw, &v) == nil && v == rule {
+			return true
+		}
+	}
+	return false
+}
+
+// AddAllow appends rule to permissions.allow once.
+func (s *Settings) AddAllow(rule string) {
+	if s.HasAllow(rule) {
+		return
+	}
+	list := append(s.allowList(), mustJSON(rule))
+	arr := joinRaw(list)
+	perms, ok := s.sub("permissions")
+	if !ok {
+		perms = object{}
+	}
+	perms.set("allow", arr)
+	s.setSub("permissions", perms)
+}
+
+// joinRaw joins elements into an array without touching their bytes.
+func joinRaw(list []json.RawMessage) json.RawMessage {
+	var b bytes.Buffer
+	b.WriteByte('[')
+	for i, e := range list {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.Write(e)
+	}
+	b.WriteByte(']')
+	return b.Bytes()
+}
+
+// mustJSON encodes v without HTML escaping.
+func mustJSON(v any) json.RawMessage {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	enc.Encode(v)
+	return bytes.TrimRight(b.Bytes(), "\n")
+}
+
+func (s *Settings) statusLine() object {
+	o, _ := s.sub("statusLine")
+	return o
+}
+
+// StatusLine returns the statusLine type and command.
+func (s *Settings) StatusLine() (typ, command string, ok bool) {
+	o, ok := s.sub("statusLine")
+	if !ok {
+		return "", "", false
+	}
+	if raw, has := o.get("type"); has {
+		json.Unmarshal(raw, &typ)
+	}
+	if raw, has := o.get("command"); has {
+		json.Unmarshal(raw, &command)
+	}
+	return typ, command, true
+}
+
+// SetStatusLineCommand sets statusLine to {"type":"command","command":...},
+// keeping other statusLine keys.
+func (s *Settings) SetStatusLineCommand(command string) {
+	o := s.statusLine()
+	o.set("type", mustJSON("command"))
+	o.set("command", mustJSON(command))
+	s.setSub("statusLine", o)
+}
+
+// StatusLineRefresh returns statusLine.refreshInterval.
+func (s *Settings) StatusLineRefresh() (seconds int, ok bool) {
+	raw, has := s.statusLine().get("refreshInterval")
+	if !has || json.Unmarshal(raw, &seconds) != nil {
+		return 0, false
+	}
+	return seconds, true
+}
+
+// SetStatusLineRefresh sets statusLine.refreshInterval only when it is
+// absent; it reports whether it changed anything.
+func (s *Settings) SetStatusLineRefresh(seconds int) bool {
+	o := s.statusLine()
+	if _, has := o.get("refreshInterval"); has {
+		return false
+	}
+	o.set("refreshInterval", mustJSON(seconds))
+	s.setSub("statusLine", o)
+	return true
+}
+
+// UnsetStatusLineRefresh removes statusLine.refreshInterval only when it
+// equals seconds; it reports whether it changed anything.
+func (s *Settings) UnsetStatusLineRefresh(seconds int) bool {
+	cur, ok := s.StatusLineRefresh()
+	if !ok || cur != seconds {
+		return false
+	}
+	o := s.statusLine()
+	o.remove("refreshInterval")
+	s.setSub("statusLine", o)
+	return true
+}
+
+// ShowsSpindle: the statusLine command, with single quotes removed, starts
+// with exe and contains " statusline". Install and doctor both use it.
+func (s *Settings) ShowsSpindle(exe string) bool {
+	_, command, ok := s.StatusLine()
+	if !ok {
+		return false
+	}
+	command = strings.ReplaceAll(command, "'", "")
+	return strings.HasPrefix(command, exe) && strings.Contains(command, " statusline")
+}
+
+// EnabledPlugins returns the enabledPlugins members that hold a boolean.
+func (s *Settings) EnabledPlugins() map[string]bool {
+	out := map[string]bool{}
+	o, ok := s.sub("enabledPlugins")
+	if !ok {
+		return out
+	}
+	for _, m := range o {
+		var b bool
+		if json.Unmarshal(m.val, &b) == nil {
+			out[m.key] = b
+		}
+	}
+	return out
+}

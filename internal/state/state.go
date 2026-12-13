@@ -376,10 +376,17 @@ func absOr(p string) string {
 	return p
 }
 
-// WriteFileAtomic writes data to dir/name through a temp file in the same
-// directory and a rename. On Windows the rename is retried 3 times at 20 ms
-// before the error is returned, because a reader may hold the file open.
+// WriteFileAtomic writes data to dir/name with mode 0644; see WriteFileAtomicMode.
 func WriteFileAtomic(dir, name string, data []byte) error {
+	return WriteFileAtomicMode(dir, name, data, 0o644)
+}
+
+// WriteFileAtomicMode writes data to dir/name through a temp file in the same
+// directory and a rename. The temp file gets perm before any data is written,
+// so the content is never wider than perm. On Windows the rename is retried
+// 3 times at 20 ms before the error is returned, because a reader may hold
+// the file open.
+func WriteFileAtomicMode(dir, name string, data []byte, perm os.FileMode) error {
 	tmp, err := os.CreateTemp(dir, name+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("state: write %s: %w", name, err)
@@ -390,7 +397,7 @@ func WriteFileAtomic(dir, name string, data []byte) error {
 		os.Remove(tmpName)
 		return fmt.Errorf("state: write %s: %w", name, err)
 	}
-	if err := tmp.Chmod(0o644); err != nil {
+	if err := tmp.Chmod(perm); err != nil {
 		return fail(err)
 	}
 	if _, err := tmp.Write(data); err != nil {
