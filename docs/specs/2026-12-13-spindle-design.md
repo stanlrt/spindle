@@ -980,9 +980,6 @@ return_minutes = 10                  # return digest threshold (§3.9)
 [deadlines]
 idle_minutes = 10                    # idle alert; 0 off; Linux only (§3.9)
 
-[capabilities]
-nested_search = true                 # read through one accessor; per-harness tables later
-
 [notify]                             # user file or SPINDLE_WEBHOOK_URL only
 webhook = ""
 
