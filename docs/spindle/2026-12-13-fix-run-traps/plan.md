@@ -323,7 +323,7 @@ Decisions:
 - `internal/fuzz/run.go` `finishInflight` mirrors the engine too (option A of the first attempt): when an agent step (`s.Kind == model.StepKindAgent`, the same gate as the engine and `World.Finish`; graph/rules.go:488 chases only running agent steps) finishes with `err == nil` while `e.d.started["chase/"+s.ID]`, record `FeatResultUnderChase` as today, then `e.release("chase/"+s.ID)` and `delete(e.d.started, "chase/"+s.ID)`. The driver then never finishes a chase the engine ended. Do not make `not running` a sentinel or wrap it in `ErrDropped`; `internal/engine/fuzz_backend_test.go` does not change.
 - Delete `D1-stuck`, `D1-finish`, `D1-g153`, `D1-g323`, `D1-g622`, `D1-g975`, `D1-reemit` from `known-failing.txt` and their `pinned` entries in `knownfail_test.go`. `D2` stays listed (6.1 removes it): engine seed 41 must still end in its double-dispatch. If the episode changed, re-pin `D2` in `known-failing.txt` to the new seed or detail; do not delete it.
 - Keep the FuzzGraph corpus files `seed-153`, `seed-323`, `seed-622`, `seed-975`: they now replay as clean regression seeds.
-Tests (in `knownfail_test.go`, where the D1 pins and `chaseAfterDone` lived at base `cfb8378`; no new test file, to stay at the 5-file cap): `TestChaseAfterDoneWave` and `TestChaseAfterDoneReview` (the `D1-stuck` and `D1-finish` pinned scenarios of base knownfail_test.go:114-141: no archived done wave; no running chase next to `finish`; the late chase result fails as not running). The first attempt left an untracked `internal/engine/d1_test.go` with these tests and `chaseAfterDone`: move them into `knownfail_test.go` unchanged, then delete `d1_test.go` (it is untracked, so the delete leaves no diff). The test command names `TestWorldTracksEngine` and leaves out `TestWorldStuckPathsParse`: that test pins the D1 stuck run and fails until 5.4 retires it.
+Tests (in `knownfail_test.go`, where the D1 pins and `chaseAfterDone` lived at base `cfb8378`; no new test file, to stay at the 5-file cap): `TestChaseAfterDoneWave` and `TestChaseAfterDoneReview` (the `D1-stuck` and `D1-finish` pinned scenarios of base knownfail_test.go:114-141: no archived done wave; no running chase next to `finish`; the late chase result fails as not running). The first attempt left an untracked `internal/engine/d1_test.go` with these tests and `chaseAfterDone`: move them into `knownfail_test.go` unchanged, then delete `d1_test.go` (it is untracked, so the delete leaves no diff). The test command names `TestWorldTracksEngine` and leaves out `TestWorldStuckPathsParse`: that test pins the D1 stuck run and fails until 5.4 retires it. It runs `TestRun` and `TestDriver` because `finishInflight` changes: `TestRunBranches` (internal/fuzz/run_test.go:182) and `TestRunNotesResultUnderChase` (run_test.go:250) drive a chase next to its target.
 Review Focus: a chase `answered` after its target finished; `TestWorldTracksEngine` and all `TestGraphProperty` seeds pass; no other known-failing line goes stale.
 
 ```spindle-task
@@ -331,15 +331,15 @@ id = "5.1"
 files = ["internal/engine/record.go", "internal/fuzz/world.go", "internal/fuzz/run.go", "internal/engine/knownfail_test.go", "internal/engine/testdata/known-failing.txt"]
 produces = ["engine.endMootChase"]
 consumes = []
-test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine ./internal/fuzz -short -run "TestChaseAfter|TestKnownFailingStillFail|TestWorldTracksEngine|TestWorldBenignRunsFinish|TestWorldFailedCheckStartsFix|TestGraphProperty|FuzzGraph"'
+test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine ./internal/fuzz -short -run "TestChaseAfter|TestKnownFailingStillFail|TestWorldTracksEngine|TestWorldBenignRunsFinish|TestWorldFailedCheckStartsFix|TestGraphProperty|FuzzGraph|TestRun|TestDriver"'
 risk = ["cross-module-invariant", "concurrency"]
 ```
 
-spindle run --step task-5.1/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine ./internal/fuzz -short -run "TestChaseAfter|TestKnownFailingStillFail|TestWorldTracksEngine|TestWorldBenignRunsFinish|TestWorldFailedCheckStartsFix|TestGraphProperty|FuzzGraph"'
+spindle run --step task-5.1/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine ./internal/fuzz -short -run "TestChaseAfter|TestKnownFailingStillFail|TestWorldTracksEngine|TestWorldBenignRunsFinish|TestWorldFailedCheckStartsFix|TestGraphProperty|FuzzGraph|TestRun|TestDriver"'
 
 ### Task 5.2: Gap 68: task-review minor findings are kept
 
-Decisions (`internal/graph/apply.go`): write the regression test first with the seams shape: a task review that reports a minor finding with status `pass`, and one with `pass-minor`, then a final stage. `RunState.MinorFindings` must hold both report paths, and the first `final/fix-<n>` must list them in its inputs. Fix where the test fails (the `EventReviewPass` row has no `effRecordMinor`; also check that a re-review of the same task keeps an earlier path).
+Decisions (`internal/graph/apply.go`): write the regression test first with the seams shape: a task review that reports a minor finding with status `pass`, and one with `pass-minor`, then a final stage. `RunState.MinorFindings` must hold both report paths, and the first `final/fix-<n>` must list them in its inputs. Fix where the test fails (the `EventReviewPass` row has no `effRecordMinor`; also check that a re-review of the same task keeps an earlier path). The new row effect changes the lifecycle golden: regenerate `docs/diagrams/item-lifecycle.d2` with `go test ./internal/graph -run TestItemLifecycleD2Golden -update` and commit it. The test command skips `FuzzGraph` and `TestWorldStuckPathsParse`: they fail on D1 until 5.1 and 5.4 land, and the fuzz driver never sends a `pass` with a minor. Task 5's integration test runs them.
 Review Focus: a `fail` review's minors stay recorded; `human/fix-waves` accept still clears them.
 
 ```spindle-task
@@ -347,11 +347,11 @@ id = "5.2"
 files = ["internal/graph/apply.go", "internal/graph/minor_test.go", "docs/diagrams/item-lifecycle.d2"]
 produces = []
 consumes = []
-test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph ./internal/fuzz -short'
+test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph ./internal/fuzz -short -skip "FuzzGraph|TestWorldStuckPathsParse"'
 risk = ["cross-module-invariant"]
 ```
 
-spindle run --step task-5.2/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph ./internal/fuzz -short'
+spindle run --step task-5.2/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph ./internal/fuzz -short -skip "FuzzGraph|TestWorldStuckPathsParse"'
 
 ### Task 5.3: State: kept files and step facts
 
@@ -377,7 +377,7 @@ spindle run --step task-5.3/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$P
 Decisions:
 - Delete `TestWorldStuckPathsParse` from `internal/fuzz/world_test.go`. It replays graph seed 323 as a D1 stuck run, and 5.1 removes that stuck run. Drop imports it alone used.
 - Its matching half is already covered by `TestMatchScopesStuckToFaultPaths` (internal/fuzz/oracle/knownfail_test.go:47). Keep its wording half: in `internal/graph/graph_test.go` `TestDecideFinal`, case `dirty tree blocks finish`, assert the `human/stuck` reason ends with `uncommitted paths: x.go, y.go`. Add a comment: the fuzz oracle parses this suffix (`uncommittedMarker`, internal/fuzz/oracle/knownfail.go:156), so rewording it breaks known-failing masking.
-- 5.4 does not depend on 5.1: both edits pass before and after the D1 fix, so it may land first. Land it early: 5.2 and 7.2 run `./internal/fuzz` tests that hit `TestWorldStuckPathsParse` once 5.1 lands.
+- 5.4 does not depend on 5.1: both edits pass before and after the D1 fix. No edge orders it: the leaf tests of 5.1, 5.2 and 7.2 leave out `TestWorldStuckPathsParse`, and only the Task 5 integration test, which runs after every Task 5 leaf, needs it gone.
 - Exception to one package per leaf: the guard moves from the fuzz package to the graph package.
 Review Focus: no other test in `world_test.go` loses a helper it uses; the asserted suffix matches `uncommittedMarker` exactly.
 
@@ -386,11 +386,11 @@ id = "5.4"
 files = ["internal/fuzz/world_test.go", "internal/graph/graph_test.go"]
 produces = []
 consumes = []
-test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/fuzz ./internal/graph -short -run "TestWorld|TestDecideFinal|TestMatchScopesStuckToFaultPaths"'
+test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/fuzz ./internal/fuzz/oracle ./internal/graph -short -run "TestWorld|TestDecideFinal|TestMatchScopesStuckToFaultPaths"'
 risk = []
 ```
 
-spindle run --step task-5.4/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/fuzz ./internal/graph -short -run "TestWorld|TestDecideFinal|TestMatchScopesStuckToFaultPaths"'
+spindle run --step task-5.4/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/fuzz ./internal/fuzz/oracle ./internal/graph -short -run "TestWorld|TestDecideFinal|TestMatchScopesStuckToFaultPaths"'
 
 ## Task 6: Replan, promotion and pass defects
 
@@ -498,11 +498,11 @@ id = "7.2"
 files = ["internal/graph/admitw.go", "internal/graph/admitw_test.go", "internal/engine/engine.go", "internal/fuzz/world.go"]
 produces = ["graph.HoldWriters"]
 consumes = ["graph.Decision.Held", "config.Machine.MaxWriters", "engine.commitPlan", "engine.endMootChase", "engine.stopGuardNotes"]
-test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph ./internal/engine ./internal/fuzz -short -run "TestHoldWriters|TestStall|TestPlanRunGolden|TestWorldTracksEngine|TestWorld"'
+test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph ./internal/engine ./internal/fuzz -short -run "TestHoldWriters|TestStall|TestPlanRunGolden|TestWorldTracksEngine|TestWorld" -skip TestWorldStuckPathsParse'
 risk = ["concurrency", "cross-module-invariant"]
 ```
 
-spindle run --step task-7.2/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph ./internal/engine ./internal/fuzz -short -run "TestHoldWriters|TestStall|TestPlanRunGolden|TestWorldTracksEngine|TestWorld"'
+spindle run --step task-7.2/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph ./internal/engine ./internal/fuzz -short -run "TestHoldWriters|TestStall|TestPlanRunGolden|TestWorldTracksEngine|TestWorld" -skip TestWorldStuckPathsParse'
 
 ### Task 7.3: `max_writers` and the dispatch agent type
 
