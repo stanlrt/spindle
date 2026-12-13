@@ -23,15 +23,37 @@ type heredoc struct {
 	strip bool // <<- : leading tabs are ignored on the delimiter line
 }
 
+// command is one simple command. pipeNext holds the words of the command that
+// reads its output through a pipe ("|" or "|&"), nil when it is not piped.
+type command struct {
+	words    []string
+	pipeNext []string
+}
+
 // lex splits s into simple commands, each a list of words. Command and
 // backtick substitutions are lexed recursively and their commands join the
 // result; the substitution itself leaves the placeholder word "$".
 func lex(s string, depth int) ([][]string, error) {
+	cmds, err := lexCommands(s, depth)
+	if err != nil || cmds == nil {
+		return nil, err
+	}
+	out := make([][]string, len(cmds))
+	for i, c := range cmds {
+		out[i] = c.words
+	}
+	return out, nil
+}
+
+// lexCommands is lex with pipe boundaries: a command that feeds a pipe
+// carries the words of its reader in pipeNext.
+func lexCommands(s string, depth int) ([]command, error) {
 	if depth > maxDepth {
 		return nil, nil
 	}
 	var (
-		cmds     [][]string
+		cmds     []command
+		pipeSrc  = -1 // index in cmds of the command whose pipe is open
 		cur      []string
 		word     strings.Builder
 		inWord   bool
@@ -77,13 +99,17 @@ func lex(s string, depth int) ([][]string, error) {
 	endCmd := func() {
 		endWord()
 		if len(cur) > 0 {
-			cmds = append(cmds, cur)
+			if pipeSrc >= 0 {
+				cmds[pipeSrc].pipeNext = cur
+				pipeSrc = -1
+			}
+			cmds = append(cmds, command{words: cur})
 			cur = nil
 		}
 	}
 	// subst lexes the substitution body and records its commands.
 	subst := func(body string) error {
-		sub, err := lex(body, depth+1)
+		sub, err := lexCommands(body, depth+1)
 		if err != nil {
 			return err
 		}
@@ -105,7 +131,18 @@ func lex(s string, depth int) ([][]string, error) {
 		switch {
 		case c == ' ' || c == '\t' || c == '\r':
 			endWord()
-		case c == '\n' || c == ';' || c == '|' || c == '(' || c == ')':
+		case c == '|':
+			endCmd()
+			switch {
+			case i+1 < len(s) && s[i+1] == '|': // "||" is a list operator
+				i++
+			case len(cmds) > 0:
+				if i+1 < len(s) && s[i+1] == '&' { // "|&" pipes stderr too
+					i++
+				}
+				pipeSrc = len(cmds) - 1
+			}
+		case c == '\n' || c == ';' || c == '(' || c == ')':
 			endCmd()
 			if c == '\n' && len(heredocs) > 0 {
 				i = skipHeredocs(s, i, heredocs)

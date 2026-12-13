@@ -1,4 +1,5 @@
-// Package shellcheck refuses raw flock in the agent's shell while a run is
+// Package shellcheck refuses raw flock, subagent background and watcher
+// commands, and truncated spindle output in the agent's shell while a run is
 // active (spec 3.5).
 package shellcheck
 
@@ -92,14 +93,8 @@ func wordsCallFlock(words []string, depth int) (bool, error) {
 		case base == "spindle" && i+1 < len(words) && words[i+1] == "run":
 			return false, nil
 		case shellNames[base]:
-			for j := i + 1; j+1 < len(words); j++ {
-				a := words[j]
-				if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a, "c") {
-					return callsFlock(words[j+1], depth+1)
-				}
-				if !strings.HasPrefix(a, "-") {
-					break
-				}
+			if inner, ok := shellString(words[i:]); ok {
+				return callsFlock(inner, depth+1)
 			}
 			return false, nil
 		}
@@ -142,4 +137,114 @@ opts:
 		j++
 	}
 	return j - 1
+}
+
+// shortOutput lists the spindle commands whose output is short enough to read
+// whole, and truncators lists the readers that would cut it.
+var (
+	shortOutput = map[string]bool{"next": true, "status": true}
+	truncators  = map[string]bool{"head": true, "tail": true, "cut": true, "grep": true, "sed": true, "awk": true, "less": true, "more": true}
+)
+
+// PipesSpindleOutput reports whether cmd pipes `spindle next` or `spindle
+// status` into head, tail, cut, grep, sed, awk, less or more, at any depth of
+// nested shell strings and substitutions. err is non-nil when cmd cannot be
+// parsed.
+func PipesSpindleOutput(cmd string) (bool, error) {
+	return pipesSpindleOutput(cmd, 0)
+}
+
+func pipesSpindleOutput(cmd string, depth int) (bool, error) {
+	if depth > maxDepth {
+		return false, nil
+	}
+	cmds, err := lexCommands(cmd, depth)
+	if err != nil {
+		return false, err
+	}
+	for _, c := range cmds {
+		if c.pipeNext != nil && isSpindleOutput(c.words) && truncators[baseOf(c.pipeNext)] {
+			return true, nil
+		}
+		if inner, ok := shellString(c.words); ok {
+			hit, err := pipesSpindleOutput(inner, depth+1)
+			if err != nil {
+				return false, err
+			}
+			if hit {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// IsSpindleWait reports whether every command of cmd is `spindle wait`.
+func IsSpindleWait(cmd string) bool {
+	cmds, err := lexCommands(cmd, 0)
+	if err != nil || len(cmds) == 0 {
+		return false
+	}
+	for _, c := range cmds {
+		i := commandIndex(c.words)
+		if i < 0 || filepath.Base(c.words[i]) != "spindle" || i+1 >= len(c.words) || c.words[i+1] != "wait" {
+			return false
+		}
+	}
+	return true
+}
+
+func isSpindleOutput(words []string) bool {
+	i := commandIndex(words)
+	return i >= 0 && filepath.Base(words[i]) == "spindle" && i+1 < len(words) && shortOutput[words[i+1]]
+}
+
+// baseOf returns the base name of the command that words runs, "" if none.
+func baseOf(words []string) string {
+	if i := commandIndex(words); i >= 0 {
+		return filepath.Base(words[i])
+	}
+	return ""
+}
+
+// commandIndex returns the index of the word that names the command words
+// runs, past assignments, keywords, redirections and wrappers; -1 if none.
+func commandIndex(words []string) int {
+	for i := 0; i < len(words); i++ {
+		w := words[i]
+		switch {
+		case assignRe.MatchString(w), keywordWords[w]:
+			continue
+		case redirOpRe.MatchString(w):
+			i++
+			continue
+		case redirWordRe.MatchString(w):
+			continue
+		}
+		wr, ok := wrappers[filepath.Base(w)]
+		if !ok {
+			return i
+		}
+		i = skipWrapper(words, i, wr)
+	}
+	return -1
+}
+
+// shellString returns the script of `sh -c <script>` when words runs a shell
+// that way.
+func shellString(words []string) (string, bool) {
+	i := commandIndex(words)
+	if i < 0 || !shellNames[filepath.Base(words[i])] {
+		return "", false
+	}
+	for j := i + 1; j+1 < len(words); j++ {
+		a := words[j]
+		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a, "c") {
+			return words[j+1], true
+		}
+		if !strings.HasPrefix(a, "-") {
+			break
+		}
+	}
+	return "", false
 }
