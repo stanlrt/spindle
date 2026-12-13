@@ -271,7 +271,17 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 				reviewTree = r.Tree
 			}
 		}
-		names, err := p.repo.DiffNames(p.ctx, fix.BaseTree, reviewTree)
+		// The commit holds every wave since the last final commit: a wave
+		// whose re-review failed or that ended blocked left edits that only
+		// this commit records. Waves run one at a time, so the first pending
+		// wave's base tree is the tree before all of them.
+		base := fix.BaseTree
+		if waves := graph.PendingWaves(p.rs); len(waves) > 0 {
+			if first := p.rs.Steps[waves[0]]; first.BaseTree != "" {
+				base = first.BaseTree
+			}
+		}
+		names, err := p.repo.DiffNames(p.ctx, base, reviewTree)
 		if err != nil {
 			return false, err
 		}

@@ -920,6 +920,39 @@ func (w *walker) lastFixEnd() time.Time {
 	return last
 }
 
+// PendingWaves lists the finished final fix waves, done or blocked, that
+// ended after the latest finished final commit, in wave order. Their edits
+// are not committed yet: the next final commit holds them all.
+func PendingWaves(run *state.RunState) []string {
+	var last time.Time
+	for id, r := range run.Steps {
+		if !state.Archived(id) && strings.HasPrefix(id, "final/commit-") && r.State == state.StepDone && r.Ended.After(last) {
+			last = r.Ended
+		}
+	}
+	type wave struct {
+		id string
+		n  int
+	}
+	var waves []wave
+	for id, r := range run.Steps {
+		if state.Archived(id) || r.State != state.StepDone || !r.Ended.After(last) {
+			continue
+		}
+		var n int
+		if _, err := fmt.Sscanf(id, "final/fix-%d", &n); err != nil || id != fmt.Sprintf("final/fix-%d", n) {
+			continue
+		}
+		waves = append(waves, wave{id, n})
+	}
+	sort.Slice(waves, func(i, j int) bool { return waves[i].n < waves[j].n })
+	out := make([]string, len(waves))
+	for i, wv := range waves {
+		out[i] = wv.id
+	}
+	return out
+}
+
 // fixDone reports a finished writer record that did the work: done or
 // done-with-concerns, not a blocked one.
 func fixDone(r *state.StepRecord) bool {
@@ -995,11 +1028,14 @@ func (w *walker) finalStage() {
 		w.wave(append(inputs, run.MinorFindings...), "")
 		return
 	}
-	if run.FixWaves >= 1 && !w.isDone(fmt.Sprintf("final/commit-%d", run.FixWaves)) {
+	// One commit holds every wave since the last final commit, done or
+	// blocked, once the re-reviews pass. It is named after the latest wave.
+	if waves := PendingWaves(run); len(waves) > 0 {
 		if w.reviewsPassed() {
 			w.phase = RunGates // the wave a gate failure started
 		}
-		w.emit(w.auto(fmt.Sprintf("final/commit-%d", run.FixWaves), "commit", ""))
+		last := waves[len(waves)-1]
+		w.emit(w.auto("final/commit-"+strings.TrimPrefix(last, "final/fix-"), "commit", ""))
 		return
 	}
 

@@ -1,0 +1,184 @@
+package engine
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/stanlrt/spindle/internal/graph"
+	"github.com/stanlrt/spindle/internal/model"
+	"github.com/stanlrt/spindle/internal/state"
+)
+
+// The final commit holds every reviewed edit of every fix wave since the last
+// final commit: waves whose re-review failed and waves that ended blocked.
+
+const finalFail = "status = \"fail\"\n\n[[finding]]\nseverity = \"important\"\npath = \"a.txt\"\nsummary = \"bad\"\n"
+
+// finalReviews records both final reviews from stage at onward: review with
+// body, refactor passing. It returns the next free stage.
+func (e *env) finalReviews(at int, body string) int {
+	e.t.Helper()
+	d, err := Next(context.Background(), e.root, stageAt(at))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.reportFor(e.step(d, "final/review"), body)
+	e.reportFor(e.step(d, "final/refactor"), reviewPass)
+	for i, id := range []string{"final/review", "final/refactor"} {
+		if err := Done(context.Background(), e.root, id, "", DoneOpts{}, stageAt(at+1+i)); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	return at + 3
+}
+
+// fixWave runs the ready fix wave id at stage at: it writes rel and reports
+// body. It returns the next free stage.
+func (e *env) fixWave(at int, id, rel, content, body string) int {
+	e.t.Helper()
+	d, err := Next(context.Background(), e.root, stageAt(at))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	s := e.step(d, id)
+	e.write(rel, content)
+	e.reportFor(s, body)
+	if err := Done(context.Background(), e.root, id, "", DoneOpts{}, stageAt(at+1)); err != nil {
+		e.t.Fatal(err)
+	}
+	return at + 2
+}
+
+// assertCommitted checks that the next pass commits the wave with exactly
+// want, leaves the tree clean and moves on to the gates or finish.
+func (e *env) assertCommitted(at int, want string) graph.Decision {
+	e.t.Helper()
+	before := e.git("rev-parse", "HEAD")
+	d, err := Next(context.Background(), e.root, stageAt(at))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if e.git("rev-parse", "HEAD") == before {
+		e.t.Fatalf("no wave commit; ready %v", e.ids(d))
+	}
+	if got := e.git("show", "--name-only", "--format=", "HEAD"); got != want {
+		e.t.Errorf("wave commit holds %q, want %q", got, want)
+	}
+	if !strings.Contains(e.git("log", "-1", "--format=%B"), "Spindle-Wave: ") {
+		e.t.Errorf("HEAD is not a wave commit: %s", e.git("log", "-1", "--format=%B"))
+	}
+	if st := e.git("status", "--porcelain", "--", "a.txt", "b.txt"); st != "" {
+		e.t.Errorf("uncommitted after the wave commit: %q", st)
+	}
+	if slices.Contains(e.ids(d), "human/stuck") {
+		e.t.Errorf("run stuck after the wave commit: %v", e.ids(d))
+	}
+	return d
+}
+
+func TestFinalCommitHoldsEveryFailedWave(t *testing.T) {
+	e := loadStall(t, "sequential-final-checks")
+	at := e.finalReviews(1, finalFail)
+	at = e.fixWave(at, "final/fix-1", "a.txt", "fix1\n", writerDone)
+	at = e.finalReviews(at, finalFail)
+	at = e.fixWave(at, "final/fix-2", "b.txt", "fix2\n", writerDone)
+	at = e.finalReviews(at, reviewPass)
+	e.assertCommitted(at, "a.txt\nb.txt")
+	if n := strings.Count(e.git("log", "--format=%B"), "Spindle-Wave: "); n != 1 {
+		t.Errorf("%d wave commits, want 1", n)
+	}
+}
+
+func TestFinalCommitHoldsBlockedWaveWrites(t *testing.T) {
+	e := loadStall(t, "sequential-final-checks")
+	at := e.finalReviews(1, finalFail)
+	at = e.fixWave(at, "final/fix-1", "a.txt", "partial\n", "status = \"blocked-context\"\n")
+	at = e.finalReviews(at, reviewPass)
+	e.assertCommitted(at, "a.txt")
+}
+
+// withGate commits a config with one always gate, so a gate failure can
+// start a wave after a wave commit.
+func withGate(t *testing.T) *env {
+	e := loadStall(t, "sequential-final-checks")
+	e.write("spindle.toml", "[gates]\nalways = [{ name = \"lint\", cmd = \"true\" }]\n")
+	e.git("add", "spindle.toml")
+	e.git("commit", "-q", "-m", "gate")
+	return e
+}
+
+// gateResult records gate/lint as finished with status at stage at.
+func (e *env) gateResult(at int, status model.Status) {
+	e.t.Helper()
+	st, _ := e.rs()
+	end := stageAt(at).Now()
+	if err := st.Update(func(rs *state.RunState) error {
+		rs.Steps["gate/lint"] = &state.StepRecord{ID: "gate/lint", Kind: model.StepKindCommand, State: state.StepDone, Status: status, Started: end, Ended: end}
+		return nil
+	}); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func waveCommits(e *env) int { return strings.Count(e.git("log", "--format=%B"), "Spindle-Wave: ") }
+
+// A wave committed after a passing re-review is not committed again: the
+// next wave's commit holds only the new wave's edits.
+func TestSecondFinalCommitHoldsOnlyNewWave(t *testing.T) {
+	e := withGate(t)
+	at := e.finalReviews(1, finalFail)
+	at = e.fixWave(at, "final/fix-1", "a.txt", "fix1\n", writerDone)
+	at = e.finalReviews(at, reviewPass)
+	d := e.assertCommitted(at, "a.txt")
+	e.step(d, "gate/lint")
+	e.gateResult(at+1, model.StatusFail)
+	at = e.fixWave(at+2, "final/fix-2", "b.txt", "fix2\n", writerDone)
+	at = e.finalReviews(at, reviewPass)
+	e.assertCommitted(at, "b.txt")
+	if n := waveCommits(e); n != 2 {
+		t.Errorf("%d wave commits, want 2", n)
+	}
+}
+
+// A blocked wave committed after a passing re-review and retried after a
+// gate failure gets its commit step again; the second commit holds only the
+// retry's edits.
+func TestRetriedBlockedWaveCommitsAgain(t *testing.T) {
+	e := withGate(t)
+	at := e.finalReviews(1, finalFail)
+	at = e.fixWave(at, "final/fix-1", "a.txt", "partial\n", "status = \"blocked-context\"\n")
+	at = e.finalReviews(at, reviewPass)
+	d := e.assertCommitted(at, "a.txt")
+	e.step(d, "gate/lint")
+	e.gateResult(at+1, model.StatusFail)
+	d, err := Next(context.Background(), e.root, stageAt(at+2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.step(d, "human/fix-waves")
+	dir := t.TempDir()
+	q := filepath.Join(dir, "q.toml")
+	ans := filepath.Join(dir, "ans.md")
+	if err := os.WriteFile(q, []byte(validQuestion("fix-waves")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ans, []byte("+++\nchoice = 1\n+++\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Ask(context.Background(), e.root, q, AskOpts{Step: "human/fix-waves"}, stageAt(at+3)); err != nil {
+		t.Fatal(err)
+	}
+	if err := Done(context.Background(), e.root, "human/fix-waves", model.StatusAnswered, DoneOpts{ReportFile: ans}, stageAt(at+4)); err != nil {
+		t.Fatal(err)
+	}
+	at = e.fixWave(at+5, "final/fix-1", "b.txt", "retry\n", writerDone)
+	at = e.finalReviews(at, reviewPass)
+	e.assertCommitted(at, "b.txt")
+	if n := waveCommits(e); n != 2 {
+		t.Errorf("%d wave commits, want 2", n)
+	}
+}

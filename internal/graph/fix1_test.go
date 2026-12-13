@@ -270,3 +270,45 @@ func parentInputForFix() Input {
 	setItem(&in, "2", state.ItemState{Committed: true})
 	return in
 }
+
+// TestCommitAfterFailedWaves: a wave whose re-review failed is not committed
+// on its own; the commit after the last passing re-review is named after the
+// latest wave and PendingWaves lists both waves.
+func TestCommitAfterFailedWaves(t *testing.T) {
+	in := finalInput()
+	put(&in, rec("final/fix-1", model.StatusDone, 25), rec("final/fix-2", model.StatusDone, 30))
+	in.Run.FixWaves = 2
+	allPass(&in, 31, "final/review", "final/refactor")
+	if got := ids(Decide(in).Ready); !slices.Equal(got, []string{"final/commit-2"}) {
+		t.Fatalf("ready = %v", got)
+	}
+	if got := PendingWaves(in.Run); !slices.Equal(got, []string{"final/fix-1", "final/fix-2"}) {
+		t.Errorf("pending = %v", got)
+	}
+	put(&in, rec("final/commit-2", model.StatusDone, 33))
+	if got := PendingWaves(in.Run); len(got) != 0 {
+		t.Errorf("pending after commit = %v", got)
+	}
+}
+
+// TestCommitAfterBlockedWave: a blocked wave's edits get a commit once the
+// re-review passes, though FixWaves stays 0.
+func TestCommitAfterBlockedWave(t *testing.T) {
+	in := finalInput()
+	put(&in, rec("final/fix-1", model.StatusBlockedContext, 25))
+	allPass(&in, 26, "final/review", "final/refactor")
+	if got := ids(Decide(in).Ready); !slices.Equal(got, []string{"final/commit-1"}) {
+		t.Fatalf("ready = %v", got)
+	}
+}
+
+// TestCommitOnlyWavesSinceLastCommit: after commit-1, a later wave is the
+// only pending one.
+func TestCommitOnlyWavesSinceLastCommit(t *testing.T) {
+	in := finalInput()
+	put(&in, rec("final/fix-1", model.StatusDone, 25), rec("final/commit-1", model.StatusDone, 27), rec("final/fix-2", model.StatusDone, 35))
+	in.Run.FixWaves = 2
+	if got := PendingWaves(in.Run); !slices.Equal(got, []string{"final/fix-2"}) {
+		t.Errorf("pending = %v", got)
+	}
+}
