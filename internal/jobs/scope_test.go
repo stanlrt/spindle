@@ -507,15 +507,19 @@ func TestStopEndsScope(t *testing.T) {
 		j, _ := Get(jobsDir, job.ID)
 		return j.Scope == unit && j.PID > 0
 	})
-	waitFor(t, "orphan running", func() bool {
-		procs, _ := listProcs()
-		for _, p := range procs {
-			if len(p.Argv) == 2 && p.Argv[0] == "sleep" && p.Argv[1] == orphan {
-				return true
+	// Both sleeps run before Stop, so it always races the scope's removal
+	// the same way: every process ends and systemd removes the cgroup.
+	for _, name := range []string{orphan, main} {
+		waitFor(t, "sleep "+name+" running", func() bool {
+			procs, _ := listProcs()
+			for _, p := range procs {
+				if len(p.Argv) == 2 && p.Argv[0] == "sleep" && p.Argv[1] == name {
+					return true
+				}
 			}
-		}
-		return false
-	})
+			return false
+		})
+	}
 	if err := Stop(jobsDir, job.ID); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
@@ -528,6 +532,73 @@ func TestStopEndsScope(t *testing.T) {
 		if len(p.Argv) == 2 && p.Argv[0] == "sleep" && (p.Argv[1] == orphan || p.Argv[1] == main) {
 			t.Errorf("sleep %s still runs (pid %d)", p.Argv[1], p.PID)
 		}
+	}
+}
+
+// systemd removes a scope when its last process exits, so Stop can find the
+// cgroup gone, or half gone, at any step. None of these is an error.
+func TestKillScopeMissingScopeIsNotAnError(t *testing.T) {
+	f := newScopeFixture(t, 95)
+	if err := os.RemoveAll(f.dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := killScopePath(f.jobsDir, f.rec, f.path); err != nil {
+		t.Fatalf("scope dir missing: %v", err)
+	}
+	// The directory is there but cgroup.procs is not.
+	f = newScopeFixture(t, 96)
+	if err := os.Remove(filepath.Join(f.dir, "cgroup.procs")); err != nil {
+		t.Fatal(err)
+	}
+	var logBuf strings.Builder
+	old := guardLog
+	guardLog = &logBuf
+	t.Cleanup(func() { guardLog = old })
+	if err := killScopePath(f.jobsDir, f.rec, f.path); err != nil {
+		t.Fatalf("cgroup.procs missing: %v", err)
+	}
+	if n := strings.Count(logBuf.String(), "\n"); n > 1 {
+		t.Errorf("logged %d lines, want at most 1: %q", n, logBuf.String())
+	}
+}
+
+// cgroup.procs vanishes after the first listing: the scope ended, nothing is
+// killed or reported. A child cgroup's cgroup.procs is a FIFO, so the first
+// listing blocks on it after it read the top file; the test then removes the
+// top file and lets the listing go on. The order is fixed, not timed.
+func TestKillScopeProcsVanishAfterListing(t *testing.T) {
+	f := newScopeFixture(t, 97)
+	child := filepath.Join(f.dir, "child")
+	if err := os.Mkdir(child, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(child, "cgroup.procs")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		w, err := os.OpenFile(fifo, os.O_WRONLY, 0) // returns once the listing reads the child
+		if err != nil {
+			return
+		}
+		os.Remove(filepath.Join(f.dir, "cgroup.procs"))
+		w.Close()
+	}()
+	errc := make(chan error, 1)
+	go func() { errc <- killScopePath(f.jobsDir, f.rec, f.path) }()
+	select {
+	case err := <-errc:
+		if err != nil {
+			t.Fatalf("procs vanished after the listing: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("killScopePath blocked")
+	}
+	<-released
+	if got := f.read(t, "cgroup.kill"); got != "" {
+		t.Errorf("cgroup.kill written (%q) for an ended scope", got)
 	}
 }
 

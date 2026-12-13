@@ -192,6 +192,9 @@ func killScopePath(jobsDir string, rec Job, path string) error {
 	}
 	g := newGuard()
 	allowed, v, err := scopeVictims(jobsDir, rec, dir, g)
+	if errors.Is(err, fs.ErrNotExist) {
+		return scopeEnded(unit)
+	}
 	if err != nil {
 		return fmt.Errorf("jobs: kill scope %s: %w", unit, err)
 	}
@@ -207,12 +210,18 @@ func killScopePath(jobsDir string, rec Job, path string) error {
 		return killEach(unit, allowed) // no freezer: the check cannot be made race-free
 	}
 	if err := writeCgroupFile(freeze, "1"); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return scopeEnded(unit)
+		}
 		fmt.Fprintf(guardLog, "spindle: cannot freeze scope %s, killing its processes one by one: %v\n", unit, err)
 		return killEach(unit, allowed)
 	}
 	defer writeCgroupFile(freeze, "0")
 	// Frozen: nothing forks or leaves now, so this listing is final.
 	allowed, v, err = scopeVictims(jobsDir, rec, dir, g)
+	if errors.Is(err, fs.ErrNotExist) {
+		return scopeEnded(unit)
+	}
 	if err != nil {
 		return fmt.Errorf("jobs: kill scope %s: %w", unit, err)
 	}
@@ -221,12 +230,25 @@ func killScopePath(jobsDir string, rec Job, path string) error {
 	}
 	killFile := filepath.Join(dir, "cgroup.kill")
 	if _, err := os.Stat(killFile); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			if _, serr := os.Stat(dir); errors.Is(serr, fs.ErrNotExist) {
+				return scopeEnded(unit)
+			}
+		}
 		_, err := scopeCtl("kill", "--signal=SIGKILL", unit+".scope")
 		return err
 	}
 	if err := writeCgroupFile(killFile, "1"); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("jobs: kill scope %s: %w", unit, err)
 	}
+	return nil
+}
+
+// scopeEnded logs, once, that the scope's cgroup vanished while it was being
+// killed (systemd removes it when its last process exits) and returns nil:
+// nothing is left to kill.
+func scopeEnded(unit string) error {
+	fmt.Fprintf(guardLog, "spindle: scope %s ended before it could be killed\n", unit)
 	return nil
 }
 
