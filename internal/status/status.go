@@ -12,6 +12,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/stanlrt/spindle/internal/flock"
 	"github.com/stanlrt/spindle/internal/graph"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/state"
@@ -225,9 +226,17 @@ func alertOf(a *graph.Alert) *Alert {
 
 // Write stores s as <root>/.spindle/status.json. It writes nothing when the
 // content matches the file on disk, ignoring updated. The caller holds the
-// run's engine lock.
+// run's engine lock. Write also takes the status lock, which orders it
+// against PatchJobAlert; it fails when that lock stays busy for 2 s.
 func Write(root string, s Snapshot) error {
-	path := workspace.StatusFile(root)
+	if err := os.MkdirAll(filepath.Dir(workspace.StatusFile(root)), 0o755); err != nil {
+		return fmt.Errorf("status: create %s: %w", workspace.Dir, err)
+	}
+	unlock, err := flock.Lock(lockPath(root), writeLockWait)
+	if err != nil {
+		return fmt.Errorf("status: write: %w", err)
+	}
+	defer unlock()
 	if old, err := Read(root); err == nil && old != nil {
 		a, errA := canonical(*old)
 		b, errB := canonical(s)
@@ -235,15 +244,7 @@ func Write(root string, s Snapshot) error {
 			return nil
 		}
 	}
-	b, err := json.MarshalIndent(s, "", "  ")
-	if err != nil {
-		return fmt.Errorf("status: encode: %w", err)
-	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("status: create %s: %w", dir, err)
-	}
-	return state.WriteFileAtomic(dir, filepath.Base(path), append(b, '\n'))
+	return writeFile(root, s)
 }
 
 // canonical is the snapshot's JSON with updated cleared and null lists read
