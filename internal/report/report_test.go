@@ -343,3 +343,47 @@ func TestCitedPathsAndHas(t *testing.T) {
 		t.Error("Has(important) = true, want false")
 	}
 }
+
+func TestParseFindingIDAndDeclined(t *testing.T) {
+	r, err := ParseFile("testdata/reviewer-declined-ok.md")
+	if err != nil {
+		t.Fatalf("ParseFile: %v", err)
+	}
+	if r.Findings[0].ID != "F-1" {
+		t.Errorf("Findings[0].ID = %q, want %q", r.Findings[0].ID, "F-1")
+	}
+	wantDeclined := []Declined{{Path: "internal/report/report_test.go", Reason: "outside the reviewed diff"}}
+	if !reflect.DeepEqual(r.Declined, wantDeclined) {
+		t.Errorf("Declined = %+v, want %+v", r.Declined, wantDeclined)
+	}
+	if err := Validate(r, model.RolePlanReviewer, []model.Status{model.StatusPass, model.StatusPassMinor, model.StatusFail}); err != nil {
+		t.Errorf("Validate reviewer with ids and declined: %v", err)
+	}
+}
+
+func TestValidateDeclinedErrors(t *testing.T) {
+	reviewerAllowed := []model.Status{model.StatusPass, model.StatusPassMinor, model.StatusFail}
+	writerAllowed := []model.Status{model.StatusDone}
+	tests := []struct {
+		file    string
+		role    model.Role
+		allowed []model.Status
+		want    string
+	}{
+		{"declined-missing-path.md", model.RolePlanReviewer, reviewerAllowed, "declined 1: missing path"},
+		{"declined-missing-reason.md", model.RolePlanReviewer, reviewerAllowed, "declined 1: missing reason"},
+		{"writer-declined.md", model.RoleImplementer, writerAllowed, "writer report has declined"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.file, func(t *testing.T) {
+			r, err := ParseFile("testdata/" + tt.file)
+			if err != nil {
+				t.Fatalf("ParseFile: %v", err)
+			}
+			err = Validate(r, tt.role, tt.allowed)
+			if err == nil || err.Error() != tt.want {
+				t.Errorf("Validate error = %v, want %q", err, tt.want)
+			}
+		})
+	}
+}

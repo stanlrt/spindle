@@ -34,12 +34,21 @@ func (s Severity) Valid() bool {
 }
 
 // Finding is one problem a reviewer cites. Line is nil when the key is
-// absent; a non-nil Line must be >= 1.
+// absent; a non-nil Line must be >= 1. ID is optional; a re-review echoes
+// the ID of an open finding it re-judges.
 type Finding struct {
+	ID       string   `toml:"id"`
 	Severity Severity `toml:"severity"`
 	Path     string   `toml:"path"`
 	Line     *int     `toml:"line"`
 	Summary  string   `toml:"summary"`
+}
+
+// Declined is one item a reviewer chose not to judge. Path and Reason are
+// both required.
+type Declined struct {
+	Path   string `toml:"path"`
+	Reason string `toml:"reason"`
 }
 
 // Report is a parsed subagent report.
@@ -49,6 +58,7 @@ type Report struct {
 	Tests        string       `toml:"tests"`
 	Concerns     []string     `toml:"concerns"`
 	Findings     []Finding    `toml:"finding"`
+	Declined     []Declined   `toml:"declined"`
 	Body         string       `toml:"-"`
 }
 
@@ -170,6 +180,9 @@ func validateWriter(r *Report, allowed []model.Status) error {
 	if len(r.Findings) > 0 {
 		return errors.New("writer report has findings")
 	}
+	if len(r.Declined) > 0 {
+		return errors.New("writer report has declined")
+	}
 	if (r.Status == model.StatusDone || r.Status == model.StatusDoneWithConcerns) &&
 		strings.TrimSpace(r.Tests) == "" {
 		return errors.New("writer report needs tests")
@@ -200,6 +213,15 @@ func validateReviewer(r *Report, allowed []model.Status) error {
 			return fmt.Errorf("finding %d: missing summary", n)
 		case f.Line != nil && *f.Line < 1:
 			return fmt.Errorf("finding %d: line must be >= 1", n)
+		}
+	}
+	for i, d := range r.Declined {
+		n := i + 1
+		switch {
+		case d.Path == "":
+			return fmt.Errorf("declined %d: missing path", n)
+		case d.Reason == "":
+			return fmt.Errorf("declined %d: missing reason", n)
 		}
 	}
 	switch r.Status {
