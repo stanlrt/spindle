@@ -49,6 +49,7 @@ type Snapshot struct {
 	Total         int       `json:"total"`
 	Batch         string    `json:"batch,omitempty"`
 	Running       []string  `json:"running"`
+	Jobs          []string  `json:"jobs,omitempty"`
 	Next          []string  `json:"next"`
 	CostUSD       *float64  `json:"cost_usd"`
 	CostEstimated bool      `json:"cost_estimated"`
@@ -90,8 +91,8 @@ func Build(prev *Snapshot, rs *state.RunState, d *graph.Decision, live []string,
 		CostEstimated: c.Estimated,
 		CostPartial:   c.Partial,
 		Batch:         batchOf(rs),
-		Running:       runningOf(rs, live),
 	}
+	s.Running, s.Jobs = runningOf(rs, live)
 
 	if d != nil {
 		s.Phase = string(d.Phase)
@@ -146,8 +147,9 @@ func batchOf(rs *state.RunState) string {
 }
 
 // runningOf is the sorted agent steps that run, plus the live command steps,
-// without duplicates.
-func runningOf(rs *state.RunState, live []string) []string {
+// without duplicates. jobs is the sorted command steps it added from live;
+// the agents are the rest.
+func runningOf(rs *state.RunState, live []string) (running, jobs []string) {
 	out := []string{}
 	for id, r := range rs.Steps {
 		if r.State == state.StepRunning && r.Kind == kindAgent && !state.Archived(id) {
@@ -157,10 +159,12 @@ func runningOf(rs *state.RunState, live []string) []string {
 	for _, id := range live {
 		if !slices.Contains(out, id) {
 			out = append(out, id)
+			jobs = append(jobs, id)
 		}
 	}
 	slices.Sort(out)
-	return out
+	slices.Sort(jobs)
+	return out, jobs
 }
 
 // nextOf lists the ready steps in order, skipping auto steps and steps that

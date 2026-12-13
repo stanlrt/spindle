@@ -352,3 +352,40 @@ func TestShowsSpindleByBinaryName(t *testing.T) {
 		}
 	}
 }
+
+// TestCommandStatusline: a command line is type "command" or "" with a
+// non-empty command; anything else is not ok.
+func TestCommandStatusline(t *testing.T) {
+	cases := []struct {
+		name, statusLine string
+		wantCmd          string
+		wantOK           bool
+	}{
+		{"no statusLine", ``, "", false},
+		{"command type", `{"type":"command","command":"node a.js"}`, "node a.js", true},
+		{"empty type", `{"command":"node a.js"}`, "node a.js", true},
+		{"empty command", `{"type":"command","command":""}`, "", false},
+		{"no command", `{"type":"command"}`, "", false},
+		{"non-command type", `{"type":"text","command":"node a.js"}`, "node a.js", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "settings.json")
+			src := `{}`
+			if c.statusLine != "" {
+				src = `{"statusLine":` + c.statusLine + `}`
+			}
+			if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			s, err := Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd, ok := s.CommandStatusline()
+			if cmd != c.wantCmd || ok != c.wantOK {
+				t.Errorf("CommandStatusline() = (%q, %v), want (%q, %v)", cmd, ok, c.wantCmd, c.wantOK)
+			}
+		})
+	}
+}

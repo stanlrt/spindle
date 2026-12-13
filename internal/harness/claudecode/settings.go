@@ -376,6 +376,22 @@ func (s *Settings) StatusLine() (typ, command string, ok bool) {
 	return typ, command, true
 }
 
+// IsCommandType reports whether a statusLine type is a command line: "command",
+// or "" (Claude Code's default). It is the one place this rule lives.
+func IsCommandType(typ string) bool {
+	return typ == "command" || typ == ""
+}
+
+// CommandStatusline returns the statusLine command and true when statusLine
+// is a command line with a non-empty command (see IsCommandType). Only doctor
+// calls it, to decide whether the user's own command statusline embeds spindle.
+// Install applies the same rule through IsCommandType, because it needs typ
+// for its note.
+func (s *Settings) CommandStatusline() (cmd string, ok bool) {
+	typ, cmd, has := s.StatusLine()
+	return cmd, has && IsCommandType(typ) && cmd != ""
+}
+
 // SetStatusLineCommand sets statusLine to {"type":"command","command":...},
 // keeping other statusLine keys.
 func (s *Settings) SetStatusLineCommand(command string) {

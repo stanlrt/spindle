@@ -484,7 +484,9 @@ human's return, never by a timer:
   under the run's engine lock, the engine rewrites `.spindle/status.json`
   (temp file and rename; skipped when only the time would change) with
   `schema`, `run`, `active`, `outcome`, `updated`, `phase`, `alert`,
-  `percent`, `done`, `total`, `batch`, `running`, `next` and `cost_usd`.
+  `percent`, `done`, `total`, `batch`, `running` (agent and job steps),
+  `jobs` (the live command steps among `running`; left out when there are
+  none), `next` and `cost_usd`.
   `phase` is the run's top-level state; `alert` is the most urgent nested
   state (needs-you, then an idle job, then a late step, then a queued
   job). The step graph computes both, so renderers hold no logic. `total` may grow as the
@@ -533,7 +535,9 @@ human's return, never by a timer:
   list of known renderers) is left as is, and it skips its own spindle
   segment when `SPINDLE_STATUS_WRAPPED` is set. A harness whose statusline
   is not a shell command gets a native provider from its harness adapter
-  (§10). No tokens.
+  (§10). No tokens. A user statusline that runs `spindle statusline` itself
+  declares `[statusline] embedded = true` in the user config; then install
+  leaves the command alone and doctor accepts it.
 - **Return digest:** where the harness has a prompt-submit hook that can
   add context, the hook runs `spindle status --brief --hook`. It reads the
   harness session id from the hook input, records the prompt time in
@@ -564,20 +568,39 @@ human's return, never by a timer:
 Statusline layout (`spindle status --line`), width from `COLUMNS`
 (unknown means narrow):
 
-- wide (>= 120): `⟳ spindle 63% · batch 4/5 · 3 running · next: review task 11 · $4.10`
-- medium (80-119): `⟳ 63% · b4/5 · ▶3 · next: review 11`
-- narrow (< 80): `⟳ 63% ▶3`
+- wide (>= 120): `◐ spindle ▰▰▰▰▰▰▰▰▱▱ 82% · ◆ batch 3/5 · ●●■ · → implement task 2.1 · $0.41`
+- medium (80-119): `◐ ▰▰▰▰▱ 82% · ◆ b3/5 · ●●■ · → implement 2.1`
+- narrow (< 80): `◐ 82% ●2 ■1`
+- Spinner: frames `◐ ◓ ◑ ◒`; the frame is the clock's Unix seconds mod 4,
+  so it turns between refreshes.
+- Bar: 10 cells wide, 5 cells medium, none narrow; filled cells are
+  round(percent / 10) (wide) or round(percent / 20) (medium); `▰` filled,
+  `▱` empty.
+- Running: agents and jobs show apart. An agent is a running agent step
+  (`●`, green); a job is a live command step such as tests or lint (`■`,
+  yellow). For each kind with 1 to 5 running, outside narrow, the glyph
+  repeats once per step (`●●■`). With more than 5 of a kind, and always in
+  narrow, that kind shows as glyph and count (`●7`, `■2`). A kind with none
+  is left out; with nothing running at all, `○` (grey). No word follows.
 - Alerts replace the normal line at every width, highest first:
-  needs-you `⚠ spindle needs you: <reason>` / `⚠ needs you`; idle
-  `⌛ idle: <reason>` / `⌛ idle`; late
-  `⌛ chase: <reason>` / `⌛ late`; queued `⏸ queued: <reason>` / `⏸ <short>`;
-  done `✓ spindle done` / `✓ done`.
-- Drop order as width shrinks: cost, next-step detail, batch; percent,
-  running count and the alert always stay. Reasons collapse to one line.
-- ASCII fallback (`SPINDLE_ASCII=1`, or `TERM` is `linux` or `dumb`):
-  `*` running, `>` count, `!` needs you, `~` idle or late, `=` queued, `+` done.
-- Colour only on alerts (yellow idle/late/queued, red needs-you).
-  `--color=auto|always|never` (default auto: colour only when stdout is a
+  done `✓ spindle done` / `✓ done`; abandoned `✕ spindle abandoned` /
+  `✕ abandoned`; needs-you `◉ spindle needs you: <reason>` / `◉ needs you`;
+  idle `⧗ idle: <reason>` / `⧗ idle`; late `⧗ chase: <reason>` / `⧗ late`;
+  queued `⏵⏵ queued: <reason>` / `⏵⏵ <short>`. No glyph has an emoji form.
+- Colours (colour off: no escape codes): spinner cyan (36); filled cells and
+  percent grey (90) below 25 %, cyan (36) from 25 % to 89 %, green (32) from
+  90 %; empty cells grey; `◆` batch blue (34); agents green (32); jobs yellow
+  (33); `→` next dim (2); cost magenta (35); `·` separators grey (90). Done
+  bold green (`1;32`); abandoned grey; needs-you red; idle, late and queued
+  yellow.
+- Drop order as width shrinks: cost, next, batch, bar. Percent, running and
+  alerts always stay. Reasons collapse to one line. Width fitting measures
+  the text without colour codes.
+- ASCII fallback (`SPINDLE_ASCII=1`, or `TERM` is `linux` or `dumb`): spinner
+  `| / - \`, bar `#` and `-`, separator `|`, agent `*`, job `%`, nothing running `o`, batch
+  `#`, next `>`, needs-you `!`, done `+`, abandoned `x`, idle and late `~`,
+  queued `=`.
+- `--color=auto|always|never` (default auto: colour only when stdout is a
   terminal); statusline wiring passes `always`, because harness
   statuslines render ANSI colour through a pipe. `NO_COLOR` always wins.
   Outside a run: no output.
@@ -999,6 +1022,8 @@ users  = ["chrome", "headless_shell", "chromium"]
 # exe = "/usr/lib/jvm/java-21/bin/java"
 # arg = "GradleDaemon"               # optional: substring of one argv word
 
+# [statusline]
+# embedded = false  # your statusline runs spindle statusline itself; user file only
 # [[statusline.wrapped]]             # written by the installer, user file only
 # settings = "/abs/path/settings.json"
 # command  = "<the user's original statusline command>"
@@ -1021,7 +1046,8 @@ only `effort` or `escalate_to`.
 `[review]`, `[executor]` (except `pass_env`), `[integration]`, `[merge]`, `[[merge.gate]]`
 and `[status]` layer like every other key, so a repo file overrides the
 user file. `harness`, `[notify]`, `[machine] contain`, `[executor]
-pass_env`, `[processes]` and `[[statusline.wrapped]]` are read only from
+pass_env`, `[processes]`, `[statusline] embedded` and
+`[[statusline.wrapped]]` are read only from
 the built-in defaults and the user file (and `SPINDLE_WEBHOOK_URL`); a repo
 file that sets them is a config error.
 

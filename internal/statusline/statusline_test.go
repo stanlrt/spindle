@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -48,10 +49,23 @@ func TestPlainUsesSessionDir(t *testing.T) {
 	root := runRoot(t)
 	var out bytes.Buffer
 	stdin := strings.NewReader(`{"dir":"` + root + `"}`)
+	// Colour is on (a terminal, no NO_COLOR). The spinner frame follows the
+	// clock, which this package cannot set, so accept any of the four.
 	code := Run(context.Background(), nil, stdin, &out, &bytes.Buffer{}, lookupOf(map[string]string{"COLUMNS": "40"}), t.TempDir(), fakeSessionDir)
-	if code != 0 || out.String() != "⟳ 40% ▶1\n" {
+	if code != 0 || !anySpinnerFrame(out.String(), "\x1b[36m%s\x1b[0m \x1b[36m40%%\x1b[0m \x1b[32m●1\x1b[0m\n") {
 		t.Fatalf("code %d out %q", code, out.String())
 	}
+}
+
+// anySpinnerFrame reports whether got is format with each spinner frame in
+// the %s place.
+func anySpinnerFrame(got, format string) bool {
+	for _, f := range []string{"◐", "◓", "◑", "◒"} {
+		if got == fmt.Sprintf(format, f) {
+			return true
+		}
+	}
+	return false
 }
 
 func TestPlainSilentWhenWrappedOrNoRun(t *testing.T) {
@@ -84,7 +98,7 @@ func TestWrappedAppendsSegmentLastEntryWins(t *testing.T) {
 	var out bytes.Buffer
 	code := Run(context.Background(), []string{"--wrapped", "--settings", settings}, strings.NewReader("{}"), &out, &bytes.Buffer{},
 		lookupOf(map[string]string{"COLUMNS": "40", "NO_COLOR": "1"}), root, fakeSessionDir)
-	if code != 0 || out.String() != "model x\x1b[0m ⟳ 40% ▶1\n" {
+	if code != 0 || !anySpinnerFrame(out.String(), "model x\x1b[0m %s 40%% ●1\n") {
 		t.Fatalf("code %d out %q", code, out.String())
 	}
 }

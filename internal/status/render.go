@@ -2,6 +2,7 @@ package status
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -16,15 +17,18 @@ import (
 var clock = time.Now
 
 // LineEnv is what the statusline depends on besides the snapshot. Width is
-// the terminal columns; 0 means unknown, which is the narrow tier.
+// the terminal columns; 0 means unknown, which is the narrow tier. Frame
+// picks the spinner frame; glyphs.spin reduces it modulo the frame count.
 type LineEnv struct {
 	Width int
 	ASCII bool
 	Color bool
+	Frame int
 }
 
-// LineEnvFor reads COLUMNS, SPINDLE_ASCII, TERM and NO_COLOR through lookup.
-// tty says whether stdout is a terminal; colour needs one.
+// LineEnvFor reads COLUMNS, SPINDLE_ASCII, TERM and NO_COLOR through lookup,
+// and sets Frame from the clock. tty says whether stdout is a terminal;
+// colour needs one.
 func LineEnvFor(lookup func(string) (string, bool), tty bool) LineEnv {
 	var e LineEnv
 	if v, ok := lookup("COLUMNS"); ok {
@@ -40,6 +44,7 @@ func LineEnvFor(lookup func(string) (string, bool), tty bool) LineEnv {
 	}
 	_, noColor := lookup("NO_COLOR")
 	e.Color = tty && !noColor
+	e.Frame = int(clock().Unix())
 	return e
 }
 
@@ -62,24 +67,117 @@ func tierOf(width int) tier {
 	}
 }
 
+// glyphs is the symbol set. The batch and next prefixes keep their space.
 type glyphs struct {
-	run, count, sep, needs, late, queued, done, abandoned string
-	ascii                                                 bool
+	frames                                       []string
+	filled, empty, batch, next, agent, job, none string
+	sep, needs, late, queued, done, abandoned    string
+	ascii                                        bool
 }
 
 func glyphSet(ascii bool) glyphs {
 	if ascii {
-		return glyphs{run: "*", count: ">", sep: "|", needs: "!", late: "~", queued: "=", done: "+", abandoned: "x", ascii: true}
+		return glyphs{frames: []string{"|", "/", "-", `\`}, filled: "#", empty: "-", batch: "# ", next: "> ",
+			agent: "*", job: "%", none: "o", sep: "|", needs: "!", late: "~", queued: "=", done: "+", abandoned: "x", ascii: true}
 	}
-	return glyphs{run: "⟳", count: "▶", sep: "·", needs: "⚠", late: "⌛", queued: "⏸", done: "✓", abandoned: "✗"}
+	return glyphs{frames: []string{"◐", "◓", "◑", "◒"}, filled: "▰", empty: "▱", batch: "◆ ", next: "→ ",
+		agent: "●", job: "■", none: "○", sep: "·", needs: "◉", late: "⧗", queued: "⏵⏵", done: "✓", abandoned: "✕"}
 }
 
-// ANSI colour codes, used on alert lines only.
+// spin is the spinner glyph for frame.
+func (g glyphs) spin(frame int) string {
+	n := len(g.frames)
+	return g.frames[((frame%n)+n)%n]
+}
+
+// ANSI colour codes. A coloured part is code + text + ansiReset.
 const (
-	ansiRed    = "\x1b[31m"
-	ansiYellow = "\x1b[33m"
-	ansiReset  = "\x1b[0m"
+	ansiRed       = "\x1b[31m"
+	ansiGreen     = "\x1b[32m"
+	ansiYellow    = "\x1b[33m"
+	ansiBlue      = "\x1b[34m"
+	ansiMagenta   = "\x1b[35m"
+	ansiCyan      = "\x1b[36m"
+	ansiGrey      = "\x1b[90m"
+	ansiDim       = "\x1b[2m"
+	ansiBoldGreen = "\x1b[1;32m"
+	ansiReset     = "\x1b[0m"
 )
+
+// seg is a run of text in one colour; an empty code leaves it plain.
+type seg struct{ text, code string }
+
+// line is a statusline in segments. Its fit is measured on the plain text;
+// the colour codes come last.
+type line []seg
+
+func (l line) plain() string {
+	var b strings.Builder
+	for _, s := range l {
+		b.WriteString(s.text)
+	}
+	return b.String()
+}
+
+// paint adds the colour codes when on is set.
+func (l line) paint(on bool) string {
+	var b strings.Builder
+	for _, s := range l {
+		if on && s.code != "" && s.text != "" {
+			b.WriteString(s.code + s.text + ansiReset)
+		} else {
+			b.WriteString(s.text)
+		}
+	}
+	return b.String()
+}
+
+// cut keeps the first n cells of l, colour included.
+func (l line) cut(n int) line {
+	var out line
+	for _, s := range l {
+		if n <= 0 {
+			break
+		}
+		if w := termwidth.Width(s.text); w <= n {
+			out = append(out, s)
+			n -= w
+			continue
+		}
+		out = append(out, seg{cutRunes(s.text, n), s.code})
+		break
+	}
+	return out
+}
+
+// fit cuts l to width, ending with "..." when it can. A width of 0 means no
+// limit.
+func (l line) fit(width int) line {
+	if l.fits(width) {
+		return l
+	}
+	if width > 3 {
+		return append(l.cut(width-3), seg{"...", ""})
+	}
+	return l.cut(width)
+}
+
+// fits reports whether l fits in width columns. A width of 0 means no limit.
+func (l line) fits(width int) bool {
+	return width <= 0 || termwidth.Width(l.plain()) <= width
+}
+
+// joinLine joins parts with sep.
+func joinLine(parts []line, sep line) line {
+	var out line
+	for i, p := range parts {
+		if i > 0 {
+			out = append(out, sep...)
+		}
+		out = append(out, p...)
+	}
+	return out
+}
 
 // RenderLine formats s as the statusline for env (spec §3.9, statusline
 // layout). It is "" outside a run: nil, inactive, or inactive without the
@@ -95,80 +193,159 @@ func RenderLine(s *Snapshot, env LineEnv) string {
 		if s.Phase != string(graph.RunFinished) {
 			return ""
 		}
-		glyph, word := g.done, "spindle done"
+		glyph, word, code := g.done, "spindle done", ansiBoldGreen
 		if s.Outcome == string(model.StatusAbandoned) {
-			glyph, word = g.abandoned, "spindle abandoned"
+			glyph, word, code = g.abandoned, "spindle abandoned", ansiGrey
 		}
 		if t == tierNarrow {
 			word = strings.TrimPrefix(word, "spindle ")
 		}
-		return capRunes(glyph+" "+word, env.Width)
+		return line{{capRunes(glyph+" "+word, env.Width), code}}.paint(env.Color)
 	}
 	if s.Alert != nil {
-		line, color := alertLine(s.Alert, t, g, env.Width)
-		if env.Color && color != "" {
-			return color + line + ansiReset
-		}
-		return line
+		text, color := alertLine(s.Alert, t, g, env.Width)
+		return line{{text, color}}.paint(env.Color)
 	}
-	return normalLine(s, t, g, env.Width)
+	return normalLine(s, t, g, env)
 }
 
-// normalLine is the percent, running count and, when there is room, batch,
-// next step and cost. Drop order: cost, next step, batch.
-func normalLine(s *Snapshot, t tier, g glyphs, width int) string {
-	pct := fmt.Sprintf("%d%%", s.Percent)
-	if t == tierNarrow {
-		return capRunes(g.run+" "+pct+" "+g.count+strconv.Itoa(len(s.Running)), width)
-	}
-	head := g.run + " " + pct
-	running := g.count + strconv.Itoa(len(s.Running))
-	if t == tierWide {
-		head = g.run + " spindle " + pct
-		running = strconv.Itoa(len(s.Running)) + " running"
-	}
-	batch := ""
-	if s.Batch != "" {
-		batch = "b" + s.Batch
-		if t == tierWide {
-			batch = "batch " + s.Batch
+// normalLine is the spinner, the bar (wide and medium), the percent, the
+// agent and job glyphs and, when there is room, batch, next step and cost.
+// Drop order: cost, next step, batch, bar. The fit is checked on plain text,
+// then the colour is added.
+func normalLine(s *Snapshot, t tier, g glyphs, env LineEnv) string {
+	running := runningLine(s, t, g)
+	var batch, next, cost line
+	if t != tierNarrow {
+		if s.Batch != "" {
+			text := g.batch + "b" + s.Batch
+			if t == tierWide {
+				text = g.batch + "batch " + s.Batch
+			}
+			batch = line{{text, ansiBlue}}
+		}
+		if len(s.Next) > 0 {
+			next = line{{g.next + friendly(s.Next[0], t == tierWide), ansiDim}}
 		}
 	}
-	next := ""
-	if len(s.Next) > 0 {
-		next = "next: " + friendly(s.Next[0], t == tierWide)
-	}
-	cost := ""
 	if t == tierWide && s.CostUSD != nil {
-		cost = fmt.Sprintf("$%.2f", *s.CostUSD)
+		text := fmt.Sprintf("$%.2f", *s.CostUSD)
 		if s.CostEstimated {
-			cost += "~"
+			text += "~"
 		}
 		if s.CostPartial {
-			cost += "+"
+			text += "+"
 		}
+		cost = line{{text, ansiMagenta}}
 	}
-	// (batch, next, cost) kept, in drop order.
-	states := [][3]bool{{true, true, true}, {true, true, false}, {true, false, false}, {false, false, false}}
-	var line string
-	for _, keep := range states {
-		parts := []string{head}
-		if keep[0] && batch != "" {
+	sep := line{{" ", ""}, {g.sep, ansiGrey}, {" ", ""}}
+	if t == tierNarrow {
+		sep = line{{" ", ""}}
+	}
+	var out line
+	// stage n drops the first n of: cost, next, batch, bar.
+	for stage := 0; stage <= 4; stage++ {
+		parts := []line{headLine(s, t, g, env.Frame, stage < 4)}
+		if batch != nil && stage < 3 {
 			parts = append(parts, batch)
 		}
 		parts = append(parts, running)
-		if keep[1] && next != "" {
+		if next != nil && stage < 2 {
 			parts = append(parts, next)
 		}
-		if keep[2] && cost != "" {
+		if cost != nil && stage < 1 {
 			parts = append(parts, cost)
 		}
-		line = strings.Join(parts, " "+g.sep+" ")
-		if width <= 0 || termwidth.Width(line) <= width {
-			return line
+		out = joinLine(parts, sep)
+		if out.fits(env.Width) {
+			return out.paint(env.Color)
 		}
 	}
-	return capRunes(line, width)
+	return out.fit(env.Width).paint(env.Color)
+}
+
+// headLine is the spinner, the bar when bar is set and the tier has one, and
+// the percent. Wide: "◐ spindle ▰▰▰▰▰▰▰▰▱▱ 82%"; medium: "◐ ▰▰▰▰▱ 82%";
+// narrow: "◐ 82%".
+func headLine(s *Snapshot, t tier, g glyphs, frame int, bar bool) line {
+	pc := percentCode(s.Percent)
+	pct := seg{fmt.Sprintf("%d%%", s.Percent), pc}
+	l := line{{g.spin(frame), ansiCyan}}
+	cells := barCellsMedium
+	switch t {
+	case tierNarrow:
+		return append(l, seg{" ", ""}, pct)
+	case tierWide:
+		l = append(l, seg{" spindle ", ""})
+		cells = barCellsWide
+	case tierMedium:
+		l = append(l, seg{" ", ""})
+	}
+	if bar {
+		n := min(max((s.Percent*cells+50)/100, 0), cells)
+		l = append(l, seg{strings.Repeat(g.filled, n), pc}, seg{strings.Repeat(g.empty, cells-n), ansiGrey}, seg{" ", ""})
+	}
+	return append(l, pct)
+}
+
+// percentCode colours the bar and the percent: grey below 25, cyan to 89,
+// green from 90.
+func percentCode(p int) string {
+	switch {
+	case p >= 90:
+		return ansiGreen
+	case p >= 25:
+		return ansiCyan
+	default:
+		return ansiGrey
+	}
+}
+
+// Bar widths in cells: wide and medium tiers. Narrow has no bar.
+const (
+	barCellsWide   = 10
+	barCellsMedium = 5
+)
+
+// maxRepeatGlyphs is the most glyphs a kind repeats before it shows a count.
+const maxRepeatGlyphs = 5
+
+// runningLine is the agent glyph repeated per agent, then the job glyph
+// repeated per job, when a kind has 1 to 5 and the tier is not narrow.
+// Otherwise a kind is its glyph and count. When either kind is a count, the
+// kinds join with one space at every tier; otherwise they join with none.
+// "○" when nothing runs.
+func runningLine(s *Snapshot, t tier, g glyphs) line {
+	jobs := 0
+	for _, id := range s.Running {
+		if slices.Contains(s.Jobs, id) {
+			jobs++
+		}
+	}
+	agents := len(s.Running) - jobs
+	if agents+jobs == 0 {
+		return line{{g.none, ansiGrey}}
+	}
+	kinds := []struct {
+		n           int
+		glyph, code string
+	}{{agents, g.agent, ansiGreen}, {jobs, g.job, ansiYellow}}
+	counted := t == tierNarrow || agents > maxRepeatGlyphs || jobs > maxRepeatGlyphs
+	var l line
+	for _, k := range kinds {
+		if k.n == 0 {
+			continue
+		}
+		text := strings.Repeat(k.glyph, k.n)
+		if t == tierNarrow || k.n > maxRepeatGlyphs {
+			text = k.glyph + strconv.Itoa(k.n)
+		}
+		if counted && len(l) > 0 {
+			l = append(l, seg{" ", ""})
+		}
+		l = append(l, seg{text, k.code})
+	}
+	return l
 }
 
 // alertLine is the alert form of the line and its colour ("" for none).
@@ -205,19 +382,19 @@ func fitAlert(glyph, label, reason string, width int) string {
 	if glyph != "" {
 		head = glyph + " " + label
 	}
-	line := head
+	text := head
 	if reason != "" {
-		line += ": " + reason
+		text += ": " + reason
 	}
-	if width <= 0 || termwidth.Width(line) <= width {
-		return line
+	if width <= 0 || termwidth.Width(text) <= width {
+		return text
 	}
 	if reason != "" {
 		if room := width - termwidth.Width(head+": ") - 3; room >= 1 {
 			return head + ": " + cutRunes(reason, room) + "..."
 		}
 	}
-	return capRunes(line, width)
+	return capRunes(text, width)
 }
 
 // friendly shows a task step id as "review task 11" (wide) or "review 11".
@@ -238,16 +415,10 @@ func friendly(id string, wide bool) string {
 	return step + " " + n
 }
 
-// capRunes cuts s to width runes, ending with "..." when it can. A width
+// capRunes cuts s to width cells, ending with "..." when it can. A width
 // of 0 means no limit.
 func capRunes(s string, width int) string {
-	if width <= 0 || termwidth.Width(s) <= width {
-		return s
-	}
-	if width > 3 {
-		return cutRunes(s, width-3) + "..."
-	}
-	return cutRunes(s, width)
+	return line{{s, ""}}.fit(width).plain()
 }
 
 func cutRunes(s string, n int) string {
