@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -97,6 +98,7 @@ func (p *pass) markRunning(d *graph.Decision) error {
 		}
 		if s.Kind == model.StepKindAgent {
 			if err := p.writeBrief(a, rec, tree); err != nil {
+				p.note(s.ID, s.Task, "brief for %s not built: %v", s.ID, err)
 				return fmt.Errorf("%s: %w", s.ID, err)
 			}
 			if isWriter(s.Role) {
@@ -167,6 +169,10 @@ func (p *pass) writeBrief(a *graph.Action, rec *state.StepRecord, tree string) e
 	case model.RoleImplementer, model.RoleFixer, model.RolePlanReviewer, model.RoleUIText,
 		model.RoleUIVision, model.RolePlanConsultant, model.RoleController:
 		// No review package for these roles.
+	}
+	if isWriter(s.Role) && task != nil && task.Test != "" {
+		parts = append(parts, "## Run\n\n"+graph.RunLine(s.ID, p.cfg.Commands.ShellArgv(runtime.GOOS), task.Test)+
+			"\n\nCopy this line; never type a step id.")
 	}
 	path := p.store.BriefPath(s.ID, rec.Attempt)
 	if err := os.WriteFile(path, []byte(strings.Join(parts, "\n\n")+"\n"), 0o644); err != nil {
@@ -263,21 +269,22 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 	if err != nil {
 		return err
 	}
-	for _, j := range all {
-		if j.Step == stepID && jobs.Alive(j) {
-			return fmt.Errorf("step %s has a live job %s (spindle stop %s)", stepID, j.ID, j.ID)
-		}
-	}
-	procs, err := jobs.Tagged(p.store.JobsDir(), jobs.Selector{Run: jobs.RunToken(p.root, p.rs.ID), Step: stepID})
+	liveJobs, livePIDs, err := stepLiveWork(p.store, p.root, p.rs.ID, p.cfg, stepID)
 	if err != nil {
 		return err
 	}
-	if left := jobs.Unspared(procs, sparesOf(p.cfg)); len(left) > 0 {
-		pids := make([]string, len(left))
-		for i, l := range left {
-			pids[i] = strconv.Itoa(l.PID)
+	if len(liveJobs) > 0 {
+		return fmt.Errorf("step %s has a live job %s (spindle stop %s)", stepID, liveJobs[0], liveJobs[0])
+	}
+	if len(livePIDs) > 0 {
+		pids := make([]string, len(livePIDs))
+		for i, pid := range livePIDs {
+			pids[i] = strconv.Itoa(pid)
 		}
 		return fmt.Errorf("step %s still has processes: %s (spindle stop --step %s)", stepID, strings.Join(pids, ", "), stepID)
+	}
+	if opts, err = p.withFacts(stepID, opts); err != nil {
+		return err
 	}
 
 	var answer *answerInfo
@@ -328,6 +335,7 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 		}
 	}
 	p.finishRecord(rec, rep)
+	p.ledgers(frictionEvents(rec, rep))
 	if rec.Kind == model.StepKindAgent {
 		endMootChase(p, stepID)
 	}
@@ -379,6 +387,57 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 	}
 	p.writeStatus(nil, nil)
 	return nil
+}
+
+// withFacts fills the agent id and token counts opts leaves out from the
+// facts the harness stored for step (S0.2). A given flag that differs from a
+// stored fact is refused. Each count is compared with the fact of the same
+// name only: a total and a split are not compared, since a harness total may
+// count tokens the split does not.
+func (p *pass) withFacts(step string, opts DoneOpts) (DoneOpts, error) {
+	f, ok, err := p.store.ReadFacts(step)
+	if err != nil || !ok {
+		return opts, err
+	}
+	switch {
+	case opts.AgentID == "":
+		opts.AgentID = f.AgentID
+	case f.AgentID != "" && f.AgentID != opts.AgentID:
+		return opts, fmt.Errorf("--agent-id %s does not match the observed %s", opts.AgentID, f.AgentID)
+	}
+	for _, c := range []struct {
+		flag     string
+		given    **int
+		observed *int
+	}{
+		{"--input-tokens", &opts.InputTokens, f.InputTokens},
+		{"--output-tokens", &opts.OutputTokens, f.OutputTokens},
+		{"--tokens", &opts.Tokens, f.Tokens},
+	} {
+		switch {
+		case c.observed == nil:
+			// Nothing observed: the flag, if any, stands.
+		case *c.given == nil:
+			v := *c.observed
+			*c.given = &v
+		case **c.given != *c.observed:
+			return opts, fmt.Errorf("%s %d does not match the observed %d", c.flag, **c.given, *c.observed)
+		}
+	}
+	return opts, nil
+}
+
+// frictionEvents turns each friction entry of rep into one friction ledger
+// event of rec's step.
+func frictionEvents(rec *state.StepRecord, rep *report.Report) []state.LedgerEvent {
+	if rep == nil {
+		return nil
+	}
+	evs := make([]state.LedgerEvent, 0, len(rep.Friction))
+	for _, text := range rep.Friction {
+		evs = append(evs, state.LedgerEvent{Kind: state.KindFriction, Step: rec.ID, Task: rec.Task, Text: text})
+	}
+	return evs
 }
 
 func statusList(ss []model.Status) string {
@@ -670,8 +729,11 @@ func (p *pass) writeSummary(end time.Time) error {
 	}
 	if evs, err := p.store.ReadLedger(); err == nil {
 		for _, ev := range evs {
-			if ev.Kind == state.KindEscalation {
+			switch ev.Kind {
+			case state.KindEscalation:
 				s.Escalations++
+			case state.KindFriction:
+				s.Friction = append(s.Friction, ev.Step+": "+ev.Text)
 			}
 		}
 	}
