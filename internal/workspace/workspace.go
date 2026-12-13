@@ -85,9 +85,10 @@ func CurrentRunDir(root string) (dir string, ok bool, err error) {
 	return filepath.Join(abs, Dir, "runs", id), true, nil
 }
 
-// HistoryDir returns the history directory of the main checkout, which
-// survives worktree removal: <main>/.spindle/history/, created on demand.
-func HistoryDir(root string) (string, error) {
+// HistoryPath returns the history directory path of the main checkout,
+// which survives worktree removal: <main>/.spindle/history/. It creates
+// nothing and the directory may not exist.
+func HistoryPath(root string) (string, error) {
 	bare, err := gitOut(root, "rev-parse", "--is-bare-repository")
 	if err != nil {
 		return "", err
@@ -99,11 +100,19 @@ func HistoryDir(root string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	main := filepath.Dir(common)
-	if _, err := Ensure(main); err != nil {
+	return filepath.Join(filepath.Dir(common), Dir, "history"), nil
+}
+
+// HistoryDir returns HistoryPath(root), creating the workspace and the
+// history directory on demand.
+func HistoryDir(root string) (string, error) {
+	hist, err := HistoryPath(root)
+	if err != nil {
 		return "", err
 	}
-	hist := filepath.Join(main, Dir, "history")
+	if _, err := Ensure(filepath.Dir(filepath.Dir(hist))); err != nil {
+		return "", err
+	}
 	if err := os.MkdirAll(hist, 0o755); err != nil {
 		return "", fmt.Errorf("workspace: create history: %w", err)
 	}

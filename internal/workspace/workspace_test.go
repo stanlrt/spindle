@@ -181,6 +181,42 @@ func TestHistoryDirFromMainCheckout(t *testing.T) {
 	}
 }
 
+func TestHistoryPathCreatesNothingHistoryDirCreates(t *testing.T) {
+	main := newRepo(t)
+	want := filepath.Join(main, Dir, "history")
+
+	got, err := HistoryPath(main)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Errorf("HistoryPath = %q, want %q", got, want)
+	}
+	if _, err := os.Stat(filepath.Join(main, Dir)); !os.IsNotExist(err) {
+		t.Errorf("HistoryPath created %s (err=%v)", Dir, err)
+	}
+
+	dir, err := HistoryDir(main)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dir != want {
+		t.Errorf("HistoryDir = %q, want %q", dir, want)
+	}
+	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+		t.Errorf("HistoryDir did not create history dir: %v", err)
+	}
+}
+
+func TestHistoryPathBareRepoIsError(t *testing.T) {
+	gitEnv(t)
+	bare := t.TempDir()
+	runGit(t, bare, "init", "-q", "--bare")
+	if _, err := HistoryPath(bare); err == nil {
+		t.Errorf("HistoryPath(bare) = nil error, want error")
+	}
+}
+
 func TestHistoryDirBareRepoIsError(t *testing.T) {
 	gitEnv(t)
 	bare := t.TempDir()
