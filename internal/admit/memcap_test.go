@@ -45,13 +45,9 @@ func TestMemoryCapKB(t *testing.T) {
 }
 
 func TestScopeMode(t *testing.T) {
-	yes, no := true, false
-	for name, tc := range map[string]struct {
-		in   *bool
-		want string
-	}{"nil": {nil, "auto"}, "true": {&yes, "on"}, "false": {&no, "off"}} {
-		if got := scopeMode(tc.in); got != tc.want {
-			t.Errorf("%s: %q, want %q", name, got, tc.want)
+	for in, want := range map[string]string{"on": "on", "off": "off", "auto": "auto", "": "auto"} {
+		if got := scopeMode(in); got != want {
+			t.Errorf("%q: %q, want %q", in, got, want)
 		}
 	}
 }

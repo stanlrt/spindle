@@ -18,18 +18,23 @@ var t0 = time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
 func at(min int) time.Time { return t0.Add(time.Duration(min) * time.Minute) }
 
 func testCfg() *config.Config {
-	ladder := []string{"advisor", "sonnet", "opus"}
+	ladder := []string{"advisor", "mid", "strong"}
 	return &config.Config{
 		Harness: "claude-code",
-		Models: map[string]map[string]config.ModelChoice{"claude-code": {
-			"implementer":       {Model: "haiku", EscalateTo: ladder},
-			"fixer":             {Model: "haiku", EscalateTo: ladder},
-			"plan_reviewer":     {Model: "opus"},
-			"task_reviewer":     {Model: "opus"},
-			"final_reviewer":    {Model: "opus"},
-			"refactor_reviewer": {Model: "opus"},
-			"plan_consultant":   {Model: "opus"},
-		}},
+		Harnesses: map[string]config.HarnessEntry{"claude-code": {Tiers: map[string]config.TierModel{
+			"fast":   {Model: "haiku"},
+			"mid":    {Model: "sonnet"},
+			"strong": {Model: "opus"},
+		}}},
+		Roles: map[string]config.RoleChoice{
+			"implementer":       {Tier: "fast", EscalateTo: ladder},
+			"fixer":             {Tier: "fast", EscalateTo: ladder},
+			"plan_reviewer":     {Tier: "strong"},
+			"task_reviewer":     {Tier: "strong"},
+			"final_reviewer":    {Tier: "strong"},
+			"refactor_reviewer": {Tier: "strong"},
+			"plan_consultant":   {Tier: "strong"},
+		},
 		Thresholds: config.Thresholds{MaxFixRounds: 5, MaxFixWaves: 3, MaxContextRounds: 2},
 		Deadlines:  config.Deadlines{AgentMinutes: 30, JobMinutes: 20, QueueMinutes: 30},
 		Gates: map[string][]config.Gate{

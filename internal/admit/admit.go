@@ -585,15 +585,13 @@ func memoryCapKB(s Sample, c *Cost, l Limits) int64 {
 	return min(int64(math.Max(peak*capMarginFactor, peak+capMarginKB)), clamp)
 }
 
-// scopeMode maps [machine] systemd_scope to the jobs scope mode.
-func scopeMode(systemdScope *bool) string {
-	switch {
-	case systemdScope == nil:
-		return "auto"
-	case *systemdScope:
-		return "on"
+// scopeMode maps [machine] contain to the jobs scope mode: "on" and "off"
+// pass through, anything else is "auto".
+func scopeMode(contain string) string {
+	if contain == "on" || contain == "off" {
+		return contain
 	}
-	return "off"
+	return "auto"
 }
 
 // insideAliveJob reports whether j was started inside the process tree of an
@@ -636,7 +634,7 @@ func admitJob(ctx context.Context, j *jobs.Job) error {
 	// The scope never depends on admission succeeding: when the admission
 	// layer fails open, the job still runs in its scope, capped by the host
 	// floor alone.
-	j.ScopeMode = scopeMode(machine.SystemdScope)
+	j.ScopeMode = scopeMode(machine.Contain)
 	j.MemoryMaxKB = memoryCapKB(s, nil, l)
 	runDir, err := runningDirFn()
 	if err != nil {

@@ -384,16 +384,8 @@ func (w *walker) deadline() time.Time {
 // modelFor fills the model, effort and advisor flag of a step. The writer
 // ladder is indexed by tier; on the advisor rung the model is the base model.
 func (w *walker) modelFor(s model.Step, role model.Role, files []string, tier int) model.Step {
-	choice := w.in.Cfg.ModelFor(role, files)
-	s.Model, s.Effort = choice.Model, choice.Effort
-	if ladder := w.in.Cfg.Ladder(role, files); len(ladder) > 0 {
-		rung := ladder[min(tier, len(ladder)-1)]
-		if rung == advisorRung {
-			s.Model, s.Advisor = ladder[0], true
-		} else {
-			s.Model = rung
-		}
-	}
+	r := w.in.Cfg.Resolve(role, files, tier)
+	s.Model, s.Effort, s.Advisor = r.Model, r.Effort, r.Advisor
 	return s
 }
 

@@ -29,10 +29,10 @@ func TestStartTier(t *testing.T) {
 	}{
 		{"no tags", mk(true, nil), 0},
 		{"unlisted tag", mk(true, nil, model.RiskSecurity), 1},
-		{"tag mapped to top rung", mk(true, map[model.RiskTag]string{model.RiskSecurity: "opus"}, model.RiskSecurity), 3},
-		{"two tags take the higher", mk(true, map[model.RiskTag]string{model.RiskSecurity: "opus", model.RiskConcurrency: "sonnet"}, model.RiskConcurrency, model.RiskSecurity), 3},
+		{"tag mapped to top rung", mk(true, map[model.RiskTag]string{model.RiskSecurity: "strong"}, model.RiskSecurity), 3},
+		{"two tags take the higher", mk(true, map[model.RiskTag]string{model.RiskSecurity: "strong", model.RiskConcurrency: "mid"}, model.RiskConcurrency, model.RiskSecurity), 3},
 		{"mapped rung absent from ladder", mk(false, map[model.RiskTag]string{model.RiskSecurity: "advisor"}, model.RiskSecurity), 1},
-		{"mapped to base", mk(true, map[model.RiskTag]string{model.RiskSecurity: "haiku"}, model.RiskSecurity), 0},
+		{"mapped to base", mk(true, map[model.RiskTag]string{model.RiskSecurity: "fast"}, model.RiskSecurity), 0},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -43,9 +43,9 @@ func TestStartTier(t *testing.T) {
 	}
 	t.Run("one-rung ladder", func(t *testing.T) {
 		cfg := testCfg()
-		c := cfg.Models["claude-code"]["implementer"]
+		c := cfg.Roles["implementer"]
 		c.EscalateTo = []string{}
-		cfg.Models["claude-code"]["implementer"] = c
+		cfg.Roles["implementer"] = c
 		if got := StartTier(cfg, &plan.Task{Risk: []model.RiskTag{model.RiskSecurity}}); got != 0 {
 			t.Errorf("StartTier = %d, want 0", got)
 		}
@@ -848,8 +848,8 @@ func TestDecideQuestionBlocking(t *testing.T) {
 
 func TestApplyFixerLadderClamp(t *testing.T) {
 	cfg := testCfg()
-	cfg.Models["claude-code"]["fixer"] = config.ModelChoice{Model: "haiku", EscalateTo: []string{"sonnet"}} // 2 rungs
-	run := newRun(state.ItemState{Tier: 3})                                                                 // the implementer ladder (3 rungs) got it past the fixer ladder
+	cfg.Roles["fixer"] = config.RoleChoice{Tier: "fast", EscalateTo: []string{"mid"}} // 2 rungs
+	run := newRun(state.ItemState{Tier: 3})                                           // the implementer ladder (3 rungs) got it past the fixer ladder
 	Apply(run, rec("task-1/review", model.StatusFail, 1), nil, cfg, nil)
 	if it := run.Items["1"]; it.Tier != 1 || it.FailedAtTier != 1 || it.Rounds != 1 {
 		t.Fatalf("after first failed review: %+v, want tier clamped to 1", *it)
@@ -906,8 +906,8 @@ func TestDecideRedGateWithoutLogNeverFinishes(t *testing.T) {
 
 func TestApplyFixerLadderClampUsesFiles(t *testing.T) {
 	cfg := testCfg()
-	cfg.Overrides = []config.Override{{Paths: []string{"a.go"},
-		Roles: map[string]config.ModelChoice{"fixer": {EscalateTo: []string{"sonnet"}}}}} // 2 rungs for a.go
+	cfg.RoleOverrides = []config.RoleOverride{{Paths: []string{"a.go"},
+		Roles: map[string]config.RoleChoice{"fixer": {EscalateTo: []string{"mid"}}}}} // 2 rungs for a.go
 	run := newRun(state.ItemState{Tier: 2})
 	Apply(run, rec("task-1/review", model.StatusFail, 1), nil, cfg, []string{"a.go"})
 	if it := run.Items["1"]; it.Tier != 1 {
@@ -924,5 +924,21 @@ func TestApplyFixerLadderClampUsesFiles(t *testing.T) {
 	Apply(run, rec("task-1/review", model.StatusFail, 1), nil, cfg, []string{"b.go"})
 	if it := run.Items["1"]; it.Tier != 2 {
 		t.Errorf("tier = %d, want 2", it.Tier)
+	}
+}
+
+func TestResolvedModelOnWriterRungs(t *testing.T) {
+	in := baseInput()
+	in.Cfg.Capabilities.Advisor = true
+	w := &walker{in: in}
+	for _, tc := range []struct {
+		tier    int
+		model   string
+		advisor bool
+	}{{0, "haiku", false}, {1, "haiku", true}, {2, "sonnet", false}, {3, "opus", false}} {
+		s := w.modelFor(model.Step{}, model.RoleImplementer, []string{"a.go"}, tc.tier)
+		if s.Model != tc.model || s.Advisor != tc.advisor {
+			t.Errorf("tier %d: model %q advisor %v, want %q %v", tc.tier, s.Model, s.Advisor, tc.model, tc.advisor)
+		}
 	}
 }
