@@ -1006,6 +1006,24 @@ task fails.
 2. Copilot Pro subscription needed to test model-per-role on Copilot CLI.
 3. UNVERIFIED harness facts in §10.2, settled by CI smoke tests.
 
+- **Packs (after v1).** Use-case packs (frontend, backend, infra/CI, later
+  library and data) add to the one core flow, never fork it. The engine
+  activates a pack from path classes in the diff, never a model choice. A
+  pack is data plus text: extra planning artifacts (frontend: user flows as
+  statecharts, which UI checks test against), extra graph steps and gates,
+  template fragments, config defaults. v1 builds no pack code; it keeps the
+  seams pack-ready: path classes, gates per class, templates resolved by
+  name, layered config. Start with two packs before any general plugin API.
+- **Design principles (v1, order of work 3).** A repo design-principles
+  file, on by default and tunable per repo, tells the planner to model
+  stateful behaviour explicitly (FSM or statechart for lifecycles, Petri
+  nets for concurrency and shared resources, transition tables as data)
+  and to keep code highly structured. The plan reviewer and the refactor
+  reviewer flag implicit state machines (boolean-flag soup, status strings
+  compared across files). Implementer briefs carry the chosen structure;
+  implementers do not choose it. Spindle's own item lifecycle (transition
+  table, completeness test, generated diagram) is the reference example.
+
 ## 14. Order of work
 
 1. This spec (done).
