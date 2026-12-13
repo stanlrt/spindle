@@ -25,6 +25,11 @@ func r3parent(id string) tk { return tk{id, "P" + id, "", "risk = []\n"} }
 // and answers the plan review. It returns the decision after the review.
 func (e *env) dropTask2(write func(), then ...tk) graph.Decision {
 	e.t.Helper()
+	// The drift keeps task-2.1/implement running (only its late result
+	// archives it), so 1.1 and 2.1 hold two writer slots and the inheritors
+	// need room beside them. These tests are about inheritance, not writer
+	// admission, so the cap lifts to 4.
+	userMaxWriters(e.t, 4)
 	e.write("spindle.toml", "[thresholds]\nmax_diff_lines = 5\n")
 	e.startPlan(r3parent("1"), r3leaf("1.1", "b.txt"), r3parent("2"), r3leaf("2.1", "a.txt", "c.txt"))
 	d := e.next()

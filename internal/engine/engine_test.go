@@ -1185,7 +1185,7 @@ func TestCheckWritesNothing(t *testing.T) {
 	// The command exits 2 and prints the step.
 	t.Chdir(e.root)
 	var out, errb bytes.Buffer
-	if code := CheckCommand().Run(context.Background(), nil, &out, &errb); code != 2 || !strings.Contains(out.String(), "STEP task-1/commit") {
+	if code := CheckCommand().Run(context.Background(), nil, &out, &errb); code != 2 || !strings.Contains(out.String(), "task-1/commit\n") {
 		t.Errorf("check command %d %q %q", code, out.String(), errb.String())
 	}
 	if after := e.fileState(); !reflect.DeepEqual(before, after) {
@@ -1343,6 +1343,9 @@ func TestAskCommandExitCodes(t *testing.T) {
 // ---- engine lock: parallel passes ----
 
 func TestParallelPassesSerialize(t *testing.T) {
+	// Three implements run at once here; the cap lifts to 3 because this test
+	// is about the engine lock, not writer admission.
+	userMaxWriters(t, 3)
 	e := newEnv(t)
 	e.startPlan(
 		tk{"1", "One", files("a.txt"), "test = \"true\"\nrisk = []\n"},
@@ -1685,6 +1688,51 @@ func userSpare(t *testing.T, exe string) {
 	cfg := fmt.Sprintf("[[processes.spare]]\nexe = %q\n", exe)
 	if err := os.WriteFile(filepath.Join(dir, "spindle", "config.toml"), []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// userMaxWriters sets the user-layer max_writers to n. max_writers is user
+// config only, so a repo spindle.toml cannot set it. It uses t.Setenv, so a
+// caller must not run in parallel.
+func userMaxWriters(t *testing.T, n int) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	if err := os.MkdirAll(filepath.Join(dir, "spindle"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := fmt.Sprintf("[machine]\nmax_writers = %d\n", n)
+	if err := os.WriteFile(filepath.Join(dir, "spindle", "config.toml"), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The default writer cap is 2: a third independent implement is held until a
+// running writer ends.
+func TestWriterCapHoldsThirdImplement(t *testing.T) {
+	e := newEnv(t)
+	e.startPlan(
+		tk{"1", "One", files("a.txt"), "test = \"true\"\nrisk = []\n"},
+		tk{"2", "Two", files("b.txt"), "test = \"true\"\nrisk = []\n"},
+		tk{"3", "Three", files("c.txt"), "test = \"true\"\nrisk = []\n"})
+	d := e.next()
+	if got := e.ids(d); !slices.Equal(got, []string{"task-1/implement", "task-2/implement"}) {
+		t.Fatalf("ready %v, want task-1/implement and task-2/implement", got)
+	}
+	want := "task-3/implement: writer admission: 0 running, max_writers 2"
+	if !slices.Equal(d.Held, []string{want}) {
+		t.Fatalf("held %q, want [%q]", d.Held, want)
+	}
+	s := e.step(d, "task-1/implement")
+	e.write("a.txt", "a\n")
+	e.reportFor(s, writerDone)
+	e.mustDone("task-1/implement", "", DoneOpts{})
+	d = e.next()
+	if !slices.Contains(e.ids(d), "task-3/implement") {
+		t.Errorf("after task-1/implement: ready %v, held %q; want task-3/implement ready", e.ids(d), d.Held)
+	}
+	if len(d.Held) != 0 {
+		t.Errorf("held %q, want none", d.Held)
 	}
 }
 
