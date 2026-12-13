@@ -140,6 +140,18 @@ func TestDriverBetween(t *testing.T) {
 	if len(d.Features()) != 0 {
 		t.Errorf("Between noted %v", d.Features())
 	}
+	// c.txt is declared only by 2.1, which is committed: nobody adopts it.
+	d = NewDriver(NewSource([]byte{0, 99, 0}), EngineAlphabet)
+	d.writes = map[model.TaskID][]string{"1.1": {"c.txt"}}
+	if m := d.Between(p, run, cfg); !slices.Equal(m.Features, []string{"drop", "drop-orphan"}) {
+		t.Errorf("drop of a write held only by a committed leaf = %+v", m)
+	}
+	// An uncommitted leaf that declares the write holds it.
+	d = NewDriver(NewSource([]byte{0, 99, 0}), EngineAlphabet)
+	d.writes = map[model.TaskID][]string{"1.1": {"c.txt"}}
+	if m := d.Between(p, &state.RunState{Items: map[model.TaskID]*state.ItemState{}}, cfg); !slices.Equal(m.Features, []string{"drop"}) {
+		t.Errorf("drop of a write held by an open leaf = %+v", m)
+	}
 
 	// Amnesia, drop skipped; narrow rolls 99 and picks 2.1.
 	open := &state.RunState{Items: map[model.TaskID]*state.ItemState{}}

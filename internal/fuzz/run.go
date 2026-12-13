@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -94,6 +95,10 @@ const (
 	// stuckStep is the step a stuck run ends at.
 	stuckStep = "human/stuck"
 )
+
+// FeatResultUnderChase is noted when a step's result lands while its chase
+// is still out, so the chase reports on a step that already finished.
+const FeatResultUnderChase = "result-under-chase"
 
 // episode is the loop state of one Run.
 type episode struct {
@@ -319,6 +324,9 @@ func (e *episode) finishInflight(snap Snapshot) (finished bool, end End, over bo
 		if err != nil && !errors.Is(err, ErrDropped) {
 			return finished, e.fail(s.ID, "finish", err), true
 		}
+		if err == nil && e.d.started["chase/"+s.ID] {
+			e.d.Note(FeatResultUnderChase)
+		}
 		delete(e.d.started, s.ID)
 		finished = finished || err == nil
 		if target, ok := strings.CutPrefix(s.ID, "chase/"); ok && err == nil && o.Status == model.StatusStopped {
@@ -439,8 +447,10 @@ func MustLoadKnown(t testing.TB, path string) oracle.KnownFailing {
 	return k
 }
 
-// Seeds runs subtests seed=1..n, each judging run on Script(seed, 512). A
-// limit > 0 stops the loop once that much time has passed. When
+// Seeds runs n subtests seed=s..s+n-1, each judging run on Script(seed,
+// 512). s is SPINDLE_FUZZ_SEED_START when set to a positive integer, else 1,
+// so a scheduled run can try fresh seeds. A limit > 0 stops the loop once
+// that much time has passed. When
 // SPINDLE_FUZZ_OUT is set, a seed with a fresh violation writes its script
 // there as <test name>-seed-<n>. Seeds returns how many seeds noted each
 // feature.
@@ -449,7 +459,8 @@ func Seeds(t *testing.T, n int, limit time.Duration, k oracle.KnownFailing, run 
 	hits := map[string]int{}
 	name := strings.ReplaceAll(t.Name(), "/", "_")
 	start := time.Now()
-	for seed := 1; seed <= n; seed++ {
+	first := SeedStart()
+	for seed := first; seed < first+n; seed++ {
 		if limit > 0 && time.Since(start) > limit {
 			t.Logf("time limit %v reached before seed %d", limit, seed)
 			break
@@ -474,4 +485,13 @@ func Seeds(t *testing.T, n int, limit time.Duration, k oracle.KnownFailing, run 
 		})
 	}
 	return hits
+}
+
+// SeedStart is the first seed Seeds runs: SPINDLE_FUZZ_SEED_START when it is
+// a positive integer, else 1.
+func SeedStart() int {
+	if k, err := strconv.Atoi(os.Getenv("SPINDLE_FUZZ_SEED_START")); err == nil && k > 0 {
+		return k
+	}
+	return 1
 }

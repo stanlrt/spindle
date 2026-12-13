@@ -398,7 +398,7 @@ func (d *Driver) Between(p *plan.Plan, run *state.RunState, cfg *config.Config) 
 		if len(open) > 0 && d.src.Chance(8) {
 			id := open[d.src.Intn(len(open))]
 			m := Mutation{Kind: MutDrop, Task: id, Features: []string{"drop"}}
-			if d.orphans(p, id) {
+			if d.orphans(p, run, id) {
 				m.Features = append(m.Features, "drop-orphan")
 			}
 			return m
@@ -428,12 +428,16 @@ func (d *Driver) Between(p *plan.Plan, run *state.RunState, cfg *config.Config) 
 	return Mutation{}
 }
 
-// orphans reports whether dropped wrote a file no other leaf declares.
-func (d *Driver) orphans(p *plan.Plan, dropped model.TaskID) bool {
+// orphans reports whether dropped wrote a file no other uncommitted leaf
+// declares. A committed leaf never adopts pending work, so it holds nothing.
+func (d *Driver) orphans(p *plan.Plan, run *state.RunState, dropped model.TaskID) bool {
 	for _, f := range d.writes[dropped] {
 		held := false
 		for _, id := range p.Leaves() {
-			held = held || (id != dropped && slices.Contains(p.Tasks[id].Files, f))
+			if it := run.Items[id]; id == dropped || (it != nil && it.Committed) {
+				continue
+			}
+			held = held || slices.Contains(p.Tasks[id].Files, f)
 		}
 		if !held {
 			return true

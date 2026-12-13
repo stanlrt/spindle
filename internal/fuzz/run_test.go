@@ -116,6 +116,18 @@ func TestRunFilterAndSeeds(t *testing.T) {
 	if string(scripts[0]) != string(Script(1, 512)) {
 		t.Fatal("seed 1 must run Script(1, 512)")
 	}
+	t.Setenv("SPINDLE_FUZZ_SEED_START", "1000")
+	var names []string
+	Seeds(t, 2, 0, k, func(t *testing.T, script []byte) Result {
+		names = append(names, t.Name())
+		if len(names) == 1 && string(script) != string(Script(1000, 512)) {
+			t.Error("SPINDLE_FUZZ_SEED_START=1000 must start at Script(1000, 512)")
+		}
+		return Result{}
+	})
+	if want := []string{t.Name() + "/seed=1000", t.Name() + "/seed=1001"}; !slices.Equal(names, want) {
+		t.Errorf("subtests %v, want %v", names, want)
+	}
 }
 
 // rig is a stub whose Finish can fail once per step and whose Mutate
@@ -218,5 +230,24 @@ func TestRunAmnesiaKeepsNonAgentSteps(t *testing.T) {
 	}
 	if !slices.Equal(b.finished, []string{ask.ID}) || len(d.inflight) != 0 || !d.started[impl.ID] {
 		t.Fatalf("finished %v, inflight %v, started %v", b.finished, d.inflight, d.started)
+	}
+}
+
+func TestRunNotesResultUnderChase(t *testing.T) {
+	impl := model.Step{ID: "task-1.1/implement", Kind: model.StepKindAgent, Role: model.RoleImplementer, Task: "1.1"}
+	chase := model.Step{ID: "chase/task-1.1/implement", Kind: model.StepKindControl, Statuses: []model.Status{model.StatusStopped}}
+	// Nothing is held back: the agent's result lands while its chase is out.
+	d := NewDriver(NewSource(nil), Benign)
+	d.Adopt(impl)
+	r := Run(&rig{stub: stub{ds: []graph.Decision{ready(chase), {Done: true}}}}, d, 30)
+	if !slices.Contains(r.Features, FeatResultUnderChase) {
+		t.Errorf("features %v, want %s", r.Features, FeatResultUnderChase)
+	}
+	// Byte 80 holds the agent back: the chase stops it first.
+	d = NewDriver(NewSource([]byte{80, 0}), Benign)
+	d.Adopt(impl)
+	r = Run(&rig{stub: stub{ds: []graph.Decision{ready(chase), ready(impl), {Done: true}}}}, d, 30)
+	if slices.Contains(r.Features, FeatResultUnderChase) {
+		t.Errorf("features %v: the chase stopped a running agent", r.Features)
 	}
 }

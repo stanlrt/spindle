@@ -6,9 +6,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stanlrt/spindle/internal/fuzz"
 	"github.com/stanlrt/spindle/internal/fuzz/oracle"
+	"github.com/stanlrt/spindle/internal/graph"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/state"
 )
@@ -38,7 +40,90 @@ func dropTo(e *env, write func()) {
 	e.write("plan.md", planText("feat", "demo", r3parent("1"), r3leaf("1.1", "b.txt"), r3parent("3"), r3leaf("3.1", "a.txt")))
 }
 
+// engineSeed replays the engine episode of fuzz.Script(seed, 512).
+func engineSeed(seed uint64) func(t *testing.T) fuzz.Result {
+	return func(t *testing.T) fuzz.Result { return runEngineScript(t, fuzz.Script(seed, 512)) }
+}
+
+// chaseAfterDone starts the sequential-final-checks stall with both final
+// reviews out. pastDeadline moves the clock so the next pass chases every
+// running agent.
+func chaseAfterDone(t *testing.T) (e *env, d graph.Decision, pastDeadline func()) {
+	e = loadStall(t, "sequential-final-checks")
+	e.clock = stallNow
+	return e, e.next(), func() { e.clock = stallNow.Add(300 * time.Minute) }
+}
+
 var pinned = map[string]func(t *testing.T) fuzz.Result{
+	// D1, fix-wave shape: final/fix-1 writes a.txt and is done before its
+	// chase reports stopped; the stopped chase archives the done wave, so no
+	// final commit takes a.txt.
+	"D1-stuck": func(t *testing.T) fuzz.Result {
+		e, d, late := chaseAfterDone(t)
+		e.agentDone(d, "final/review", finalFail)
+		e.agentDone(d, "final/refactor", reviewPass)
+		fix := e.step(e.next(), "final/fix-1")
+		e.write("a.txt", "fixed\n")
+		late()
+		e.step(e.next(), "chase/final/fix-1")
+		e.reportFor(fix, writerDone)
+		e.mustDone("final/fix-1", "", DoneOpts{})
+		e.mustDone("chase/final/fix-1", model.StatusStopped, DoneOpts{})
+		return autopilot(e, fuzz.FeatResultUnderChase)
+	},
+	// D1, review shape: final/refactor passes while its chase is out; the
+	// chase record stays running, so finish becomes ready next to it.
+	"D1-finish": func(t *testing.T) fuzz.Result {
+		e, d, late := chaseAfterDone(t)
+		e.agentDone(d, "final/review", reviewPass)
+		refactor := e.step(d, "final/refactor")
+		late()
+		e.step(e.next(), "chase/final/refactor")
+		e.reportFor(refactor, reviewPass)
+		e.mustDone("final/refactor", "", DoneOpts{})
+		return autopilot(e, fuzz.FeatResultUnderChase)
+	},
+	"D2":   engineSeed(41),
+	"W1-b": engineSeed(18),
+	// W1-N3: task-1.1/code-check fails and task-1.1/fix-1 writes b.txt plus
+	// the undeclared c.txt. Only implement results are promoted, so c.txt
+	// never reaches a task review or the task commit.
+	"W1-N3": func(t *testing.T) fuzz.Result {
+		sc := fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: []fuzz.TaskSpec{{ID: "1.1", Files: []string{"b.txt"}}}}
+		b := newEngineBackend(t, sc)
+		benign := fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign)
+		override := map[string]fuzz.Outcome{
+			"task-1.1/implement":  {Status: model.StatusDone, Writes: []string{"b.txt"}},
+			"task-1.1/code-check": {Exit: 1},
+			"task-1.1/fix-1":      {Status: model.StatusDone, Writes: []string{"b.txt", "c.txt"}},
+		}
+		for pass := 0; pass < 20 && len(override) > 0; pass++ {
+			d, err := b.Next()
+			if err != nil {
+				t.Fatal(err)
+			}
+			snap, err := b.Snapshot(false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, a := range d.Ready {
+				o, ok := override[a.Step.ID]
+				if !ok {
+					o = benign.Outcome(a.Step, snap.Plan)
+				}
+				delete(override, a.Step.ID)
+				if err := b.Finish(a.Step, o); err != nil {
+					t.Fatalf("finish %s: %v", a.Step.ID, err)
+				}
+			}
+		}
+		if len(override) > 0 {
+			t.Fatalf("steps never ready: %v", slices.Sorted(maps.Keys(override)))
+		}
+		d := fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign)
+		d.Note("undeclared")
+		return fuzz.Run(b, d, 150)
+	},
 	"W1-a": func(t *testing.T) fuzz.Result {
 		e := newEnv(t)
 		e.dropTask2(func() { e.write("c.txt", "C\n") }, r3parent("3"), r3leaf("3.1", "a.txt"))
