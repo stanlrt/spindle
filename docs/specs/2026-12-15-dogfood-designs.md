@@ -138,6 +138,14 @@ The engine keeps the branch on the trunk without asking.
   - `"rebase"`: always rebase; a pushed branch is updated with
     `--force-with-lease`, only on the run's own branch.
   - `"merge"`: always merge the trunk.
+- Conflict check (user report: the legacy flow found PR conflicts only
+  after waiting for CI): before every push, and on every CI poll while a
+  change request is open, the engine fetches the trunk and runs `git
+  merge-tree --write-tree <trunk head> <branch head>` (no checkout, no
+  index). A conflict emits `sync` at once and stops waiting on CI for that
+  head; it never waits for CI to finish first. Where the forge reports a
+  mergeable state (the forge adapter), that state is read on the same poll
+  and a "conflicting" state triggers the same step.
 - The sync runs in the run worktree (no writer runs during `syncing`), so
   every command finds the run.
 - On a conflict, the engine emits `sync/resolve-<n>`, an agent step (role
