@@ -369,6 +369,12 @@ func (e *episode) finishInflight(snap Snapshot) (finished bool, end End, over bo
 			// Only the result that landed under the chase: the writes
 			// the chased step made, not its task's earlier ones.
 			e.d.NotePaths(FeatResultUnderChase, o.Writes...)
+			if s.Kind == model.StepKindAgent {
+				// The engine ends the chase of an agent step that finished
+				// (endMootChase); the driver never finishes it.
+				e.release("chase/" + s.ID)
+				delete(e.d.started, "chase/"+s.ID)
+			}
 		}
 		if _, ok := TaskReplanID(s.ID); err == nil && ok && o.Status == model.StatusReplanned {
 			e.d.Note(FeatTaskReplan)

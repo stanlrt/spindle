@@ -5,7 +5,8 @@
 //   - NewWorld: Start (the run state a fresh run begins with).
 //   - Next: runPass, with refreshTiers, collect (and collectedIdx), facts
 //     (and stampedStep), runAuto, runCommit and markRunning.
-//   - Finish: done, with scopeOf (and citedScope), chased and archive.
+//   - Finish: done, with scopeOf (and citedScope), chased, endMootChase
+//     and archive.
 //   - Ask: the record half of Ask.
 //
 // Statechart stage 5 moves this glue into chart actions; the list above
@@ -719,6 +720,8 @@ func (w *World) Finish(s model.Step, o Outcome) error {
 	}
 	rec := w.run.Steps[s.ID]
 	switch {
+	case rec == nil && strings.HasPrefix(s.ID, "chase/") && w.lastArchived(s.ID) != nil:
+		return fmt.Errorf("step %s is not running", s.ID)
 	case rec == nil:
 		return fmt.Errorf("unknown step %s", s.ID)
 	case rec.State != state.StepRunning:
@@ -750,6 +753,9 @@ func (w *World) Finish(s model.Step, o Outcome) error {
 		w.run.Answers[rec.ID] = "open"
 	}
 	w.finishRecord(rec, rep)
+	if rec.Kind == model.StepKindAgent {
+		w.endMootChase(s.ID)
+	}
 
 	switch {
 	case strings.HasPrefix(s.ID, "chase/"):
@@ -868,7 +874,7 @@ func (w *World) gateScope(name string) []string {
 // chased handles a chase's result for the agent step it names.
 func (w *World) chased(target string, status model.Status) {
 	t := w.run.Steps[target]
-	if t == nil {
+	if t == nil || t.State != state.StepRunning {
 		return
 	}
 	switch status {
@@ -882,6 +888,14 @@ func (w *World) chased(target string, status model.Status) {
 		model.StatusNeedsHuman, model.StatusReplan, model.StatusGuidance,
 		model.StatusReplanned, model.StatusMerged, model.StatusAbandoned:
 		// A chase answers only with stopped or answered; these never reach it.
+	}
+}
+
+// endMootChase archives the running chase of target, which just finished.
+func (w *World) endMootChase(target string) {
+	id := "chase/" + target
+	if c := w.run.Steps[id]; c != nil && c.State == state.StepRunning {
+		w.archive(id)
 	}
 }
 

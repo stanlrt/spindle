@@ -212,6 +212,9 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 	var err error
 	rec := p.rs.Steps[stepID]
 	switch {
+	case rec == nil && strings.HasPrefix(stepID, "chase/") && p.lastArchived(stepID) != nil:
+		// endMootChase archived it when its target finished.
+		return fmt.Errorf("step %s is not running", stepID)
 	case rec == nil:
 		return fmt.Errorf("unknown step %s", stepID)
 	case rec.State != state.StepRunning:
@@ -316,6 +319,9 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 		}
 	}
 	p.finishRecord(rec, rep)
+	if rec.Kind == model.StepKindAgent {
+		endMootChase(p, stepID)
+	}
 
 	switch {
 	case stepID == fmt.Sprintf("task-%s/implement", rec.Task) && (status == model.StatusDone || status == model.StatusDoneWithConcerns) && p.plan != nil:
@@ -523,9 +529,15 @@ func sortedKeys(m map[string]*state.StepRecord) []string {
 }
 
 // chased handles the result of a chase step for the agent step it names.
+// A chase that reports after its target finished changes nothing: the
+// target's result already landed.
 func (p *pass) chased(target string, status model.Status) {
 	t := p.rs.Steps[target]
 	if t == nil {
+		return
+	}
+	if t.State != state.StepRunning {
+		p.note(target, t.Task, "%s already finished; chase ignored", target)
 		return
 	}
 	switch status {
@@ -540,6 +552,17 @@ func (p *pass) chased(target string, status model.Status) {
 		model.StatusNeedsHuman, model.StatusReplan, model.StatusGuidance,
 		model.StatusReplanned, model.StatusMerged, model.StatusAbandoned:
 		// A chase answers only with stopped or answered.
+	}
+}
+
+// endMootChase archives the running chase of target, which just finished:
+// the chase has nothing left to chase, and a late result for it fails as
+// not running.
+func endMootChase(p *pass, target string) {
+	id := "chase/" + target
+	if c := p.rs.Steps[id]; c != nil && c.State == state.StepRunning {
+		p.archive(id)
+		p.note(id, c.Task, "%s finished while chased; chase ended", target)
 	}
 }
 
