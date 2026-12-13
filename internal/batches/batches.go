@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"slices"
 	"sort"
 	"strings"
@@ -28,8 +29,8 @@ import (
 // file collision that forced a split, in the legacy wording without its
 // indent.
 type Result struct {
-	Batches [][]model.TaskID
-	Splits  []string
+	Batches [][]model.TaskID `json:"batches"`
+	Splits  []string         `json:"splits"`
 }
 
 // Compute returns the batch plan for p's leaves. It does not validate p; the
@@ -119,7 +120,9 @@ func splitLayer(l []model.TaskID, p *plan.Plan) ([][]model.TaskID, []string) {
 	var subs []*subBatch
 	var notes []string
 	for _, id := range l {
-		files := p.Tasks[id].Files
+		// Compute does not validate: compare cleaned paths so "./a.go" and
+		// "a.go" collide.
+		files := cleanAll(p.Tasks[id].Files)
 		joined := false
 		for _, sb := range subs {
 			clash := clashing(files, sb.owner)
@@ -148,6 +151,14 @@ func splitLayer(l []model.TaskID, p *plan.Plan) ([][]model.TaskID, []string) {
 		out[i] = sb.ids
 	}
 	return out, notes
+}
+
+func cleanAll(files []string) []string {
+	out := make([]string, len(files))
+	for i, f := range files {
+		out[i] = path.Clean(f)
+	}
+	return out
 }
 
 // clashing returns the sorted, de-duplicated files that are already owned.
@@ -215,12 +226,7 @@ func batchesMain(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		}
 		return 3
 	}
-	limits := plan.Limits{
-		MaxDepth:    cfg.Thresholds.MaxDepth,
-		MaxChildren: cfg.Thresholds.MaxChildren,
-		MaxLeaves:   cfg.Thresholds.MaxLeaves,
-	}
-	if errs := p.Validate(limits); len(errs) > 0 {
+	if errs := p.Validate(cfg.Thresholds.PlanLimits()); len(errs) > 0 {
 		for _, e := range errs {
 			fmt.Fprintf(stderr, "spindle batches: %v\n", e)
 		}

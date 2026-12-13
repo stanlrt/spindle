@@ -10,9 +10,11 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stanlrt/spindle/internal/metrics"
 	"github.com/stanlrt/spindle/internal/model"
+	"github.com/stanlrt/spindle/internal/workspace"
 )
 
 var t0 = time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
@@ -265,7 +267,7 @@ func TestBenchCompareCommand(t *testing.T) {
 		}
 	}
 	// One damaged history line, which the command reports on stderr.
-	hist := filepath.Join(repo, ".spindle", "history", "metrics.jsonl")
+	hist := filepath.Join(repo, workspace.Dir, "history", "metrics.jsonl")
 	f, err := os.OpenFile(hist, os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		t.Fatal(err)
@@ -321,4 +323,35 @@ func TestBenchCompareCommand(t *testing.T) {
 func near(a, b float64) bool {
 	d := a - b
 	return d < 1e-9 && d > -1e-9
+}
+
+func TestCompareAlignsColumnsAndSkipsTildeOnNA(t *testing.T) {
+	a := Summary{Selector: "20261213-100000-a-very-long-run-id", CostEstimated: true}
+	b := Summary{Selector: "b", CostUSD: floatp(1.5)}
+	lines := strings.Split(strings.TrimRight(Compare(a, b), "\n"), "\n")
+	width := utf8.RuneCountInString(lines[0])
+	for _, l := range lines {
+		if utf8.RuneCountInString(l) != width {
+			t.Errorf("ragged row %q: width %d, want %d", l, utf8.RuneCountInString(l), width)
+		}
+	}
+	for _, l := range lines {
+		if strings.Contains(l, "~n/a") {
+			t.Errorf("estimated flag on an absent cost: %q", l)
+		}
+	}
+}
+
+func TestSummarizeTasklessStepsKeepSeparateEscalationHistory(t *testing.T) {
+	entries := []metrics.Entry{
+		ent("r1", "x", "gate/lint", model.RoleImplementer, model.StepKindAgent, model.StatusDone, 1, 0, 5),
+		ent("r1", "x", "final/fix-1", model.RoleFixer, model.StepKindAgent, model.StatusFixed, 3, 10, 5),
+	}
+	s, err := Summarize(entries, "r1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Escalations != 0 {
+		t.Errorf("Escalations = %d, want 0: final/ and gate/ are different buckets", s.Escalations)
+	}
 }

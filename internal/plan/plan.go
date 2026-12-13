@@ -18,6 +18,8 @@ type Task struct {
 	OpenQuestions   []string
 	// Risk lists the risk tags a leaf declares; empty when the key is absent.
 	Risk []model.RiskTag
+	// RiskDeclared reports whether the block sets the risk key, even as [].
+	RiskDeclared bool
 	// Section is the raw text of the task's own section: the heading and the
 	// spindle-task block, up to the next task heading of any depth.
 	Section string

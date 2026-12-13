@@ -9,6 +9,6 @@ slug = "file-paths"
 
 ```spindle-task
 id = "1"
-files = ["./a.go", "internal//x/y.go"]
+files = ["./a.go", "internal//x/y.go", "a.go", "internal/x/y.go"]
 test = "make test"
 ```

@@ -14,9 +14,6 @@ import (
 	"github.com/stanlrt/spindle/internal/plan"
 )
 
-// schemaClass is the path class whose files send a task to plan mode.
-const schemaClass = "schema"
-
 // Verdict is the outcome of one size rule set. Reasons is empty when OK.
 type Verdict struct {
 	OK      bool
@@ -83,7 +80,7 @@ func sizeReasons(root string, t *plan.Task, cfg *config.Config, quick bool) []st
 		if len(t.Produces) > 0 {
 			reasons = append(reasons, "produces declared")
 		}
-		if schema := pathclass.Classify(cfg.Classes, t.Files)[schemaClass]; len(schema) > 0 {
+		if schema := pathclass.Classify(cfg.Classes, t.Files)[pathclass.Schema]; len(schema) > 0 {
 			reasons = append(reasons, "schema files: "+strings.Join(schema, ", "))
 		}
 	}

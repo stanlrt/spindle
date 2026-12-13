@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,11 +20,11 @@ import (
 // ErrTaskNotFound is returned by Brief when the plan has no such task.
 var ErrTaskNotFound = errors.New("task not found")
 
-// Brief renders the brief for task id: the plan's header lines, the task's
-// section, one heading line per ancestor, a Context section when context is
+// Brief renders the brief for task id: the plan's header lines, one heading
+// line per ancestor, the task's section, a Context section when extra is
 // set, and the instruction files that govern the task's files. r nil (no git
 // repository) leaves out the instruction files.
-func Brief(ctx context.Context, r *gitx.Repo, p *plan.Plan, id model.TaskID, context string) (string, error) {
+func Brief(ctx context.Context, r *gitx.Repo, p *plan.Plan, id model.TaskID, extra string) (string, error) {
 	t, ok := p.Tasks[id]
 	if !ok {
 		return "", fmt.Errorf("%w: %s", ErrTaskNotFound, id)
@@ -33,8 +34,6 @@ func Brief(ctx context.Context, r *gitx.Repo, p *plan.Plan, id model.TaskID, con
 	if h := planHeader(p.Preamble); h != "" {
 		parts = append(parts, h)
 	}
-	parts = append(parts, trimBlock(t.Section))
-
 	var ancestors []string
 	for a := t.Parent; a != ""; a = p.Tasks[a].Parent {
 		ancestors = append([]string{firstLine(p.Tasks[a].Section)}, ancestors...)
@@ -42,9 +41,10 @@ func Brief(ctx context.Context, r *gitx.Repo, p *plan.Plan, id model.TaskID, con
 	if len(ancestors) > 0 {
 		parts = append(parts, strings.Join(ancestors, "\n"))
 	}
+	parts = append(parts, trimBlock(t.Section))
 
-	if strings.TrimSpace(context) != "" {
-		parts = append(parts, "## Context\n\n"+trimBlock(context))
+	if strings.TrimSpace(extra) != "" {
+		parts = append(parts, "## Context\n\n"+trimBlock(extra))
 	}
 
 	if r != nil && len(t.Files) > 0 {
@@ -113,8 +113,11 @@ func briefMain(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		return 2
 	}
 	planPath, id := args[0], model.TaskID(args[1])
-	if _, err := os.Stat(planPath); err != nil {
+	if _, err := os.Stat(planPath); errors.Is(err, fs.ErrNotExist) {
 		fmt.Fprintf(stderr, "spindle brief: no such plan file: %s\n", planPath)
+		return 2
+	} else if err != nil {
+		fmt.Fprintf(stderr, "spindle brief: plan file %s: %v\n", planPath, err)
 		return 2
 	}
 

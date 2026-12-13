@@ -246,6 +246,10 @@ func candidates(paths []string) []string {
 // bashDirname matches dirname(1) on a path string: no cleaning, "." when
 // there is no slash, "/" for a root path.
 func bashDirname(p string) string {
+	// dirname(1) ignores trailing slashes: dirname("pkg/sub/") is "pkg".
+	if trimmed := strings.TrimRight(p, "/"); trimmed != "" {
+		p = trimmed
+	}
 	i := strings.LastIndex(p, "/")
 	if i < 0 {
 		return "."

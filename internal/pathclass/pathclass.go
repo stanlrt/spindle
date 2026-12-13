@@ -16,6 +16,9 @@ import (
 const (
 	// Docs is the class whose paths never count as code changes.
 	Docs = "docs"
+	// Schema is the class whose files send a task to plan mode and add the
+	// data-migration risk tag.
+	Schema = "schema"
 	// Unclassified is the pseudo-class for paths that match no class.
 	Unclassified = "unclassified"
 )
@@ -131,7 +134,9 @@ func isDir(root, dir string) bool {
 
 func matchAny(patterns []string, p string) bool {
 	for _, pat := range patterns {
-		if glob.Match(pat, p) {
+		// glob.Match treats "" as match-all; an empty class glob or marker
+		// is a config slip and must not claim every path.
+		if pat != "" && glob.Match(pat, p) {
 			return true
 		}
 	}

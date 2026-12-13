@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/stanlrt/spindle/internal/state"
 	"github.com/stanlrt/spindle/internal/workspace"
 )
 
@@ -34,10 +35,15 @@ type RunSummary struct {
 	OutputTokens int      `json:"output_tokens"`
 	TotalTokens  int      `json:"total_tokens"`
 	CostUSD      *float64 `json:"cost_usd"`
+	// CostEstimated is true when the cost was priced from a total-only count
+	// (spec 3.9). CostPartial is true when some step has no price or no
+	// measurement, so CostUSD undercounts.
+	CostEstimated bool `json:"cost_estimated"`
+	CostPartial   bool `json:"cost_partial"`
 }
 
-// WriteRunSummary writes <history>/runs/<run-id>.json atomically: it writes a
-// temp file in the same directory, syncs it, then renames it over the target.
+// WriteRunSummary writes <history>/runs/<run-id>.json atomically through
+// state.WriteFileAtomic.
 func WriteRunSummary(repoRoot string, s RunSummary) error {
 	if s.Run == "" || s.Run == "." || s.Run == ".." ||
 		strings.ContainsAny(s.Run, `/\`) {
@@ -57,29 +63,8 @@ func WriteRunSummary(repoRoot string, s RunSummary) error {
 	}
 	data = append(data, '\n')
 
-	tmp, err := os.CreateTemp(dir, ".summary-*.tmp")
-	if err != nil {
-		return fmt.Errorf("metrics: temp summary: %w", err)
-	}
-	tmpName := tmp.Name()
-	cleanup := func() { _ = os.Remove(tmpName) }
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		cleanup()
+	if err := state.WriteFileAtomic(dir, s.Run+".json", data); err != nil {
 		return fmt.Errorf("metrics: write summary: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return fmt.Errorf("metrics: sync summary: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		cleanup()
-		return fmt.Errorf("metrics: close summary: %w", err)
-	}
-	if err := os.Rename(tmpName, filepath.Join(dir, s.Run+".json")); err != nil {
-		cleanup()
-		return fmt.Errorf("metrics: rename summary: %w", err)
 	}
 	return nil
 }

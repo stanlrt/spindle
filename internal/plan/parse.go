@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -50,14 +51,14 @@ type rawRun struct {
 }
 
 type rawTask struct {
-	ID              string   `toml:"id"`
-	Files           []string `toml:"files"`
-	Produces        []string `toml:"produces"`
-	Consumes        []string `toml:"consumes"`
-	Test            string   `toml:"test"`
-	IntegrationTest string   `toml:"integration_test"`
-	OpenQuestions   []string `toml:"open_questions"`
-	Risk            []string `toml:"risk"`
+	ID              string    `toml:"id"`
+	Files           []string  `toml:"files"`
+	Produces        []string  `toml:"produces"`
+	Consumes        []string  `toml:"consumes"`
+	Test            string    `toml:"test"`
+	IntegrationTest string    `toml:"integration_test"`
+	OpenQuestions   []string  `toml:"open_questions"`
+	Risk            *[]string `toml:"risk"`
 }
 
 // Parse parses a plan. name is used in error messages as name:line.
@@ -202,7 +203,11 @@ func addTask(p *Plan, name string, lines []string, h heading, end int, fences []
 		}
 	}
 
-	risk, err := parseRisk(name, lines, blocks[0], raw.Risk)
+	var rawRisk []string
+	if raw.Risk != nil {
+		rawRisk = *raw.Risk
+	}
+	risk, err := parseRisk(name, lines, blocks[0], rawRisk)
 	if err != nil {
 		return err
 	}
@@ -213,7 +218,9 @@ func addTask(p *Plan, name string, lines []string, h heading, end int, fences []
 		if bad != "" {
 			return errAt(name, bl, fmt.Sprintf("task %s: %s", id, bad))
 		}
-		files = append(files, c)
+		if !slices.Contains(files, c) { // "a.go" and "./a.go" are one file
+			files = append(files, c)
+		}
 	}
 
 	t := &Task{
@@ -228,6 +235,7 @@ func addTask(p *Plan, name string, lines []string, h heading, end int, fences []
 		IntegrationTest: raw.IntegrationTest,
 		OpenQuestions:   raw.OpenQuestions,
 		Risk:            risk,
+		RiskDeclared:    raw.Risk != nil,
 		Section:         strings.Join(lines[h.idx:end], "\n"),
 		SectionLines:    end - h.idx,
 		HeadingLine:     line,

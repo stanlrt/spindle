@@ -115,6 +115,7 @@ func TestComputeCycle(t *testing.T) {
 }
 
 func TestBatchesCommandText(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	var out, errb bytes.Buffer
 	code := batchesMain(context.Background(), []string{"testdata/collide-same-layer.md"}, &out, &errb)
 	want := "batch 1: 1.1 1.2\nbatch 2: 2.1\n" +
@@ -125,10 +126,20 @@ func TestBatchesCommandText(t *testing.T) {
 }
 
 func TestBatchesCommandJSON(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	var out, errb bytes.Buffer
 	code := batchesMain(context.Background(), []string{"testdata/chain.md", "--json"}, &out, &errb)
 	if code != 0 {
 		t.Fatalf("exit %d, stderr %q", code, errb.String())
+	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(out.Bytes(), &keys); err != nil {
+		t.Fatalf("decode %q: %v", out.String(), err)
+	}
+	for _, k := range []string{"batches", "splits"} {
+		if _, ok := keys[k]; !ok {
+			t.Errorf("JSON lacks lowercase key %q: %s", k, out.String())
+		}
 	}
 	var got struct {
 		Batches [][]string
@@ -143,7 +154,48 @@ func TestBatchesCommandJSON(t *testing.T) {
 	}
 }
 
+// leafPlan builds a plan of independent leaves with the given files.
+func leafPlan(files map[model.TaskID][]string, order ...model.TaskID) *plan.Plan {
+	p := &plan.Plan{Tasks: map[model.TaskID]*plan.Task{}, Order: order}
+	for _, id := range order {
+		p.Tasks[id] = &plan.Task{ID: id, Files: files[id]}
+	}
+	return p
+}
+
+func TestComputeSeveralClashesInOneLayer(t *testing.T) {
+	p := leafPlan(map[model.TaskID][]string{
+		"1": {"a.go"}, "2": {"b.go"}, "3": {"a.go", "b.go"},
+	}, "1", "2", "3")
+	res, err := Compute(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := fmt.Sprint(res.Batches), "[[1 2] [3]]"; got != want {
+		t.Errorf("Batches = %s, want %s", got, want)
+	}
+	want := []string{
+		"3 and 1 both write a.go — split into separate batches",
+		"3 and 2 both write b.go — split into separate batches",
+	}
+	if !slices.Equal(res.Splits, want) {
+		t.Errorf("Splits = %q, want %q", res.Splits, want)
+	}
+}
+
+func TestComputeComparesCleanedPaths(t *testing.T) {
+	p := leafPlan(map[model.TaskID][]string{"1": {"./a.go"}, "2": {"a.go"}}, "1", "2")
+	res, err := Compute(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := fmt.Sprint(res.Batches), "[[1] [2]]"; got != want {
+		t.Errorf("Batches = %s, want %s: ./a.go and a.go are one file", got, want)
+	}
+}
+
 func TestBatchesCommandExitCodes(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	dir := t.TempDir()
 	var leaves strings.Builder
 	leaves.WriteString("```spindle-run\ntype = \"feat\"\nslug = \"many\"\n```\n\n")

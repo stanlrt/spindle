@@ -277,3 +277,30 @@ func TestBriefCommand(t *testing.T) {
 		})
 	}
 }
+
+func TestBriefAncestorHeadingsPrecedeTaskText(t *testing.T) {
+	got, err := Brief(context.Background(), nil, parseBriefPlan(t), "5.1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	anc, leaf := strings.Index(got, "### Task 5: Group"), strings.Index(got, "Leaf body text.")
+	if anc < 0 || leaf < 0 || anc > leaf {
+		t.Errorf("ancestor heading at %d, task text at %d; want heading first:\n%s", anc, leaf, got)
+	}
+}
+
+func TestBriefCommandPlanPathErrorKinds(t *testing.T) {
+	repo := briefRepo(t)
+	blocked := filepath.Join(repo, "file.txt")
+	if err := os.WriteFile(blocked, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, missing := briefRun(t, repo, "nope.md", "1")
+	if !strings.Contains(missing, "no such plan file") {
+		t.Errorf("missing plan stderr = %q", missing)
+	}
+	_, _, other := briefRun(t, repo, "file.txt/plan.md", "1")
+	if strings.Contains(other, "no such plan file") || !strings.Contains(other, "not a directory") {
+		t.Errorf("ENOTDIR stderr = %q, want the real error", other)
+	}
+}

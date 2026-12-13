@@ -90,6 +90,15 @@ func TestParseRisk(t *testing.T) {
 	}
 }
 
+func TestParseRiskDeclared(t *testing.T) {
+	p := parseFixture(t, "ok-risk-declared.md")
+	for id, want := range map[model.TaskID]bool{"1": true, "2": true, "3": false} {
+		if got := p.Tasks[id].RiskDeclared; got != want {
+			t.Errorf("task %s RiskDeclared = %v, want %v", id, got, want)
+		}
+	}
+}
+
 func TestProseFencesIgnored(t *testing.T) {
 	for _, file := range []string{"prose-ignored-fences.md", "prose-tilde-fences.md", "prose-inline-backticks.md", "prose-indented-closer.md"} {
 		p := parseFixture(t, file)
@@ -201,6 +210,8 @@ func TestValidateErrors(t *testing.T) {
 			{ids("1"), "dependency cycle: 1 -> 1"}}},
 		{"val-parent-risk.md", okLimits, []Problem{
 			{ids("1"), "task 1: parent declares risk"}}},
+		{"val-leaf-integration.md", okLimits, []Problem{
+			{ids("1"), "task 1: leaf declares integration_test; only parents do"}}},
 		{"val-vague.md", okLimits, []Problem{
 			{ids("1"), `task 1: consumes "related theme" is a theme, not a symbol`}}},
 		{"val-multi.md", Limits{MaxDepth: 2, MaxChildren: 7, MaxLeaves: 10}, []Problem{

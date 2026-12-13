@@ -424,6 +424,9 @@ func TestRunSummaryRoundTrip(t *testing.T) {
 		OutputTokens: 500,
 		TotalTokens:  1500,
 		CostUSD:      floatp(0.25),
+
+		CostEstimated: true,
+		CostPartial:   true,
 	}
 	if err := WriteRunSummary(repo, s); err != nil {
 		t.Fatalf("WriteRunSummary: %v", err)
@@ -443,7 +446,7 @@ func TestRunSummaryRoundTrip(t *testing.T) {
 	}
 	for _, k := range []string{"run", "label", "mode", "plan_path", "branch", "outcome",
 		"started", "finished", "tasks", "steps", "fix_rounds", "escalations",
-		"input_tokens", "output_tokens", "total_tokens", "cost_usd"} {
+		"input_tokens", "output_tokens", "total_tokens", "cost_usd", "cost_estimated", "cost_partial"} {
 		if _, ok := obj[k]; !ok {
 			t.Errorf("missing summary key %q in %s", k, raw)
 		}
@@ -459,7 +462,7 @@ func TestRunSummaryRoundTrip(t *testing.T) {
 	g := got[0]
 	if g.Run != s.Run || g.PlanPath != s.PlanPath || g.FixRounds != 2 ||
 		g.Escalations != 1 || g.TotalTokens != 1500 || g.CostUSD == nil ||
-		*g.CostUSD != 0.25 || !g.Finished.Equal(s.Finished) {
+		*g.CostUSD != 0.25 || !g.CostEstimated || !g.CostPartial || !g.Finished.Equal(s.Finished) {
 		t.Errorf("round trip mismatch: %+v", g)
 	}
 

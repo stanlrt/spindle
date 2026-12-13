@@ -191,6 +191,20 @@ func TestModuleRoots(t *testing.T) {
 			want:    []string{"tools"},
 		},
 		{
+			name:    "an empty marker matches nothing",
+			files:   []string{"pkg/a.go"},
+			markers: []string{""},
+			paths:   []string{"pkg/a.go"},
+			want:    []string{"pkg"},
+		},
+		{
+			name:    "escaping paths skip the marker walk",
+			files:   []string{"go.mod", "pkg/a.go"},
+			markers: []string{"go.mod"},
+			paths:   []string{"../out/x.go"},
+			want:    []string{".."},
+		},
+		{
 			name:    "paths in one module collapse to one root",
 			files:   []string{"m/go.mod", "m/a/a.go", "m/b/b.go"},
 			markers: []string{"go.mod"},

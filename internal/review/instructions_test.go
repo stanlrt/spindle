@@ -408,3 +408,13 @@ func TestRenderInstructions(t *testing.T) {
 		})
 	}
 }
+
+func TestBashDirnameMatchesDirname(t *testing.T) {
+	for in, want := range map[string]string{
+		"a/b.go": "a", "b.go": ".", "pkg/sub/": "pkg", "/": "/", "/a": "/", "a//b": "a", "pkg//": ".",
+	} {
+		if got := bashDirname(in); got != want {
+			t.Errorf("bashDirname(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

@@ -50,6 +50,9 @@ func (p *Plan) Validate(l Limits) []error {
 		if len(t.Children) > 0 && declaresLeafFields(t) {
 			add([]model.TaskID{id}, "task %s: parent declares files, produces, consumes or test; only leaves declare them", id)
 		}
+		if len(t.Children) == 0 && t.IntegrationTest != "" {
+			add([]model.TaskID{id}, "task %s: leaf declares integration_test; only parents do", id)
+		}
 		if len(t.Children) > 0 && len(t.Risk) > 0 {
 			add([]model.TaskID{id}, "task %s: parent declares risk", id)
 		}

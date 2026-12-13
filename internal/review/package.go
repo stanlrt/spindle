@@ -234,6 +234,33 @@ func ReviewPackageCommand() cli.Command {
 
 const reviewPackageUsage = "usage: spindle review-package [--print-path] BASE HEAD [-- PATHSPEC...]"
 
+// rootRelativePathspecs re-bases plain pathspecs typed relative to wd onto the
+// repo root, where every git command here runs. Absolute paths, magic
+// pathspecs (":...") and a wd at the root pass through unchanged.
+func rootRelativePathspecs(root, wd string, paths []string) []string {
+	realWd, err := filepath.EvalSymlinks(wd)
+	if err != nil {
+		return paths
+	}
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return paths
+	}
+	rel, err := filepath.Rel(realRoot, realWd)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return paths
+	}
+	out := make([]string, len(paths))
+	for i, p := range paths {
+		if p == "" || strings.HasPrefix(p, ":") || filepath.IsAbs(p) {
+			out[i] = p
+			continue
+		}
+		out[i] = filepath.ToSlash(filepath.Join(rel, p))
+	}
+	return out
+}
+
 func reviewPackageMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	printPath := false
 	if len(args) > 0 && args[0] == "--print-path" {
@@ -264,6 +291,7 @@ func reviewPackageMain(ctx context.Context, args []string, stdout, stderr io.Wri
 		fmt.Fprintln(stderr, "spindle review-package: not inside a git repository")
 		return 2
 	}
+	paths = rootRelativePathspecs(repo.Root, wd, paths)
 	capN, err := resolveContextCap(repo.Root)
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle review-package: %v\n", err)

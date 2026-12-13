@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stanlrt/spindle/internal/cli"
 	"github.com/stanlrt/spindle/internal/gitx"
@@ -43,9 +44,12 @@ type Summary struct {
 
 // taskKey identifies one task within one run. Task ids come from a plan, so
 // the same id in two runs is two tasks; keying by run keeps them apart.
+// A step with no task (final/..., gate/...) is keyed by its leading path
+// segment so unrelated taskless steps do not share one escalation history.
 type taskKey struct {
-	run  string
-	task model.TaskID
+	run   string
+	task  model.TaskID
+	scope string
 }
 
 // runSpan is the first start and last end of one run's entries.
@@ -88,6 +92,9 @@ func Summarize(entries []metrics.Entry, selector string) (Summary, error) {
 
 	for _, e := range sel {
 		k := taskKey{run: e.Run, task: e.Task}
+		if e.Task == "" {
+			k.scope, _, _ = strings.Cut(e.Step, "/")
+		}
 		step := path.Base(e.Step)
 		hasTask := e.Task != ""
 
@@ -217,10 +224,18 @@ func Compare(a, b Summary) string {
 		intRow("unmeasured", a.Unmeasured, b.Unmeasured),
 	}
 
+	// Column widths follow the widest cell, so a long selector or run id
+	// cannot push its column out of line with the rows below.
+	header := row{"metric", a.Selector, b.Selector, "delta (B-A)"}
+	w := [4]int{}
+	for _, r := range append([]row{header}, rows...) {
+		for i, c := range []string{r.name, r.a, r.b, r.delta} {
+			w[i] = max(w[i], utf8.RuneCountInString(c))
+		}
+	}
 	var out strings.Builder
-	fmt.Fprintf(&out, "%-16s %16s %16s %22s\n", "metric", a.Selector, b.Selector, "delta (B-A)")
-	for _, r := range rows {
-		fmt.Fprintf(&out, "%-16s %16s %16s %22s\n", r.name, r.a, r.b, r.delta)
+	for _, r := range append([]row{header}, rows...) {
+		fmt.Fprintf(&out, "%-*s %*s %*s %*s\n", w[0], r.name, w[1], r.a, w[2], r.b, w[3], r.delta)
 	}
 	return out.String()
 }
@@ -238,10 +253,10 @@ func costRow(a, b Summary) row {
 	if a.CostUSD != nil && b.CostUSD != nil {
 		r.delta = strings.TrimSpace(fmt.Sprintf("%+.4f %s", *b.CostUSD-*a.CostUSD, pct(*a.CostUSD, *b.CostUSD)))
 	}
-	if a.CostEstimated {
+	if a.CostEstimated && a.CostUSD != nil {
 		r.a = "~" + r.a
 	}
-	if b.CostEstimated {
+	if b.CostEstimated && b.CostUSD != nil {
 		r.b = "~" + r.b
 	}
 	return r

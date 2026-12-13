@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -435,7 +436,38 @@ func TestBuildPackageRejectsBadCap(t *testing.T) {
 	}
 }
 
+func TestRootRelativePathspecs(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "pkg", "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	in := []string{"widget.js", "../x.go", ":(glob)**/*.js", "/abs/y.go"}
+	if got, want := rootRelativePathspecs(root, sub, in), []string{"pkg/sub/widget.js", "pkg/x.go", ":(glob)**/*.js", "/abs/y.go"}; !slices.Equal(got, want) {
+		t.Errorf("from subdir = %v, want %v", got, want)
+	}
+	if got := rootRelativePathspecs(root, root, in); !slices.Equal(got, in) {
+		t.Errorf("from root = %v, want unchanged", got)
+	}
+}
+
+func TestReviewPackageCommandPathspecFromSubdir(t *testing.T) {
+	run := committedChange(t)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Chdir(filepath.Join(run.repo, "pkg", "sub"))
+	var stdout, stderr bytes.Buffer
+	if code := ReviewPackageCommand().Run(context.Background(), []string{"--print-path", "HEAD~1", "HEAD", "--", "widget.js"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, stderr.String())
+	}
+	b, err := os.ReadFile(strings.TrimSuffix(stdout.String(), "\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkPathspec(t, string(b))
+}
+
 func TestReviewPackageCommand(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	run := committedChange(t)
 	goldenDefault, err := filepath.Abs(filepath.Join("testdata", "package", "default.md"))
 	if err != nil {
