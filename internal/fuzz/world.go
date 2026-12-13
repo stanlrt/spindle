@@ -127,7 +127,7 @@ func NewWorld(m Machine, cfg *config.Config, sc Scenario, start time.Time) (*Wor
 	if err != nil {
 		return nil, err
 	}
-	if errs := pl.Validate(cfg.Thresholds.PlanLimits()); len(errs) > 0 {
+	if errs := pl.Validate(cfg.PlanLimits()); len(errs) > 0 {
 		return nil, errors.Join(errs...)
 	}
 	w := &World{m: m, cfg: cfg, plan: pl, now: start.UTC(),
