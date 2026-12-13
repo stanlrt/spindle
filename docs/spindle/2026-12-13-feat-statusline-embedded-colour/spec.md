@@ -11,8 +11,8 @@ Plan: docs/spindle/2026-12-13-feat-statusline-embedded-colour/plan.md
    on update, and the user does not want spindle to own the command. Today
    `spindle doctor` warns "the statusline does not show spindle; run spindle
    install" for this setup, and `spindle install` wraps the command anyway.
-2. The normal progress line has no colour. Only alerts are coloured, so a
-   healthy run reads as grey text next to a coloured statusline.
+2. The normal progress line has no colour and little shape. Only alerts are
+   coloured, so a healthy run reads as grey text next to a coloured statusline.
 
 ## Requirements
 
@@ -31,12 +31,35 @@ Plan: docs/spindle/2026-12-13-feat-statusline-embedded-colour/plan.md
   "statusline embeds spindle (statusline.embedded); left as is". It still
   sets the refresh interval as today. Every other statusline case behaves as
   today.
-- R4. With colour on, the normal progress line is cyan (`\x1b[36m`), the done
-  line is green (`\x1b[32m`) and the abandoned line is grey (`\x1b[90m`).
-  Alerts keep their colours (yellow idle, late and queued; red needs-you).
-  Colour wraps the fitted line, so width fitting is unchanged. With colour
-  off (`NO_COLOR`, or not a terminal outside statusline wiring) the line has
-  no escape codes.
+- R4. The statusline gets a new look (chosen by the user from previews).
+  Layout, colour off (colour on adds the codes below, nothing else):
+  - wide (>= 120): `◐ spindle ▰▰▰▰▰▰▰▰▱▱ 82% · ◆ batch 3/5 · ●●● 3 running · → implement 2.1 · $0.41`
+  - medium (80-119): `◐ ▰▰▰▰▱ 82% · ◆ b3/5 · ●●● · → impl 2.1`
+  - narrow (< 80): `◐ 82% ●+3`
+  - Spinner: frames `◐ ◓ ◑ ◒`; the frame is the clock's Unix seconds mod 4,
+    so it turns between refreshes.
+  - Bar: 10 cells wide, 5 cells medium, none narrow; filled cells are
+    round(percent / 10) (wide) or round(percent / 20) (medium); `▰` filled,
+    `▱` empty.
+  - Running: with 1 to 5 running and not narrow, one `●` per running step
+    (wide adds ` N running`). With more than 5, and always in narrow, the
+    capped form `●+N` (wide `●+N running`). With none, `○` (wide
+    `○ 0 running`, narrow `○0`).
+  - Colours: spinner cyan (36); filled cells and percent grey (90) below
+    25 %, cyan (36) from 25 % to 89 %, green (32) from 90 %; empty cells grey;
+    `◆` batch blue (34); running dots green (32); `→` next dim (2); cost
+    magenta (35); `·` separators grey (90).
+  - Done `✔ spindle done` / `✔ done`, green. Abandoned `✗ spindle abandoned`
+    / `✗ abandoned`, grey. Needs-you `◉ spindle needs you: <reason>` /
+    `◉ needs you`, red. Idle, late (`⌛`) and queued (`⏸`) keep their glyphs,
+    yellow.
+  - Drop order as width shrinks: cost, next, batch, bar. Percent, running and
+    alerts always stay. Width fitting measures the text without colour codes.
+  - ASCII fallback: spinner `| / - \`, bar `#` and `-`, running `*` per step,
+    capped `*+N`, none `o`, needs-you `!`, done `+`, abandoned `x`, idle and
+    late `~`, queued `=`.
+  - With colour off (`NO_COLOR`, or not a terminal outside statusline wiring)
+    the line has no escape codes.
 - R5. The design spec (`docs/specs/2026-12-13-spindle-design.md`, the
   statusline colour bullet) and the README describe R1 to R4, including how a
   custom statusline embeds spindle: run `spindle statusline` with the
