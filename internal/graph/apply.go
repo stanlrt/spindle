@@ -267,7 +267,7 @@ func buildLifecycle() []Transition {
 	add(PhaseChecking, EventCheckPass, none, PhaseReviewing)
 	add(PhaseChecking, EventCheckFail, guardRoomAfterCheckFail, PhaseFixing, effNoteRepeatCheck, effCheckFail, effClampFixTier)
 	add(PhaseChecking, EventCheckFail, none, PhaseConsulting, effNoteRepeatCheck, effCheckFail)
-	add(PhaseReviewing, EventReviewPass, none, PhaseCommitting)
+	add(PhaseReviewing, EventReviewPass, none, PhaseCommitting, effRecordMinor)
 	add(PhaseReviewing, EventReviewPassMinor, none, PhaseCommitting, effRecordMinor)
 	add(PhaseReviewing, EventReviewFail, guardRoomAfterReviewFail, PhaseFixing, effReviewFail, effRecordMinor, effEscalateAtTwo, effClampFixTier)
 	add(PhaseReviewing, EventReviewFail, none, PhaseConsulting, effReviewFail, effRecordMinor, effEscalateAtTwo)

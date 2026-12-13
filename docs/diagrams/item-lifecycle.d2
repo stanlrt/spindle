@@ -30,7 +30,7 @@ direction: right
 "checking" -> "reviewing": "check-pass"
 "checking" -> "fixing": "check-fail\n[fix round remains]\n/ note repeated check failure, rounds++, clamp tier to fixer ladder"
 "checking" -> "consulting": "check-fail\n/ note repeated check failure, rounds++"
-"reviewing" -> "committing": "review-pass"
+"reviewing" -> "committing": "review-pass\n/ record minor findings"
 "reviewing" -> "committing": "review-pass-minor\n/ record minor findings"
 "reviewing" -> "fixing": "review-fail\n[fix round remains]\n/ rounds++, failed++, record minor findings, escalate after 2 failed reviews, clamp tier to fixer ladder"
 "reviewing" -> "consulting": "review-fail\n/ rounds++, failed++, record minor findings, escalate after 2 failed reviews"
