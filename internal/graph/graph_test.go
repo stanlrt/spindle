@@ -1,10 +1,12 @@
 package graph
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/jobs"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/pathclass"
@@ -637,5 +639,290 @@ func TestDecideNeverEmpty(t *testing.T) {
 	d := Decide(in)
 	if d.Done || len(d.Ready) != 1 || d.Ready[0].Step.ID != "human/stuck" || d.Ready[0].Step.Kind != model.StepKindHuman || d.Ready[0].Step.Reason == "" {
 		t.Errorf("decision = %+v", d)
+	}
+}
+
+func TestDecidePhase(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*Input)
+		want   RunPhase
+	}{
+		{"plan errors", func(in *Input) { in.PlanErrors = []error{errors.New("bad plan")} }, RunPlanning},
+		{"missing plan", func(in *Input) { in.Plan = nil }, RunPlanning},
+		{"size check pending", func(in *Input) { delete(in.Run.Steps, "size-check") }, RunPlanning},
+		{"plan review pending", func(in *Input) { delete(in.Run.Steps, "plan-review") }, RunPlanning},
+		{"batches pending", func(in *Input) { delete(in.Run.Steps, "batches") }, RunPlanning},
+		{"tasks open", func(in *Input) {}, RunTasks},
+		{"final reviews", func(in *Input) { *in = finalInput() }, RunFinal},
+		{"final wave running", func(in *Input) {
+			*in = finalInput()
+			put(in, running("final/fix-1", model.StepKindAgent))
+		}, RunFinal},
+		{"gates", func(in *Input) {
+			*in = finalInput()
+			allPass(in, 20, "final/review", "final/refactor")
+		}, RunGates},
+		{"failed gate", func(in *Input) {
+			*in = finalInput()
+			allPass(in, 20, "final/review", "final/refactor", "gate/lint")
+			g := rec("gate/unit", model.StatusFail, 20)
+			g.JobID = "j1"
+			put(in, g)
+			in.Jobs = []jobs.Job{jobAt("j1", "gate/unit")}
+		}, RunGates},
+		{"gate wave running stays in gates", func(in *Input) {
+			*in = finalInput()
+			allPass(in, 20, "final/review", "final/refactor", "gate/lint")
+			put(in, rec("gate/unit", model.StatusFail, 20), running("final/fix-1", model.StepKindAgent))
+		}, RunGates},
+		{"finishing", func(in *Input) {
+			*in = finalInput()
+			allPass(in, 20, "final/review", "final/refactor", "gate/lint", "gate/unit")
+		}, RunFinishing},
+		{"dirty tree is still finishing", func(in *Input) {
+			*in = finalInput()
+			allPass(in, 20, "final/review", "final/refactor", "gate/lint", "gate/unit")
+			in.DirtyPaths = []string{"x.go"}
+		}, RunFinishing},
+		{"finished", func(in *Input) {
+			*in = finalInput()
+			allPass(in, 20, "final/review", "final/refactor", "gate/lint", "gate/unit")
+			put(in, rec("finish", model.StatusMerged, 30))
+		}, RunFinished},
+		{"control steps do not move the phase", func(in *Input) {
+			in.Jobs = []jobs.Job{jobAt("j1", "gate/x")}
+			in.JobAlive["j1"], in.JobStale["j1"], in.JobState["j1"] = true, true, "running"
+		}, RunTasks},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			in := baseInput()
+			tc.mutate(&in)
+			if got := Decide(in).Phase; got != tc.want {
+				t.Errorf("phase = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDecideProgress(t *testing.T) {
+	in := baseInput()
+	in.Run.Steps = map[string]*state.StepRecord{}
+	if got := Decide(in).Progress; got != (Progress{0, 10}) {
+		t.Errorf("fresh plan: %+v, want {0 10}", got)
+	}
+	put(&in, rec("size-check", model.StatusDone, 0), rec("plan-review", model.StatusPass, 1), rec("batches", model.StatusDone, 2))
+	if got := Decide(in).Progress; got != (Progress{3, 10}) {
+		t.Errorf("front done: %+v, want {3 10}", got)
+	}
+	put(&in, rec("task-1/implement", model.StatusDone, 5), rec("task-1/code-check", model.StatusPass, 6))
+	if got := Decide(in).Progress; got != (Progress{5, 10}) {
+		t.Errorf("implement and check done: %+v, want {5 10}", got)
+	}
+	// A later writer supersedes the check: a fix round is not a unit.
+	put(&in, rec("task-1/fix-1", model.StatusDone, 8))
+	if got := Decide(in).Progress; got != (Progress{4, 10}) {
+		t.Errorf("superseded check: %+v, want {4 10}", got)
+	}
+	in.Stale["task-1/implement"] = true
+	if got := Decide(in).Progress; got.Done != 3 {
+		t.Errorf("stale implement counts: %+v", got)
+	}
+
+	in = finalInput() // committed leaf, a backend branch: refactor review and two gates appear
+	if got := Decide(in).Progress; got != (Progress{7, 12}) {
+		t.Errorf("after commit: %+v, want {7 12}", got)
+	}
+	in.BranchClasses = nil
+	if got := Decide(in).Progress; got != (Progress{7, 10}) {
+		t.Errorf("no classes yet: %+v, want {7 10}", got)
+	}
+	in = finalInput()
+	allPass(&in, 20, "final/review", "final/refactor", "gate/lint", "gate/unit")
+	if got := Decide(in).Progress; got != (Progress{11, 12}) {
+		t.Errorf("before finish: %+v, want {11 12}", got)
+	}
+	put(&in, rec("finish", model.StatusMerged, 30))
+	if got := Decide(in).Progress; got != (Progress{12, 12}) {
+		t.Errorf("at finish: %+v, want {12 12}", got)
+	}
+}
+
+func TestDecideProgressParentAndQuick(t *testing.T) {
+	in := baseInput()
+	parent := &plan.Task{ID: "p", Children: []model.TaskID{"1"}, IntegrationTest: "go test ./..."}
+	child := leaf("1", "a.go")
+	child.Parent = "p"
+	in.Plan = mkPlan(parent, child)
+	// 3 front + 4 leaf + parent check + final/review + lint + finish
+	if got := Decide(in).Progress; got.Total != 11 {
+		t.Errorf("total = %d, want 11", got.Total)
+	}
+	in.Run.Mode = "quick"
+	if got := Decide(in).Progress; got.Total != 10 {
+		t.Errorf("quick total = %d, want 10 (no final/review)", got.Total)
+	}
+	setItem(&in, "1", state.ItemState{Committed: true})
+	put(&in, rec("parent-p/check", model.StatusPass, 12))
+	if got := Decide(in).Progress; got.Done != 8 {
+		t.Errorf("done = %d, want 8", got.Done)
+	}
+}
+
+func humanRunning(id string, blocks ...string) *state.StepRecord {
+	r := running(id, model.StepKindHuman)
+	r.Blocks = blocks
+	r.Reason = "which way?"
+	return r
+}
+
+func twoLeafInput() Input {
+	in := baseInput()
+	in.Plan = mkPlan(leaf("2", "b.go"), leaf("3", "c.go"))
+	in.Run.Batches = [][]model.TaskID{{"2", "3"}}
+	return in
+}
+
+func TestDecideQuestionBlocking(t *testing.T) {
+	t.Run("blocked task is held while the other is ready", func(t *testing.T) {
+		in := twoLeafInput()
+		put(&in, humanRunning("human/q1", "2"))
+		d := Decide(in)
+		if got := ids(d.Ready); !slices.Equal(got, []string{"task-3/implement"}) {
+			t.Fatalf("ready = %v", got)
+		}
+		in.Run.Items["3"] = &state.ItemState{Committed: true}
+		d = Decide(in)
+		want := []string{"human/q1: waiting for answer", "task-2/implement: waits for human/q1"}
+		if len(d.Ready) != 0 || !slices.Equal(d.Waiting, want) {
+			t.Errorf("ready = %v waiting = %v, want %v", ids(d.Ready), d.Waiting, want)
+		}
+	})
+	t.Run("no Blocks holds nothing", func(t *testing.T) {
+		in := twoLeafInput()
+		put(&in, humanRunning("human/q1"))
+		if got := ids(Decide(in).Ready); !slices.Equal(got, []string{"task-2/implement", "task-3/implement"}) {
+			t.Errorf("ready = %v", got)
+		}
+	})
+	t.Run("a step id holds that step", func(t *testing.T) {
+		in := twoLeafInput()
+		put(&in, humanRunning("human/q1", "task-3/implement"))
+		if got := ids(Decide(in).Ready); !slices.Equal(got, []string{"task-2/implement"}) {
+			t.Errorf("ready = %v", got)
+		}
+	})
+	t.Run("an ancestor task holds its subtasks", func(t *testing.T) {
+		in := baseInput()
+		a, b := leaf("2.1", "a.go"), leaf("2.2", "b.go")
+		a.Parent, b.Parent = "2", "2"
+		in.Plan = mkPlan(&plan.Task{ID: "2", Children: []model.TaskID{"2.1", "2.2"}}, a, b, leaf("3", "c.go"))
+		in.Run.Batches = [][]model.TaskID{{"2.1", "2.2", "3"}}
+		put(&in, humanRunning("human/q1", "2"))
+		if got := ids(Decide(in).Ready); !slices.Equal(got, []string{"task-3/implement"}) {
+			t.Errorf("ready = %v", got)
+		}
+	})
+	t.Run("a pending question alone never yields stuck", func(t *testing.T) {
+		in := baseInput()
+		in.Run.Items["1"] = &state.ItemState{Committed: true}
+		put(&in, humanRunning("human/q1", "finish"), rec("final/review", model.StatusPass, 20), rec("final/refactor", model.StatusPass, 20),
+			rec("gate/lint", model.StatusPass, 20), rec("gate/unit", model.StatusPass, 20))
+		in.BranchClasses = map[string][]string{"backend": {"a.go"}}
+		d := Decide(in)
+		if len(d.Ready) != 0 || len(d.Waiting) != 2 {
+			t.Errorf("ready = %v waiting = %v", ids(d.Ready), d.Waiting)
+		}
+	})
+	t.Run("a question never holds human or control steps", func(t *testing.T) {
+		in := checkingInput()
+		in.Jobs = []jobs.Job{jobAt("j1", "gate/x")}
+		in.JobAlive["j1"], in.JobStale["j1"], in.JobState["j1"] = true, true, "running"
+		put(&in, humanRunning("human/q1", "1", "job-j1/stop"))
+		if got := ids(Decide(in).Ready); !slices.Equal(got, []string{"job-j1/stop"}) {
+			t.Errorf("ready = %v", got)
+		}
+	})
+}
+
+func TestApplyFixerLadderClamp(t *testing.T) {
+	cfg := testCfg()
+	cfg.Models["claude-code"]["fixer"] = config.ModelChoice{Model: "haiku", EscalateTo: []string{"sonnet"}} // 2 rungs
+	run := newRun(state.ItemState{Tier: 3})                                                                 // the implementer ladder (3 rungs) got it past the fixer ladder
+	Apply(run, rec("task-1/review", model.StatusFail, 1), nil, cfg, nil)
+	if it := run.Items["1"]; it.Tier != 1 || it.FailedAtTier != 1 || it.Rounds != 1 {
+		t.Fatalf("after first failed review: %+v, want tier clamped to 1", *it)
+	}
+	in := baseInput()
+	in.Cfg = cfg
+	reviewed(&in, *run.Items["1"])
+	s := find(t, Decide(in), "task-1/fix-1").Step
+	if s.Model != "sonnet" || s.Role != model.RoleFixer {
+		t.Errorf("fix step = %+v, want the fixer ladder's last rung", s)
+	}
+	// A second failed review on the last rung leaves no rung.
+	Apply(run, rec("task-1/review", model.StatusFail, 2), nil, cfg, nil)
+	in = baseInput()
+	in.Cfg = cfg
+	reviewed(&in, *run.Items["1"])
+	if d := Decide(in); len(d.Ready) != 1 || d.Ready[0].Step.ID != "task-1/consultant" {
+		t.Errorf("after failing on the last rung: ready = %v", ids(d.Ready))
+	}
+	// A failed code check on a clamped item still gets a fix round.
+	run = newRun(state.ItemState{Tier: 3})
+	Apply(run, rec("task-1/code-check", model.StatusFail, 1), nil, cfg, nil)
+	if it := run.Items["1"]; it.Tier != 1 || it.Rounds != 1 {
+		t.Errorf("after failed check: %+v", *it)
+	}
+}
+
+func TestDecideRedGateWithoutLogNeverFinishes(t *testing.T) {
+	for _, report := range []string{"", "/r/gate.md"} {
+		in := finalInput()
+		allPass(&in, 20, "final/review", "final/refactor", "gate/lint")
+		g := rec("gate/unit", model.StatusFail, 20)
+		g.JobID, g.Report = "gone", report
+		put(&in, g)
+		d := Decide(in)
+		for _, a := range d.Ready {
+			if a.Step.Kind == model.StepKindFinish {
+				t.Fatalf("finish ready with a red gate: %v", ids(d.Ready))
+			}
+		}
+		a := find(t, d, "final/fix-1")
+		want := []string{"gate/unit"}
+		if report != "" {
+			want = []string{report}
+		}
+		if !slices.Equal(a.Inputs, want) || d.Phase != RunGates {
+			t.Errorf("report %q: inputs = %v phase = %s, want %v gates", report, a.Inputs, d.Phase, want)
+		}
+		if report == "" && !strings.Contains(a.Step.Reason, "no log") {
+			t.Errorf("reason = %q", a.Step.Reason)
+		}
+	}
+}
+
+func TestApplyFixerLadderClampUsesFiles(t *testing.T) {
+	cfg := testCfg()
+	cfg.Overrides = []config.Override{{Paths: []string{"a.go"},
+		Roles: map[string]config.ModelChoice{"fixer": {EscalateTo: []string{"sonnet"}}}}} // 2 rungs for a.go
+	run := newRun(state.ItemState{Tier: 2})
+	Apply(run, rec("task-1/review", model.StatusFail, 1), nil, cfg, []string{"a.go"})
+	if it := run.Items["1"]; it.Tier != 1 {
+		t.Fatalf("tier = %d, want clamped to the override's last rung 1", it.Tier)
+	}
+	in := baseInput()
+	in.Cfg = cfg
+	reviewed(&in, *run.Items["1"])
+	if s := find(t, Decide(in), "task-1/fix-1").Step; s.Model != "sonnet" {
+		t.Errorf("fix step = %+v", s)
+	}
+	// Files that match no override keep the default 3-rung ladder.
+	run = newRun(state.ItemState{Tier: 2})
+	Apply(run, rec("task-1/review", model.StatusFail, 1), nil, cfg, []string{"b.go"})
+	if it := run.Items["1"]; it.Tier != 2 {
+		t.Errorf("tier = %d, want 2", it.Tier)
 	}
 }

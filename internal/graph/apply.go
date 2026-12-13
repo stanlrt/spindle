@@ -77,6 +77,8 @@ type applyCtx struct {
 	it     *state.ItemState
 	from   ItemPhase
 	reason string
+	// files are the leaf's files; they select its path-scoped ladders.
+	files  []string
 	events []state.LedgerEvent
 }
 
@@ -113,24 +115,24 @@ type Transition struct {
 
 // Guards. They compute the state the row's effects will produce.
 
-func ladderLen(c *applyCtx, role model.Role) int { return len(c.cfg.Ladder(role, nil)) }
+func ladderLen(c *applyCtx, role model.Role) int { return len(c.cfg.Ladder(role, c.files)) }
 
 // roomAfter reports whether a fix round remains once the item is at tier
 // with rounds counted.
-func roomAfter(c *applyCtx, tier, rounds int) bool {
-	return tier < ladderLen(c, model.RoleFixer) && rounds <= c.cfg.Thresholds.MaxFixRounds
+// A fix step runs on the fixer ladder, clamped to its last rung, so an item
+// whose tier the longer implementer ladder raised past it still gets fix
+// rounds; escalating beyond the last rung is what leaves none.
+func roomAfter(c *applyCtx, tier, rounds int, escalating bool) bool {
+	fixer := ladderLen(c, model.RoleFixer)
+	return fixer > 0 && (!escalating || tier+1 < fixer) && rounds <= c.cfg.Thresholds.MaxFixRounds
 }
 
 var (
 	guardRoomAfterReviewFail = Guard{"fix round remains", func(c *applyCtx) bool {
-		tier := c.it.Tier
-		if c.it.FailedAtTier+1 >= 2 {
-			tier++
-		}
-		return roomAfter(c, tier, c.it.Rounds+1)
+		return roomAfter(c, c.it.Tier, c.it.Rounds+1, c.it.FailedAtTier+1 >= 2)
 	}}
 	guardRoomAfterCheckFail = Guard{"fix round remains", func(c *applyCtx) bool {
-		return roomAfter(c, c.it.Tier, c.it.Rounds+1)
+		return roomAfter(c, c.it.Tier, c.it.Rounds+1, false)
 	}}
 	guardRungLeft = Guard{"rung left", func(c *applyCtx) bool {
 		role := model.RoleImplementer
@@ -163,6 +165,14 @@ var (
 	effEscalateAtTwo = Effect{"escalate after 2 failed reviews", func(c *applyCtx) {
 		if c.it.FailedAtTier >= 2 {
 			c.escalate("two failed reviews")
+		}
+	}}
+	// effClampFixTier runs last on a row into fixing: the fix step's tier is
+	// the fixer ladder's last rung at most, so a tier at or past the ladder
+	// length means a failure on the last rung.
+	effClampFixTier = Effect{"clamp tier to fixer ladder", func(c *applyCtx) {
+		if top := ladderLen(c, model.RoleFixer) - 1; top >= 0 {
+			c.it.Tier = min(c.it.Tier, top)
 		}
 	}}
 	effEscalate     = Effect{"escalate", func(c *applyCtx) { c.escalate("blocked for reasoning") }}
@@ -248,11 +258,11 @@ func buildLifecycle() []Transition {
 		add(w, EventWriterBlockedDesign, none, PhaseConsulting)
 	}
 	add(PhaseChecking, EventCheckPass, none, PhaseReviewing)
-	add(PhaseChecking, EventCheckFail, guardRoomAfterCheckFail, PhaseFixing, effNoteRepeatCheck, effCheckFail)
+	add(PhaseChecking, EventCheckFail, guardRoomAfterCheckFail, PhaseFixing, effNoteRepeatCheck, effCheckFail, effClampFixTier)
 	add(PhaseChecking, EventCheckFail, none, PhaseConsulting, effNoteRepeatCheck, effCheckFail)
 	add(PhaseReviewing, EventReviewPass, none, PhaseCommitting)
 	add(PhaseReviewing, EventReviewPassMinor, none, PhaseCommitting, effRecordMinor)
-	add(PhaseReviewing, EventReviewFail, guardRoomAfterReviewFail, PhaseFixing, effReviewFail, effRecordMinor, effEscalateAtTwo)
+	add(PhaseReviewing, EventReviewFail, guardRoomAfterReviewFail, PhaseFixing, effReviewFail, effRecordMinor, effEscalateAtTwo, effClampFixTier)
 	add(PhaseReviewing, EventReviewFail, none, PhaseConsulting, effReviewFail, effRecordMinor, effEscalateAtTwo)
 	add(PhaseConsulting, EventConsultReplan, none, PhaseReplanning, effConsultReplan)
 	add(PhaseConsulting, EventConsultGuidance, none, PhaseImplementing, effConsultGuidance)
@@ -523,9 +533,12 @@ func itemOf(run *state.RunState, task model.TaskID) *state.ItemState {
 // Apply changes the run for a finished step and returns the ledger events
 // (without times). It is the only code that changes ItemState, MinorFindings,
 // FixWaves and PlanReviews. rep is the parsed report, nil for steps without
-// one. The engine calls it once per finished record.
-func Apply(run *state.RunState, rec *state.StepRecord, rep *report.Report, cfg *config.Config) []state.LedgerEvent {
-	c := &applyCtx{run: run, rec: rec, rep: rep, cfg: cfg}
+// one. files are the finished step's leaf files (plan task Files; nil for a
+// step without a leaf): ladders are looked up with them, so a path override
+// of the fixer or implementer ladder applies. The engine calls it once per
+// finished record.
+func Apply(run *state.RunState, rec *state.StepRecord, rep *report.Report, cfg *config.Config, files []string) []state.LedgerEvent {
+	c := &applyCtx{run: run, rec: rec, rep: rep, cfg: cfg, files: files}
 	applyRunLevel(c)
 	task, part, ok := stepPart(rec)
 	if !ok {

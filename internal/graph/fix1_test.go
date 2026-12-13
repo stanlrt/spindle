@@ -19,7 +19,7 @@ func TestApplyGuidanceResets(t *testing.T) {
 			run := newRun(state.ItemState{Tier: 3, Rounds: 6, FailedAtTier: 1, ContextRounds: 1})
 			r.Task = "1"
 			run.Steps[r.ID] = r
-			Apply(run, r, nil, testCfg())
+			Apply(run, r, nil, testCfg(), nil)
 			want := state.ItemState{Tier: 2, ContextRounds: 1}
 			if got := *run.Items["1"]; got != want {
 				t.Errorf("item = %+v, want %+v", got, want)
@@ -187,7 +187,7 @@ func TestDecideStuckRunningIsWaiting(t *testing.T) {
 	setItem(&in, "1", state.ItemState{})
 	put(&in, rec("task-1/implement", model.StatusPass, 5), running("human/stuck", model.StepKindHuman))
 	d := Decide(in)
-	if len(d.Ready) != 0 || !slices.Equal(d.Waiting, []string{"human/stuck: running"}) {
+	if len(d.Ready) != 0 || !slices.Equal(d.Waiting, []string{"human/stuck: waiting for answer"}) {
 		t.Errorf("decision = %+v", d)
 	}
 }
@@ -201,7 +201,7 @@ func TestChainCheckFailRounds(t *testing.T) {
 	step := func(r *state.StepRecord) {
 		r.Task = "1"
 		put(&in, r)
-		Apply(in.Run, r, nil, in.Cfg)
+		Apply(in.Run, r, nil, in.Cfg, nil)
 	}
 	impl := rec("task-1/implement", model.StatusDone, 5)
 	impl.AgentID = "ag1"
@@ -236,7 +236,7 @@ func TestChainMinorWave(t *testing.T) {
 	fr := rec("final/review", model.StatusPassMinor, 20)
 	fr.Report = "/r/final.md"
 	put(&in, fr, rec("final/refactor", model.StatusPass, 20))
-	Apply(in.Run, fr, minorReport(), in.Cfg)
+	Apply(in.Run, fr, minorReport(), in.Cfg, nil)
 	a := find(t, Decide(in), "final/fix-1")
 	if !slices.Equal(a.Inputs, []string{"/r/final.md"}) {
 		t.Fatalf("inputs = %v", a.Inputs)
@@ -244,7 +244,7 @@ func TestChainMinorWave(t *testing.T) {
 	fx := rec("final/fix-1", model.StatusDone, 25)
 	fx.Inputs = a.Inputs
 	put(&in, fx)
-	Apply(in.Run, fx, nil, in.Cfg)
+	Apply(in.Run, fx, nil, in.Cfg, nil)
 	if in.Run.FixWaves != 1 || len(in.Run.MinorFindings) != 0 {
 		t.Fatalf("waves %d minors %v", in.Run.FixWaves, in.Run.MinorFindings)
 	}

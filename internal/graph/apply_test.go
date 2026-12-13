@@ -144,7 +144,7 @@ func TestApplyTransitions(t *testing.T) {
 			}
 			tc.rec.Task = "1"
 			run.Steps[tc.rec.ID] = tc.rec
-			evs := Apply(run, tc.rec, tc.rep, testCfg())
+			evs := Apply(run, tc.rec, tc.rep, testCfg(), nil)
 			if got := *run.Items["1"]; got != tc.want {
 				t.Errorf("item = %+v\nwant   %+v", got, tc.want)
 			}
@@ -162,7 +162,7 @@ func TestApplyRunLevel(t *testing.T) {
 	t.Run("plan review finished counts", func(t *testing.T) {
 		run := newRun(state.ItemState{})
 		for _, st := range []model.Status{model.StatusFixed, model.StatusPass} {
-			Apply(run, rec("plan-review", st, 1), nil, testCfg())
+			Apply(run, rec("plan-review", st, 1), nil, testCfg(), nil)
 		}
 		if run.PlanReviews != 2 {
 			t.Errorf("PlanReviews = %d", run.PlanReviews)
@@ -173,14 +173,14 @@ func TestApplyRunLevel(t *testing.T) {
 		run.MinorFindings = []string{"/m1", "/m2", "/m3"}
 		r := rec("final/fix-1", model.StatusDone, 1)
 		r.Inputs = []string{"/m1", "/m3", "/other"}
-		Apply(run, r, nil, testCfg())
+		Apply(run, r, nil, testCfg(), nil)
 		if run.FixWaves != 1 || !slices.Equal(run.MinorFindings, []string{"/m2"}) {
 			t.Errorf("waves %d minors %v", run.FixWaves, run.MinorFindings)
 		}
 	})
 	t.Run("final fix wave blocked does not count", func(t *testing.T) {
 		run := newRun(state.ItemState{})
-		Apply(run, rec("final/fix-1", model.StatusBlockedDesign, 1), nil, testCfg())
+		Apply(run, rec("final/fix-1", model.StatusBlockedDesign, 1), nil, testCfg(), nil)
 		if run.FixWaves != 0 {
 			t.Errorf("waves %d", run.FixWaves)
 		}
@@ -189,7 +189,7 @@ func TestApplyRunLevel(t *testing.T) {
 		run := newRun(state.ItemState{})
 		r := rec("final/review", model.StatusPassMinor, 1)
 		r.Report = "/r/final.md"
-		evs := Apply(run, r, minorReport(), testCfg())
+		evs := Apply(run, r, minorReport(), testCfg(), nil)
 		if !slices.Equal(run.MinorFindings, []string{"/r/final.md"}) || !slices.Equal(kinds(evs), []string{state.KindMinor}) {
 			t.Errorf("minors %v events %v", run.MinorFindings, kinds(evs))
 		}
@@ -197,14 +197,14 @@ func TestApplyRunLevel(t *testing.T) {
 	t.Run("unrecognised task result is ignored with a note", func(t *testing.T) {
 		run := newRun(state.ItemState{})
 		r := rec("task-1/implement", model.StatusPass, 1)
-		evs := Apply(run, r, nil, testCfg())
+		evs := Apply(run, r, nil, testCfg(), nil)
 		if *run.Items["1"] != (state.ItemState{}) || !slices.Equal(kinds(evs), []string{state.KindNote}) {
 			t.Errorf("item %+v events %v", *run.Items["1"], kinds(evs))
 		}
 	})
 	t.Run("missing item state is created", func(t *testing.T) {
 		run := &state.RunState{Steps: map[string]*state.StepRecord{}, Items: map[model.TaskID]*state.ItemState{}}
-		Apply(run, rec("task-1/review", model.StatusFail, 1), nil, testCfg())
+		Apply(run, rec("task-1/review", model.StatusFail, 1), nil, testCfg(), nil)
 		if run.Items["1"] == nil || run.Items["1"].Rounds != 1 {
 			t.Errorf("items = %+v", run.Items)
 		}

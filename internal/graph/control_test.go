@@ -139,3 +139,81 @@ func TestDecideControl(t *testing.T) {
 		})
 	}
 }
+
+func TestDecideAlert(t *testing.T) {
+	queuedJob := func(in *Input, minutes int) {
+		j := jobAt("j1", "task-1/code-check")
+		q := at(120 - minutes)
+		j.QueuedAt, j.QueueReason = &q, "low memory"
+		in.Jobs = []jobs.Job{j}
+		in.JobAlive["j1"], in.JobState["j1"] = true, "queued"
+	}
+	lateAgent := func(in *Input) {
+		r := running("task-2/implement", model.StepKindAgent)
+		r.Deadline = at(100)
+		put(in, r)
+	}
+	tests := []struct {
+		name   string
+		mutate func(*Input)
+		want   *Alert
+	}{
+		{"none", func(in *Input) {}, nil},
+		{"ready human step needs you", func(in *Input) {
+			in.InfraExits["task-1/code-check"] = 2
+			in.Jobs = []jobs.Job{jobAt("j1", "task-1/code-check"), jobAt("j2", "task-1/code-check")}
+		}, &Alert{Kind: AlertNeedsYou, Step: "human/job-task-1/code-check",
+			Reason: "2 infrastructure exits of task-1/code-check; latest job log: /jobs/j2.log"}},
+		{"running human record needs you", func(in *Input) { put(in, humanRunning("human/q1")) },
+			&Alert{Kind: AlertNeedsYou, Step: "human/q1", Reason: "which way?"}},
+		{"first needs-you by step id", func(in *Input) { put(in, humanRunning("human/b"), humanRunning("human/a")) },
+			&Alert{Kind: AlertNeedsYou, Step: "human/a", Reason: "which way?"}},
+		{"needs-you beats late and queued", func(in *Input) {
+			lateAgent(in)
+			queuedJob(in, 60)
+			put(in, humanRunning("human/q1"))
+		}, &Alert{Kind: AlertNeedsYou, Step: "human/q1", Reason: "which way?"}},
+		{"late beats queued", func(in *Input) {
+			lateAgent(in)
+			queuedJob(in, 60)
+		}, &Alert{Kind: AlertLate, Step: "chase/task-2/implement", Reason: "task-2/implement is past its deadline"}},
+		{"a running chase record stays late", func(in *Input) {
+			lateAgent(in)
+			c := running("chase/task-2/implement", model.StepKindControl)
+			c.Reason = "task-2/implement is past its deadline"
+			put(in, c)
+		}, &Alert{Kind: AlertLate, Step: "chase/task-2/implement", Reason: "task-2/implement is past its deadline"}},
+		{"first late by step id", func(in *Input) {
+			for _, id := range []string{"task-9/implement", "task-8/implement"} {
+				r := running(id, model.StepKindAgent)
+				r.Deadline = at(100)
+				put(in, r)
+			}
+		}, &Alert{Kind: AlertLate, Step: "chase/task-8/implement", Reason: "task-8/implement is past its deadline"}},
+		{"missed job deadline is late", func(in *Input) {
+			in.Jobs = []jobs.Job{jobAt("j1", "task-1/code-check")}
+			in.JobAlive["j1"], in.JobState["j1"] = true, "deadline missed"
+		}, &Alert{Kind: AlertLate, Step: "job-j1/chase", Reason: "deadline missed for task-1/code-check"}},
+		{"queued command step", func(in *Input) { queuedJob(in, 5) },
+			&Alert{Kind: AlertQueued, Step: "task-1/code-check", Reason: "low memory"}},
+		{"queue chase is queued, not late", func(in *Input) { queuedJob(in, 60) },
+			&Alert{Kind: AlertQueued, Step: "job-j1/chase", Reason: "queued 60 min: low memory"}},
+		{"running job is no alert", func(in *Input) {
+			in.Jobs = []jobs.Job{jobAt("j1", "task-1/code-check")}
+			in.JobAlive["j1"], in.JobState["j1"] = true, "running"
+		}, nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			in := checkingInput()
+			tc.mutate(&in)
+			got := Decide(in).Alert
+			switch {
+			case tc.want == nil && got != nil:
+				t.Errorf("alert = %+v, want nil", *got)
+			case tc.want != nil && (got == nil || *got != *tc.want):
+				t.Errorf("alert = %+v, want %+v", got, *tc.want)
+			}
+		})
+	}
+}

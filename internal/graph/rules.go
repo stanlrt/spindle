@@ -40,15 +40,18 @@ var (
 // the run waits for. It never returns an empty decision for an unfinished
 // run: it falls back to a human/stuck step.
 func Decide(in Input) Decision {
-	w := &walker{in: in, seen: map[string]bool{}}
+	w := &walker{in: in, seen: map[string]bool{}, phase: RunPlanning}
 	if in.Run == nil || in.Cfg == nil {
 		w.emit(w.humanAction("human/stuck", "the engine gave Decide no run or config"))
 		return w.result()
 	}
 	if in.Run.Finished != nil || w.isDone("finish") {
-		return Decision{Done: true}
+		p := w.progress()
+		p.Done = p.Total
+		return Decision{Done: true, Phase: RunFinished, Progress: p}
 	}
 	w.control()
+	w.questions()
 	if len(in.PlanErrors) > 0 {
 		msgs := make([]string, len(in.PlanErrors))
 		for i, e := range in.PlanErrors {
@@ -75,13 +78,17 @@ type walker struct {
 	seen    map[string]bool
 	files   []string
 	quick   bool
+	// phase is the stage of the earliest main-path rule not yet met.
+	phase RunPhase
+	// queued lists command steps waiting on a queued job, for the alert.
+	queued []Alert
 }
 
 func (w *walker) result() Decision {
 	if len(w.ready) == 0 && len(w.waiting) == 0 {
 		w.emit(w.humanAction("human/stuck", w.stuckReason()))
 	}
-	d := Decision{Ready: w.ready, Waiting: w.waiting}
+	d := Decision{Ready: w.ready, Waiting: w.waiting, Phase: w.phase, Alert: w.alert(), Progress: w.progress()}
 	if len(d.Ready) > 0 {
 		d.Waiting = nil
 	}
@@ -165,6 +172,7 @@ func (w *walker) emit(a Action) {
 	if a.Step.Kind == model.StepKindCommand {
 		if j := w.aliveJob(id); j != nil {
 			if w.in.JobState[j.ID] == jobQueued {
+				w.queued = append(w.queued, Alert{Kind: AlertQueued, Step: id, Reason: j.QueueReason})
 				w.wait(fmt.Sprintf("%s: queued (%s)", id, j.QueueReason))
 			} else {
 				w.wait(fmt.Sprintf("%s: job %s running", id, j.ID))
@@ -181,10 +189,120 @@ func (w *walker) emit(a Action) {
 			return
 		}
 	} else if r := w.rec(id); r != nil && r.State == stateRunning {
-		w.wait(id + ": running")
+		if isHuman(id) {
+			w.wait(id + ": waiting for answer")
+		} else {
+			w.wait(id + ": running")
+		}
+		return
+	}
+	if blocker := w.heldBy(a.Step); blocker != "" {
+		w.wait(fmt.Sprintf("%s: waits for %s", id, blocker))
 		return
 	}
 	w.ready = append(w.ready, a)
+}
+
+func isHuman(id string) bool { return strings.HasPrefix(id, "human/") }
+
+// questions lists every pending question as a waiting line. A question
+// holds only the steps its Blocks names, so it never empties Ready itself.
+func (w *walker) questions() {
+	for _, id := range sortedIDs(w.in.Run.Steps) {
+		if r := w.in.Run.Steps[id]; isHuman(id) && r.State == stateRunning {
+			w.wait(id + ": waiting for answer")
+		}
+	}
+}
+
+// heldBy returns the running human record whose Blocks names the step or
+// the step's task or one of its ancestors. Human and control steps are
+// never held.
+func (w *walker) heldBy(s model.Step) string {
+	if s.Kind == model.StepKindHuman || s.Kind == model.StepKindControl {
+		return ""
+	}
+	for _, id := range sortedIDs(w.in.Run.Steps) {
+		r := w.in.Run.Steps[id]
+		if !isHuman(id) || r.State != stateRunning {
+			continue
+		}
+		for _, b := range r.Blocks {
+			if b == s.ID || (s.Task != "" && w.coversTask(model.TaskID(b), s.Task)) {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
+// coversTask reports whether task is id or has id among its ancestors.
+func (w *walker) coversTask(id, task model.TaskID) bool {
+	if w.in.Plan == nil {
+		return id == task
+	}
+	for seen := 0; task != "" && seen <= len(w.in.Plan.Tasks); seen++ {
+		if task == id {
+			return true
+		}
+		t := w.in.Plan.Tasks[task]
+		if t == nil {
+			return false
+		}
+		task = t.Parent
+	}
+	return false
+}
+
+// alert returns the most urgent nested state: needs-you, then late, then
+// queued; within a kind the first by step id. It reads the walker's state,
+// so it runs before result drops Waiting.
+func (w *walker) alert() *Alert {
+	var all []Alert
+	add := func(id, reason string) {
+		if kind := alertKind(id, reason); kind != "" {
+			all = append(all, Alert{Kind: kind, Step: id, Reason: reason})
+		}
+	}
+	for _, a := range w.ready {
+		add(a.Step.ID, a.Step.Reason)
+	}
+	if w.in.Run != nil {
+		for id, r := range w.in.Run.Steps {
+			if r.State == stateRunning {
+				add(id, r.Reason)
+			}
+		}
+	}
+	all = append(all, w.queued...)
+	rank := map[string]int{AlertNeedsYou: 0, AlertLate: 1, AlertQueued: 2}
+	best := -1
+	for i, a := range all {
+		if best < 0 || rank[a.Kind] < rank[all[best].Kind] || (a.Kind == all[best].Kind && a.Step < all[best].Step) {
+			best = i
+		}
+	}
+	if best < 0 {
+		return nil
+	}
+	return &all[best]
+}
+
+// alertKind classifies a step that is ready or running; "" means it raises
+// no alert.
+func alertKind(id, reason string) string {
+	switch {
+	case isHuman(id):
+		return AlertNeedsYou
+	case strings.HasPrefix(id, "chase/"):
+		return AlertLate
+	case strings.HasPrefix(id, "job-") && strings.HasSuffix(id, "/chase"):
+		if strings.HasPrefix(reason, jobMissed) {
+			return AlertLate
+		}
+		return AlertQueued
+	}
+	return ""
 }
 
 func (w *walker) deadline() time.Time {
@@ -278,6 +396,7 @@ func (w *walker) main() {
 	if !w.sizeCheck() || !w.planReview() || !w.batchesStep() {
 		return
 	}
+	w.phase = RunTasks
 	if !w.tasks() {
 		return
 	}
@@ -317,22 +436,33 @@ func (w *walker) sizeCheck() bool {
 
 // planReview is rule 4.
 func (w *walker) planReview() bool {
-	r := w.rec("plan-review")
-	if r != nil && r.State == stateDone {
-		switch {
-		case r.Status == model.StatusPass:
-			return true
-		case r.Status == model.StatusFixed && w.in.Run.PlanReviews >= 2:
-			return true
-		case r.Status == model.StatusNeedsHuman:
-			if h := w.rec("human/plan-review"); h != nil && h.State == stateDone && !r.Ended.After(h.Ended) {
-				return true
-			}
-			w.emit(w.humanAction("human/plan-review", "the plan reviewer needs a human decision"))
-			return false
-		}
+	if w.planReviewPassed() {
+		return true
+	}
+	if r := w.rec("plan-review"); r != nil && r.State == stateDone && r.Status == model.StatusNeedsHuman {
+		w.emit(w.humanAction("human/plan-review", "the plan reviewer needs a human decision"))
+		return false
 	}
 	w.emit(w.agent("plan-review", model.RolePlanReviewer, "plan-reviewer", "", w.files, 0, planReviewStatus))
+	return false
+}
+
+// planReviewPassed reports that the plan review is finished: it passed, it
+// fixed the plan on its second round, or a human decided after it.
+func (w *walker) planReviewPassed() bool {
+	r := w.rec("plan-review")
+	if r == nil || r.State != stateDone {
+		return false
+	}
+	switch {
+	case r.Status == model.StatusPass:
+		return true
+	case r.Status == model.StatusFixed:
+		return w.in.Run.PlanReviews >= 2
+	case r.Status == model.StatusNeedsHuman:
+		h := w.rec("human/plan-review")
+		return h != nil && h.State == stateDone && !r.Ended.After(h.Ended)
+	}
 	return false
 }
 
@@ -727,7 +857,11 @@ func (w *walker) finalCurrent(id string, fixEnd time.Time) bool {
 // finalStage runs rules 8 to 10.
 func (w *walker) finalStage() {
 	run := w.in.Run
+	w.phase = RunFinal
 	if id := fmt.Sprintf("final/fix-%d", run.FixWaves+1); w.rec(id) != nil && w.rec(id).State == stateRunning {
+		if w.reviewsPassed() {
+			w.phase = RunGates // a gate failure started this wave
+		}
 		w.wait(id + ": running")
 		return
 	}
@@ -757,7 +891,7 @@ func (w *walker) finalStage() {
 		return
 	}
 	if len(inputs) > 0 || len(run.MinorFindings) > 0 {
-		w.wave(append(inputs, run.MinorFindings...))
+		w.wave(append(inputs, run.MinorFindings...), "")
 		return
 	}
 	if run.FixWaves >= 1 && !w.isDone(fmt.Sprintf("final/commit-%d", run.FixWaves)) {
@@ -765,15 +899,28 @@ func (w *walker) finalStage() {
 		return
 	}
 
+	w.phase = RunGates
 	pending = false
-	var failed []string
+	var failed, noLog []string
+	failedAny := false
 	for _, g := range w.gates() {
 		id := "gate/" + g.Name
 		r := w.rec(id)
 		switch {
 		case w.finalCurrent(id, fixEnd) && r.Status == model.StatusPass:
 		case w.finalCurrent(id, fixEnd) && r.Status == model.StatusFail:
-			failed = append(failed, w.logInputs(r)...)
+			// A red gate always forms a wave, with or without a log.
+			in := w.logInputs(r)
+			if len(in) == 0 {
+				if r.Report != "" {
+					in = []string{r.Report}
+				} else {
+					in = []string{id}
+					noLog = append(noLog, id)
+				}
+			}
+			failed = append(failed, in...)
+			failedAny = true
 		default:
 			w.emit(w.command(id, "", g.Cmd))
 			pending = true
@@ -782,10 +929,11 @@ func (w *walker) finalStage() {
 	if pending {
 		return
 	}
-	if len(failed) > 0 {
-		w.wave(failed)
+	if failedAny {
+		w.wave(failed, noLogReason(noLog))
 		return
 	}
+	w.phase = RunFinishing
 	if len(w.in.DirtyPaths) > 0 {
 		w.emit(w.humanAction("human/stuck", "every check is green but the tree has uncommitted paths: "+strings.Join(w.in.DirtyPaths, ", ")))
 		return
@@ -795,7 +943,7 @@ func (w *walker) finalStage() {
 }
 
 // wave emits the next final fix wave with every open finding as input.
-func (w *walker) wave(inputs []string) {
+func (w *walker) wave(inputs []string, reason string) {
 	run := w.in.Run
 	if run.FixWaves >= w.in.Cfg.Thresholds.MaxFixWaves {
 		w.emit(w.humanAction("human/fix-waves", fmt.Sprintf("%d fix waves did not converge", run.FixWaves)))
@@ -810,6 +958,7 @@ func (w *walker) wave(inputs []string) {
 	}
 	a := w.agent(id, model.RoleFixer, "fixer", "", w.files, 0, writerStatuses)
 	a.Inputs = slices.Clone(inputs)
+	a.Step.Reason = reason
 	w.emit(a)
 }
 
@@ -836,4 +985,105 @@ func (w *walker) gates() []gate {
 		}
 	}
 	return out
+}
+
+// Progress.
+
+var (
+	doneStatuses   = []model.Status{model.StatusDone, model.StatusDoneWithConcerns}
+	passedStatuses = []model.Status{model.StatusPass, model.StatusPassMinor}
+)
+
+// unitDone reports a current record with one of the statuses.
+func (w *walker) unitDone(id string, statuses []model.Status) bool {
+	r := w.rec(id)
+	return r != nil && w.current(id) && slices.Contains(statuses, r.Status)
+}
+
+// progress counts one unit per planned step: the front steps, four per
+// leaf, a parent's integration check, the final reviews, the gates of the
+// branch's classes and finish. Fix rounds, chases and human steps are no
+// units. A unit is done when its latest record is current and passing.
+func (w *walker) progress() Progress {
+	var p Progress
+	if w.in.Run == nil || w.in.Plan == nil {
+		return p
+	}
+	unit := func(done bool) {
+		p.Total++
+		if done {
+			p.Done++
+		}
+	}
+	unit(w.isDone("size-check"))
+	unit(w.planReviewPassed())
+	unit(w.isDone("batches"))
+	for _, id := range w.in.Plan.Leaves() {
+		pre := fmt.Sprintf("task-%s/", id)
+		committed := w.committed(id)
+		wr := w.latestWriter(pre)
+		fresh := func(step string, statuses []model.Status) bool {
+			r := w.rec(pre + step)
+			return committed || (w.unitDone(pre+step, statuses) && (wr == nil || !superseded(r, wr)))
+		}
+		unit(committed || w.unitDone(pre+"implement", doneStatuses))
+		unit(fresh("code-check", []model.Status{model.StatusPass}))
+		unit(fresh("review", passedStatuses))
+		unit(committed)
+	}
+	for _, id := range w.in.Plan.Order {
+		if t := w.in.Plan.Tasks[id]; len(t.Children) > 0 && t.IntegrationTest != "" {
+			unit(w.parentCheckPassed(t))
+		}
+	}
+	if w.in.Run.Mode != "quick" {
+		unit(w.unitDone(finalReview, passedStatuses))
+	}
+	if pathclass.CodeChanged(w.in.BranchClasses) {
+		unit(w.unitDone(finalRefactor, passedStatuses))
+	}
+	for _, g := range w.gates() {
+		unit(w.unitDone("gate/"+g.Name, []model.Status{model.StatusPass}))
+	}
+	unit(w.isDone("finish"))
+	return p
+}
+
+// parentCheckPassed reports a current passing integration check that no
+// later fix round has changed under.
+func (w *walker) parentCheckPassed(p *plan.Task) bool {
+	pre := "parent-" + string(p.ID) + "/"
+	if !w.unitDone(pre+"check", []model.Status{model.StatusPass}) {
+		return false
+	}
+	r := w.rec(pre + "check")
+	for n := 1; ; n++ {
+		f := w.rec(fmt.Sprintf("%sfix-%d", pre, n))
+		if f == nil {
+			return true
+		}
+		if f.Ended.After(r.Ended) {
+			return false
+		}
+	}
+}
+
+// noLogReason names the red gates that left no log or report.
+func noLogReason(gates []string) string {
+	if len(gates) == 0 {
+		return ""
+	}
+	return strings.Join(gates, ", ") + " failed: no log"
+}
+
+// reviewsPassed reports that every final review passed and is current and no
+// minor finding is open, so only the gates can start a fix wave.
+func (w *walker) reviewsPassed() bool {
+	if len(w.in.Run.MinorFindings) > 0 {
+		return false
+	}
+	if w.in.Run.Mode != "quick" && !w.unitDone(finalReview, passedStatuses) {
+		return false
+	}
+	return !pathclass.CodeChanged(w.in.BranchClasses) || w.unitDone(finalRefactor, passedStatuses)
 }

@@ -66,6 +66,43 @@ type Decision struct {
 	Ready   []Action
 	Waiting []string
 	Done    bool
+	// Phase is the run's top-level stage. Control steps never set it.
+	Phase RunPhase
+	// Alert is the most urgent nested state, nil when there is none.
+	Alert    *Alert
+	Progress Progress
+}
+
+// RunPhase is the stage of the earliest main-path rule whose condition is
+// not yet met.
+type RunPhase string
+
+// The run phases, in run order.
+const (
+	RunPlanning  RunPhase = "planning"
+	RunTasks     RunPhase = "tasks"
+	RunFinal     RunPhase = "final"
+	RunGates     RunPhase = "gates"
+	RunFinishing RunPhase = "finishing"
+	RunFinished  RunPhase = "finished"
+)
+
+// Alert kinds, most urgent first.
+const (
+	AlertNeedsYou = "needs-you"
+	AlertLate     = "late"
+	AlertQueued   = "queued"
+)
+
+// Alert is the most urgent nested state of a run: a step that needs the
+// human, a late step or a queued job. Reason is the step's reason text.
+type Alert struct {
+	Kind, Step, Reason string
+}
+
+// Progress counts planned steps, one unit each. Total may grow during a run.
+type Progress struct {
+	Done, Total int
 }
 
 // StartTier is the ladder rung a leaf's first implement attempt starts at.
