@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stanlrt/spindle/internal/fuzz"
 	"github.com/stanlrt/spindle/internal/fuzz/oracle"
@@ -39,42 +38,6 @@ func dropTo(e *env, write func()) {
 	e.write("plan.md", planText("feat", "demo", r3parent("1"), r3leaf("1.1", "b.txt"), r3parent("3"), r3leaf("3.1", "a.txt")))
 }
 
-// finalFail is a final review that fails with one finding at path.
-func finalFail(path string) string {
-	return "status = \"fail\"\n\n[[finding]]\nseverity = \"important\"\npath = \"" + path + "\"\nsummary = \"bad\"\n"
-}
-
-// finalWave fails the ready final review with a finding at path and passes
-// the refactor review, so the next pass emits the next final fix wave.
-func finalWave(e *env, path string) {
-	d := e.next()
-	e.agentDone(d, "final/review", finalFail(path))
-	e.agentDone(d, "final/refactor", reviewPass)
-}
-
-// finalStall loads the stall where both leaves are committed and the final
-// reviews are ready, on the stall's clock.
-func finalStall(t *testing.T) *env {
-	e := loadStall(t, "sequential-final-checks")
-	e.clock = stallNow
-	return e
-}
-
-// graphSeed runs graph-level episode n of the fixed seed set (Script(n, 512)).
-func graphSeed(n uint64) func(t *testing.T) fuzz.Result {
-	return func(t *testing.T) fuzz.Result {
-		cfg, err := fuzz.ConfigFor(t.TempDir())
-		if err != nil {
-			t.Fatal(err)
-		}
-		r, err := fuzz.RunGraphScript(cfg, fuzz.Script(n, 512), time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return r
-	}
-}
-
 var pinned = map[string]func(t *testing.T) fuzz.Result{
 	"W1-a": func(t *testing.T) fuzz.Result {
 		e := newEnv(t)
@@ -103,36 +66,6 @@ var pinned = map[string]func(t *testing.T) fuzz.Result{
 		e.agentDone(d, "plan-review", reviewPass)
 		return autopilot(e, "drop", "git-fault")
 	},
-	// Fix wave 1 edits a.txt, its re-review fails, fix wave 2 edits b.txt:
-	// final/commit-2 commits only b.txt and a.txt stays uncommitted.
-	"final-multiwave": func(t *testing.T) fuzz.Result {
-		e := finalStall(t)
-		finalWave(e, "a.txt")
-		d := e.next()
-		e.step(d, "final/fix-1")
-		e.write("a.txt", "fix one\n")
-		e.agentDone(d, "final/fix-1", writerDone)
-		finalWave(e, "b.txt")
-		d = e.next()
-		e.step(d, "final/fix-2")
-		e.write("b.txt", "fix two\n")
-		e.agentDone(d, "final/fix-2", writerDone)
-		return autopilot(e)
-	},
-	"final-multiwave-g53": graphSeed(53),
-	// Fix wave 1 writes a.txt and reports blocked-context: FixWaves stays
-	// 0, so no final commit ever takes a.txt.
-	"final-blocked-wave": func(t *testing.T) fuzz.Result {
-		e := finalStall(t)
-		finalWave(e, "a.txt")
-		d := e.next()
-		e.step(d, "final/fix-1")
-		e.write("a.txt", "fix one\n")
-		e.agentDone(d, "final/fix-1", "status = \"blocked-context\"\ntests = \"go test\"\n")
-		return autopilot(e)
-	},
-	"final-blocked-wave-g1": graphSeed(1),
-	"final-blocked-wave-g2": graphSeed(2),
 	// The benign two-leaf run: CheckAsk returns no ids while finish runs.
 	"check-ask-finish": func(t *testing.T) fuzz.Result {
 		sc := fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: []fuzz.TaskSpec{

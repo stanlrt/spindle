@@ -593,7 +593,15 @@ func (w *World) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 				reviewTree = r.Tree
 			}
 		}
-		changed := w.diff(fix.BaseTree, reviewTree, nil)
+		// The commit holds every wave since the last final commit, from the
+		// first pending wave's base tree.
+		base := fix.BaseTree
+		if waves := graph.PendingWaves(w.run); len(waves) > 0 {
+			if first := w.run.Steps[waves[0]]; first.BaseTree != "" {
+				base = first.BaseTree
+			}
+		}
+		changed := w.diff(base, reviewTree, nil)
 		if len(changed) > 0 && len(w.diff(reviewTree, cur, worldLit(changed))) > 0 {
 			for _, r := range reviews {
 				r.State = state.StepStale
@@ -851,8 +859,12 @@ func (w *World) chased(target string, status model.Status) {
 		w.archive(target)
 	case model.StatusAnswered:
 		t.Deadline = w.now.Add(time.Duration(w.cfg.Deadlines.AgentMinutes) * time.Minute)
-	default:
-		// A chase answers only with stopped or answered.
+	case model.StatusDone, model.StatusDoneWithConcerns, model.StatusBlockedContext,
+		model.StatusBlockedReasoning, model.StatusBlockedDesign, model.StatusNeedsContext,
+		model.StatusPass, model.StatusPassMinor, model.StatusFail, model.StatusFixed,
+		model.StatusNeedsHuman, model.StatusReplan, model.StatusGuidance,
+		model.StatusReplanned, model.StatusMerged, model.StatusAbandoned:
+		// A chase answers only with stopped or answered; these never reach it.
 	}
 }
 
@@ -896,7 +908,7 @@ func (w *World) Ask(s model.Step) error {
 }
 
 // Mutate applies amnesia (the harness forgets; the world keeps its records)
-// and advance. Any other kind is not applied.
+// and advance. The engine-level kinds are not applied.
 func (w *World) Mutate(m Mutation) (bool, error) {
 	switch m.Kind {
 	case MutAmnesia:
@@ -904,9 +916,12 @@ func (w *World) Mutate(m Mutation) (bool, error) {
 	case MutAdvance:
 		w.Advance(m.By)
 		return true, nil
-	default:
+	case MutDrop, MutNarrow, MutGitFault:
+		// Engine-level features: the graph alphabet never changes the plan or
+		// touches git, so the World skips them by design.
 		return false, nil
 	}
+	return false, fmt.Errorf("unknown mutation kind %q", m.Kind)
 }
 
 // Snapshot returns a copy of the run as state.json would reload it, with a
