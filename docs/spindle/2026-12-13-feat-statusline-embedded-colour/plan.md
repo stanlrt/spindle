@@ -47,19 +47,21 @@ risk = ["parsing-semantics"]
 
 Decisions: `claudecode.DoctorChecks` gains a last parameter
 `embedded func() bool` (nil means false). In the check, where
-`user.SpindleStatusline(self)` is not ok: if `embedded != nil && embedded()`,
-append the OK finding (`Warn: false`) with the exact text
-"statusline shows spindle (embedded in your own statusline command)", then
-run the same refresh-interval finding as the OK path (the
-`user.StatusLineRefresh()` check against `DefaultRefreshSeconds`), and
-return. Otherwise warn as today. Update every existing `DoctorChecks` call in
+`user.SpindleStatusline(self)` is not ok: if `embedded != nil && embedded()`
+and the user statusline is a non-empty command (`typ, cmd, has :=
+user.StatusLine()`; `has && (typ == "command" || typ == "") && cmd != ""`, as
+`install.go` decides), append the OK finding (`Warn: false`) with the exact
+text "statusline shows spindle (embedded in your own statusline command)" and
+skip the binary and wrapped checks. Restructure so both OK paths fall through
+to the single existing refresh-interval check (`doctor.go:85-88`); no second
+copy. Otherwise warn as today. Update every existing `DoctorChecks` call in
 `doctor_test.go` to pass `nil`. In `cmd/spindle/cmd_doctor.go`, pass a
 function that returns `config.StatuslineEmbedded()`'s value and false on
 error.
-Review Focus: embedded with a non-spindle command; embedded nil; embedded
-returns false; embedded with refresh interval 15 shows the refresh finding;
-embedded while the command is spindle's own (normal OK path, no embedded
-text).
+Review Focus: embedded with a non-spindle command; embedded nil or false;
+embedded with no statusline or a non-command type warns as today; embedded
+with refresh interval 15 shows the refresh finding; embedded while the
+command is spindle's own (normal OK path, no embedded text).
 
 ```spindle-task
 id = "1.2"
@@ -111,18 +113,26 @@ green, the abandoned line in grey and the normal line in cyan, each as
 `color + line + ansiReset`. Colour wraps the already fitted line, so
 `capRunes` and the drop order are unchanged. Alerts keep their current
 colours. An empty line stays empty (no escape codes). With `env.Color` false
-the output is byte-identical to today. Add tests in a new
-`internal/status/render_color_test.go`.
+the output is byte-identical to today. Rename
+`TestRenderLineColourOnAlertsOnly` in `internal/status/status_test.go` to
+`TestRenderLineColour`: the normal line expects the `\x1b[36m` prefix and
+`\x1b[0m` suffix, the done line `\x1b[32m`; add the abandoned
+(`\x1b[90m`), colour-off and narrow-width cases there. In
+`internal/statusline/statusline_test.go`, `TestPlainUsesSessionDir` expects
+`"\x1b[36m⟳ 40% ▶1\x1b[0m\n"`: statusline wiring calls
+`LineEnvFor(lookup, true)`, so colour is on without `NO_COLOR`. Update the
+comment at `render.go:76` ("used on alert lines only") to name every
+coloured line.
 Review Focus: normal line with colour on and off; done and abandoned lines;
 an alert keeps yellow or red; inactive run without the finished phase stays
 ""; narrow tier with colour fits the same visible width.
 
 ```spindle-task
 id = "2.1"
-files = ["internal/status/render.go", "internal/status/render_color_test.go"]
+files = ["internal/status/render.go", "internal/status/status_test.go", "internal/statusline/statusline_test.go"]
 produces = []
 consumes = []
-test = "go test -p 1 ./internal/status/"
+test = "go test -p 1 ./internal/status/ ./internal/statusline/"
 risk = []
 ```
 
@@ -145,7 +155,12 @@ the user config; then install leaves the command alone and doctor accepts
 it. In `README.md`, add a short "Your own statusline" note: run
 `spindle statusline` with the harness stdin JSON on stdin and the window
 width in `COLUMNS`; empty output means no line; set
-`[statusline] embedded = true` in `~/.config/spindle/config.toml`.
+`[statusline] embedded = true` in `~/.config/spindle/config.toml`. In the
+design spec's config sample, add `# [statusline]` and
+`# embedded = false  # your statusline runs spindle statusline itself; user file only`
+before the `[[statusline.wrapped]]` lines. In the sentence that lists the
+user-file-only keys, replace `[[statusline.wrapped]]` with
+`[statusline] embedded and [[statusline.wrapped]]`.
 Review Focus: the design spec and README name the same key; the colour list
 matches render.go.
 
