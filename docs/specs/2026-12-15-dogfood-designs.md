@@ -633,3 +633,53 @@ Main spec: §4.5, §10.1. Closes gaps 35, 37, 53.
   or a job (S2.1). A ready step with neither re-computes its tier on each
   `next` from the current config, so a config change takes effect without a
   command.
+
+## S14. Machine form (user decision, 2026-12-13)
+
+The engine is an explicit Harel statechart at the run level, with the item
+lifecycle table (`graph.Apply`, `docs/diagrams/item-lifecycle.d2`) nested
+in it (roadmap §6). A derived rule function over facts is not the target
+design. So every engine behaviour in this addendum is specified here as
+chart states, events, guards and actions, and is built as chart rows in or
+after the statechart PR, never as new rules in `internal/graph/rules.go`.
+Only the fuzz defect fixes (D1, D2, W1-N3, W1-b) change the current engine,
+because each is a few lines and the fuzzer pins them (roadmap rule 9).
+
+Run-level states (roadmap §6.2 stage 4) with the substates this addendum
+adds:
+
+| State | Substates added | Entry / exit actions |
+|---|---|---|
+| `planning` | `checking` → `fixing` (S1.1) → `reviewing` → `scheduled` | exit archives running plan steps (closes D2 by construction) |
+| `syncing` (new, between `planning` and `executing`, and between `final` and `gates`) | `rebasing` → `resolving` (S1.2) | entry snapshots the branch ref; exit marks every stamp stale (§3.4) |
+| `executing` | region `items` (the item table) ‖ region `plan` = `idle` / `reviewing(scope)` (S11.2) | – |
+| `final`, `gates`, `finishing` | unchanged | `finishing` entry checks orphan files (S11.5) |
+
+Scoped re-review needs the two orthogonal regions inside `executing`
+(stage 7 of the statechart plan), because unaffected items keep running
+while the plan region reviews. This addendum is that stage's evidence.
+
+Item-table rows added (item lifecycle):
+
+| From | Event | Guard | To | Actions |
+|---|---|---|---|---|
+| `ready` | `admission-full` | writer step, no headroom (S7.1) | `held` | record reason |
+| `held` | `admission-free` | headroom fits | `ready` | – |
+| `ready` | `plan-scope-review` | item affected (S11.2) | `waiting-plan` | – |
+| `waiting-plan` | `plan-review-pass` | – | `ready` | – |
+| `running` | `files-requested` | grantable (S11.4) | `running` | amend plan, re-issue step |
+| `running` | `files-requested` | not grantable | `waiting-human` | emit `human/grant-<task>` |
+| `reviewed` | `group-member-passed` | parent `commit = "together"`, not last (S8.4) | `grouped` | – |
+| `grouped` | `group-complete` | last member passed | `integrating` | emit parent integration test |
+| `running` | `report-missing` | (S10) | `running` | emit resume with the report prompt; no fix round |
+
+Run-level events, computed by comparing facts each pass (roadmap §6.1
+event layer): `plan-edited(valid|invalid)`, `plan-check(ok|fail)`,
+`plan-edit-stable`, `trunk-moved`, `rebase(clean|conflict)`, `resolved`,
+`replan-started`, `replan-done` (plan edits are held while in
+`executing.items.<task>.replanning`, S8.7), `chase(stopped)` on a target
+that is not running (ignored: closes D1 by construction).
+
+`next <step id>` (S2.1), `spindle wait` (S6), hooks (S5, S6), report
+contract (S10), plan format and checks (S8) and job admission fairness
+(S7.2) are outside the chart and can land before it.
