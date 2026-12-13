@@ -126,7 +126,7 @@ Decisions, all in `internal/status/render.go` (`RenderLine`, `normalLine`,
   `Running` minus `Jobs`. For each kind with 1 to 5 steps, outside narrow,
   the glyph repeats once per step: agents `●`, then jobs `■` (`●●■`). With
   more than 5 of a kind, and always in narrow, that kind is glyph plus count
-  (`●7`, `■2`; narrow joins the kinds with a space: `●2 ■1`). A kind with
+  (`●7`, `■2`). Repeated kinds join with no space (`●●■`); when either kind is a count, the kinds join with one space at every tier (`●7 ■2`, `●● ■7`, narrow `●2 ■1`). A kind with
   none is left out. Nothing running: `○`. No word in any tier. ASCII: agent
   `*`, job `%`, none `o`.
 - Glyphs: done `✓` (ASCII `+`), abandoned `✕` (`x`), needs-you `◉` (`!`),
