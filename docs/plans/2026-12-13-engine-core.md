@@ -2204,7 +2204,7 @@ Decisions:
     scratch jobs (`<workspace.Scratch>/jobs`, token `jobs.RunToken(repoRoot,
     "")`) with `steps` nil and `runFinished` false, so only the owner-dead
     clause applies (for an ownerless scratch job, the job's own end
-    replaces it, F16a).
+    replaces it, F16a; leftovers still governed by a live step record are kept until that record ends).
   Calls `metrics.Record` with the token split and `config.Prices`.
 - Status snapshot (`status.go`): when a pass marks a step running, it
   copies `Step.Reason` into `StepRecord.Reason`. At the end of every

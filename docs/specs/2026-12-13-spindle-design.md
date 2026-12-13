@@ -273,7 +273,7 @@ check. "Gates ran on old code" cannot happen by construction.
     alive job is never swept, whatever leftover list holds it. At run end (finish or replacement)
     spindle first stops the run's alive jobs, then sweeps. Every `start`
     also sweeps jobs started outside a run, by the owner-dead clause only
-    (for an ownerless job, by its own end).
+    (for an ownerless job, by its own end, unless a live step record still governs its leftovers).
   - Spindle never signals the owner process or its ancestors (the agent and
     the harness), nor its own process or its ancestors, whatever the tags
     say.
