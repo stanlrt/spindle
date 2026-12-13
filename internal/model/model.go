@@ -3,6 +3,7 @@ package model
 
 import (
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -194,6 +195,16 @@ const (
 func RiskTags() []RiskTag {
 	return []RiskTag{RiskConcurrency, RiskProcessControl, RiskSecurity,
 		RiskParsingSemantics, RiskCrossModuleInvariant, RiskPlatformSpecific, RiskDataMigration}
+}
+
+// RiskTagList joins every risk tag with ", " for error messages.
+func RiskTagList() string {
+	tags := RiskTags()
+	parts := make([]string, len(tags))
+	for i, t := range tags {
+		parts[i] = string(t)
+	}
+	return strings.Join(parts, ", ")
 }
 
 // Valid reports whether t is a known risk tag.

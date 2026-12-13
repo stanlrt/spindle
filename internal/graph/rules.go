@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/stanlrt/spindle/internal/batches"
 	"github.com/stanlrt/spindle/internal/jobs"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/pathclass"
@@ -1178,7 +1177,7 @@ func (w *walker) reviewsPassed() bool {
 // its producers later.
 func (w *walker) scheduleLeaves() {
 	p := w.in.Plan
-	deps := batches.Deps(p)
+	deps := p.Deps()
 	chain := w.chainLengths(deps)
 	var order []model.TaskID
 	for _, id := range p.Leaves() {

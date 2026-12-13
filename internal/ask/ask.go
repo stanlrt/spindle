@@ -5,16 +5,14 @@
 package ask
 
 import (
-	"errors"
 	"fmt"
 	"os"
-	"regexp"
-	"strconv"
 	"strings"
 	"unicode"
 
 	"github.com/BurntSushi/toml"
 	"github.com/stanlrt/spindle/internal/model"
+	"github.com/stanlrt/spindle/internal/tomlpos"
 )
 
 // maxSentenceWords is the longest sentence the checker accepts (spec §5.6).
@@ -81,7 +79,7 @@ func Parse(src []byte) (*Question, error) {
 	}
 	if undecoded := md.Undecoded(); len(undecoded) > 0 {
 		key := undecoded[0]
-		return nil, fail("question", lineOf(lines, key[len(key)-1]), fmt.Sprintf("unknown key %q", key.String()))
+		return nil, fail("question", tomlpos.KeyLine(lines, key[len(key)-1]), fmt.Sprintf("unknown key %q", key.String()))
 	}
 	return &q, nil
 }
@@ -244,19 +242,14 @@ func anyDimension(c Consequences) bool {
 	return false
 }
 
-// typeErrPattern matches a decoder type error: "toml: line N (last key \"k\"): msg".
-var typeErrPattern = regexp.MustCompile(`^toml: line (\d+) \(last key "([^"]*)"\): (.*)$`)
-
 // decodeError turns a decoder error into "<prefix>: line N: msg". offset is
 // added to the decoder's line number when lines is a slice of a larger file.
 func decodeError(prefix string, offset int, lines []string, err error) error {
-	var pe toml.ParseError
-	if errors.As(err, &pe) && pe.Position.Line > 0 {
-		return fail(prefix, pe.Position.Line+offset, pe.Message)
-	}
-	if m := typeErrPattern.FindStringSubmatch(err.Error()); m != nil {
-		n, _ := strconv.Atoi(m[1])
-		return fail(prefix, n+offset, m[2]+": "+m[3])
+	if p, ok := tomlpos.Locate(err); ok {
+		if p.Typed {
+			return fail(prefix, p.Line+offset, p.Key+": "+p.Msg)
+		}
+		return fail(prefix, p.Line+offset, p.Msg)
 	}
 	return fmt.Errorf("%s: %s", prefix, err)
 }
@@ -267,21 +260,4 @@ func fail(prefix string, line int, msg string) error {
 		return fmt.Errorf("%s: line %d: %s", prefix, line, msg)
 	}
 	return fmt.Errorf("%s: %s", prefix, msg)
-}
-
-// lineOf returns the 1-based line that assigns key or opens a table named
-// key, or 0 when none does. It matches the bare key name anywhere in the
-// file, so an unknown key whose name also appears in another table reports
-// that table's line. The error text still names the full key path.
-func lineOf(lines []string, key string) int {
-	for i, l := range lines {
-		t := strings.TrimSpace(l)
-		if t == "["+key+"]" || t == "[["+key+"]]" {
-			return i + 1
-		}
-		if rest, ok := strings.CutPrefix(t, key); ok && strings.HasPrefix(strings.TrimSpace(rest), "=") {
-			return i + 1
-		}
-	}
-	return 0
 }

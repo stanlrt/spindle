@@ -6,13 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
 	"github.com/stanlrt/spindle/internal/model"
+	"github.com/stanlrt/spindle/internal/tomlpos"
 )
 
 // Severity ranks a finding.
@@ -62,12 +61,6 @@ type Report struct {
 	Body         string       `toml:"-"`
 }
 
-const delimiter = "+++"
-
-// decodeLineRE matches the plain-text form of a type-mismatch decode error,
-// which is not a toml.ParseError.
-var decodeLineRE = regexp.MustCompile(`^toml: line (\d+)(?: \(last key "[^"]*"\))?: (.*)$`)
-
 // ParseFile reads and parses the report at path.
 func ParseFile(path string) (*Report, error) {
 	src, err := os.ReadFile(path)
@@ -80,17 +73,11 @@ func ParseFile(path string) (*Report, error) {
 // Parse parses a report. name prefixes every error as "<name>:<line>: ".
 func Parse(name string, src []byte) (*Report, error) {
 	lines := strings.Split(string(src), "\n")
-	if trimCR(lines[0]) != delimiter {
+	end, err := tomlpos.SplitFrontMatter(lines)
+	switch {
+	case errors.Is(err, tomlpos.ErrMissing):
 		return nil, fmt.Errorf("%s:1: missing front matter (first line must be +++)", name)
-	}
-	end := -1
-	for i := 1; i < len(lines); i++ {
-		if trimCR(lines[i]) == delimiter {
-			end = i
-			break
-		}
-	}
-	if end < 0 {
+	case err != nil:
 		return nil, fmt.Errorf("%s:1: unterminated front matter (no closing +++)", name)
 	}
 
@@ -102,16 +89,14 @@ func Parse(name string, src []byte) (*Report, error) {
 	var r Report
 	md, err := toml.Decode(fm, &r)
 	if err != nil {
-		// Front matter line 1 is file line 2.
-		var pe toml.ParseError
-		if errors.As(err, &pe) {
-			return nil, fmt.Errorf("%s:%d: front matter: %s", name, pe.Position.Line+1, pe.Message)
-		}
 		return nil, frontMatterError(name, err)
 	}
 	if undecoded := md.Undecoded(); len(undecoded) > 0 {
 		k := undecoded[0]
-		line := keyLine(lines[:end], k[len(k)-1])
+		line := 1
+		if n := tomlpos.KeyLine(lines[1:end], k[len(k)-1]); n > 0 {
+			line = n + 1
+		}
 		return nil, fmt.Errorf("%s:%d: unknown key %s", name, line, k.String())
 	}
 	if r.Status == "" {
@@ -122,24 +107,11 @@ func Parse(name string, src []byte) (*Report, error) {
 	return &r, nil
 }
 
-// keyLine returns the 1-based file line of the first "key =" or table
-// header ("[key]" / "[[key]]") line for key, or 1.
-func keyLine(lines []string, key string) int {
-	q := regexp.QuoteMeta(key)
-	re := regexp.MustCompile(`^\s*(\[\[?\s*"?` + q + `"?\s*\]\]?|"?` + q + `"?\s*=)`)
-	for i := 1; i < len(lines); i++ {
-		if re.MatchString(lines[i]) {
-			return i + 1
-		}
-	}
-	return 1
-}
-
-// frontMatterError locates a TOML decode error that is not a ParseError.
+// frontMatterError locates a decode error in the file. Front matter line 1 is
+// file line 2.
 func frontMatterError(name string, err error) error {
-	if m := decodeLineRE.FindStringSubmatch(err.Error()); m != nil {
-		n, _ := strconv.Atoi(m[1])
-		return fmt.Errorf("%s:%d: front matter: %s", name, n+1, m[2])
+	if p, ok := tomlpos.Locate(err); ok {
+		return fmt.Errorf("%s:%d: front matter: %s", name, p.Line+1, p.Msg)
 	}
 	return fmt.Errorf("%s:1: front matter: %s", name, strings.TrimPrefix(err.Error(), "toml: "))
 }

@@ -24,6 +24,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/stanlrt/spindle/internal/flock"
+	"github.com/stanlrt/spindle/internal/testutil"
 	"github.com/stanlrt/spindle/internal/workspace"
 )
 
@@ -981,11 +982,7 @@ func TestOnExitSlowCallDoesNotBlockRecording(t *testing.T) {
 }
 
 func TestSignatureRelativizesRepoPaths(t *testing.T) {
-	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
-	t.Setenv("GIT_AUTHOR_NAME", "t")
-	t.Setenv("GIT_AUTHOR_EMAIL", "t@example.com")
-	t.Setenv("GIT_COMMITTER_NAME", "t")
-	t.Setenv("GIT_COMMITTER_EMAIL", "t@example.com")
+	testutil.GitEnv(t)
 	repo := t.TempDir()
 	if out, err := exec.Command("git", "-C", repo, "init", "-q").CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v\n%s", err, out)
@@ -1057,7 +1054,7 @@ func TestTailLines(t *testing.T) {
 // newRepoHere makes a git repository and changes the working directory into it.
 func newRepoHere(t *testing.T) string {
 	t.Helper()
-	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+	testutil.GitEnv(t)
 	repo := t.TempDir()
 	if out, err := exec.Command("git", "-C", repo, "init", "-q").CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v\n%s", err, out)

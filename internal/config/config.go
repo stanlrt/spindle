@@ -51,8 +51,11 @@ type Processes struct {
 // Capabilities records what the harness supports. The defaults are false until
 // spindle init confirms them.
 type Capabilities struct {
-	Advisor      bool `toml:"advisor"`
-	Resume       bool `toml:"resume"`
+	Advisor bool `toml:"advisor"`
+	Resume  bool `toml:"resume"`
+	// NestedSearch is reserved for the harness layer (spec section 10.3): it
+	// decides whether dispatched agents keep a read-only search subagent. No
+	// code reads it yet.
 	NestedSearch bool `toml:"nested_search"`
 }
 

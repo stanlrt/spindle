@@ -4,34 +4,14 @@ import (
 	"bytes"
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/stanlrt/spindle/internal/glob"
+	"github.com/stanlrt/spindle/internal/testutil"
 	"github.com/stanlrt/spindle/internal/workspace"
 )
-
-func gitEnv(t *testing.T) {
-	t.Helper()
-	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
-	t.Setenv("GIT_AUTHOR_NAME", "t")
-	t.Setenv("GIT_AUTHOR_EMAIL", "t@example.com")
-	t.Setenv("GIT_COMMITTER_NAME", "t")
-	t.Setenv("GIT_COMMITTER_EMAIL", "t@example.com")
-}
-
-func runGit(t *testing.T, dir string, args ...string) string {
-	t.Helper()
-	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("git %v: %v\n%s", args, err, out)
-	}
-	return strings.TrimSpace(string(out))
-}
 
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
@@ -46,14 +26,14 @@ func writeFile(t *testing.T, path, content string) {
 // newRepo makes a repo with a.txt, sub/b.md and dir/tool.sh committed.
 func newRepo(t *testing.T) *Repo {
 	t.Helper()
-	gitEnv(t)
+	testutil.GitEnv(t)
 	dir := t.TempDir()
-	runGit(t, dir, "init", "-q")
+	testutil.RunGit(t, dir, "init", "-q")
 	writeFile(t, filepath.Join(dir, "a.txt"), "alpha\n")
 	writeFile(t, filepath.Join(dir, "sub", "b.md"), "beta\n")
 	writeFile(t, filepath.Join(dir, "dir", "tool.sh"), "#!/bin/sh\n")
-	runGit(t, dir, "add", "-A")
-	runGit(t, dir, "commit", "-q", "-m", "init")
+	testutil.RunGit(t, dir, "add", "-A")
+	testutil.RunGit(t, dir, "commit", "-q", "-m", "init")
 	resolved, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -124,7 +104,7 @@ func TestHeadTreeAndCurrentBranch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := runGit(t, r.Root, "rev-parse", "HEAD^{tree}")
+	want := testutil.RunGit(t, r.Root, "rev-parse", "HEAD^{tree}")
 	if tree != want {
 		t.Errorf("HeadTree = %q, want %q", tree, want)
 	}
@@ -135,7 +115,7 @@ func TestHeadTreeAndCurrentBranch(t *testing.T) {
 	if br == "" {
 		t.Errorf("CurrentBranch empty on a branch")
 	}
-	runGit(t, r.Root, "checkout", "-q", "--detach")
+	testutil.RunGit(t, r.Root, "checkout", "-q", "--detach")
 	br, err = r.CurrentBranch(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -148,13 +128,13 @@ func TestHeadTreeAndCurrentBranch(t *testing.T) {
 func TestDiffHelpers(t *testing.T) {
 	r := newRepo(t)
 	ctx := context.Background()
-	base := runGit(t, r.Root, "rev-parse", "HEAD^{tree}")
+	base := testutil.RunGit(t, r.Root, "rev-parse", "HEAD^{tree}")
 
 	writeFile(t, filepath.Join(r.Root, "a.txt"), "alpha\nmore\nlines\n")
 	writeFile(t, filepath.Join(r.Root, "new.go"), "package x\n")
-	runGit(t, r.Root, "add", "-A")
-	runGit(t, r.Root, "commit", "-q", "-m", "change")
-	head := runGit(t, r.Root, "rev-parse", "HEAD^{tree}")
+	testutil.RunGit(t, r.Root, "add", "-A")
+	testutil.RunGit(t, r.Root, "commit", "-q", "-m", "change")
+	head := testutil.RunGit(t, r.Root, "rev-parse", "HEAD^{tree}")
 
 	names, err := r.DiffNames(ctx, base, head)
 	if err != nil {
@@ -204,9 +184,9 @@ func TestDiffHelpers(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(r.Root, "bin.dat"), []byte{0, 1, 2, 0, 255}, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	runGit(t, r.Root, "add", "-A")
-	runGit(t, r.Root, "commit", "-q", "-m", "binary")
-	withBin := runGit(t, r.Root, "rev-parse", "HEAD^{tree}")
+	testutil.RunGit(t, r.Root, "add", "-A")
+	testutil.RunGit(t, r.Root, "commit", "-q", "-m", "binary")
+	withBin := testutil.RunGit(t, r.Root, "rev-parse", "HEAD^{tree}")
 	n, err = r.DiffNumstatLines(ctx, head, withBin)
 	if err != nil {
 		t.Fatal(err)
@@ -228,14 +208,14 @@ func TestDiffHelpers(t *testing.T) {
 func TestDiffNamesLiteralAndMagicPathspecs(t *testing.T) {
 	r := newRepo(t)
 	ctx := context.Background()
-	base := runGit(t, r.Root, "rev-parse", "HEAD^{tree}")
+	base := testutil.RunGit(t, r.Root, "rev-parse", "HEAD^{tree}")
 
 	writeFile(t, filepath.Join(r.Root, "app", "[id]", "page.tsx"), "page\n")
 	writeFile(t, filepath.Join(r.Root, "app", "i", "page.tsx"), "other\n")
 	writeFile(t, filepath.Join(r.Root, "new.go"), "package x\n")
-	runGit(t, r.Root, "add", "-A")
-	runGit(t, r.Root, "commit", "-q", "-m", "brackets")
-	head := runGit(t, r.Root, "rev-parse", "HEAD^{tree}")
+	testutil.RunGit(t, r.Root, "add", "-A")
+	testutil.RunGit(t, r.Root, "commit", "-q", "-m", "brackets")
+	head := testutil.RunGit(t, r.Root, "rev-parse", "HEAD^{tree}")
 
 	names, err := r.DiffNames(ctx, base, head, glob.LiteralPathspec("app/[id]/page.tsx"))
 	if err != nil {
@@ -260,7 +240,7 @@ func TestSnapshotCleanEqualsHeadTree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := runGit(t, r.Root, "rev-parse", "HEAD^{tree}"); snap != want {
+	if want := testutil.RunGit(t, r.Root, "rev-parse", "HEAD^{tree}"); snap != want {
 		t.Errorf("clean snapshot = %q, want HEAD tree %q", snap, want)
 	}
 }
@@ -276,7 +256,7 @@ func TestSnapshotUntrackedAndDeleted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	files := runGit(t, r.Root, "ls-tree", "-r", "--name-only", snap)
+	files := testutil.RunGit(t, r.Root, "ls-tree", "-r", "--name-only", snap)
 	if !strings.Contains(files, "fresh.txt") {
 		t.Errorf("untracked file missing from snapshot:\n%s", files)
 	}
@@ -317,7 +297,7 @@ func TestSnapshotExcludesWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	files := runGit(t, r.Root, "ls-tree", "-r", "--name-only", snap)
+	files := testutil.RunGit(t, r.Root, "ls-tree", "-r", "--name-only", snap)
 	if strings.Contains(files, workspace.Dir) {
 		t.Errorf("workspace content in snapshot:\n%s", files)
 	}
@@ -326,14 +306,14 @@ func TestSnapshotExcludesWorkspace(t *testing.T) {
 func TestSnapshotKeepsModeUnderFileModeFalse(t *testing.T) {
 	r := newRepo(t)
 	ctx := context.Background()
-	runGit(t, r.Root, "config", "core.fileMode", "false")
+	testutil.RunGit(t, r.Root, "config", "core.fileMode", "false")
 	tool := filepath.Join(r.Root, "dir", "tool.sh")
 	if err := os.Chmod(tool, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	runGit(t, r.Root, "update-index", "--chmod=+x", "dir/tool.sh")
-	runGit(t, r.Root, "add", "-A")
-	runGit(t, r.Root, "commit", "-q", "-m", "exec")
+	testutil.RunGit(t, r.Root, "update-index", "--chmod=+x", "dir/tool.sh")
+	testutil.RunGit(t, r.Root, "add", "-A")
+	testutil.RunGit(t, r.Root, "commit", "-q", "-m", "exec")
 	// Drop the mode bit on disk: with fileMode=false git must still keep 100755.
 	if err := os.Chmod(tool, 0o644); err != nil {
 		t.Fatal(err)
@@ -344,11 +324,11 @@ func TestSnapshotKeepsModeUnderFileModeFalse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ls := runGit(t, r.Root, "ls-tree", snap, "dir/tool.sh")
+	ls := testutil.RunGit(t, r.Root, "ls-tree", snap, "dir/tool.sh")
 	if !strings.HasPrefix(ls, "100755 ") {
 		t.Errorf("tool.sh mode in snapshot = %q, want 100755", ls)
 	}
-	diff := runGit(t, r.Root, "diff", "HEAD^{tree}", snap)
+	diff := testutil.RunGit(t, r.Root, "diff", "HEAD^{tree}", snap)
 	if strings.Contains(diff, "old mode") {
 		t.Errorf("diff shows mode change:\n%s", diff)
 	}
@@ -362,7 +342,7 @@ func TestSnapshotCommandPrintsSHA(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit = %d, stderr %q", code, errOut.String())
 	}
-	want := runGit(t, r.Root, "rev-parse", "HEAD^{tree}")
+	want := testutil.RunGit(t, r.Root, "rev-parse", "HEAD^{tree}")
 	if strings.TrimSpace(out.String()) != want {
 		t.Errorf("stdout = %q, want %q", out.String(), want)
 	}

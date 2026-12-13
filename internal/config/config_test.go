@@ -15,6 +15,7 @@ import (
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/pathclass"
 	"github.com/stanlrt/spindle/internal/plan"
+	"github.com/stanlrt/spindle/internal/testutil"
 	"github.com/stanlrt/spindle/internal/workspace"
 )
 
@@ -521,16 +522,11 @@ func TestModelsGolden(t *testing.T) {
 func TestModelsCommand(t *testing.T) {
 	setUser(t, "")
 	root := t.TempDir()
-	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
 	if out, err := exec.Command("git", "init", "-q", root).CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v\n%s", err, out)
 	}
 	t.Chdir(root)
-	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
-	t.Setenv("GIT_AUTHOR_NAME", "t")
-	t.Setenv("GIT_AUTHOR_EMAIL", "t@example.com")
-	t.Setenv("GIT_COMMITTER_NAME", "t")
-	t.Setenv("GIT_COMMITTER_EMAIL", "t@example.com")
+	testutil.GitEnv(t)
 
 	var stdout, stderr bytes.Buffer
 	if code := modelsMain(context.Background(), []string{"--json"}, &stdout, &stderr); code != 0 {

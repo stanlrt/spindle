@@ -37,7 +37,7 @@ type Result struct {
 // caller validates first. A dependency cycle is still an error.
 func Compute(p *plan.Plan) (Result, error) {
 	leaves := p.Leaves()
-	deps := Deps(p)
+	deps := p.Deps()
 
 	layers, err := layer(leaves, deps)
 	if err != nil {
@@ -51,22 +51,6 @@ func Compute(p *plan.Plan) (Result, error) {
 		res.Splits = append(res.Splits, notes...)
 	}
 	return res, nil
-}
-
-// Deps maps each leaf to the leaves producing a symbol it consumes, each list
-// in plan order without duplicates. Leaves without producers have no entry.
-func Deps(p *plan.Plan) map[model.TaskID][]model.TaskID {
-	leaves := p.Leaves()
-	deps := make(map[model.TaskID][]model.TaskID, len(leaves))
-	for _, id := range leaves {
-		consumed := p.Tasks[id].Consumes
-		for _, prod := range leaves {
-			if slices.ContainsFunc(p.Tasks[prod].Produces, func(sym string) bool { return slices.Contains(consumed, sym) }) {
-				deps[id] = append(deps[id], prod)
-			}
-		}
-	}
-	return deps
 }
 
 // layer groups leaves into rounds: round k holds every leaf whose

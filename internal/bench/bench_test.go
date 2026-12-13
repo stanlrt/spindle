@@ -14,6 +14,7 @@ import (
 
 	"github.com/stanlrt/spindle/internal/metrics"
 	"github.com/stanlrt/spindle/internal/model"
+	"github.com/stanlrt/spindle/internal/testutil"
 	"github.com/stanlrt/spindle/internal/workspace"
 )
 
@@ -236,18 +237,9 @@ func TestDeltaPercent(t *testing.T) {
 	}
 }
 
-func setGitEnv(t *testing.T) {
-	t.Helper()
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
-	t.Setenv("GIT_AUTHOR_NAME", "t")
-	t.Setenv("GIT_AUTHOR_EMAIL", "t@example.invalid")
-	t.Setenv("GIT_COMMITTER_NAME", "t")
-	t.Setenv("GIT_COMMITTER_EMAIL", "t@example.invalid")
-}
-
 func TestBenchCompareCommand(t *testing.T) {
-	setGitEnv(t)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	testutil.GitEnv(t)
 	repo := t.TempDir()
 	run := func(args ...string) {
 		t.Helper()

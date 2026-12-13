@@ -59,7 +59,6 @@ type RunState struct {
 	Steps         map[string]*StepRecord      `json:"steps"`
 	Items         map[model.TaskID]*ItemState `json:"items"`
 	Batches       [][]model.TaskID            `json:"batches"`
-	CurrentBatch  int                         `json:"current_batch"`
 	Jobs          []string                    `json:"jobs"`
 	FixWaves      int                         `json:"fix_waves"`
 	PlanReviews   int                         `json:"plan_reviews"`

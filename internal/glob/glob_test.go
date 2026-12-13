@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/stanlrt/spindle/internal/testutil"
 )
 
 func TestMatch(t *testing.T) {
@@ -102,11 +104,7 @@ func TestToPathspec(t *testing.T) {
 // TestPathspecMatchesGit checks that git, given ToPathspec output, selects
 // exactly the files Match selects, for literal, directory and recursive patterns.
 func TestPathspecMatchesGit(t *testing.T) {
-	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
-	t.Setenv("GIT_AUTHOR_NAME", "t")
-	t.Setenv("GIT_AUTHOR_EMAIL", "t@example.com")
-	t.Setenv("GIT_COMMITTER_NAME", "t")
-	t.Setenv("GIT_COMMITTER_EMAIL", "t@example.com")
+	testutil.GitEnv(t)
 
 	dir := t.TempDir()
 	files := []string{"sub", "sub.txt", "lib/a.go", "lib/x/b.md", "d/sub/z.go", "docs/a/x.txt", "docs/top.md", "README.md", "x/y/c.md", "ab/c", "a1", "a/b", "a/q/r/b", "x/y/c1.go", "app/[id]/page.tsx", "app/i/page.tsx"}

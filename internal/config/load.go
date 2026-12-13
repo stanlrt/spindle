@@ -224,7 +224,7 @@ func (c *Config) apply(name string, l *layer, md *toml.MetaData, chosen map[srcK
 
 	for _, tag := range slices.Sorted(maps.Keys(l.Escalation.Start)) {
 		if !model.RiskTag(tag).Valid() {
-			return fmt.Errorf("escalation.start: unknown risk tag %q (allowed: %s)", tag, riskTagList())
+			return fmt.Errorf("escalation.start: unknown risk tag %q (allowed: %s)", tag, model.RiskTagList())
 		}
 		c.Escalation.Start[model.RiskTag(tag)] = l.Escalation.Start[tag]
 		c.Escalation.layers[model.RiskTag(tag)] = name
@@ -401,13 +401,4 @@ func (c *Config) validate() error {
 		}
 	}
 	return nil
-}
-
-// riskTagList names every risk tag for error messages.
-func riskTagList() string {
-	tags := make([]string, 0, len(model.RiskTags()))
-	for _, t := range model.RiskTags() {
-		tags = append(tags, string(t))
-	}
-	return strings.Join(tags, ", ")
 }

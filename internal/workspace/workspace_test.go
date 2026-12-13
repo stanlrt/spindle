@@ -2,42 +2,22 @@ package workspace
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stanlrt/spindle/internal/model"
+	"github.com/stanlrt/spindle/internal/testutil"
 )
-
-func gitEnv(t *testing.T) {
-	t.Helper()
-	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
-	t.Setenv("GIT_AUTHOR_NAME", "t")
-	t.Setenv("GIT_AUTHOR_EMAIL", "t@example.com")
-	t.Setenv("GIT_COMMITTER_NAME", "t")
-	t.Setenv("GIT_COMMITTER_EMAIL", "t@example.com")
-}
-
-func runGit(t *testing.T, dir string, args ...string) string {
-	t.Helper()
-	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("git %v: %v\n%s", args, err, out)
-	}
-	return strings.TrimSpace(string(out))
-}
 
 // newRepo returns a non-bare repo with one commit.
 func newRepo(t *testing.T) string {
 	t.Helper()
-	gitEnv(t)
+	testutil.GitEnv(t)
 	dir := t.TempDir()
-	runGit(t, dir, "init", "-q")
-	runGit(t, dir, "commit", "-q", "--allow-empty", "-m", "init")
+	testutil.RunGit(t, dir, "init", "-q")
+	testutil.RunGit(t, dir, "commit", "-q", "--allow-empty", "-m", "init")
 	resolved, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -148,7 +128,7 @@ func TestCurrentRunDirRejectsBadID(t *testing.T) {
 func TestHistoryDirFromLinkedWorktreeResolvesToMain(t *testing.T) {
 	main := newRepo(t)
 	wt := filepath.Join(t.TempDir(), "wt")
-	runGit(t, main, "worktree", "add", "-q", "-b", "side", wt)
+	testutil.RunGit(t, main, "worktree", "add", "-q", "-b", "side", wt)
 	wt, err := filepath.EvalSymlinks(wt)
 	if err != nil {
 		t.Fatal(err)
@@ -211,7 +191,7 @@ func TestHistoryPathCreatesNothingHistoryDirCreates(t *testing.T) {
 func TestHistoryDirEnsuresWorkspaceGitignoreInMain(t *testing.T) {
 	main := newRepo(t)
 	wt := filepath.Join(t.TempDir(), "wt")
-	runGit(t, main, "worktree", "add", "-q", "-b", "side", wt)
+	testutil.RunGit(t, main, "worktree", "add", "-q", "-b", "side", wt)
 	wt, err := filepath.EvalSymlinks(wt)
 	if err != nil {
 		t.Fatal(err)
@@ -227,7 +207,7 @@ func TestHistoryDirEnsuresWorkspaceGitignoreInMain(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(wt, Dir)); !os.IsNotExist(err) {
 		t.Errorf("worktree got its own %s dir: %v", Dir, err)
 	}
-	status := runGit(t, main, "status", "--porcelain")
+	status := testutil.RunGit(t, main, "status", "--porcelain")
 	for _, line := range strings.Split(status, "\n") {
 		if strings.Contains(line, Dir) {
 			t.Errorf("git status in main shows %q", line)
@@ -236,18 +216,18 @@ func TestHistoryDirEnsuresWorkspaceGitignoreInMain(t *testing.T) {
 }
 
 func TestHistoryPathBareRepoIsError(t *testing.T) {
-	gitEnv(t)
+	testutil.GitEnv(t)
 	bare := t.TempDir()
-	runGit(t, bare, "init", "-q", "--bare")
+	testutil.RunGit(t, bare, "init", "-q", "--bare")
 	if _, err := HistoryPath(bare); err == nil {
 		t.Errorf("HistoryPath(bare) = nil error, want error")
 	}
 }
 
 func TestHistoryDirBareRepoIsError(t *testing.T) {
-	gitEnv(t)
+	testutil.GitEnv(t)
 	bare := t.TempDir()
-	runGit(t, bare, "init", "-q", "--bare")
+	testutil.RunGit(t, bare, "init", "-q", "--bare")
 	if _, err := HistoryDir(bare); err == nil {
 		t.Errorf("HistoryDir(bare) = nil error, want error")
 	}
@@ -305,7 +285,7 @@ func TestArtifactDirLocalMode(t *testing.T) {
 func TestArtifactDirLocalModeFromWorktreeUsesMainCheckout(t *testing.T) {
 	main := newRepo(t)
 	wt := filepath.Join(t.TempDir(), "wt")
-	runGit(t, main, "worktree", "add", "-q", "-b", "side", wt)
+	testutil.RunGit(t, main, "worktree", "add", "-q", "-b", "side", wt)
 	wt, err := filepath.EvalSymlinks(wt)
 	if err != nil {
 		t.Fatal(err)
@@ -331,7 +311,7 @@ func TestArtifactDirLocalModeFromWorktreeUsesMainCheckout(t *testing.T) {
 func TestArtifactDirCommitModeFromWorktreeStaysInWorktree(t *testing.T) {
 	main := newRepo(t)
 	wt := filepath.Join(t.TempDir(), "wt")
-	runGit(t, main, "worktree", "add", "-q", "-b", "side", wt)
+	testutil.RunGit(t, main, "worktree", "add", "-q", "-b", "side", wt)
 	wt, err := filepath.EvalSymlinks(wt)
 	if err != nil {
 		t.Fatal(err)
@@ -465,12 +445,12 @@ func TestArtifactBaseCreatesNothing(t *testing.T) {
 }
 
 func TestHistoryPathFromWorktreeOfBareRepo(t *testing.T) {
-	gitEnv(t)
+	testutil.GitEnv(t)
 	src := newRepo(t)
 	bare := filepath.Join(t.TempDir(), "r.git")
-	runGit(t, src, "clone", "-q", "--bare", src, bare)
+	testutil.RunGit(t, src, "clone", "-q", "--bare", src, bare)
 	wt := filepath.Join(t.TempDir(), "wt")
-	runGit(t, bare, "worktree", "add", "-q", wt, "HEAD")
+	testutil.RunGit(t, bare, "worktree", "add", "-q", wt, "HEAD")
 	got, err := HistoryPath(wt)
 	if err != nil {
 		t.Fatal(err)
@@ -483,10 +463,10 @@ func TestHistoryPathFromWorktreeOfBareRepo(t *testing.T) {
 }
 
 func TestHistoryPathInSubmoduleStaysInWorkTree(t *testing.T) {
-	gitEnv(t)
+	testutil.GitEnv(t)
 	sub := newRepo(t)
 	super := newRepo(t)
-	runGit(t, super, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "mod")
+	testutil.RunGit(t, super, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "mod")
 	got, err := HistoryPath(filepath.Join(super, "mod"))
 	if err != nil {
 		t.Fatal(err)

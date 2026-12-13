@@ -18,6 +18,7 @@ import (
 
 	"github.com/stanlrt/spindle/internal/gitx"
 	"github.com/stanlrt/spindle/internal/model"
+	"github.com/stanlrt/spindle/internal/testutil"
 )
 
 var (
@@ -25,15 +26,6 @@ var (
 	// testdata is absolute: some tests t.Chdir away from the package dir.
 	testdata, _ = filepath.Abs("testdata")
 )
-
-func gitEnv(t *testing.T) {
-	t.Helper()
-	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
-	t.Setenv("GIT_AUTHOR_NAME", "t")
-	t.Setenv("GIT_AUTHOR_EMAIL", "t@example.com")
-	t.Setenv("GIT_COMMITTER_NAME", "t")
-	t.Setenv("GIT_COMMITTER_EMAIL", "t@example.com")
-}
 
 func newRunState(id string) *RunState {
 	return &RunState{
@@ -308,7 +300,7 @@ func TestPathHelpers(t *testing.T) {
 }
 
 func TestLedgerCommandMarkdown(t *testing.T) {
-	gitEnv(t)
+	testutil.GitEnv(t)
 	repoDir := t.TempDir()
 	if out, err := exec.Command("git", "-C", repoDir, "init", "-q").CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v\n%s", err, out)
@@ -355,7 +347,7 @@ func TestLedgerCommandMarkdown(t *testing.T) {
 }
 
 func TestLedgerCommandNoRun(t *testing.T) {
-	gitEnv(t)
+	testutil.GitEnv(t)
 	repoDir := t.TempDir()
 	if out, err := exec.Command("git", "-C", repoDir, "init", "-q").CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v\n%s", err, out)

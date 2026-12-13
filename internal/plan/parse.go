@@ -1,17 +1,16 @@
 package plan
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
 	"github.com/stanlrt/spindle/internal/model"
+	"github.com/stanlrt/spindle/internal/tomlpos"
 )
 
 const (
@@ -19,12 +18,6 @@ const (
 	taskInfo = "spindle-task"
 	maxDepth = 3
 )
-
-// typeErrPattern matches a decoder type error: "toml: line N (last key \"k\"): msg".
-var typeErrPattern = regexp.MustCompile(`^toml: line (\d+) \(last key "([^"]+)"\): (.*)$`)
-
-// lastKeyPattern finds the key of a decoder error that carries no line.
-var lastKeyPattern = regexp.MustCompile(`last key "([^"]+)"`)
 
 // headingPattern accepts any dotted number so that a too-deep task heading is
 // reported as an error instead of being read as prose.
@@ -260,7 +253,7 @@ func parseRisk(name string, lines []string, f fence, tags []string) ([]model.Ris
 		t := model.RiskTag(s)
 		switch {
 		case !t.Valid():
-			return nil, errAt(name, at, fmt.Sprintf("risk: unknown tag %q (allowed: %s)", s, joinRiskTags(model.RiskTags())))
+			return nil, errAt(name, at, fmt.Sprintf("risk: unknown tag %q (allowed: %s)", s, model.RiskTagList()))
 		case seen[t]:
 			return nil, errAt(name, at, fmt.Sprintf("risk: duplicate tag %q", s))
 		}
@@ -268,14 +261,6 @@ func parseRisk(name string, lines []string, f fence, tags []string) ([]model.Ris
 		out = append(out, t)
 	}
 	return out, nil
-}
-
-func joinRiskTags(tags []model.RiskTag) string {
-	parts := make([]string, len(tags))
-	for i, t := range tags {
-		parts[i] = string(t)
-	}
-	return strings.Join(parts, ", ")
 }
 
 // cleanFile normalizes one files entry to a slash-separated path relative to
@@ -365,19 +350,15 @@ func decodeBlock(name string, lines []string, f fence, v any) error {
 	content := strings.Join(lines[f.contentStart:f.contentEnd], "\n")
 	md, err := toml.Decode(content, v)
 	if err != nil {
-		var pe toml.ParseError
-		if errors.As(err, &pe) && pe.Position.Line > 0 {
-			return errAt(name, f.contentStart+pe.Position.Line, pe.Message)
+		if p, ok := tomlpos.Locate(err); ok {
+			// Type errors name the key and a block-relative line.
+			if p.Typed {
+				return errAt(name, f.contentStart+p.Line, fmt.Sprintf("key %q: %s", p.Key, p.Msg))
+			}
+			return errAt(name, f.contentStart+p.Line, p.Msg)
 		}
-		// Type errors: the decoder text is "toml: line N (last key \"k\"): msg".
-		// N is the block-relative content line, so report contentStart+N and
-		// drop the relative number and the toml prefix from the message.
-		if m := typeErrPattern.FindStringSubmatch(err.Error()); m != nil {
-			n, _ := strconv.Atoi(m[1])
-			return errAt(name, f.contentStart+n, fmt.Sprintf("key %q: %s", m[2], m[3]))
-		}
-		if m := lastKeyPattern.FindStringSubmatch(err.Error()); m != nil {
-			return errAt(name, keyLine(lines, f, m[1]), err.Error())
+		if key, ok := tomlpos.LastKey(err); ok {
+			return errAt(name, keyLine(lines, f, key), err.Error())
 		}
 		return errAt(name, f.start+1, err.Error())
 	}
@@ -391,14 +372,8 @@ func decodeBlock(name string, lines []string, f fence, v any) error {
 // keyLine returns the 1-based line of the assignment to key inside the block,
 // or the opening fence line when no assignment matches.
 func keyLine(lines []string, f fence, key string) int {
-	for i := f.contentStart; i < f.contentEnd; i++ {
-		t := strings.TrimLeft(lines[i], " \t")
-		if strings.HasPrefix(t, key) {
-			rest := t[len(key):]
-			if rest != "" && (rest[0] == ' ' || rest[0] == '\t' || rest[0] == '=') {
-				return i + 1
-			}
-		}
+	if n := tomlpos.KeyLine(lines[f.contentStart:f.contentEnd], key); n > 0 {
+		return f.contentStart + n
 	}
 	return f.start + 1
 }

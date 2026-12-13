@@ -9,10 +9,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/stanlrt/spindle/internal/gitx"
+	"github.com/stanlrt/spindle/internal/testutil"
 )
 
 // update rewrites the goldens from the legacy script. It needs oracleEnv, so
@@ -27,26 +27,6 @@ const oracleEnv = "INSTRUCTION_FILES_ORACLE"
 
 // headTree marks a case whose tree is HEAD^{tree}, resolved per fixture.
 const headTree = "HEAD^{tree}"
-
-func testGitEnv(t *testing.T) {
-	t.Helper()
-	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
-	t.Setenv("GIT_AUTHOR_NAME", "t")
-	t.Setenv("GIT_AUTHOR_EMAIL", "t@example.com")
-	t.Setenv("GIT_COMMITTER_NAME", "t")
-	t.Setenv("GIT_COMMITTER_EMAIL", "t@example.com")
-}
-
-func gitIn(t *testing.T, dir string, args ...string) string {
-	t.Helper()
-	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("git %v: %v\n%s", args, err, out)
-	}
-	return strings.TrimSpace(string(out))
-}
 
 func writeIn(t *testing.T, path, content string) {
 	t.Helper()
@@ -72,12 +52,12 @@ func symlinkIn(t *testing.T, target, link string) {
 // physical path, as git reports it.
 func newTestRepo(t *testing.T) string {
 	t.Helper()
-	testGitEnv(t)
+	testutil.GitEnv(t)
 	repo := filepath.Join(t.TempDir(), "repo")
 	if err := os.Mkdir(repo, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	gitIn(t, repo, "init", "-q", "-b", "main")
+	testutil.RunGit(t, repo, "init", "-q", "-b", "main")
 	phys, err := filepath.EvalSymlinks(repo)
 	if err != nil {
 		t.Fatal(err)
@@ -87,8 +67,8 @@ func newTestRepo(t *testing.T) string {
 
 func commitAll(t *testing.T, repo, msg string) {
 	t.Helper()
-	gitIn(t, repo, "add", "-A")
-	gitIn(t, repo, "commit", "-q", "-m", msg)
+	testutil.RunGit(t, repo, "add", "-A")
+	testutil.RunGit(t, repo, "commit", "-q", "-m", msg)
 }
 
 // buildBasic: instruction files at several depths. uncommitted appends a
@@ -253,7 +233,7 @@ func TestInstructionFilesGolden(t *testing.T) {
 			repo := c.build(t)
 			tree := c.tree
 			if tree == headTree {
-				tree = gitIn(t, repo, "rev-parse", "HEAD^{tree}")
+				tree = testutil.RunGit(t, repo, "rev-parse", "HEAD^{tree}")
 			}
 
 			var legacy *string
@@ -315,7 +295,7 @@ func TestInstructionFilesCommand(t *testing.T) {
 			var cwd string
 			switch tt.dir {
 			case "outside":
-				testGitEnv(t)
+				testutil.GitEnv(t)
 				cwd = t.TempDir()
 				// Keep git from finding a repository in a parent of the temp dir.
 				t.Setenv("GIT_CEILING_DIRECTORIES", filepath.Dir(cwd))

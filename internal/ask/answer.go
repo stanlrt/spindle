@@ -1,11 +1,13 @@
 package ask
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 
 	"github.com/BurntSushi/toml"
+	"github.com/stanlrt/spindle/internal/tomlpos"
 )
 
 // Answer is the human's reply, read from the TOML front matter of an answer
@@ -27,17 +29,11 @@ func ParseAnswerFile(path string) (*Answer, error) {
 		return nil, fmt.Errorf("answer: %w", err)
 	}
 	lines := strings.Split(string(src), "\n")
-	if strings.TrimSpace(lines[0]) != "+++" {
+	end, err := tomlpos.SplitFrontMatter(lines)
+	switch {
+	case errors.Is(err, tomlpos.ErrMissing):
 		return nil, fmt.Errorf("answer: missing front matter")
-	}
-	end := -1
-	for i := 1; i < len(lines); i++ {
-		if strings.TrimSpace(lines[i]) == "+++" {
-			end = i
-			break
-		}
-	}
-	if end < 0 {
+	case err != nil:
 		return nil, fmt.Errorf("answer: unterminated front matter")
 	}
 	// Body line k is file line k+1: the body starts after the opening fence.
@@ -49,7 +45,7 @@ func ParseAnswerFile(path string) (*Answer, error) {
 	}
 	if undecoded := md.Undecoded(); len(undecoded) > 0 {
 		key := undecoded[0]
-		line := lineOf(body, key[len(key)-1])
+		line := tomlpos.KeyLine(body, key[len(key)-1])
 		if line > 0 {
 			line++
 		}

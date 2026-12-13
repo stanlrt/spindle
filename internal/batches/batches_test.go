@@ -243,7 +243,7 @@ func TestDepsPlanOrder(t *testing.T) {
 		p.Tasks[task.ID] = task
 		p.Order = append(p.Order, task.ID)
 	}
-	deps := Deps(p)
+	deps := p.Deps()
 	if got, want := deps["4"], []model.TaskID{"1", "2", "3"}; !slices.Equal(got, want) {
 		t.Errorf("deps[4] = %v, want %v", got, want)
 	}

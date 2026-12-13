@@ -3,30 +3,12 @@ package stamp
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 
 	"github.com/stanlrt/spindle/internal/gitx"
+	"github.com/stanlrt/spindle/internal/testutil"
 )
-
-func gitEnv(t *testing.T) {
-	t.Helper()
-	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
-	t.Setenv("GIT_AUTHOR_NAME", "t")
-	t.Setenv("GIT_AUTHOR_EMAIL", "t@example.com")
-	t.Setenv("GIT_COMMITTER_NAME", "t")
-	t.Setenv("GIT_COMMITTER_EMAIL", "t@example.com")
-}
-
-func runGit(t *testing.T, dir string, args ...string) {
-	t.Helper()
-	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("git %v: %v\n%s", args, err, out)
-	}
-}
 
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
@@ -42,14 +24,14 @@ func writeFile(t *testing.T, path, content string) {
 // returns it with the snapshot tree of that clean state.
 func newRepo(t *testing.T) (*gitx.Repo, string) {
 	t.Helper()
-	gitEnv(t)
+	testutil.GitEnv(t)
 	dir := t.TempDir()
-	runGit(t, dir, "init", "-q")
+	testutil.RunGit(t, dir, "init", "-q")
 	writeFile(t, filepath.Join(dir, "a.txt"), "alpha\n")
 	writeFile(t, filepath.Join(dir, "README.md"), "root readme\n")
 	writeFile(t, filepath.Join(dir, "sub", "b.md"), "beta\n")
-	runGit(t, dir, "add", "-A")
-	runGit(t, dir, "commit", "-q", "-m", "init")
+	testutil.RunGit(t, dir, "add", "-A")
+	testutil.RunGit(t, dir, "commit", "-q", "-m", "init")
 	resolved, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		t.Fatal(err)

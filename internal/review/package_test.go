@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/stanlrt/spindle/internal/gitx"
+	"github.com/stanlrt/spindle/internal/testutil"
 	"github.com/stanlrt/spindle/internal/workspace"
 )
 
@@ -140,14 +141,14 @@ func buildSnapshot(t *testing.T) pkgRun {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return pkgRun{repo: repo, base: gitIn(t, repo, "rev-parse", headTreeArg), head: head, cap: 400}
+	return pkgRun{repo: repo, base: testutil.RunGit(t, repo, "rev-parse", headTreeArg), head: head, cap: 400}
 }
 
 func buildConfigNoise(t *testing.T) pkgRun {
 	t.Helper()
 	run := committedChange(t)
-	gitIn(t, run.repo, "config", "color.ui", "always")
-	gitIn(t, run.repo, "config", "diff.external", "/bin/echo")
+	testutil.RunGit(t, run.repo, "config", "color.ui", "always")
+	testutil.RunGit(t, run.repo, "config", "diff.external", "/bin/echo")
 	return run
 }
 
@@ -165,13 +166,13 @@ func buildRename(t *testing.T) pkgRun {
 	fileIn(t, repo, "old long.js", "function oldLong() {\n"+filler(60, "rl")+
 		"  let mark = 0;\n"+filler(60, "rm")+"}\n")
 	commitAll(t, repo, "r1")
-	gitIn(t, repo, "mv", "old.txt", "new.txt")
+	testutil.RunGit(t, repo, "mv", "old.txt", "new.txt")
 	replaceIn(t, repo, "new.txt", "\nline 5\n", "\nline five\n")
 	fileIn(t, repo, "bin.dat", "\x00\x01\x03")
 	if err := os.MkdirAll(filepath.Join(repo, "dir b"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	gitIn(t, repo, "mv", "old long.js", "dir b/new long.js")
+	testutil.RunGit(t, repo, "mv", "old long.js", "dir b/new long.js")
 	replaceIn(t, repo, "dir b/new long.js", "  let mark = 0;", "  let mark = 1;")
 	commitAll(t, repo, "r2")
 	return pkgRun{repo: repo, base: "HEAD~1", head: "HEAD", cap: 45}
@@ -214,13 +215,13 @@ func buildFilemode(t *testing.T) pkgRun {
 	}
 	fileIn(t, repo, "other.txt", "a\n")
 	commitAll(t, repo, "f1")
-	gitIn(t, repo, "config", "core.fileMode", "false")
+	testutil.RunGit(t, repo, "config", "core.fileMode", "false")
 	appendIn(t, repo, "other.txt", "b\n")
 	head, err := openRepo(t, repo).Snapshot(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	return pkgRun{repo: repo, base: gitIn(t, repo, "rev-parse", headTreeArg), head: head, cap: 400}
+	return pkgRun{repo: repo, base: testutil.RunGit(t, repo, "rev-parse", headTreeArg), head: head, cap: 400}
 }
 
 func hasLine(text, line string) bool {

@@ -3,6 +3,7 @@ package plan
 import (
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -107,18 +108,7 @@ func (p *Plan) Validate(l Limits) []error {
 		}
 	}
 
-	// Edges run from a consumer to every leaf producing the consumed symbol.
-	// A consumed symbol no leaf produces is external and adds no edge.
-	adj := map[model.TaskID][]model.TaskID{}
-	for _, id := range leaves {
-		for _, sym := range p.Tasks[id].Consumes {
-			for _, prod := range producers[sym] {
-				if !containsID(adj[id], prod) {
-					adj[id] = append(adj[id], prod)
-				}
-			}
-		}
-	}
+	adj := p.Deps()
 	reportCycles(leaves, adj, add)
 	return errs
 }
@@ -207,4 +197,21 @@ func joinIDs(ids []model.TaskID) string {
 		parts[i] = string(id)
 	}
 	return strings.Join(parts, ", ")
+}
+
+// Deps maps each leaf to the leaves producing a symbol it consumes, each list
+// in plan order without duplicates. A consumed symbol no leaf produces is
+// external and adds no edge. Leaves without producers have no entry.
+func (p *Plan) Deps() map[model.TaskID][]model.TaskID {
+	leaves := p.Leaves()
+	deps := make(map[model.TaskID][]model.TaskID, len(leaves))
+	for _, id := range leaves {
+		consumed := p.Tasks[id].Consumes
+		for _, prod := range leaves {
+			if slices.ContainsFunc(p.Tasks[prod].Produces, func(sym string) bool { return slices.Contains(consumed, sym) }) {
+				deps[id] = append(deps[id], prod)
+			}
+		}
+	}
+	return deps
 }

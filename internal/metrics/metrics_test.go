@@ -5,44 +5,27 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stanlrt/spindle/internal/model"
+	"github.com/stanlrt/spindle/internal/testutil"
 	"github.com/stanlrt/spindle/internal/workspace"
 )
-
-func setGitEnv(t *testing.T) {
-	t.Helper()
-	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
-	t.Setenv("GIT_AUTHOR_NAME", "test")
-	t.Setenv("GIT_AUTHOR_EMAIL", "test@example.invalid")
-	t.Setenv("GIT_COMMITTER_NAME", "test")
-	t.Setenv("GIT_COMMITTER_EMAIL", "test@example.invalid")
-}
-
-func runGit(t *testing.T, dir string, args ...string) {
-	t.Helper()
-	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("git %v: %v\n%s", args, err, out)
-	}
-}
 
 // newRepo makes a repo with one commit and returns its path.
 func newRepo(t *testing.T) string {
 	t.Helper()
-	setGitEnv(t)
+	testutil.GitEnv(t)
 	dir := t.TempDir()
-	runGit(t, dir, "init", "-q", "-b", "main")
+	testutil.RunGit(t, dir, "init", "-q", "-b", "main")
 	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("x\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	runGit(t, dir, "add", "README.md")
-	runGit(t, dir, "commit", "-q", "-m", "init")
+	testutil.RunGit(t, dir, "add", "README.md")
+	testutil.RunGit(t, dir, "commit", "-q", "-m", "init")
 	return dir
 }
 
@@ -348,7 +331,7 @@ func TestConcurrentAppendsStayWholeLines(t *testing.T) {
 func TestWriteFromLinkedWorktreeLandsInMainHistory(t *testing.T) {
 	repo := newRepo(t)
 	wt := filepath.Join(t.TempDir(), "wt")
-	runGit(t, repo, "worktree", "add", "-q", "-b", "feat/wt", wt)
+	testutil.RunGit(t, repo, "worktree", "add", "-q", "-b", "feat/wt", wt)
 
 	if err := Record(wt, baseEntry(), testPrices); err != nil {
 		t.Fatalf("Record from worktree: %v", err)
@@ -379,7 +362,7 @@ func TestReadsOnFreshRepoCreateNothing(t *testing.T) {
 			start := repo
 			if tc.fromWT {
 				wt := filepath.Join(t.TempDir(), "wt")
-				runGit(t, repo, "worktree", "add", "-q", "-b", "feat/wt", wt)
+				testutil.RunGit(t, repo, "worktree", "add", "-q", "-b", "feat/wt", wt)
 				start = wt
 			}
 
