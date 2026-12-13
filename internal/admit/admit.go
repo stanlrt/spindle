@@ -16,7 +16,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -244,16 +243,11 @@ func Workers(s Sample, l Limits) int {
 
 // RunningDir returns the host-wide directory of admitted jobs, creating it.
 func RunningDir() (string, error) {
-	var dir string
-	if runtime.GOOS == "windows" {
-		base := os.Getenv("LOCALAPPDATA")
-		if base == "" {
-			return "", errors.New("admit: LOCALAPPDATA is not set")
-		}
-		dir = filepath.Join(base, "spindle", "running")
-	} else {
-		dir = filepath.Join("/tmp", fmt.Sprintf("spindle-%d", os.Getuid()), "running")
+	host, err := workspace.HostDir()
+	if err != nil {
+		return "", fmt.Errorf("admit: host dir: %w", err)
 	}
+	dir := filepath.Join(host, "running")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", fmt.Errorf("admit: create %s: %w", dir, err)
 	}
