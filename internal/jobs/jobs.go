@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -128,6 +129,10 @@ type Job struct {
 	// Idle is set while the job's processes have been quiet for IdleAfter,
 	// and cleared when they act again or the job ends.
 	Idle *IdleState `json:"idle,omitempty"`
+	// Exclusive names the locks this job takes before its child starts (see
+	// StartExclusive). ExclusiveInherited names the ones its parent holds.
+	Exclusive          []string `json:"exclusive,omitempty"`
+	ExclusiveInherited []string `json:"exclusive_inherited,omitempty"`
 }
 
 // Start records a new job, starts its supervisor detached and returns at once.
@@ -138,14 +143,34 @@ type Job struct {
 // Deadline stays zero until the child starts; the supervisor then sets it to
 // start + budget, so queue time does not use the budget up.
 func Start(jobsDir, run, step string, argv []string, dir, tree string, deadline time.Duration) (*Job, error) {
+	return StartExclusive(jobsDir, run, step, argv, dir, tree, deadline, nil)
+}
+
+// StartExclusive is Start with exclusive names: the supervisor takes each
+// lock (see ValidExclusive for the names) before Admit and the child, and
+// keeps it until it returns. A name the parent job holds (SPINDLE_EXCLUSIVE,
+// with the parent alive in jobsDir) is not locked again, so a nested job
+// never waits on its own parent.
+func StartExclusive(jobsDir, run, step string, argv []string, dir, tree string, deadline time.Duration, names []string) (*Job, error) {
 	if len(argv) == 0 {
 		return nil, errors.New("jobs: start needs a command")
+	}
+	for _, n := range names {
+		if !ValidExclusive(n) {
+			return nil, fmt.Errorf("jobs: invalid exclusive name %q", n)
+		}
 	}
 	if err := os.MkdirAll(jobsDir, 0o755); err != nil {
 		return nil, fmt.Errorf("jobs: create %s: %w", jobsDir, err)
 	}
 	owner := ownerString(Owner())
 	parent := aliveParent(jobsDir)
+	names = slices.Compact(slices.Sorted(slices.Values(names)))
+	lock, inherited := splitInherited(names, os.Getenv(envExclusive), parent != "")
+	var passDown []string
+	if parent != "" {
+		passDown = splitNames(os.Getenv(envExclusive))
+	}
 	job, err := createRecord(jobsDir, func(id string) Job {
 		return Job{
 			ID:        id,
@@ -160,6 +185,9 @@ func Start(jobsDir, run, step string, argv []string, dir, tree string, deadline 
 			Started:   time.Now(),
 			Budget:    deadline,
 			Log:       filepath.Join(jobsDir, id+logExt),
+
+			Exclusive:          lock,
+			ExclusiveInherited: inherited,
 		}
 	})
 	if err != nil {
@@ -184,7 +212,9 @@ func Start(jobsDir, run, step string, argv []string, dir, tree string, deadline 
 	if env == nil {
 		env = os.Environ()
 	}
-	cmd.Env = tagEnv(env, job)
+	// A live parent's names go on to the supervisor, which hands them to the
+	// child; a stale value from the caller never passes through.
+	cmd.Env = withExclusive(tagEnv(env, job), passDown)
 	cmd.Stdin = null
 	detach(cmd)
 	// The job lock is held from the supervisor's start until its pid is
@@ -286,6 +316,14 @@ func supervise(ctx context.Context, jobsDir, id string) (int, error) {
 	}
 	defer log.Close()
 
+	if len(job.Exclusive) > 0 {
+		release, code, done, err := takeExclusive(ctx, jobsDir, job, log)
+		defer release()
+		if done {
+			return code, err
+		}
+	}
+
 	var memKB int64
 	var mode string
 	if Admit != nil {
@@ -319,7 +357,7 @@ func supervise(ctx context.Context, jobsDir, id string) (int, error) {
 	// The child is built before the job lock is taken: the scope probe may
 	// take seconds, and a Stop must not wait on it.
 	cmd, unit := buildChild(ctx, job, mode, memKB, log)
-	cmd.Env = tagEnv(os.Environ(), job)
+	cmd.Env = withExclusive(tagEnv(os.Environ(), job), job.Exclusive, job.ExclusiveInherited, splitNames(os.Getenv(envExclusive)))
 	cmd.Stdout = log
 	cmd.Stderr = log
 	ownGroup(cmd)
