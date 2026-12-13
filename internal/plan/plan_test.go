@@ -133,7 +133,6 @@ func TestParseErrors(t *testing.T) {
 		{"err-missing-slug.md", 3, "spindle-run: missing slug"},
 		{"err-two-run.md", 8, "more than one spindle-run block in preamble"},
 		{"err-run-after-heading.md", 16, "spindle-run block after the first task heading"},
-		{"err-run-type.md", 3, `spindle-run: type "wip" is not a Conventional Commits type (allowed: feat, fix, refactor, perf, docs, test, chore)`},
 		{"err-run-slug.md", 3, `spindle-run: slug "one-two-three-four-five-six" is not kebab-case with at most five words`},
 		{"err-run-unknown-key.md", 6, `unknown key "extra"`},
 		{"err-no-headings.md", 1, "no task headings"},
@@ -172,6 +171,27 @@ func TestParseErrors(t *testing.T) {
 				t.Errorf("error =\n  %q\nwant\n  %q", err.Error(), want)
 			}
 		})
+	}
+}
+
+func TestParseRejectsBadTypeSyntax(t *testing.T) {
+	src := func(typ string) []byte {
+		return []byte("# T\n\n```spindle-run\ntype = \"" + typ + "\"\nslug = \"bad-type\"\n```\n\n" +
+			"## Task 1: Only task\n\n```spindle-task\nid = \"1\"\nfiles = [\"a.go\"]\ntest = \"make test\"\n```\n")
+	}
+	for _, typ := range []string{"Feat", "a_b"} {
+		_, err := Parse("p.md", src(typ))
+		want := fmt.Sprintf("spindle-run: type %q is not a kebab-case tag", typ)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("Parse(type %q) error = %v, want containing %q", typ, err, want)
+		}
+	}
+	p, err := Parse("p.md", src("build"))
+	if err != nil {
+		t.Fatalf("Parse(type build): %v", err)
+	}
+	if p.Type != model.ChangeType("build") {
+		t.Errorf("Type = %q, want build", p.Type)
 	}
 }
 
