@@ -77,7 +77,7 @@ transport. Models plan, implement, review, fix, and talk to the human.
 | `spindle status [--line \| --brief]` | Progress as percent of weighted steps, running and next steps, the most urgent alert, cost so far; one line or a digest (§3.9). |
 | `spindle statusline [--wrapped]` | Statusline renderer, or the wrapper around the user's own command statusline (§3.9). |
 | `spindle ask <question.toml> [--step human/<topic>] [--blocks <ids>]` | Check and render a question to the human and record it as a `human/*` step; never blocks (§5.6). |
-| `spindle check-ask` | Pre-tool-hook entry point: non-zero with the step ids while the run can progress without the human (a step ready, an agent step running, or a job alive), so the harness's blocking question tool is refused (§3.6). Writes nothing; fails open. |
+| `spindle check-ask` | Pre-tool-hook entry point: non-zero with the step ids while the run can progress without the human (a step ready, an agent or control step running, or a job alive), so the harness's blocking question tool is refused (§3.6). Writes nothing; fails open. |
 | `spindle models` | Effective model per role and the config layer that set it. |
 | `spindle bench` | Run the same plan under two configurations and compare tokens, cost, fix rounds, wall time (§13.1). |
 | `spindle handoff-out` / `spindle integrate <task>` | Implementer side / controller side of the handoff contract (§7). |
@@ -138,12 +138,15 @@ Main path (plan mode):
    plan mandates, wrong boundaries, gaps.
 3. **Scheduling** (code) — from declared files and real produce/consume
    edges (port of `plan-batches`; phantom "related" edges are rejected).
-   There is no batch barrier: a leaf is ready when every leaf producing a
+   There is no batch barrier: a leaf may start when every leaf producing a
    symbol it consumes has committed and no running leaf declares a file it
-   declares (file overlap is a dispatch-time mutex, not a layer). Ready
-   leaves start longest remaining dependency chain first, then in plan
-   order. Batches are still computed, for display and review grouping
-   (`spindle batches`); they never hold a leaf back.
+   declares (file overlap is a dispatch-time mutex, not a layer). Once
+   started, a leaf runs through review and commit whatever happens to its
+   producers later (a replan may add one). Ready leaves start longest
+   remaining dependency chain first, then in plan order, also when two of
+   them share a file (so the later one in the plan may go first). Batches
+   are still computed, for display (`spindle batches`); they never hold a
+   leaf back.
 4. **Per task:** pre-review code check (scoped tests, lint, typecheck on the
    task's files) → implement (fast tier, returns a patch) → task review
    (strongest tier; spec compliance + quality; plus a per-task UI check if
@@ -202,20 +205,22 @@ check. "Gates ran on old code" cannot happen by construction.
 - `spindle done` refuses while jobs started by that step are alive.
 - Process identity: no process outlives its step, and no process is ever
   chosen for a kill by its name. Every job runs with `SPINDLE_RUN=<run
-  token>` (the run id inside a run, else `scratch-<hash of the worktree
-  root>`), `SPINDLE_STEP=<step id>` (empty without `--step`),
+  token>` (`<run id>-<first 12 hex of sha256(abs worktree root)>` inside
+  a run, `scratch-<same 12 hex>` outside, so two worktrees with the same run
+  id never share a token), `SPINDLE_STEP=<step id>` (empty without `--step`),
   `SPINDLE_JOB=<job id>` and `SPINDLE_OWNER=<pid>:<start token>` in its
   environment; descendants inherit the tag through `setsid`, double-fork
   and reparenting. A job's processes are found by four means: membership
   of the job's systemd scope (its cgroup, when it has one); descent from
   the job's live supervisor; the descendants the supervisor records (pid
-  and start token) when the job's main child exits; and the env tag (Linux
-  `/proc/<pid>/environ`, macOS `kern.procargs2`; Windows has no sweep). A
-  step's processes are those of its jobs plus those carrying its tag.
+  and start token) when the job's main child exits, and their later
+  descendants; and the env tag (Linux `/proc/<pid>/environ`, macOS
+  `kern.procargs2`; Windows has no sweep). A step's processes are those of
+  its jobs plus those carrying its tag.
   - Owner, in order: `SPINDLE_OWNER` inherited from the environment (a job
-    started from inside a job); the pid in the harness adapter's owner
-    variable, accepted only when it is an ancestor of `spindle run` (§10.2);
-    the parent of `spindle run`'s session leader (harness tool shells run
+    started from inside a job), when that pid is still alive with that
+    start token; the pid in the harness adapter's owner variable, accepted
+    only when it is an ancestor of `spindle run` (§10.2); the parent of `spindle run`'s session leader (harness tool shells run
     as session leaders, and wrappers such as `flock` stay inside the
     session); else none. A candidate that is PID 1 or the user's `systemd
     --user`, or a session leader that is `spindle run` itself, gives no
@@ -225,40 +230,53 @@ check. "Gates ran on old code" cannot happen by construction.
     wait on the main child. When the main child exits, the supervisor
     records the exit and the remaining descendants and kills nothing.
     Stop and a deadline stop kill the job's own processes only (scope,
-    process group, descendants, recorded leftovers, `SPINDLE_JOB` tag).
+    process group, descendants, recorded leftovers, `SPINDLE_JOB` tag),
+    never a process of another alive job. A nested `spindle run` replaces
+    the inherited run, step and job tags.
   - Containment and admission are one mechanism. Where a systemd user
     manager answers a probe at job start (`[machine] systemd_scope`, user
-    file only, overrides: unset probes, `true` requires, `false` skips),
-    each job runs in its own user scope with `MemoryMax` = max(1.5 × the
-    learned peak of its command family, that peak + 512 MB), clamped to
+    file only: unset probes, `true` probes and warns when the scope is
+    unavailable, `false` skips), each job runs in its own user scope with
+    `MemoryMax` = max(1.5 × the learned peak of its command family, that
+    peak + 512 MB), clamped to
     total memory minus the admission floor (a family with no history gets
     total memory minus the floor), `MemorySwapMax=0` and `OOMPolicy=stop`,
     so a leak kills the job's scope, not the host. Admission, not the cap,
-    protects current free memory. With a scope, the learned peak is the
-    scope's `memory.peak`. Stop writes `cgroup.kill` of the job's own scope
-    only. An out-of-memory kill of a scope is an infrastructure exit (no
+    protects current free memory. With a scope, the learned peak also
+    counts the scope's anonymous and shared memory (`memory.stat` `anon +
+    shmem`, sampled with the tree; `memory.peak` counts page cache, so it
+    is not used). Stop writes `cgroup.kill` of the job's own scope only. An
+    out-of-memory kill of a scope is an infrastructure exit (no
     fix round; the human is asked after a repeat). Tag plus subreaper is
     the fallback.
   - `spindle done` refuses while any process of that step is alive
-    (extends D15); `spindle stop --step <id>` kills them.
+    (extends D15), except processes the spare list or the shared-helper
+    table spares; those die at run end or when their owner dies. `spindle
+    stop --step <id>` kills the step's processes.
   - Every `next` pass, `done finish` and `start --new` sweep leftovers,
     never by age. A process of an alive job is never swept: a live job ends
     only by its exit, `spindle stop`, or its deadline chase. A process of an
     ended or lost job is a leftover and is killed when its run has
     finished; or its step has no running record and no alive job, and the
-    process started before that step's latest record ended; or its owner is
-    dead (pid gone, or the start token differs).
+    process's job started before that step's latest record ended (job
+    start and record end read one wall clock); or its owner is dead (pid
+    gone, or the start token differs). At run end (finish or replacement)
+    spindle first stops the run's alive jobs, then sweeps. Every `start`
+    also sweeps jobs started outside a run, by the owner-dead clause only.
   - Spindle never signals the owner process or its ancestors (the agent and
     the harness), nor its own process or its ancestors, whatever the tags
     say.
-  - Spare list: the user config's `[processes] spare` lists executable
-    paths whose processes the step-end sweep spares (build daemons shared
-    by later steps); they die at run end or when their owner dies. Entries
-    only spare, never select, and a repo config file that sets the key is a
-    config error. The engine also knows a fixed list of helpers that may be
-    shared (Chrome's crash handler, shared when instances use one profile),
-    spared while another unfinished step still runs a process that uses
-    it.
+  - Spare list: the user config's `[[processes.spare]]` entries (`exe`, an
+    absolute executable path, and an optional `arg`, a substring of one
+    argv word) name processes the step-end sweep and `done` spare (build
+    daemons shared by later steps; `arg` tells a daemon from other
+    processes of a shared interpreter such as `java` or `node`); they die
+    at run end or when their owner dies. Entries only spare, never select,
+    and a repo config file that sets the key is a config error. The engine
+    also knows a fixed list of helpers that may be shared (Chrome's crash
+    handler, shared when instances use one profile): `done` ignores them,
+    and the sweep spares one while another unfinished step still runs a
+    process that uses it.
   - Limits: processes launched outside spindle stay invisible. Without a
     scope and after the supervisor is gone, only the env tag and recorded
     leftovers remain: the tag misses programs that rewrite their process
@@ -286,6 +304,9 @@ check. "Gates ran on old code" cannot happen by construction.
    ids and "ask through spindle ask" in that case, and allows it only when
    every open step waits for the human, the run is finished, or there is no
    run. It takes no lock, writes nothing, and fails open on its own errors.
+   Running work denies without a snapshot; the full check behind an allow
+   is bounded at 200 ms, and past that bound the call is allowed (a
+   pre-tool hook must stay fast).
    Questions go through `spindle ask`, which never blocks (§5.6).
 
 Known legacy failures that become tests: gates launched before a re-review
@@ -708,8 +729,9 @@ webhook = ""
 [machine]
 # systemd_scope = true               # user file only; unset: probe at job start (§3.5)
 
-[processes]                          # user file only
-spare = []                           # executable paths the step-end sweep spares (§3.5)
+# [[processes.spare]]                # user file only; processes the step-end sweep spares (§3.5)
+# exe = "/usr/lib/jvm/java-21/bin/java"
+# arg = "GradleDaemon"               # optional: substring of one argv word
 
 # [[statusline.wrapped]]             # written by the installer, user file only
 # settings = "/abs/path/settings.json"

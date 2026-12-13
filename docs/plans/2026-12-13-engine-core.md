@@ -343,8 +343,8 @@ the extension of its brief and report files.
 | 3 | 5, 6, 8, 15 |
 | 4a | follow-ups F1–F11 (section "Follow-up fixes to committed tasks"); then Task 11 open round (needs F1); 9, 16. Same-package items run in order: F4 then F9 (`plan`), F3 then F10 (`config`), F7 then F11 (`metrics`); F9 and F10 also need F5 |
 | 4 | 13, 18 |
-| 4b | F13, F15 (committed); F14 (`graph`, needs F15), F16a (`jobs`, `config`), F19 (`state`), 20 (`ask`, committed) |
-| 4b2 | F18 (`graph`, after F14), F16b (`jobs`, after F16a) |
+| 4b | F13, F14, F15, F19, 20 (committed); F16a (`jobs`, `config`, `go.mod`) |
+| 4b2 | F18 (`graph`, `batches`; after F14), F16b (`jobs`, after F16a) |
 | 4b3 | F16c (`jobs`, `config`, after F16b and F13), then F17 (`admit`, after F16c) |
 | 4c | 19 |
 | 5 | 14 |
@@ -363,7 +363,11 @@ consumes F16c (`Job.MemoryMaxKB`, `Job.ScopeMode`). Task 20 consumes only
 `model.ValidSlug`. Task 19 consumes F14 and F15. Task 14 consumes Tasks 19
 and 20, F14, F16a–F16c, F18 and F19.
 
-No batch has two tasks writing the same internal package. Several tasks add
+No batch has two tasks writing the same internal package. Compile overlap
+remains: `graph` imports `jobs`, so F18 compiles the package F16b edits.
+The changes are additive (`graph` calls no function F16b changes), but in
+one shared tree F18's tests fail while F16b's files are mid-edit: run F18
+and F16b in their own worktrees, or re-run F18's tests after F16b reports. Several tasks add
 one-line files to `cmd/spindle`, which no implementer compiles. Run at most 3
 implementers at once (machine load).
 
@@ -1991,9 +1995,10 @@ Agents never pick artifact paths (spec §1.1 principle 1):
 `status.Build`, `status.Write`, `status.Read` (Task 19), `ask.ParseFile`,
 `ask.Validate`, `ask.Render` (with a width), `ask.ParseAnswerFile`,
 `ask.CheckAnswer` (Task 20), `metrics.ReadAll`, `pathclass.Classify`,
-`jobs.Tagged`, `jobs.SweepTagged`, `jobs.Selector`, `jobs.StepEnd`,
-`jobs.RunToken`, `config.Processes` (F16a), `(*state.Store).AnswerPath` with
-an attempt (F19), `graph.Promote`, `graph.Action.Inputs`, `graph.Action.Scope`
+`jobs.Tagged`, `jobs.SweepTagged`, `jobs.Unspared`, `jobs.Selector`,
+`jobs.StepEnd`, `jobs.Spare`, `jobs.RunToken`, `config.Processes`,
+`config.SpareEntry` (F16a, with its final signatures), `jobs.Stop`,
+`(*state.Store).AnswerPath` with an attempt (F19), `graph.Promote`, `graph.Action.Inputs`, `graph.Action.Scope`
 (Task 13), per-leaf readiness (F18),
 `jobs.SetQueueReason`, `admit.Host`, `admit.Floor`, `admit.Workers`,
 `admit.Limits`
@@ -2040,14 +2045,16 @@ Decisions:
      committed items, and appends a `plan-drift` ledger event (validation
      runs on every pass anyway). `Check` decides as if those records were
      dropped;
-  2. sweeps leftovers (with `mark` true): `jobs.SweepTagged(run,
-     <StepEnd per step id from its latest record: Running = State
-     running, Ended>, Finished != nil, cfg.Processes.Spare)`, and counts
-     each kill in a `note` ledger event `killed <n> leftover processes of
-     <step>` (spec §3.5: never a process of an alive job; a leftover dies
-     when its step has no running record and no alive job and the process
-     started before the record ended, when the run finished, or when its
-     owner is dead; never by age); then collects finished jobs into step records: exit 0 → `pass`, else
+  2. sweeps leftovers (with `mark` true): `jobs.SweepTagged(store.JobsDir(),
+     jobs.RunToken(root, rs.ID), <StepEnd per step id from its latest live
+     record: Running = State running, Ended; a step id whose only records
+     sit under `@r<n>` keys gets `{Running: false, Ended: <latest Ended
+     among them>}`>, Finished != nil, <cfg.Processes.Spare as
+     []jobs.Spare>)`, and counts each kill in a `note` ledger event `killed
+     <n> leftover processes of <step>` (spec §3.5: never a process of an
+     alive job; a leftover dies when its step has no running record and no
+     alive job and its job started before the record ended, when the run
+     finished, or when its owner is dead; never by age); then collects finished jobs into step records: exit 0 → `pass`, else
      `fail`, stamped with the job's tree and the step scope, then
      `graph.Apply` and `metrics.Record`; a job with `Stopped` or state
      `lost`, or an infrastructure exit (reading 5: 125, or a signal exit with
@@ -2116,8 +2123,8 @@ Decisions:
   are not this task's), `Declared` = task files, `OtherDeclared` = declared
   files of every other leaf not yet committed (running, in review or in a
   fix round), `DiffLines` = `DiffNumstatLines(BaseTree, snapshot, <declared
-  files as literal pathspecs>)`; not OK → `graph.Promote(run, id, <verdict
-  reasons>)` (never set `Replan` directly: `Promote` fires the lifecycle
+  files as literal pathspecs>)`; not OK → `graph.Promote(run, id,
+  strings.Join(<verdict reasons>, "; "))` (never set `Replan` directly: `Promote` fires the lifecycle
   table's promote event) and its ledger events plus a `promotion` ledger
   event. Tests: a 2-task batch where B
   commits before A reports `done` → A is not promoted; a task whose declared
@@ -2133,10 +2140,13 @@ Decisions:
   missing or invalid front matter is rejected with the parser's message.
   Other steps need the `status` argument and read no report. Errors also:
   unknown step; step not running; status not in the record's `Statuses`; a
-  live job whose `Step` is this step (D15 / §3.5); a live process of this
-  step (`jobs.Tagged(jobs.Selector{Run: run, Step: step})` non-empty,
-  which includes untagged leftovers its jobs recorded: `step <id> still has
-  processes: <pid list> (spindle stop --step <id>)`). Records `Ended`,
+  live job whose `Step` is this step (D15 / §3.5); a live unspared process
+  of this step (`jobs.Unspared(jobs.Tagged(store.JobsDir(),
+  jobs.Selector{Run: jobs.RunToken(root, rs.ID), Step: step}), <spare>)`
+  non-empty, `<spare>` = `cfg.Processes.Spare` as `[]jobs.Spare`, which includes untagged leftovers its jobs recorded: `step <id>
+  still has processes: <pid list> (spindle stop --step <id>)`;
+  spare-listed processes and shared helpers do not block `done`, and the
+  sweep kills them at run end or when their owner dies). Records `Ended`,
   `Status`, `Tree` (snapshot), `Scope` (rule above) and the token fields;
   calls `graph.Apply(run, rec, rep, cfg, files)` (files = the leaf's plan task `Files`, nil when the step has no leaf) and appends its ledger events;
   runs the promotion check after implement `done`. When it first creates
@@ -2158,7 +2168,8 @@ Decisions:
     and the `size-check` and `plan-review` records (and reset
     `PlanReviews`) so size check and plan review run again; for every
     replanned leaf `<id>`, move its records out of the live set to
-    `Steps["<step id>@r<n>"]` (`n` = the item's replan count, from 1): every
+    `Steps["<step id>@r<n>"]` (`n` = 1 + the highest `@r` suffix already
+    used for that step id, so 1 on the first replan): every
     `task-<id>/*` record and also `human/consultant-<id>` and
     `human/context-<id>` (their keys do not start with `task-<id>/`; left
     live, the first cap hit after the replan skips the consultant and a
@@ -2182,9 +2193,15 @@ Decisions:
   - chase `stopped`: drop the chased agent step's record so it is emitted
     fresh; chase `answered`: move its `Deadline` by `agent_minutes`.
   - `merged`/`abandoned`: set `Finished`/`Outcome`, write the run
-    summary with `metrics.WriteRunSummary`, then sweep with
-    `jobs.SweepTagged(run, ..., true, nil)` before releasing the lock.
-    `Start` with `replace` sweeps the replaced run the same way.
+    summary with `metrics.WriteRunSummary`, then `jobs.Stop` every alive
+    job of the run (one `note` ledger event `stopped job <id> at run end`
+    each; the sweep never touches alive jobs, and no pass runs after the
+    finish), then `jobs.SweepTagged(store.JobsDir(), jobs.RunToken(root,
+    rs.ID), nil, true, nil)`, all before releasing the lock. `Start` with `replace` stops and
+    sweeps the replaced run the same way. Every `Start` also sweeps the
+    scratch jobs (`<workspace.Scratch>/jobs`, token `jobs.RunToken(root,
+    "")`) with `steps` nil and `runFinished` false, so only the owner-dead
+    clause applies.
   Calls `metrics.Record` with the token split and `config.Prices`.
 - Status snapshot (`status.go`): when a pass marks a step running, it
   copies `Step.Reason` into `StepRecord.Reason`. At the end of every
@@ -2226,11 +2243,17 @@ Decisions:
   job records, every running agent or control record and every step with
   an alive job (no snapshot, no git). Only when that list is empty does it
   run the `Check` pass and return its ready step ids (auto actions
-  included, `human/*` steps excluded). `CheckAskCommand()`: `spindle
-  check-ask` exits 2 when the list is non-empty and prints to stderr `ask
+  included, `human/*` steps excluded). The `Check` pass is bounded at 200
+  ms: `checkAskPass` (a package variable, default the `Check` pass) runs
+  under `context.WithTimeout(ctx, checkAskBudget)` (package variable,
+  default 200 ms) in a goroutine, and when the budget passes first
+  `CheckAsk` returns `errCheckAskTimeout` (fail open, as for any internal
+  error; a pre-tool hook must stay fast, user decision).
+  `CheckAskCommand()`: `spindle check-ask` exits 2 when the list is non-empty and prints to stderr `ask
   through spindle ask; the run can still progress:` then one id per line;
   exits 0 when the list is empty, the run is finished, or there is no run.
-  On any internal error it prints `spindle check-ask: <err>` to stderr and
+  On any internal error it prints `spindle check-ask: <err>` to stderr
+  (for the timeout: `spindle check-ask: check exceeded 200ms; allowing`) and
   exits 0 (fail open: a broken engine never blocks the human). It never
   writes.
 - `AskCommand()`: `spindle ask <question.toml> [--step S] [--blocks
@@ -2318,7 +2341,10 @@ Decisions:
       `WAIT` lines only if nothing else is ready; `check-ask` exits 2 and
       prints the ready steps. A review agent step is running and nothing is
       ready → `check-ask` exits 2 and prints the review step (fast path, no
-      snapshot). Only a pending question open → `check-ask` exits 0.
+      snapshot). Only a pending question open → `check-ask` exits 0. A
+      `Check` pass slower than the budget (the test replaces `checkAskPass`
+      with one that blocks) → `check-ask` prints `spindle check-ask: check
+      exceeded 200ms; allowing` and exits 0.
       (Evidence: on 2026-12-13 a blocking question froze the controller for
       8 hours while independent review results waited.)
 - `Done` tests: status from the report; mismatching status argument
@@ -2346,14 +2372,17 @@ Decisions:
   the PID; after `spindle stop --step`, `done` succeeds; a `next` pass after
   a step finished kills its leftover and logs the `note`; a gate re-run
   started after its old record ended survives the next pass; `done finish
-  merged` kills a leftover of the run.
+  merged` kills a leftover of the run; `done finish merged` with an alive
+  job stops it and kills its `setsid` leftover; `done` succeeds while a
+  spare-listed leftover lives, and `done finish merged` then kills it; a
+  leftover of a step whose records moved to `@r1` dies on the next pass.
 - Task 13 consumer notes: after `replanned`, the leaf's old records
   (including `human/consultant-<id>`) sit under `@r1` keys and the next cap
   hit emits the consultant again; a fix step's record carries `Tier` and
   its `Inputs`; an answered `human/consultant-<id>` file reaches the next
   implement brief; a promotion goes through `graph.Promote`.
-- Scheduling (F18): `RunState.Batches` and `CurrentBatch` are written by
-  the `batches` auto step for display only; a test shows a layer-2 leaf
+- Scheduling (F18): `RunState.Batches` is written by the `batches` auto
+  step for display only (`CurrentBatch` is unused); a test shows a layer-2 leaf
   emitted while an unrelated layer-1 leaf is still in review.
 - Commit-mode plan run (golden): a plan-review `fixed` edits `plan.md`;
   the `update plan for demo` commit exists and the tree is clean at
@@ -2549,11 +2578,12 @@ Decisions:
 ## Follow-up fixes to committed tasks
 
 Changes to code that is already committed. Each item is one small dispatch
-(F1–F11: batch 4a; F13–F18: batches 4b, 4b2 and 4b3, in the order of the
+(F1–F11: batch 4a; F13–F19: batches 4b, 4b2 and 4b3, in the order of the
 batch table): it
 names its files, the decision and the test. F12 (job tree RSS sampling) is
-recorded in the progress ledger. Items touch
-disjoint packages and may run in parallel (at most 3 at once). The
+recorded in the progress ledger. Items in one batch touch disjoint packages
+and may run in parallel (at most 3 at once); same-package items run in
+table order. The
 `internal/jobs` items live in Task 11's section as "Task 11 open round",
 which starts after F1. Each item follows the global constraints and runs
 only its own package tests.
@@ -2794,10 +2824,13 @@ only its own package tests.
   `advisor` it shows the next model; spec §4.5). The `models` golden
   updates. Also `internal/config/models.go`.
 
-### F14. Run phase, alert, progress, question blocking, fixer clamp (from Task 13)
+### F14. Run phase, alert, progress, question blocking, fixer clamp (from Task 13) — committed d395852
 
 **Files:** Modify `internal/graph/graph.go`, `internal/graph/rules.go`,
-`internal/graph/graph_test.go`, `internal/graph/control_test.go`.
+`internal/graph/graph_test.go`, `internal/graph/control_test.go`,
+`internal/graph/apply.go`, `internal/graph/apply_test.go`,
+`docs/diagrams/item-lifecycle.d2` (the fixer clamp is a lifecycle-table
+effect; regenerate the diagram with `go test ./internal/graph/ -update`).
 
 **Test:** `go test ./internal/graph/`
 
@@ -2893,29 +2926,49 @@ only its own package tests.
 **Test:** `go test ./internal/jobs/ ./internal/config/`
 
 **Produces:** `jobs.Owner`, `jobs.ProcRef`, `jobs.TagProc`, `jobs.Selector`,
-`jobs.StepEnd`, `jobs.Tagged`, `jobs.KillTagged`, `jobs.SweepTagged`,
-`jobs.SharedHelper`, `jobs.RunToken`, `jobs.Job.Run`, `jobs.Job.Owner`,
-`jobs.Job.Leftovers`, `config.Processes` (`Spare`)
+`jobs.StepEnd`, `jobs.Spare`, `jobs.Tagged`, `jobs.KillTagged`,
+`jobs.SweepTagged`, `jobs.Unspared`, `jobs.SharedHelper`, `jobs.RunToken`,
+`jobs.Job.Run`, `jobs.Job.Owner`, `jobs.Job.Leftovers`, `config.Processes`,
+`config.SpareEntry`
 
 Spec: §3.5 (process identity, sweep, spare list). Never select a process
 for a kill by its name. Prior art: the user's `chrome-run` and
 `chrome-reaper` (github.com/stanlrt/linux-configs/axi, MIT): owner-based,
 never age-based; never signal the agent.
 
+Final signatures (every consumer, Task 14 included, uses these; `jobs` does
+not import `config`):
+
+```go
+func RunToken(root, runID string) string // "<runID>-<h>" or "scratch-<h>", h = first 12 hex of sha256(abs root)
+type Selector struct{ Run, Step, Job string }
+type Spare struct{ Exe, Arg string }     // Arg optional: argv word substring
+func Tagged(jobsDir string, sel Selector) ([]TagProc, error)
+func KillTagged(jobsDir string, sel Selector, grace time.Duration) (int, error)
+func SweepTagged(jobsDir, run string, steps map[string]StepEnd, runFinished bool, spare []Spare) (map[string]int, error)
+func Unspared(procs []TagProc, spare []Spare) []TagProc
+
+// config
+type SpareEntry struct{ Exe, Arg string } // [[processes.spare]] exe = "...", arg = "..."
+type Processes struct{ Spare []SpareEntry }
+```
+
 - Tag. `Start(jobsDir, run, step string, argv []string, dir, tree string,
   deadline time.Duration)` gains `run`, the run token: `RunCommand` passes
-  the base name of `workspace.CurrentRunDir`, or `RunToken(root)` =
-  `scratch-<first 12 hex of sha256(abs worktree root)>` outside a run. The
-  only callers are `command.go` and `jobs_test.go`; Task 14 does not call
-  `Start`. The supervisor sets the child's environment (not its own) to the
-  inherited one plus `SPINDLE_RUN=<run>`, `SPINDLE_STEP=<step>` (empty
-  without `--step`), `SPINDLE_JOB=<job id>` and `SPINDLE_OWNER=<pid>:<start
-  token>`. `Job.Run`, `Job.Owner` (`"<pid>:<start>"`, empty when none) are
-  stored.
+  `RunToken(root, <base name of workspace.CurrentRunDir, or "" outside a
+  run>)`. The worktree hash keeps two worktrees with the same run id apart
+  (spec §3.5). The only callers are `command.go` and `jobs_test.go`; Task 14
+  does not call `Start`. The supervisor sets the child's environment (not
+  its own) to the inherited one with `SPINDLE_RUN=<run>`,
+  `SPINDLE_STEP=<step>` (empty without `--step`), `SPINDLE_JOB=<job id>`
+  and `SPINDLE_OWNER=<pid>:<start token>`; inherited `SPINDLE_RUN`,
+  `SPINDLE_STEP` and `SPINDLE_JOB` are replaced (a nested `spindle run`).
+  `Job.Run`, `Job.Owner` (`"<pid>:<start>"`, empty when none) are stored.
 - Owner. `Owner() (pid int, start string)`, computed in `Start` (the
   `spindle run` process), in order:
   1. `SPINDLE_OWNER` from the environment (a job started from inside a
-     job), kept as is;
+     job), accepted when that pid is alive with that start token, else
+     ignored;
   2. the pid in the harness owner variable (`CLAUDE_PID` for Claude Code;
      the list is a package variable `ownerVars`, extended by harness
      adapters later), accepted only when that pid is an ancestor of the
@@ -2929,21 +2982,23 @@ never age-based; never signal the agent.
   selects a kill. No shell-name list. `start` is `ProcStart(pid)`. An owner
   is dead when its pid is gone or its start token differs. Windows: none.
 - `ProcRef{ PID int; Start string }`. `TagProc{ PID, PPID int; Start, Run,
-  Step, Job, Owner, Exe string }` (`Exe` = resolved `/proc/<pid>/exe`).
-  `Selector{ Run, Step, Job string }`.
-- `Tagged(sel Selector) ([]TagProc, error)`: processes of the same uid that
-  belong to the selection. A selector with an empty `Step` and an empty
-  `Job` is an error (`jobs: selector needs a step or a job`). A process
-  belongs to job J when its environ holds `SPINDLE_JOB=<J>` and
-  `SPINDLE_RUN=<run>`, or it is in J's `Leftovers` with the same start
-  token, or (F16b) it descends from J's live supervisor, or (F16c) it is in
-  J's scope. A process belongs to step S when it belongs to a job of S
-  (jobs listed from the run's jobs dir) or its environ holds
-  `SPINDLE_RUN=<run>` and `SPINDLE_STEP=<S>`. Linux reads
-  `/proc/<pid>/environ` (unreadable entries skipped) and `/proc/<pid>/stat`;
-  darwin reads `unix.SysctlRaw("kern.procargs2", pid)` (argv and env apart;
-  never parse `ps eww`); windows returns an empty list and a nil error.
-  Zombies are skipped.
+  Step, Job, Owner, Exe string; Argv []string }` (`Exe` = resolved
+  `/proc/<pid>/exe`; `Argv` from `/proc/<pid>/cmdline`, darwin
+  `kern.procargs2`).
+- `Tagged(jobsDir, sel)`: processes of the same uid that belong to the
+  selection, judged from the job records in `jobsDir`. A selector with an
+  empty `Step` and an empty `Job` is an error (`jobs: selector needs a step
+  or a job`). A process belongs to job J when its environ holds
+  `SPINDLE_JOB=<J>` and `SPINDLE_RUN=<run>`, or it is in J's `Leftovers`
+  with the same start token, or (F16b) it descends from J's live supervisor
+  or from a live leftover of J, or (F16c) it is in J's scope. A process
+  belongs to step S when it belongs to a job of S (jobs listed from
+  `jobsDir`) or its environ holds `SPINDLE_RUN=<run>` and
+  `SPINDLE_STEP=<S>`. Linux reads `/proc/<pid>/environ` (unreadable entries
+  skipped) and `/proc/<pid>/stat`; darwin reads
+  `unix.SysctlRaw("kern.procargs2", pid)` (argv and env apart; never parse
+  `ps eww`); windows returns an empty list and a nil error. Zombies are
+  skipped.
 - Hard guard. No function in this package signals the owner pid or any of
   its ancestors, or the current process or its ancestors, whatever the tags
   say; such a target is skipped and logged `refused to signal <pid> (owner
@@ -2951,62 +3006,84 @@ never age-based; never signal the agent.
 - Shared helpers. `SharedHelper{ Helper string; Users []string }`, a fixed
   built-in table of executable base names, initially `{Helper:
   "chrome_crashpad_handler", Users: ["chrome", "headless_shell",
-  "chromium"]}` (shared when Chrome instances use one profile). A helper
-  process whose step finished is spared while any live process of another
-  unfinished step has one of `Users` as its executable base name. Names
-  here only spare, never select.
-- Spare list. `config.Processes{ Spare []string }` from `[processes] spare`
-  (absolute executable paths). It is read only from the user file: a repo
-  file that sets `[processes]` is the config error `processes: user config
-  only`. Default empty. `SweepTagged` spares a process whose resolved `Exe`
-  equals an entry, except when `runFinished` or its owner is dead. Entries
-  only spare, never select.
-- `KillTagged(sel Selector, grace time.Duration) (int, error)`: SIGTERM
-  each process of `Tagged(sel)` by PID (re-checking its start token,
-  applying the guard), waits up to `grace`, then SIGKILL; returns how many
-  it signalled.
-- `StepEnd{ Running bool; Ended time.Time }`. `SweepTagged(run string, steps
-  map[string]StepEnd, runFinished bool, spare []string) (map[string]int,
-  error)`, never age-based. It lists the run's jobs and decides each job's
-  liveness under that job's lock (`lockJob`), so a starting child is either
-  not started or recorded. A process of an alive job is never killed. Any
-  other process of the run (env tag, or a leftover of an ended or lost
-  job) is killed when: `runFinished`; or its step is in `steps` with
-  `Running` false, no alive job of that step exists, the process start time
-  (`/proc/<pid>/stat` field 22 plus boot time) is before `Ended`, and
-  neither the spare list nor the shared-helper rule spares it; or its owner
-  is dead. It returns kills per step (`""` for processes without a step).
+  "chromium"]}` (shared when Chrome instances use one profile). In the
+  sweep, a helper process whose step finished is spared while any live
+  process of another unfinished step has one of `Users` as its executable
+  base name. Names here only spare, never select.
+- Spare list. `config.Processes{ Spare []SpareEntry }` from
+  `[[processes.spare]]` tables (`exe` an absolute executable path, `arg`
+  optional). It is read only from the user file: `applyData` gets a `user
+  bool` (true only for the `userConfigPath()` layer), and `apply` returns
+  `processes: user config only` when `!user` and `processes` is defined
+  (the error reads `<path>: processes: user config only`). Default empty.
+  A process matches an entry when its `Exe` equals `Exe` and, when `Arg` is
+  set, one of its `Argv` words contains `Arg` (a `java` daemon is named by
+  its main class, not by the shared interpreter). Entries only spare,
+  never select. Callers convert `config.SpareEntry` to `jobs.Spare`.
+- `Unspared(procs, spare)` drops processes that match a `spare` entry and
+  every `SharedHelper` helper process. `Done` (Task 14) refuses only on
+  what it returns; the sweep kills the spared processes at run end or when
+  their owner dies.
+- `KillTagged(jobsDir, sel, grace)`: SIGTERM each process of
+  `Tagged(jobsDir, sel)` by PID (re-checking its start token, applying the
+  guard, and skipping a process whose `SPINDLE_JOB` names an alive job
+  outside the selection), waits up to `grace`, then SIGKILL; returns how many it signalled.
+- `StepEnd{ Running bool; Ended time.Time }`. `SweepTagged(jobsDir, run,
+  steps, runFinished, spare)`, never age-based. It lists the jobs in
+  `jobsDir` and decides each job's liveness under that job's lock
+  (`lockJob`), so a starting child is either not started or recorded. A
+  process of an alive job is never killed. Any other process of the run
+  (env tag, or a leftover of an ended or lost job) is killed when:
+  `runFinished`; or its step is in `steps` with `Running` false, no alive
+  job of that step exists, its job's `Started` is before `Ended` (a process
+  whose job record is missing uses its own start time: Linux field 22 plus
+  `btime` from `/proc/stat`, darwin `kinfo_proc` `p_starttime`), and neither
+  a `spare` entry nor the shared-helper rule spares it; or its owner is
+  dead. `Job.Started` and `StepRecord.Ended` read the same wall clock. It
+  returns kills per step (`""` for processes without a step).
 - `StopCommand` gains `spindle stop --step <id>`: stops every alive job of
-  that step, then `KillTagged(Selector{Run: <run token>, Step: id}, 5s)`.
+  that step, then `KillTagged(dirs[0], Selector{Run: <run token>, Step:
+  id}, 5*time.Second)` (`dirs` from `jobDirs`).
 - Tests (linux; darwin where possible; skipped elsewhere):
   - a job whose launcher runs `setsid sleep 300 &` and exits →
-    `Tagged(Selector{Run, Step})` finds the sleeper with its job and owner;
-  - two jobs of one step: `Tagged(Selector{Job: a})` excludes job b's
-    processes; an empty selector is an error; two worktrees get different
-    run tokens;
-  - owner: with `CLAUDE_PID` set to an ancestor it wins; set to a
-    non-ancestor it is ignored; a job started as `setsid sh -c 'flock <tmp>
-    <test binary> run -- sleep 60'` gets the session leader's parent, not
-    `flock`; a session leader that is the process itself gives none;
-  - `SweepTagged`: kills a leftover of an ended job whose step finished
-    after it started; spares a process of a re-run started after the
-    step's record ended; spares every process of an alive job, even with a
-    dead owner; kills a leftover of an ended job with a dead owner; spares
-    a spare-listed executable until `runFinished`;
+    `Tagged(dir, Selector{Run, Step})` finds the sleeper with its job and
+    owner;
+  - two jobs of one step: `Tagged(dir, Selector{Job: a})` excludes job b's
+    processes; an empty selector is an error; `RunToken` of two roots with
+    the same run id differ;
+  - owner: `TestMain` gains a helper mode (`SPINDLE_TEST_PRINT_OWNER=1`)
+    that prints `Owner()` and exits. Owner tests run it with an
+    environment stripped of every `SPINDLE_*` variable and every
+    `ownerVars` entry, then set only the variable under test (the
+    development host runs tests under Claude Code, which sets
+    `CLAUDE_PID`). With `CLAUDE_PID` set to an ancestor it wins; set to a
+    non-ancestor it is ignored; started as `setsid sh -c 'flock <tmp>
+    <test binary>'` it gets the session leader's parent, not `flock`; a
+    session leader that is the process itself gives none; a stale
+    `SPINDLE_OWNER` (dead pid) is ignored. Skip when `flock` or `setsid` is
+    missing;
+  - `SweepTagged`: kills a tagged process of an ended job that started
+    before its step's record ended; spares a process of a re-run job
+    started after the step's record ended; spares every process of an
+    alive job, even with a dead owner; kills a process of an ended job with
+    a dead owner; spares a spare-listed process (`Exe` plus `Arg`) until
+    `runFinished`; a process with the same `Exe` but without the `Arg` word
+    is killed;
+  - `Unspared` drops a spare-listed process and a helper, keeps the rest;
   - the guard refuses the owner pid and the test process;
   - a tagged `chrome_crashpad_handler` (fake process table) of a finished
     step is spared while another unfinished step has a live `chrome`, then
     killed; an untagged process with the same name survives;
   - `stop --step` kills a tagged leftover;
-  - config: `[processes] spare` in the user file loads; in a repo file it is
-    the config error.
+  - config: `[[processes.spare]]` in the user file loads; in a repo file
+    it is the config error.
 
 ### F16b. Subreaper, reaping, leftovers and stop order (from Task 11; after F16a)
 
 **Files:** Modify `internal/jobs/jobs.go`, `internal/jobs/proc_unix.go`,
-`internal/jobs/proc_windows.go`, `internal/jobs/tag.go`,
-`internal/jobs/tag_linux.go`, `internal/jobs/jobs_test.go`,
-`internal/jobs/tag_test.go`.
+`internal/jobs/proc_windows.go`, `internal/jobs/rss.go`,
+`internal/jobs/tag.go`, `internal/jobs/tag_linux.go`,
+`internal/jobs/jobs_test.go`, `internal/jobs/tag_test.go`.
 
 **Test:** `go test ./internal/jobs/`
 
@@ -3024,33 +3101,44 @@ identity in `Tagged`, Stop's kill order.
   `Wait4(-1, WNOHANG)` until 0 or ECHILD.
 - Descendants: `Tagged` also returns live processes whose parent chain
   (`/proc/<pid>/stat` field 4) reaches an alive job's `SupervisorPID` with
-  a matching `SupervisorStart`. This finds programs that rewrite their
-  process title over their environment (Chrome through its wrapper script;
-  measured on the development host, spec §12).
+  a matching `SupervisorStart`, or reaches a live leftover of the job (same
+  start token; a browser kept as a leftover spawns renderers after its ref
+  was recorded). This finds programs that rewrite their process title over
+  their environment (Chrome through its wrapper script; measured on the
+  development host, spec §12).
+- Sampler: with the subreaper, double-forked descendants reparent to the
+  supervisor, not the child, so the sampler's descendant walk starts at the
+  supervisor (`os.Getpid()`) and excludes the supervisor's own RSS.
 - Leftovers: when the main child exits, the supervisor lists its remaining
   descendants and stores them as `Job.Leftovers []ProcRef` in the record
   (under the job lock, in the same update as the exit), then ends the job.
-  It kills nothing: leftovers stay for `done` (refused while any process of
-  the step lives) and for the sweep.
+  It kills nothing: leftovers stay for `done` (refused while any unspared
+  process of the step lives) and for the sweep.
 - Stop and a deadline stop kill the job's own processes only, in order:
-  the scope's `cgroup.kill` (F16c), the process group, live descendants,
-  `Leftovers`, then `KillTagged(Selector{Run, Job: id}, 5s)`.
+  the scope's `cgroup.kill` (F16c adds this step), the process group, live
+  descendants, `Leftovers`, then `KillTagged(jobsDir, Selector{Run:
+  rec.Run, Job: id}, 5*time.Second)`. Processes whose `SPINDLE_JOB` names
+  another alive job (a nested `spindle run` whose supervisor reparented to
+  this one) are skipped.
 - Tests (linux):
   - a child that double-forks a short grandchild and exits 3 records exit
     3 and a non-zero peak (no lost exit status);
   - the orphan of a `setsid` double-fork has the supervisor as parent
     (`/proc/<pid>/stat` field 4) while the job runs;
   - a job runs `sh -c 'setsid env -i sleep 300 & exit 0'`: the sleeper has
-    no tag, yet after the job ends `Tagged(Selector{Run, Step})` lists it
+    no tag, yet after the job ends `Tagged(dir, Selector{Run, Step})` lists it
     through `Leftovers`;
   - a second job of the same step is untouched when the first ends;
   - Stop kills the job's descendants and leftovers and nothing of a sibling
-    job.
+    job or of a nested alive job;
+  - a reparented double-forked grandchild that allocates 100 MB raises the
+    job's `PeakRSSKB` above 100 MB.
 
 ### F16c. systemd scope and memory cap plumbing (from Task 11; after F16b and F13)
 
-**Files:** Modify `internal/jobs/jobs.go`, `internal/jobs/rss_linux.go`,
-`internal/jobs/jobs_test.go`, `internal/config/config.go`,
+**Files:** Modify `internal/jobs/jobs.go`, `internal/jobs/rss.go`,
+`internal/jobs/rss_linux.go`, `internal/jobs/rss_darwin.go`,
+`internal/jobs/rss_other.go`, `internal/jobs/jobs_test.go`, `internal/config/config.go`,
 `internal/config/load.go`, `internal/config/defaults.toml`,
 `internal/config/config_test.go`; create `internal/jobs/scope_linux.go`,
 `internal/jobs/scope_other.go`, `internal/jobs/scope_test.go`.
@@ -3061,9 +3149,10 @@ identity in `Tagged`, Stop's kill order.
 `jobs.Job.OOMKilled`, `config.Machine.SystemdScope` as `*bool`
 
 - Config: `Machine.SystemdScope` becomes `*bool` (`nil` = probe at job
-  start, `true` = require, `false` = skip); the `systemd_scope` line leaves
-  `defaults.toml`; a repo file that sets it is the config error
-  `machine.systemd_scope: user config only`. Test: unset → nil; a user
+  start, `true` = probe and warn when the scope is unavailable, `false` =
+  skip); the `systemd_scope` line leaves `defaults.toml`; a repo file that
+  sets it is the config error `machine.systemd_scope: user config only`
+  (the `user` flag of F16a's `applyData`). Test: unset → nil; a user
   layer sets true; a repo layer is an error.
 - `Job` gains `MemoryMaxKB int64`, `ScopeMode string` (`auto`, `on`, `off`;
   empty = `off`), `Scope string` (the unit name, empty without a scope),
@@ -3084,11 +3173,14 @@ identity in `Tagged`, Stop's kill order.
   --scope --quiet --unit <unit> [-p MemoryMax=<MemoryMaxKB>K] -p
   MemorySwapMax=0 -p OOMPolicy=stop -- <absolute argv0> <args...>`
   (`MemoryMax` left out when `MemoryMaxKB` is 0). `Job.Scope` = the unit.
-- While the job runs, the sampler also reads the scope's `memory.events`
-  (`oom_kill`) and `memory.peak` (Linux ≥ 5.19) on every sample and keeps
-  the last values: the scope's cgroup is removed when its last process
-  exits, so nothing can be read after exit (measured, spec §12). With a
-  scope, `PeakRSSKB` = max(sampled tree RSS, `memory.peak` / 1024).
+- While the job runs, the sampler (its inputs in `rss.go` gain the scope's
+  cgroup path) also reads the scope's `memory.stat` (`anon`, `shmem`) and
+  `memory.events` (`oom_kill`) on every sample and keeps the last values:
+  the scope's cgroup is removed when its last process exits, so nothing can
+  be read after exit (measured, spec §12). With a scope, `PeakRSSKB` =
+  max(sampled tree RSS, max over samples of (`anon` + `shmem`) / 1024).
+  `memory.peak` is not used: it counts page cache, so a job that reads
+  many files would learn a peak of gigabytes.
 - At exit: `systemctl --user show -p Result --value <unit>.scope`;
   `oom-kill`, or a sampled `oom_kill > 0`, sets `OOMKilled` and logs
   `oom-killed at <MemoryMaxKB> KB`. Then `systemctl --user reset-failed
@@ -3108,8 +3200,10 @@ identity in `Tagged`, Stop's kill order.
   (fake `systemd-run` on `PATH` exiting 1); a cgroup path that does not end
   in the job's unit is never written (fake `/proc` and `/sys/fs/cgroup`
   roots); `MemoryMaxKB` and `ScopeMode` set by a test `Admit` reach the
-  record; on a host with a user manager (skipped otherwise), a 300 MB
-  allocation under a 50 MB cap ends with exit 143 and `OOMKilled`.
+  record; a fake cgroup dir with `anon 100M`, `shmem 50M` and a large
+  `file` value gives a 150 MB peak; on a host with a user manager (skipped
+  otherwise), a 300 MB allocation under a 50 MB cap ends with exit 143 and
+  `OOMKilled`.
 
 ### F17. Memory cap from admission (from Task 18; after F16c)
 
@@ -3127,8 +3221,10 @@ identity in `Tagged`, Stop's kill order.
   command (or its family), clamped to `MemTotalKB − Floor`; a family with
   no history gets `MemTotalKB − Floor`; zero when total memory is unknown.
   The clamp uses total memory, not available memory: admission, not the
-  cap, protects current free memory, and a never-fits job admitted to run
-  alone must not get a cap below its own peak.
+  cap, protects current free memory. A never-fits job admitted to run
+  alone gets `MemTotalKB − Floor`; when its peak exceeds that, the scope's
+  out-of-memory kill is intended (otherwise earlyoom picks a victim), and
+  reading 5 asks the human after 2.
 - `admitJob` sets `j.ScopeMode` from the loaded config:
   `Machine.SystemdScope` nil → `auto`, true → `on`, false → `off`. When the
   admission layer is broken (the "starting without admission" paths), both
@@ -3140,39 +3236,57 @@ identity in `Tagged`, Stop's kill order.
 ### F18. Per-leaf readiness instead of the batch barrier (from Task 13; after F14)
 
 **Files:** Modify `internal/graph/rules.go`, `internal/graph/graph.go`,
-`internal/graph/graph_test.go`; create `internal/graph/schedule_test.go`.
+`internal/graph/graph_test.go`, `internal/batches/batches.go`,
+`internal/batches/batches_test.go`; create
+`internal/graph/schedule_test.go`.
 
-**Test:** `go test ./internal/graph/`
+**Test:** `go test ./internal/graph/ ./internal/batches/`
+
+**Produces:** `batches.Deps`
 
 **Consumes:** `plan.Plan` (leaf `Files`, `Produces`, `Consumes`),
 `batches.Result` (unchanged)
 
 Spec: §3.3 step 3.
 
-- Rule 6 no longer walks "the current batch". A leaf is ready (its next
-  writer, check, review or commit step may be emitted) when:
-  - every leaf producing a symbol it consumes (the same real
-    produce/consume edges `batches.Compute` uses, phantom edges already
-    rejected) is committed; and
-  - no *running* leaf declares a file it declares. A leaf is running when
-    it has an implement record and is not committed. File overlap is a
-    dispatch-time mutex, not a layer: when two overlapping leaves are both
-    ready and neither is running, only the first in the order below starts;
-    the other is in `Waiting` as `task-<id>: waits for task-<other> (shared
-    file <path>)`.
-- A leaf that is not ready because of a producer is in `Waiting` as
-  `task-<id>: waits for task-<producer> (consumes <symbol>)`, first missing
-  producer only.
+- `batches.Deps(p *plan.Plan) map[model.TaskID][]model.TaskID`: the
+  producer/consumer loop now inside `Compute` (which calls it), each list
+  in plan order. The graph uses it for readiness, the `Waiting` producer
+  line and the chain length; it never re-derives edges.
+- Rule 6 no longer walks "the current batch". For each uncommitted leaf,
+  these checks apply in this order:
+  - a leaf with `Replan` set gets its `task-<id>/replan` step first, before
+    any readiness gate (as `leaf()` does today);
+  - the producer gate applies only to emitting a leaf's first implement
+    step: every leaf producing a symbol it consumes (`batches.Deps`) must
+    be committed. A leaf that already has an implement record proceeds
+    through check, review and commit whatever its producers' state (they
+    were committed at dispatch; a replan that adds a producer must not
+    freeze it);
+  - the file mutex: a leaf without an implement record does not start
+    while a *running* leaf declares a file it declares. A leaf is running
+    when it has an implement record and is not committed; a running
+    `parent-<id>/fix-<n>` step holds the files of its `Scope` (the union of
+    its children's files) the same way. File overlap is a dispatch-time
+    mutex, not a layer: when two leaves that share a file are both ready
+    and neither is running, only the first in the ready order (next bullets:
+    longest chain, then plan order, even when that reverses plan order;
+    user decision) starts; the other is in `Waiting` as
+    `task-<id>: waits for task-<other> (shared file <path>)`, first shared
+    path in sorted order.
+- A leaf held by the producer gate is in `Waiting` as `task-<id>: waits for
+  task-<producer> (consumes <symbol>)`, first missing producer in plan
+  order only.
 - Ready leaves are ordered deterministically: longest remaining dependency
   chain first (the number of uncommitted leaves on the longest
   produce/consume path from the leaf, itself included), then plan order
   (`Plan.Leaves()` order). `Ready` keeps that order.
 - Rule 5 still runs `batches` (it validates edges and gives `spindle
-  batches` its display and review grouping). `RunState.Batches` and
-  `CurrentBatch` become informational: no rule reads them. Task 19 keeps
-  showing `batch` from `RunState.Batches`.
-- Same guarantees as before: producers are committed before a consumer
-  starts, and running leaves have disjoint files.
+  batches` its display). `RunState.Batches` becomes informational: no rule
+  reads it; `CurrentBatch` is unused. Task 19 keeps showing `batch` from
+  `RunState.Batches`.
+- Same guarantees as before: producers are committed before a consumer's
+  first implement, and running leaves have disjoint files.
 - Tests:
   - a slow leaf in layer 1 does not delay an unrelated layer-2 leaf whose
     producer committed;
@@ -3181,9 +3295,19 @@ Spec: §3.3 step 3.
     once the first commits);
   - critical-path tie-break: of two ready leaves, the one heading the
     longer chain comes first; equal chains follow plan order;
+  - two ready leaves share `x.go` and the later one in plan order heads the
+    longer chain: the later one starts first, the earlier one waits with
+    the shared-file line;
+  - after a replan adds a producer of a symbol an in-flight leaf consumes,
+    sharing one file with it, the in-flight leaf still gets its review and
+    commit, and the new producer starts after that commit;
+  - a promoted leaf whose producer is uncommitted still gets its replan
+    step;
+  - a running `parent-<id>/fix-<n>` step holds its `Scope` files;
+  - `batches.Deps` lists edges in plan order and `Compute` is unchanged;
   - quick mode (one leaf) is unchanged.
 
-### F19. `AnswerPath` takes the attempt (from Task 10 / F15)
+### F19. `AnswerPath` takes the attempt (from Task 10 / F15) — committed c1874d8
 
 **Files:** Modify `internal/state/state.go`, `internal/state/state_test.go`.
 
