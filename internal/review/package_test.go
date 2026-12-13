@@ -408,10 +408,11 @@ func TestBuildPackageCases(t *testing.T) {
 			}
 
 			got, err := BuildPackage(context.Background(), openRepo(t, run.repo), PackageOptions{
-				Base:  run.base,
-				Head:  run.head,
-				Paths: run.paths,
-				Cap:   run.cap,
+				Base:             run.base,
+				Head:             run.head,
+				Paths:            run.paths,
+				Cap:              run.cap,
+				InstructionFiles: testNames,
 			})
 			if err != nil {
 				t.Fatalf("BuildPackage: %v", err)
@@ -429,7 +430,7 @@ func TestBuildPackageRejectsBadCap(t *testing.T) {
 	run := committedChange(t)
 	for _, cap := range []int{0, -1} {
 		_, err := BuildPackage(context.Background(), openRepo(t, run.repo), PackageOptions{
-			Base: "HEAD~1", Head: "HEAD", Cap: cap,
+			Base: "HEAD~1", Head: "HEAD", Cap: cap, InstructionFiles: testNames,
 		})
 		if err == nil {
 			t.Errorf("cap %d: want error", cap)

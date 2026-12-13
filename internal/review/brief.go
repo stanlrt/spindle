@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/stanlrt/spindle/internal/cli"
+	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/gitx"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/plan"
@@ -22,9 +23,9 @@ var ErrTaskNotFound = errors.New("task not found")
 
 // Brief renders the brief for task id: the plan's header lines, one heading
 // line per ancestor, the task's section, a Context section when extra is
-// set, and the instruction files that govern the task's files. r nil (no git
-// repository) leaves out the instruction files.
-func Brief(ctx context.Context, r *gitx.Repo, p *plan.Plan, id model.TaskID, extra string) (string, error) {
+// set, and the configured instruction files (names) that govern the task's
+// files. r nil (no git repository) leaves out the instruction files.
+func Brief(ctx context.Context, r *gitx.Repo, p *plan.Plan, id model.TaskID, extra string, names []string) (string, error) {
 	t, ok := p.Tasks[id]
 	if !ok {
 		return "", fmt.Errorf("%w: %s", ErrTaskNotFound, id)
@@ -48,7 +49,7 @@ func Brief(ctx context.Context, r *gitx.Repo, p *plan.Plan, id model.TaskID, ext
 	}
 
 	if r != nil && len(t.Files) > 0 {
-		files, err := InstructionFiles(ctx, r, "", t.Files)
+		files, err := InstructionFiles(ctx, r, "", t.Files, names)
 		if err != nil {
 			return "", fmt.Errorf("brief: instruction files: %w", err)
 		}
@@ -136,7 +137,16 @@ func briefMain(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		repo = nil // not in a repository: the brief has no instruction section
 	}
 
-	text, err := Brief(ctx, repo, p, id, "")
+	var names []string
+	if repo != nil {
+		cfg, _, err := config.Load(repo.Root)
+		if err != nil {
+			fmt.Fprintf(stderr, "spindle brief: load config: %v\n", err)
+			return 1
+		}
+		names = cfg.Review.InstructionFiles
+	}
+	text, err := Brief(ctx, repo, p, id, "", names)
 	if errors.Is(err, ErrTaskNotFound) {
 		fmt.Fprintf(stderr, "spindle brief: task %s not found in %s\n", id, planPath)
 		return 3
