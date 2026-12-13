@@ -265,9 +265,13 @@ input price and flagged as estimated.
 Status reaches the human without being asked, driven by events and by the
 human's return, never by a timer:
 
-- **Statusline:** `spindle status --line` (one line: percent of estimated
-  work, batch, running steps, next step, ETA range), wired into the
-  harness statusline where one exists. No tokens.
+- **Statusline:** the engine rewrites `.spindle/status.json` atomically on
+  every state change (`percent`, `batch`, `running`, `next`, `eta`,
+  `needs_human`); `spindle status --line` renders it as one line. Spindle
+  never replaces an existing statusline: statuslines read the file and add
+  a segment (cache-aware-status-line, github.com/stanlrt/cache-aware-status-line,
+  gets this segment). When none is installed, `spindle install` offers that
+  statusline. No tokens.
 - **Return digest:** a prompt-submit hook runs `spindle status --brief`
   when a human message arrives after more than `status.return_minutes`
   (default 10) of silence, and injects it, so the reply opens with done /
@@ -570,6 +574,9 @@ step).
   project's `AGENTS.md`.
 - The installer adds one permission allow rule for `spindle *` per harness,
   with consent.
+- Installer behaviour follows cache-aware-status-line's installer: detect
+  each CLI on PATH or by its settings file, honour `CLAUDE_CONFIG_DIR` /
+  `CODEX_HOME`, `--dry-run`, `--agent <name|all>` (repeatable).
 - Legacy removal: `spindle install` finds every install of
   `superpowers-custom` and of the official `superpowers`, by every route:
   plugin marketplace entries (`extraKnownMarketplaces`), enabled-plugin keys,
