@@ -117,6 +117,14 @@ func TestMain(m *testing.M) {
 		os.RemoveAll(base)
 		os.Exit(0)
 	}
+	// The tests must not see the SPINDLE_* variables of a job that runs
+	// `go test` (gap 43): a SPINDLE_JOB or SPINDLE_EXCLUSIVE from the caller
+	// would make every Start look nested. The modes above read theirs first.
+	for _, kv := range os.Environ() {
+		if name, _, _ := strings.Cut(kv, "="); strings.HasPrefix(name, "SPINDLE_") {
+			os.Unsetenv(name)
+		}
+	}
 	// In-process supervisors (tests) must not adopt or reap the test binary's
 	// own children; detached supervisors run in another process.
 	supervisorAdopts = false

@@ -359,6 +359,7 @@ func supervise(ctx context.Context, jobsDir, id string) (int, error) {
 		}
 		memKB, mode = snapshot.MemoryMaxKB, snapshot.ScopeMode
 	}
+	restampQueued(ctx, jobsDir, id, &job, log)
 
 	// The child is built before the job lock is taken: the scope probe may
 	// take seconds, and a Stop must not wait on it.
@@ -417,6 +418,39 @@ func supervise(ctx context.Context, jobsDir, id string) (int, error) {
 		}
 	}
 	return code, endJob(jobsDir, id, code, peak, cpu, leftovers...)
+}
+
+// restampQueued sets the record's Tree to a fresh snapshot of the job's dir
+// when the job waited in the queue (QueuedAt set), so the job is keyed to the
+// tree it runs against rather than the one it was queued with. A job marked
+// Stopped, or a cancelled supervisor, is skipped: its child never starts. On a
+// snapshot error the old tree stays and one line goes to the job log.
+func restampQueued(ctx context.Context, jobsDir, id string, job *Job, log io.Writer) {
+	if ctx.Err() != nil {
+		return
+	}
+	rec, err := Get(jobsDir, id)
+	if err != nil || rec.QueuedAt == nil || rec.Stopped || rec.Dir == "" {
+		return
+	}
+	tree, err := snapshotDir(ctx, rec.Dir)
+	if err != nil {
+		fmt.Fprintf(log, "spindle: restamp: keeping tree %s: %v\n", rec.Tree, err)
+		return
+	}
+	if err := update(jobsDir, id, func(j *Job) { j.Tree = tree }); err != nil {
+		fmt.Fprintf(log, "spindle: restamp: keeping tree %s: %v\n", rec.Tree, err)
+		return
+	}
+	job.Tree = tree
+}
+
+func snapshotDir(ctx context.Context, dir string) (string, error) {
+	repo, err := gitx.Open(dir)
+	if err != nil {
+		return "", err
+	}
+	return repo.Snapshot(ctx)
 }
 
 // listLeftovers names the processes still running below the supervisor after
