@@ -45,8 +45,22 @@ const ArchiveMarker = "@r"
 // Archived reports a Steps key that holds an archived record.
 func Archived(key string) bool { return strings.Contains(key, ArchiveMarker) }
 
+// Schema is the run-state format this binary reads and writes.
+const Schema = 1
+
+// SchemaError reports a run whose state.json uses another schema.
+type SchemaError struct {
+	Run       string
+	Got, Want int
+}
+
+func (e *SchemaError) Error() string {
+	return fmt.Sprintf("run %s uses state schema %d; this spindle reads schema %d: finish or abandon the run with the spindle binary that started it", e.Run, e.Got, e.Want)
+}
+
 // RunState is the content of state.json.
 type RunState struct {
+	Schema        int                         `json:"schema"`
 	ID            string                      `json:"id"`
 	PlanPath      string                      `json:"plan_path"`
 	Mode          string                      `json:"mode"`
@@ -227,6 +241,13 @@ func (s *Store) Load() (*RunState, error) {
 	if err := json.Unmarshal(b, &rs); err != nil {
 		return nil, fmt.Errorf("state: parse %s: %w", stateFile, err)
 	}
+	if rs.Schema == 0 {
+		// A state written before the field existed is schema 1.
+		rs.Schema = 1
+	}
+	if rs.Schema != Schema {
+		return nil, &SchemaError{Run: rs.ID, Got: rs.Schema, Want: Schema}
+	}
 	initMaps(&rs)
 	return &rs, nil
 }
@@ -251,6 +272,7 @@ func (s *Store) Update(fn func(*RunState) error) error {
 }
 
 func (s *Store) save(rs *RunState) error {
+	rs.Schema = Schema
 	b, err := json.MarshalIndent(rs, "", "  ")
 	if err != nil {
 		return fmt.Errorf("state: encode: %w", err)
@@ -302,6 +324,32 @@ func (s *Store) PlanCopyPath(n int) string {
 // JobsDir is the job record and log directory.
 func (s *Store) JobsDir() string {
 	return filepath.Join(s.Dir, "jobs")
+}
+
+// RunOfJobsDir is the inverse of Open(root, runID).JobsDir(). It returns ok
+// only when runID is valid and the layout round-trips to the cleaned jobsDir.
+func RunOfJobsDir(jobsDir string) (root, runID string, ok bool) {
+	if jobsDir == "" {
+		return "", "", false
+	}
+	d := absOr(filepath.Clean(jobsDir))
+	runID = filepath.Base(filepath.Dir(d))
+	if !ValidRunID(runID) {
+		return "", "", false
+	}
+	ws := filepath.Dir(filepath.Dir(filepath.Dir(d)))
+	suffix := string(filepath.Separator) + workspace.Dir
+	if !strings.HasSuffix(ws, suffix) {
+		return "", "", false
+	}
+	root = strings.TrimSuffix(ws, suffix)
+	if root == "" {
+		root = string(filepath.Separator)
+	}
+	if Open(root, runID).JobsDir() != d {
+		return "", "", false
+	}
+	return absOr(root), runID, true
 }
 
 func initMaps(rs *RunState) {
