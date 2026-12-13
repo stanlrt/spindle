@@ -21,6 +21,8 @@ type Config struct {
 	Overrides  []Override
 	Thresholds Thresholds
 	Deadlines  Deadlines
+	Machine    Machine
+	Escalation Escalation
 	Modules    Modules
 	// Classes maps a path class to its path globs.
 	Classes map[string][]string
@@ -54,10 +56,27 @@ type Thresholds struct {
 	MaxContextRounds int `toml:"max_context_rounds"`
 }
 
-// Deadlines are the time limits for agents and background jobs, in minutes.
+// Deadlines are the time limits for agents, background jobs and queued work, in
+// minutes.
 type Deadlines struct {
 	AgentMinutes int `toml:"agent_minutes"`
 	JobMinutes   int `toml:"job_minutes"`
+	QueueMinutes int `toml:"queue_minutes"`
+}
+
+// Machine holds the host limits that admission checks before starting work. A
+// nil field means the layers did not set it.
+type Machine struct {
+	MinFreeMB      *int     `toml:"min_free_mb"`
+	MaxCPUPressure *float64 `toml:"max_cpu_pressure"`
+}
+
+// Escalation holds the writer start rungs. Start maps a risk tag to the rung a
+// writer on a leaf with that tag starts at; layers holds the config file that
+// set each entry.
+type Escalation struct {
+	Start  map[model.RiskTag]string
+	layers map[model.RiskTag]string
 }
 
 // Modules lists the files that mark a module root.

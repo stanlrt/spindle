@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/stanlrt/spindle/internal/cli"
@@ -84,6 +86,7 @@ func modelsMain(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		return 0
 	}
 	writeText(stdout, rows)
+	writeStarts(stdout, cfg)
 	return 0
 }
 
@@ -118,6 +121,14 @@ func writeText(w io.Writer, rows []modelRow) {
 	for _, r := range rows {
 		fmt.Fprintf(w, "%-18s %-16s %-8s %-40s %s\n",
 			r.Role, dash(r.Model), dash(r.Effort), dash(strings.Join(r.Ladder, ">")), dash(r.Source))
+	}
+}
+
+// writeStarts prints one line per configured start rung, sorted by tag, and
+// the layer that set it.
+func writeStarts(w io.Writer, cfg *Config) {
+	for _, tag := range slices.Sorted(maps.Keys(cfg.Escalation.Start)) {
+		fmt.Fprintf(w, "start %s: %s (%s)\n", tag, cfg.Escalation.Start[tag], cfg.Escalation.layers[tag])
 	}
 }
 

@@ -55,6 +55,10 @@ max_context_rounds = 2
 [deadlines]
 agent_minutes = 30
 job_minutes = 20
+queue_minutes = 30
+
+# [escalation.start] maps a risk tag to the rung a writer starts at. It is empty
+# by default: a tag with no entry starts one rung above the base.
 
 [modules]
 markers = ["go.mod", "package.json", "Cargo.toml", "pyproject.toml", "pom.xml", "build.gradle", "build.gradle.kts", "*.csproj", "mix.exs", "Gemfile"]

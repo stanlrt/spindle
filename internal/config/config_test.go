@@ -89,7 +89,7 @@ func TestDefaultsLoad(t *testing.T) {
 	if cfg.Thresholds != wantThresholds {
 		t.Errorf("Thresholds = %+v, want %+v", cfg.Thresholds, wantThresholds)
 	}
-	if cfg.Deadlines != (Deadlines{AgentMinutes: 30, JobMinutes: 20}) {
+	if cfg.Deadlines != (Deadlines{AgentMinutes: 30, JobMinutes: 20, QueueMinutes: 30}) {
 		t.Errorf("Deadlines = %+v", cfg.Deadlines)
 	}
 	if cfg.Capabilities != (Capabilities{}) {
@@ -315,6 +315,16 @@ func TestValidation(t *testing.T) {
 		{"reviewer escalates", "[models.claude-code]\ntask_reviewer = { model = \"opus\", escalate_to = [\"sonnet\"] }\n",
 			"escalate_to is only for implementer and fixer"},
 		{"bad choice type", "[models.claude-code]\nimplementer = 3\n", "want a model name or { model, effort, escalate_to } table"},
+		{"negative queue minutes", "[deadlines]\nqueue_minutes = -1\n", "deadlines.queue_minutes must be positive"},
+		{"negative min free", "[machine]\nmin_free_mb = -5\n", "machine.min_free_mb must be positive"},
+		{"cpu pressure over 100", "[machine]\nmax_cpu_pressure = 150\n", "machine.max_cpu_pressure must be in (0, 100]"},
+		{"zero cpu pressure", "[machine]\nmax_cpu_pressure = 0\n", "machine.max_cpu_pressure must be in (0, 100]"},
+		{"empty class glob", "[classes]\nbackend = [\"src/**\", \"\"]\n", "classes.backend: empty pattern"},
+		{"empty override path", "[[models.override]]\npaths = [\"\"]\nimplementer = \"opus\"\n", "paths: empty pattern"},
+		{"empty marker", "[modules]\nmarkers = [\"go.mod\", \"\"]\n", "modules.markers: empty pattern"},
+		{"unknown risk tag", "[escalation.start]\nsecrity = \"opus\"\n", `escalation.start: unknown risk tag "secrity"`},
+		{"rung not in implementer ladder", "[escalation.start]\nsecurity = \"gpt-6.2-sol\"\n",
+			`escalation.start.security: rung "gpt-6.2-sol" is not in the implementer ladder (haiku>advisor>sonnet>opus)`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -324,6 +334,74 @@ func TestValidation(t *testing.T) {
 				t.Errorf("error = %v, want it to contain %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestQueueMinutesRepoLayer(t *testing.T) {
+	setUser(t, "")
+	cfg, _ := mustLoad(t, repoWith(t, "[deadlines]\nqueue_minutes = 45\n"))
+	if want := (Deadlines{AgentMinutes: 30, JobMinutes: 20, QueueMinutes: 45}); cfg.Deadlines != want {
+		t.Errorf("Deadlines = %+v, want %+v", cfg.Deadlines, want)
+	}
+}
+
+func TestMachineAbsentIsNil(t *testing.T) {
+	setUser(t, "")
+	cfg, _ := mustLoad(t, repoWith(t, ""))
+	if cfg.Machine.MinFreeMB != nil || cfg.Machine.MaxCPUPressure != nil {
+		t.Errorf("Machine = %+v, want nil fields", cfg.Machine)
+	}
+}
+
+func TestMachineSetAndLayered(t *testing.T) {
+	setUser(t, "[machine]\nmin_free_mb = 1024\n")
+	cfg, _ := mustLoad(t, repoWith(t, "[machine]\nmax_cpu_pressure = 80.5\n"))
+	if cfg.Machine.MinFreeMB == nil || *cfg.Machine.MinFreeMB != 1024 {
+		t.Errorf("MinFreeMB = %v, want 1024 from user layer", cfg.Machine.MinFreeMB)
+	}
+	if cfg.Machine.MaxCPUPressure == nil || *cfg.Machine.MaxCPUPressure != 80.5 {
+		t.Errorf("MaxCPUPressure = %v, want 80.5 from repo layer", cfg.Machine.MaxCPUPressure)
+	}
+}
+
+func TestEscalationStartDefaultEmpty(t *testing.T) {
+	setUser(t, "")
+	cfg, _ := mustLoad(t, repoWith(t, ""))
+	if len(cfg.Escalation.Start) != 0 {
+		t.Errorf("Escalation.Start = %v, want empty", cfg.Escalation.Start)
+	}
+}
+
+func TestEscalationStartLayersMerge(t *testing.T) {
+	user := setUser(t, "[escalation.start]\nsecurity = \"opus\"\n")
+	cfg, _ := mustLoad(t, repoWith(t, "[escalation.start]\nconcurrency = \"sonnet\"\n"))
+	want := map[model.RiskTag]string{model.RiskSecurity: "opus", model.RiskConcurrency: "sonnet"}
+	if !reflect.DeepEqual(cfg.Escalation.Start, want) {
+		t.Errorf("Escalation.Start = %v, want %v", cfg.Escalation.Start, want)
+	}
+	if got := cfg.Escalation.layers[model.RiskSecurity]; got != user {
+		t.Errorf("security layer = %q, want user layer %q", got, user)
+	}
+}
+
+func TestEscalationStartAdvisorAllowed(t *testing.T) {
+	setUser(t, "")
+	cfg, _ := mustLoad(t, repoWith(t, "[escalation.start]\nsecurity = \"advisor\"\n"))
+	if cfg.Escalation.Start[model.RiskSecurity] != "advisor" {
+		t.Errorf("Escalation.Start = %v, want security = advisor", cfg.Escalation.Start)
+	}
+}
+
+func TestEscalationStartLines(t *testing.T) {
+	setUser(t, "")
+	root := repoWith(t, "[escalation.start]\nsecurity = \"opus\"\nconcurrency = \"sonnet\"\n")
+	cfg, _ := mustLoad(t, root)
+	var buf bytes.Buffer
+	writeStarts(&buf, cfg)
+	layer := filepath.Join(root, "spindle.toml")
+	want := "start concurrency: sonnet (" + layer + ")\nstart security: opus (" + layer + ")\n"
+	if buf.String() != want {
+		t.Errorf("start lines = %q, want %q", buf.String(), want)
 	}
 }
 

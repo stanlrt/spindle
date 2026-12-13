@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/BurntSushi/toml"
 	"github.com/stanlrt/spindle/internal/model"
@@ -33,6 +34,8 @@ type layer struct {
 	Models       map[string]toml.Primitive `toml:"models"`
 	Thresholds   Thresholds                `toml:"thresholds"`
 	Deadlines    Deadlines                 `toml:"deadlines"`
+	Machine      Machine                   `toml:"machine"`
+	Escalation   layerEscalation           `toml:"escalation"`
 	Modules      Modules                   `toml:"modules"`
 	Classes      map[string][]string       `toml:"classes"`
 	Gates        map[string][]Gate         `toml:"gates"`
@@ -40,6 +43,12 @@ type layer struct {
 	Commit       Commit                    `toml:"commit"`
 	Prices       map[string]model.Price    `toml:"prices"`
 	Artifacts    workspace.Artifacts       `toml:"artifacts"`
+}
+
+// layerEscalation decodes [escalation]. Tags stay strings until apply checks
+// them against model.RiskTags.
+type layerEscalation struct {
+	Start map[string]string `toml:"start"`
 }
 
 type srcKey struct {
@@ -58,6 +67,10 @@ func Load(repoRoot string) (*Config, []Source, error) {
 		Classes: map[string][]string{},
 		Gates:   map[string][]Gate{},
 		Prices:  map[string]model.Price{},
+		Escalation: Escalation{
+			Start:  map[model.RiskTag]string{},
+			layers: map[model.RiskTag]string{},
+		},
 	}
 	chosen := map[srcKey]string{}
 
@@ -195,11 +208,29 @@ func (c *Config) apply(name string, l *layer, md *toml.MetaData, chosen map[srcK
 
 	pick(md, &c.Deadlines.AgentMinutes, l.Deadlines.AgentMinutes, "deadlines", "agent_minutes")
 	pick(md, &c.Deadlines.JobMinutes, l.Deadlines.JobMinutes, "deadlines", "job_minutes")
+	pick(md, &c.Deadlines.QueueMinutes, l.Deadlines.QueueMinutes, "deadlines", "queue_minutes")
 
+	pick(md, &c.Machine.MinFreeMB, l.Machine.MinFreeMB, "machine", "min_free_mb")
+	pick(md, &c.Machine.MaxCPUPressure, l.Machine.MaxCPUPressure, "machine", "max_cpu_pressure")
+
+	for _, tag := range slices.Sorted(maps.Keys(l.Escalation.Start)) {
+		if !model.RiskTag(tag).Valid() {
+			return fmt.Errorf("escalation.start: unknown risk tag %q (allowed: %s)", tag, riskTagList())
+		}
+		c.Escalation.Start[model.RiskTag(tag)] = l.Escalation.Start[tag]
+		c.Escalation.layers[model.RiskTag(tag)] = name
+	}
+
+	if md.IsDefined("modules", "markers") && slices.Contains(l.Modules.Markers, "") {
+		return errors.New("modules.markers: empty pattern")
+	}
 	pick(md, &c.Modules.Markers, l.Modules.Markers, "modules", "markers")
 
-	for class, globs := range l.Classes {
-		c.Classes[class] = globs
+	for _, class := range slices.Sorted(maps.Keys(l.Classes)) {
+		if slices.Contains(l.Classes[class], "") {
+			return fmt.Errorf("classes.%s: empty pattern", class)
+		}
+		c.Classes[class] = l.Classes[class]
 	}
 	for class, gates := range l.Gates {
 		c.Gates[class] = gates
@@ -270,6 +301,9 @@ func decodeOverrides(md *toml.MetaData, prim toml.Primitive) ([]Override, error)
 		if len(o.Paths) == 0 {
 			return nil, fmt.Errorf("override %d: paths required", i+1)
 		}
+		if slices.Contains(o.Paths, "") {
+			return nil, errors.New("paths: empty pattern")
+		}
 		out = append(out, o)
 	}
 	return out, nil
@@ -303,6 +337,31 @@ func (c *Config) validate() error {
 		}
 	}
 
+	if c.Deadlines.QueueMinutes <= 0 {
+		return fmt.Errorf("deadlines.queue_minutes must be positive, got %d", c.Deadlines.QueueMinutes)
+	}
+	if v := c.Machine.MinFreeMB; v != nil && *v <= 0 {
+		return fmt.Errorf("machine.min_free_mb must be positive, got %d", *v)
+	}
+	if v := c.Machine.MaxCPUPressure; v != nil && (*v <= 0 || *v > 100) {
+		return fmt.Errorf("machine.max_cpu_pressure must be in (0, 100], got %v", *v)
+	}
+
+	implementer := c.Models[c.Harness][string(model.RoleImplementer)]
+	var ladder []string
+	if implementer.Model != "" {
+		ladder = append(ladder, implementer.Model)
+	}
+	ladder = append(ladder, implementer.EscalateTo...)
+	for _, tag := range slices.Sorted(maps.Keys(c.Escalation.Start)) {
+		rung := c.Escalation.Start[tag]
+		if rung == advisorRung || slices.Contains(ladder, rung) {
+			continue
+		}
+		return fmt.Errorf("escalation.start.%s: rung %q is not in the implementer ladder (%s)",
+			tag, rung, strings.Join(ladder, ">"))
+	}
+
 	if mode := c.Artifacts.Mode; mode != "commit" && mode != "local" {
 		return fmt.Errorf("artifacts.mode must be commit or local, got %q", mode)
 	}
@@ -326,4 +385,13 @@ func (c *Config) validate() error {
 		}
 	}
 	return nil
+}
+
+// riskTagList names every risk tag for error messages.
+func riskTagList() string {
+	tags := make([]string, 0, len(model.RiskTags()))
+	for _, t := range model.RiskTags() {
+		tags = append(tags, string(t))
+	}
+	return strings.Join(tags, ", ")
 }
