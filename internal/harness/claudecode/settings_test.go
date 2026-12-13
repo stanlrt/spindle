@@ -1,6 +1,7 @@
 package claudecode
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -41,7 +42,7 @@ func TestEditKeepsOrderAndUnknownKeys(t *testing.T) {
 	if !s.SetStatusLineRefresh(DefaultRefreshSeconds) || s.SetStatusLineRefresh(30) {
 		t.Error("refresh not set once")
 	}
-	if !s.ShowsSpindle("/bin/spindle") || s.ShowsSpindle("/other/spindle") {
+	if !s.ShowsSpindle("/bin/spindle") || !s.ShowsSpindle("/other/spindle") || !s.ShowsSpindle("") {
 		t.Error("ShowsSpindle wrong")
 	}
 	if s.UnsetStatusLineRefresh(30) {
@@ -269,5 +270,29 @@ func TestSaveDanglingSymlinkErrors(t *testing.T) {
 	}
 	if _, err := os.Stat(missing); !os.IsNotExist(err) {
 		t.Fatalf("target created: %v", err)
+	}
+}
+
+func TestShowsSpindleByBinaryName(t *testing.T) {
+	for _, tc := range []struct {
+		cmd, exe string
+		want     bool
+	}{
+		{"'/old/dir/spindle' statusline --wrapped --settings '/s'", "/new/spindle", true},
+		{"/a/spindle statusline", "", true},
+		{"/a/mytool statusline", "/new/mytool", true},
+		{"/a/mytool statusline", "/new/spindle", false},
+		{"node /h/line.js statusline", "", false},
+		{"node /h/line.js", "/x/spindle", false},
+		{"'/a b/spindle' statusline", "", true},
+		{"spindle-other statusline", "", false},
+	} {
+		path := filepath.Join(t.TempDir(), "s.json")
+		b, _ := json.Marshal(map[string]any{"statusLine": map[string]any{"type": "command", "command": tc.cmd}})
+		os.WriteFile(path, b, 0o644)
+		s, _ := Load(path)
+		if got := s.ShowsSpindle(tc.exe); got != tc.want {
+			t.Errorf("ShowsSpindle(%q) on %q = %v, want %v", tc.exe, tc.cmd, got, tc.want)
+		}
 	}
 }

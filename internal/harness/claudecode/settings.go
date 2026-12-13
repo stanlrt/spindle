@@ -383,15 +383,33 @@ func (s *Settings) UnsetStatusLineRefresh(seconds int) bool {
 	return true
 }
 
-// ShowsSpindle: the statusLine command, with single quotes removed, starts
-// with exe and contains " statusline". Install and doctor both use it.
+// ShowsSpindle: the statusLine command runs a binary named "spindle" (the
+// plugin shim) or named like exe, and passes " statusline" after it. The
+// directory is not compared, so a moved or upgraded install still matches.
+// An empty exe matches only the name "spindle". Install and doctor both use it.
 func (s *Settings) ShowsSpindle(exe string) bool {
 	_, command, ok := s.StatusLine()
 	if !ok {
 		return false
 	}
-	command = strings.ReplaceAll(command, "'", "")
-	return strings.HasPrefix(command, exe) && strings.Contains(command, " statusline")
+	command = strings.TrimSpace(command)
+	var bin, rest string
+	if strings.HasPrefix(command, "'") {
+		end := strings.Index(command[1:], "'")
+		if end < 0 {
+			return false
+		}
+		bin, rest = command[1:1+end], command[2+end:]
+	} else {
+		bin, rest, _ = strings.Cut(command, " ")
+		rest = " " + rest
+	}
+	name := filepath.Base(bin)
+	if name != "spindle" && (exe == "" || name != filepath.Base(exe)) {
+		return false
+	}
+	f := strings.Fields(rest)
+	return len(f) > 0 && f[0] == "statusline" && strings.HasPrefix(rest, " ")
 }
 
 // EnabledPlugins returns the enabledPlugins members that hold a boolean.
