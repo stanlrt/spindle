@@ -47,6 +47,13 @@ type Limits struct {
 	MaxDepth    int
 	MaxChildren int
 	MaxLeaves   int
+	// Vocab is nil until config supplies it: then the type is not checked.
+	Vocab *Vocabulary
+}
+
+// Vocabulary is the config's allowed change types.
+type Vocabulary struct {
+	Types []string
 }
 
 // Leaves returns the leaf task IDs in document order.

@@ -40,6 +40,10 @@ func (p *Plan) Validate(l Limits) []error {
 		errs = append(errs, &Problem{Tasks: tasks, Msg: fmt.Sprintf(format, args...)})
 	}
 
+	if l.Vocab != nil && !slices.Contains(l.Vocab.Types, string(p.Type)) {
+		add(nil, "spindle-run: type %q is not in [commit] types (allowed: %s)", string(p.Type), strings.Join(l.Vocab.Types, ", "))
+	}
+
 	for _, id := range p.Order {
 		t := p.Tasks[id]
 		if t.Depth > l.MaxDepth {
