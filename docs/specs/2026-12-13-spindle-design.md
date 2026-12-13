@@ -85,13 +85,14 @@ transport. Models plan, implement, review, fix, and talk to the human.
 | `spindle plan check <plan.md>` | Parse and validate a plan (tree rules, leaf size checks); writing-plans runs it before `start`. |
 | `spindle next` | Print every ready step, fully specified (step id, role, model, effort, template, brief path, return channel). Prints `wait` only when nothing is ready, naming the jobs or agents waited on. |
 | `spindle done <step-id> <status> [--file report.md]` | Record a step result. Refuses while jobs the step started are still alive. |
-| `spindle run -- <cmd>` | Launch a background job; record PID, start time, tree SHA, deadline. |
+| `spindle run [--exclusive <name>]... -- <cmd>` | Launch a background job; record PID, start time, tree SHA, deadline. `--exclusive` holds a named machine-wide lock for the job's whole life (§3.5). |
 | `spindle jobs` / `spindle stop <job>` | List jobs; stop one by its recorded PID. |
 | `spindle check` | Stop-hook entry point: non-zero with the ready steps if the agent must not end its turn. Reports only: writes nothing and runs no step. |
 | `spindle status [--line \| --brief]` | Progress as percent of weighted steps, running and next steps, the most urgent alert, cost so far; one line or a digest (§3.9). |
 | `spindle statusline [--wrapped --settings <path>]` | Statusline renderer, or the wrapper around the user's own command statusline for that settings file (§3.9). |
 | `spindle template <name>` | Print an agent prompt template embedded in the binary. |
 | `spindle ask <question.toml> [--step human/<topic>] [--blocks <ids>]` | Check and render a question to the human and record it as a `human/*` step; never blocks (§5.6). |
+| `spindle check-shell` | Pre-tool-hook entry point for the shell tool: non-zero with a message when the command calls `flock` outside `spindle run` while a run is active (§3.5). Writes nothing; fails open. |
 | `spindle check-ask` | Pre-tool-hook entry point: non-zero with the step ids while the run can progress without the human (a step ready, an agent or control step running, or a job alive), so the harness's blocking question tool is refused (§3.6). Writes nothing; fails open. |
 | `spindle models` | Effective model per role and the config layer that set it. |
 | `spindle bench` | Run the same plan under two configurations and compare tokens, cost, fix rounds, wall time (§13.1). |
@@ -325,6 +326,55 @@ check. "Gates ran on old code" cannot happen by construction.
     script), non-dumpable programs, and programs started through `sudo`.
   - Implementers start browsers and long-lived tools only through `spindle
     run --step`.
+- Named exclusives: `spindle run --exclusive <name> -- <cmd>` serializes
+  jobs that must not run at the same time, across every repository and
+  worktree of the host. The job supervisor itself takes a kernel lock on
+  `<host state dir>/exclusive/<name>.lock` (unix
+  `/tmp/spindle-<uid>/`, Windows `%LOCALAPPDATA%\spindle\`) before it
+  starts the command, and holds it until the job ends. The lock file is
+  open close-on-exec, so no child inherits it; the kernel drops the lock
+  when the supervisor exits for any reason (exit, crash, deadline stop,
+  `spindle stop`, a killed supervisor). A child that forks and lives on
+  never holds the lock.
+  - The argument is a name or an absolute path. A name is 1 to 64
+    characters of `[a-z0-9._-]`, starting with a letter or digit, and maps
+    to spindle's own lock file above. An absolute path
+    (`--exclusive /tmp/go-heavy.lock`) is locked as that exact file, so
+    spindle jobs interoperate with tools and agents that take raw `flock`
+    on it; the supervisor creates it when missing (it must be creatable by
+    the user) and holds it close-on-exec like a named lock. A relative path
+    is an error. A job may name several (`--exclusive a --exclusive b`); the
+    supervisor takes them in sorted order, so two jobs never deadlock on
+    each other.
+  - A busy name queues the job like admission does: the supervisor takes
+    the names first, then asks admission, so a waiting job reserves no
+    memory. Its queue reason names the name and the holding job
+    (`waiting for exclusive "go-heavy" held by job j7, step task-2/code-check`),
+    read from a holder note the supervisor writes next to the lock; the
+    note only informs and never decides. Queue time does not count against
+    the job's deadline, and the queue cap's chase step applies (§3.5
+    admission). When the wait lasts longer than `[deadlines]
+    idle_minutes`, the job's idle alert carries the same text. An idle job
+    that holds a name lists it (`holds exclusive "go-heavy"`).
+  - Nesting: a supervisor puts the names it holds, and the names it
+    inherited, in its child's `SPINDLE_EXCLUSIVE` variable. A nested `spindle
+    run --exclusive <name>` whose name is in the inherited list, and whose
+    parent job (`SPINDLE_PARENT_JOB`) is alive in the same jobs directory,
+    runs under the parent's hold: it records the name as inherited and
+    takes no lock. Any other nested job takes the lock normally, so a
+    nested job of another worktree waits for its parent; the deadline
+    chase surfaces that wait.
+- Raw `flock` from the agent's shell is refused while a run is active: a
+  forked child of `flock` keeps the lock after its parent is stopped, and
+  nothing tracks it. Where the harness has a pre-tool hook on its shell
+  tool, the harness adapter passes the command text to `spindle
+  check-shell`. It denies the call when the command reaches `flock` in
+  command position (also after variable assignments, common wrappers such
+  as `env`, `nice`, `nohup`, `timeout`, `sudo`, and inside `sh -c`,
+  `$(...)` and backticks) outside the argv of `spindle run`, and a run is
+  active. The message points at `spindle run --exclusive`. A command it
+  cannot parse, a missing run and any error allow the call. Core names no
+  harness: each adapter registers a decoder for its hook payload.
 - Every job and every subagent dispatch has a deadline; a missed deadline
   becomes a "chase" step, never a silent hang.
 
@@ -724,7 +774,8 @@ No git writes; own files only; scoped tests only; ask, don't guess; escalate
 with a status (DONE / DONE_WITH_CONCERNS / BLOCKED(reason: context |
 reasoning | design) / NEEDS_CONTEXT); report to a file, return a short form;
 self-review; long commands, browsers and long-lived tools via `spindle run
---step`; kill only by recorded PID or by tag; no lingering jobs or tagged
+--step`; serialize with `spindle run --exclusive`, never a raw `flock`;
+kill only by recorded PID or by tag; no lingering jobs or tagged
 processes at report time; ask the human only through `spindle ask`; read-only search subagents only; advisor only
 when stuck.
 
@@ -1249,6 +1300,7 @@ list; core holds the generic rules.
 | prompt-submit hook that adds context | none; `spindle status` on request |
 | push tool | OS notification or configured webhook; else none |
 | question UI | plain-text rendering from `spindle ask` |
+| pre-tool hook on the shell tool (raw `flock` interception) | skill text and the implementer contract (§5.2) |
 | pre-tool hook (blocking-question interception) | stop hook plus skill text; `spindle doctor` warns that enforcement is weaker |
 | process tagging / subreaper / cgroup scope | tag sweep without subreaper (macOS); no sweep, PID-only stop (Windows); tag plus subreaper without a systemd user session |
 
@@ -1321,7 +1373,11 @@ task fails.
   Go too. Every Go compile, test or lint run executes as
   `flock /tmp/go-heavy.lock <cmd>` with `GOFLAGS=-p=1` and `GOMAXPROCS=2`
   while iterating. This lock is machine-wide, so other projects that
-  build Go can opt in to the same file. No gopls daemons or watchers are left running.
+  build Go can opt in to the same file. Inside a spindle run, `spindle
+  run --exclusive /tmp/go-heavy.lock -- <cmd>` replaces the raw `flock` (§3.5). With
+  `--exclusive /tmp/go-heavy.lock` the job shares the machine-wide lock
+  file with every other project that takes it with raw `flock`. No
+  gopls daemons or watchers are left running.
 - Diagrams in D2 with the TALA layout pinned in the file.
 
 ## 12. Research notes behind the design
