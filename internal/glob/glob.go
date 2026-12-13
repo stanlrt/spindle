@@ -1,0 +1,68 @@
+// Package glob matches repo-relative, slash-separated paths with git's
+// :(glob) pathspec rules.
+package glob
+
+import (
+	"path"
+	"strings"
+)
+
+// Match reports whether the slash-separated, repo-relative path matches
+// pattern, selecting the same paths as git does for ToPathspec(pattern).
+// Patterns are anchored at the repo root. The empty pattern matches every
+// path (the whole tree). A pattern without wildcards ("*?[\\") names a path
+// and everything under it: "sub" matches sub and sub/b.md. Otherwise a "**"
+// segment matches zero or more path segments, except a trailing "**" that
+// needs at least one segment (so "docs/**" matches docs/x but not docs). "*"
+// and "?" match within one segment, and wildcard patterns do not match
+// below a directory ("a*" does not match ab/c).
+func Match(pattern, p string) bool {
+	if pattern == "" {
+		return true
+	}
+	if !strings.ContainsAny(pattern, `*?[\`) {
+		base := strings.TrimSuffix(pattern, "/")
+		return p == base || strings.HasPrefix(p, base+"/")
+	}
+	return matchSegments(split(pattern), split(p))
+}
+
+func split(s string) []string {
+	if s == "" {
+		return nil
+	}
+	return strings.Split(s, "/")
+}
+
+func matchSegments(pat, segs []string) bool {
+	if len(pat) == 0 {
+		return len(segs) == 0
+	}
+	if pat[0] == "**" {
+		if len(pat) == 1 {
+			// A trailing ** needs at least one segment: docs/** matches
+			// docs/x but not docs, as git's :(glob) pathspec does.
+			return len(segs) > 0
+		}
+		for k := 0; k <= len(segs); k++ {
+			if matchSegments(pat[1:], segs[k:]) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(segs) == 0 {
+		return false
+	}
+	ok, err := path.Match(pat[0], segs[0])
+	if err != nil || !ok {
+		return false
+	}
+	return matchSegments(pat[1:], segs[1:])
+}
+
+// ToPathspec returns pattern as a git pathspec with the :(glob) magic, so git
+// applies the same rules as Match, literal names and the empty pattern included.
+func ToPathspec(pattern string) string {
+	return ":(glob)" + pattern
+}
