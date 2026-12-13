@@ -99,10 +99,6 @@ func driveTo(t *testing.T, b *engineBackend, override map[string]fuzz.Outcome) {
 }
 
 var pinned = map[string]pin{
-	// D2: a drop re-emits plan-review, the harness starts it, and in the
-	// same pass task-<id>/replan finishes replanned and deletes the running
-	// plan-review, so the first one's result lands on an unknown step.
-	"D2": engineSeed(41),
 	// W1-b: task 1.1 declares [b.txt, a.txt] and writes both; a narrow
 	// removes a.txt, so the task commit takes b.txt only and no leaf owns
 	// a.txt.
@@ -117,21 +113,6 @@ var pinned = map[string]pin{
 		}
 		d := fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign)
 		faults{fuzz.FeatNarrow: {"a.txt"}}.note(d)
-		return fuzz.Run(b, d, enginePasses)
-	}},
-	// W1-N3: task-1.1/code-check fails and task-1.1/fix-1 writes b.txt plus
-	// the undeclared c.txt. Only implement results are promoted, so c.txt
-	// never reaches a task review or the task commit.
-	"W1-N3": {run: func(t *testing.T) fuzz.Result {
-		sc := fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: []fuzz.TaskSpec{{ID: "1.1", Files: []string{"b.txt"}}}}
-		b := newEngineBackend(t, sc)
-		driveTo(t, b, map[string]fuzz.Outcome{
-			"task-1.1/implement":  {Status: model.StatusDone, Writes: []string{"b.txt"}},
-			"task-1.1/code-check": {Exit: 1},
-			"task-1.1/fix-1":      {Status: model.StatusDone, Writes: []string{"b.txt", "c.txt"}},
-		})
-		d := fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign)
-		faults{fuzz.FeatUndeclared: {"c.txt"}, fuzz.FeatUndeclaredFix: {"c.txt"}}.note(d)
 		return fuzz.Run(b, d, enginePasses)
 	}},
 	"W1-a": {run: func(t *testing.T) fuzz.Result {

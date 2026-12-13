@@ -16,6 +16,4 @@ W1-a | stuck | drop-orphan | uncommitted paths | - | refactor-report.md "Known-f
 W1-N1 | stuck | undeclared+drop | uncommitted paths | - | refactor-report.md "Known-failing for the statechart PR": W1 N1
 W1-N2 | pass-error | git-fault | deadbeefdeadbeefdeadbeefdeadbeefdeadbeef | - | refactor-report.md "Known-failing for the statechart PR": W1 N2
 check-ask-finish | check-ask | - | no ids while finish | - | task-9-report.md: CheckAsk ignores a running finish step
-D2 | pass-error | drop+task-replan | plan-review: finish: unknown step plan-review | - | triage-fuzz-finds.md D2: replanned() deletes a running plan-review (engine seed 41; since 5.1 ended moot chases its result lands on the deleted record instead of a double-dispatch)
 W1-b | stuck | narrow | uncommitted paths | - | triage-fuzz-finds.md W1 family: refactor-report.md W1 limit (b) (engine seeds 17 18 30 53 55 64 86)
-W1-N3 | stuck | undeclared-fix | uncommitted paths | - | triage-fuzz-finds.md W1 family: fixer-written undeclared file never promoted (engine seed 77)

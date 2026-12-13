@@ -215,6 +215,15 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 	case rec == nil && strings.HasPrefix(stepID, "chase/") && p.lastArchived(stepID) != nil:
 		// endMootChase archived it when its target finished.
 		return fmt.Errorf("step %s is not running", stepID)
+	case rec == nil && stepID == "plan-review" && p.archivedRunningPlanReview():
+		// A replan archived it while it ran (D2): the plan it reviewed is
+		// gone, and a new plan review is emitted.
+		p.note(stepID, "", "result of %s dropped: a replan archived it", stepID)
+		if err := p.save(); err != nil {
+			return err
+		}
+		p.writeStatus(nil, nil)
+		return ErrResultDropped
 	case rec == nil:
 		return fmt.Errorf("unknown step %s", stepID)
 	case rec.State != state.StepRunning:
@@ -324,7 +333,10 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 	}
 
 	switch {
-	case stepID == fmt.Sprintf("task-%s/implement", rec.Task) && (status == model.StatusDone || status == model.StatusDoneWithConcerns) && p.plan != nil:
+	case (stepID == fmt.Sprintf("task-%s/implement", rec.Task) || strings.HasPrefix(stepID, fmt.Sprintf("task-%s/fix-", rec.Task))) &&
+		(status == model.StatusDone || status == model.StatusDoneWithConcerns) && p.plan != nil:
+		// A fixer can write undeclared files too (W1-N3), so its result is
+		// promoted like an implement result.
 		if err := p.promotion(rec); err != nil {
 			return err
 		}
@@ -489,15 +501,27 @@ func (p *pass) replanned(rec *state.StepRecord, planPath string) error {
 	if err != nil {
 		return err
 	}
+	// The same plan (gap 56): nothing it planned changed, so the done steps,
+	// the plan reviews, the size check and the batches stay. A plan the
+	// engine adopted while the replan ran (drift on a Next between the
+	// in-place edit and this result) is a changed plan, not a kept one.
+	if h == p.rs.PlanHash && !p.planAdoptedSince(rec.Started) {
+		p.ledger(state.LedgerEvent{Kind: state.KindReplan, Step: rec.ID, Task: rec.Task, Text: replanKept})
+		return nil
+	}
 	if err := p.adoptPlan(h); err != nil {
 		return err
 	}
 	if len(pl.Leaves()) > 1 {
 		p.rs.Mode = "plan"
 	}
-	for _, id := range []string{"size-check", "batches", "plan-review"} {
+	for _, id := range []string{"size-check", "batches"} {
 		delete(p.rs.Steps, id)
 	}
+	// A running plan review is archived, so its late result is dropped
+	// (D2); a finished one is deleted.
+	archiveRunningPlanReview(p)
+	delete(p.rs.Steps, "plan-review")
 	p.rs.Batches = nil
 	p.rs.PlanReviews = 0
 	tid := string(rec.Task)
@@ -564,6 +588,46 @@ func endMootChase(p *pass, target string) {
 		p.archive(id)
 		p.note(id, c.Task, "%s finished while chased; chase ended", target)
 	}
+}
+
+// replanKept is the ledger text of a replan that kept the plan.
+const replanKept = "replan kept the plan; done steps stay"
+
+// planAdoptedSince reports whether the engine adopted a plan version at or
+// after t: a drift, a plan-review fix or another task's replan. An unread
+// ledger counts as adopted, so a replan then archives as before gap 56.
+func (p *pass) planAdoptedSince(t time.Time) bool {
+	evs, err := p.store.ReadLedger()
+	if err != nil {
+		return true
+	}
+	for _, ev := range evs {
+		if ev.Time.Before(t) {
+			continue
+		}
+		if ev.Kind == state.KindPlanDrift || (ev.Kind == state.KindReplan && ev.Text != replanKept) {
+			return true
+		}
+	}
+	return false
+}
+
+// archiveRunningPlanReview archives the plan-review step if it runs: the
+// plan it reviews is replaced, and its late result is dropped rather than
+// landing on an unknown step (D2). Its chase, if any, ends with it.
+func archiveRunningPlanReview(p *pass) {
+	if r := p.rs.Steps["plan-review"]; r != nil && r.State == state.StepRunning {
+		p.archive("plan-review")
+		p.note("plan-review", "", "plan-review ran while the plan was replaced; archived")
+		endMootChase(p, "plan-review")
+	}
+}
+
+// archivedRunningPlanReview reports whether the latest archived plan-review
+// was archived while it ran.
+func (p *pass) archivedRunningPlanReview() bool {
+	r := p.lastArchived("plan-review")
+	return r != nil && r.State == state.StepStale
 }
 
 // finishRun ends the run: summary, stop alive jobs, sweep every leftover.
