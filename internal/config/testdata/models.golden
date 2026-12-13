@@ -1,0 +1,10 @@
+implementer        haiku            -        haiku>sonnet>opus                        built-in defaults
+fixer              haiku            -        haiku>sonnet>opus                        built-in defaults
+plan_reviewer      opus             -        opus                                     built-in defaults
+task_reviewer      opus             -        opus                                     built-in defaults
+final_reviewer     opus             -        opus                                     built-in defaults
+refactor_reviewer  opus             -        opus                                     built-in defaults
+ui_text            haiku            -        haiku                                    built-in defaults
+ui_vision          opus             -        opus                                     built-in defaults
+plan_consultant    opus             -        opus                                     built-in defaults
+controller         -                -        -                                        -

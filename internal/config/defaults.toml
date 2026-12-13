@@ -1,0 +1,82 @@
+# Built-in defaults: the first config layer. Every other layer overrides these.
+harness = "claude-code"
+
+[capabilities]
+advisor = false
+resume = false
+nested_search = false
+
+[models.claude-code]
+implementer       = { model = "haiku", escalate_to = ["advisor", "sonnet", "opus"] }
+fixer             = { model = "haiku", escalate_to = ["advisor", "sonnet", "opus"] }
+plan_reviewer     = "opus"
+task_reviewer     = "opus"
+final_reviewer    = "opus"
+refactor_reviewer = "opus"
+ui_text           = "haiku"
+ui_vision         = "opus"
+plan_consultant   = "opus"
+
+# Codex and agy writers escalate to nothing until init validates the model lists.
+[models.codex]
+implementer       = { model = "gpt-6.1-terra", effort = "high", escalate_to = [] }
+fixer             = { model = "gpt-6.1-terra", effort = "high", escalate_to = [] }
+plan_reviewer     = { model = "gpt-6.2-sol", effort = "max" }
+task_reviewer     = { model = "gpt-6.2-sol", effort = "max" }
+final_reviewer    = { model = "gpt-6.2-sol", effort = "max" }
+refactor_reviewer = { model = "gpt-6.2-sol", effort = "max" }
+ui_text           = { model = "gpt-6.1-terra", effort = "medium" }
+ui_vision         = { model = "gpt-6.2-sol", effort = "max" }
+plan_consultant   = { model = "gpt-6.2-sol", effort = "max" }
+
+[models.agy]
+implementer       = { model = "flash", escalate_to = [] }
+fixer             = { model = "flash", escalate_to = [] }
+plan_reviewer     = "pro"
+task_reviewer     = "pro"
+final_reviewer    = "pro"
+refactor_reviewer = "pro"
+ui_text           = "flash"
+ui_vision         = "pro"
+plan_consultant   = "pro"
+
+[thresholds]
+max_files = 3
+max_modules = 1
+max_brief_lines = 150
+max_diff_lines = 300
+max_depth = 3
+max_children = 7
+max_leaves = 40
+max_fix_rounds = 5
+max_fix_waves = 3
+max_context_rounds = 2
+
+[deadlines]
+agent_minutes = 30
+job_minutes = 20
+
+[modules]
+markers = ["go.mod", "package.json", "Cargo.toml", "pyproject.toml", "pom.xml", "build.gradle", "build.gradle.kts", "*.csproj", "mix.exs", "Gemfile"]
+
+[classes]
+docs = ["docs/**", "**/*.md"]
+ui = []
+backend = []
+schema = []
+infra = []
+tests = []
+
+[gates]
+
+[review]
+context_cap = 400
+
+[commit]
+trailers = []
+
+[prices]
+
+[artifacts]
+mode = "commit"
+dir = "docs/spindle"
