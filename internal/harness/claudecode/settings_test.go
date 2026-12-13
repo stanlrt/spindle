@@ -36,8 +36,8 @@ func TestEditKeepsOrderAndUnknownKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.AddAllow(AllowRule)
-	s.AddAllow(AllowRule)
+	s.AddAllow(testRule)
+	s.AddAllow(testRule)
 	s.SetStatusLineCommand("/bin/spindle statusline")
 	if !s.SetStatusLineRefresh(DefaultRefreshSeconds) || s.SetStatusLineRefresh(30) {
 		t.Error("refresh not set once")
@@ -53,12 +53,12 @@ func TestEditKeepsOrderAndUnknownKeys(t *testing.T) {
 	}
 	b, _ := os.ReadFile(path)
 	out := string(b)
-	for _, want := range []string{`"Bash(spindle *)"`, `"command": "/bin/spindle statusline"`, `"padding": 0`, `"deny"`, `"refreshInterval": 15`} {
+	for _, want := range []string{`"Bash(spindle status *)"`, `"command": "/bin/spindle statusline"`, `"padding": 0`, `"deny"`, `"refreshInterval": 15`} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %s in\n%s", want, out)
 		}
 	}
-	if strings.Count(out, "Bash(spindle *)") != 1 {
+	if strings.Count(out, "Bash(spindle status *)") != 1 {
 		t.Error("allow rule added twice")
 	}
 	if strings.Index(out, `"zeta"`) > strings.Index(out, `"alpha"`) {
@@ -76,7 +76,7 @@ func TestEditKeepsOrderAndUnknownKeys(t *testing.T) {
 func TestMissingFileAndBadFile(t *testing.T) {
 	dir := t.TempDir()
 	s, err := Load(filepath.Join(dir, "none.json"))
-	if err != nil || s.HasAllow(AllowRule) {
+	if err != nil || s.HasAllow(testRule) {
 		t.Fatal(err)
 	}
 	bad := filepath.Join(dir, "bad.json")
@@ -162,20 +162,24 @@ func TestSaveKeepsModeNewFile0644(t *testing.T) {
 	path := filepath.Join(dir, "s.json")
 	os.WriteFile(path, []byte(`{}`), 0o600)
 	s, _ := Load(path)
-	s.AddAllow(AllowRule)
+	s.AddAllow(testRule)
 	if err := s.Save(); err != nil {
 		t.Fatal(err)
 	}
-	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {
+	if fi, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	} else if fi.Mode().Perm() != 0o600 {
 		t.Fatalf("mode %v", fi.Mode().Perm())
 	}
 	np := filepath.Join(dir, "new.json")
 	n, _ := Load(np)
-	n.AddAllow(AllowRule)
+	n.AddAllow(testRule)
 	if err := n.Save(); err != nil {
 		t.Fatal(err)
 	}
-	if fi, _ := os.Stat(np); fi.Mode().Perm() != 0o644 {
+	if fi, err := os.Stat(np); err != nil {
+		t.Fatal(err)
+	} else if fi.Mode().Perm() != 0o644 {
 		t.Fatalf("new mode %v", fi.Mode().Perm())
 	}
 }
@@ -231,7 +235,7 @@ func TestSaveThroughSymlinkKeepsLink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.AddAllow(AllowRule)
+	s.AddAllow(testRule)
 	if err := s.Save(); err != nil {
 		t.Fatal(err)
 	}
@@ -239,10 +243,12 @@ func TestSaveThroughSymlinkKeepsLink(t *testing.T) {
 		t.Fatalf("link replaced: %v %v", fi, err)
 	}
 	b, _ := os.ReadFile(target)
-	if !strings.Contains(string(b), AllowRule) {
+	if !strings.Contains(string(b), testRule) {
 		t.Fatalf("target not updated:\n%s", b)
 	}
-	if fi, _ := os.Stat(target); fi.Mode().Perm() != 0o600 {
+	if fi, err := os.Stat(target); err != nil {
+		t.Fatal(err)
+	} else if fi.Mode().Perm() != 0o600 {
 		t.Fatalf("target mode %v", fi.Mode().Perm())
 	}
 	if s.Path != link {
@@ -261,7 +267,7 @@ func TestSaveDanglingSymlinkErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.AddAllow(AllowRule)
+	s.AddAllow(testRule)
 	if err := s.Save(); err == nil || !strings.Contains(err.Error(), link) {
 		t.Fatalf("err = %v", err)
 	}
@@ -270,6 +276,52 @@ func TestSaveDanglingSymlinkErrors(t *testing.T) {
 	}
 	if _, err := os.Stat(missing); !os.IsNotExist(err) {
 		t.Fatalf("target created: %v", err)
+	}
+}
+
+// testRule is a permission rule for the generic allow-list tests.
+const testRule = "Bash(spindle status *)"
+
+func TestAllowRulesPinned(t *testing.T) {
+	want := []string{
+		"Bash(spindle status *)",
+		"Bash(spindle next *)",
+		"Bash(spindle done *)",
+		"Bash(spindle check *)",
+		"Bash(spindle check-ask *)",
+		"Bash(spindle template *)",
+		"Bash(spindle ask *)",
+		"Bash(spindle jobs *)",
+		"Bash(spindle doctor)",
+		"Bash(spindle plan check *)",
+		"Bash(spindle statusline *)",
+	}
+	if !reflect.DeepEqual(AllowRules, want) {
+		t.Fatalf("AllowRules = %q", AllowRules)
+	}
+	for _, r := range AllowRules {
+		for _, banned := range []string{"Bash(spindle *)", "Bash(spindle run", "Bash(spindle install", "Bash(spindle doctor *)", "Bash(spindle stop"} {
+			if strings.HasPrefix(r, banned) {
+				t.Errorf("rule %q starts with %q", r, banned)
+			}
+		}
+	}
+}
+
+func TestSettingsPathAbsolute(t *testing.T) {
+	t.Chdir(t.TempDir())
+	cwd, _ := os.Getwd()
+	got := SettingsPath(func(k string) string {
+		if k == "CLAUDE_CONFIG_DIR" {
+			return "cc"
+		}
+		return ""
+	}, "/h")
+	if want := filepath.Join(cwd, "cc", "settings.json"); got != want {
+		t.Fatalf("SettingsPath = %q, want %q", got, want)
+	}
+	if got := SettingsPath(func(string) string { return "" }, "/h"); got != "/h/.claude/settings.json" {
+		t.Fatalf("default = %q", got)
 	}
 }
 

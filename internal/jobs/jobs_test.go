@@ -929,10 +929,10 @@ func TestOnExitPanicDoesNotBlockRecording(t *testing.T) {
 	jobsDir := newJobsDir(t)
 	OnExit = func(j *Job) { panic("boom") }
 	var logged bytes.Buffer
-	onExitLog = &logged
+	hookLog = &logged
 	t.Cleanup(func() {
 		OnExit = nil
-		onExitLog = os.Stderr
+		hookLog = os.Stderr
 	})
 
 	id, done := superviseInProcess(t, jobsDir, []string{"sh", "-c", "exit 0"}, time.Hour)
@@ -949,7 +949,7 @@ func TestOnExitPanicDoesNotBlockRecording(t *testing.T) {
 		t.Error("exit not recorded after OnExit panicked")
 	}
 	if !strings.Contains(logged.String(), "boom") {
-		t.Errorf("panic message %q not sent to onExitLog", logged.String())
+		t.Errorf("panic message %q not sent to hookLog", logged.String())
 	}
 }
 
@@ -970,7 +970,7 @@ func TestOnExitSlowCallDoesNotBlockRecording(t *testing.T) {
 		t.Fatal("a stuck OnExit blocked Supervise")
 	}
 	if elapsed := time.Since(start); elapsed > 8*time.Second {
-		t.Errorf("Supervise took %v with a stuck OnExit; want the call abandoned after %v", elapsed, onExitWait)
+		t.Errorf("Supervise took %v with a stuck OnExit; want the call abandoned after %v", elapsed, hookWait)
 	}
 	got, err := Get(jobsDir, id)
 	if err != nil {

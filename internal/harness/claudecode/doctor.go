@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"strings"
 
 	"github.com/stanlrt/spindle/internal/doctor"
 )
@@ -12,7 +13,10 @@ import (
 // repoRoot: legacy plugins still enabled, the spindle plugin, the statusline
 // command and the statusline refresh interval. exe is resolved through
 // filepath.EvalSymlinks, as install does, before the statusline is compared.
-func DoctorChecks(getenv func(string) string, home, exe string) doctor.Check {
+// hasWrapped reports whether the user file stores a wrapped statusline for a
+// settings path; nil skips that check. cmd/spindle supplies it, so this
+// package does not read spindle's config layout.
+func DoctorChecks(getenv func(string) string, home, exe string, hasWrapped func(settings string) bool) doctor.Check {
 	return func(repoRoot string) []doctor.Finding {
 		var out []doctor.Finding
 		files := SettingsFiles(getenv, home, repoRoot)
@@ -57,15 +61,24 @@ func DoctorChecks(getenv func(string) string, home, exe string) doctor.Check {
 		if user == nil {
 			return out
 		}
-		if resolved, err := filepath.EvalSymlinks(exe); err == nil && exe != "" {
-			exe = resolved
+		self := exe
+		if resolved, err := filepath.EvalSymlinks(self); err == nil && self != "" {
+			self = resolved
 		}
-		if exe == "" {
+		if self == "" {
 			out = append(out, doctor.Finding{Warn: true, Text: "cannot resolve the spindle executable; statusline not checked"})
 			return out
 		}
-		if !user.ShowsSpindle(exe) {
+		bin, rest, ok := user.SpindleStatusline(self)
+		if !ok {
 			return append(out, doctor.Finding{Warn: true, Text: "the statusline does not show spindle; run spindle install"})
+		}
+		if w := statuslineBinaryWarning(bin, self); w != "" {
+			return append(out, doctor.Finding{Warn: true, Text: w})
+		}
+		if settings, ok := wrappedSettings(rest); ok && hasWrapped != nil && !hasWrapped(settings) {
+			return append(out, doctor.Finding{Warn: true, Text: "the statusline wraps a stored command for " + settings +
+				", but the spindle user config has no [[statusline.wrapped]] entry for it; your own statusline is not shown"})
 		}
 		out = append(out, doctor.Finding{Text: "statusline shows spindle"})
 		if n, ok := user.StatusLineRefresh(); ok && n == DefaultRefreshSeconds {
@@ -74,6 +87,45 @@ func DoctorChecks(getenv func(string) string, home, exe string) doctor.Check {
 		}
 		return out
 	}
+}
+
+// statuslineBinaryWarning is the warning for a statusline binary that is
+// missing or is not self, or "". A bare name (the plugin shim on PATH) is
+// not checked.
+func statuslineBinaryWarning(bin, self string) string {
+	if !filepath.IsAbs(bin) {
+		return ""
+	}
+	resolved, err := filepath.EvalSymlinks(bin)
+	if err != nil {
+		return "the statusline runs " + bin + ", which is missing; run spindle install"
+	}
+	if resolved != self {
+		return "the statusline runs " + bin + ", not this binary " + self + "; run spindle install"
+	}
+	return ""
+}
+
+// wrappedSettings returns the --settings value of a wrapped statusline
+// command's arguments, as install writes them (the value may be single-quoted).
+func wrappedSettings(rest string) (string, bool) {
+	if !strings.Contains(rest, " --wrapped") {
+		return "", false
+	}
+	_, v, ok := strings.Cut(rest, " --settings ")
+	if !ok {
+		return "", false
+	}
+	v = strings.TrimLeft(v, " ")
+	if strings.HasPrefix(v, "'") {
+		end := strings.Index(v[1:], "'")
+		if end < 0 {
+			return "", false
+		}
+		return v[1 : 1+end], true
+	}
+	v, _, _ = strings.Cut(v, " ")
+	return v, v != ""
 }
 
 // RefreshFix is the fix "statusline-refresh": it removes statusLine.refreshInterval
@@ -100,7 +152,7 @@ func RefreshFix(getenv func(string) string, home string) doctor.Fix {
 			if err := s.Save(); err != nil {
 				return err
 			}
-			fmt.Fprintf(w, "removed statusLine.refreshInterval from %s\n", path)
+			fmt.Fprintf(w, "removed statusLine.refreshInterval from %s; a later spindle install sets it again\n", path)
 			return nil
 		},
 	}

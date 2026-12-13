@@ -68,8 +68,8 @@ type Processes struct {
 	Spare []SpareEntry `toml:"spare"`
 }
 
-// Capabilities records what the harness supports. The defaults are false until
-// spindle init confirms them.
+// Capabilities records what the harness supports. Advisor and Resume default
+// to false until spindle init confirms them; NestedSearch defaults to true.
 type Capabilities struct {
 	Advisor bool `toml:"advisor"`
 	Resume  bool `toml:"resume"`

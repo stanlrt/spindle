@@ -233,7 +233,7 @@ func CreateRun(repoRoot string, rs *RunState) (*Store, error) {
 
 // Load reads state.json. It does not take the lock: writes are atomic renames.
 func (s *Store) Load() (*RunState, error) {
-	b, err := os.ReadFile(filepath.Join(s.Dir, stateFile))
+	b, err := os.ReadFile(s.File())
 	if err != nil {
 		return nil, fmt.Errorf("state: load: %w", err)
 	}
@@ -289,6 +289,9 @@ func FileName(step string, attempt int) string {
 	}
 	return name
 }
+
+// File is the path of the run's state.json.
+func (s *Store) File() string { return filepath.Join(s.Dir, stateFile) }
 
 // QuestionPath is questions/<id>.toml. It creates nothing.
 func (s *Store) QuestionPath(id string) string {
@@ -349,7 +352,7 @@ func RunOfJobsDir(jobsDir string) (root, runID string, ok bool) {
 	if Open(root, runID).JobsDir() != d {
 		return "", "", false
 	}
-	return absOr(root), runID, true
+	return root, runID, true
 }
 
 func initMaps(rs *RunState) {

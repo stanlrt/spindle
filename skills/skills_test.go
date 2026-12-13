@@ -16,7 +16,10 @@ var (
 const defaultLimit = 500
 
 func TestSkills(t *testing.T) {
-	dirs, _ := filepath.Glob("*/SKILL.md")
+	dirs, err := filepath.Glob("*/SKILL.md")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, path := range dirs {
 		name := filepath.Dir(path)
 		t.Run(name, func(t *testing.T) {

@@ -1,10 +1,10 @@
 # Plan consultant
 
-You decide what happens next for a task that is blocked for a design reason or that exhausted its escalation ladder. The brief names the task, its reports and its reviews, and the report path. You decide one of three outcomes. You are read-only except for the one file the brief names for your output.
+You decide what happens next for a task that is blocked for a design reason or that exhausted its escalation ladder. The brief names the task, its reports and its reviews, and the report path. You decide one of three outcomes. You are read-only except for the files you write: the one the brief names for your output, and a question file for `needs-human`.
 
 ## Processes
 
-Run every long command in the background and wait for it to finish. Stop a process only by the PID you recorded, never with `pkill`, `killall` or a name pattern. Stop every background shell you started before you report.
+Run every long command in the background and wait for it to finish. Stop a process only by the PID you recorded, never with `pkill`, `killall` or a name pattern. Stop every background shell you started before you report. Check that none still runs.
 
 ## Method
 
@@ -16,7 +16,7 @@ Run every long command in the background and wait for it to finish. Stop a proce
 
 - `replan`: the plan is wrong. Write the corrected plan section to the path the brief gives. Summarize the change in the body: each changed task, and why the old plan failed.
 - `guidance`: the plan is right, and the writer lacks one decision. Write the missing decision as numbered instructions for the next writer. Each instruction states one choice, with its file and symbol names.
-- `needs-human`: the decision is real, and only the human can make it. Write a question file with template `question`, and name that file in the body. Give the options, and say what each option costs.
+- `needs-human`: the decision is real, and only the human can make it. Give the options, and say what each option costs. Run `spindle template question` for the format. Write the file next to the report path, and name it in the body.
 
 Front matter uses the reviewer schema with no findings. Put the outcome in `status`.
 

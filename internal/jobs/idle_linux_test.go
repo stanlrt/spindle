@@ -58,8 +58,8 @@ func killRecordedBelow(t *testing.T, pidFile string) {
 
 // saveIdleHooks restores the idle hooks and timings after the test.
 func saveIdleHooks(t *testing.T) {
-	oldEvery, oldAfter, oldHook, oldWait := idleSampleEvery, IdleAfter, OnIdle, onExitWait
-	t.Cleanup(func() { idleSampleEvery, IdleAfter, OnIdle, onExitWait = oldEvery, oldAfter, oldHook, oldWait })
+	oldEvery, oldAfter, oldHook, oldWait := idleSampleEvery, IdleAfter, OnIdle, hookWait
+	t.Cleanup(func() { idleSampleEvery, IdleAfter, OnIdle, hookWait = oldEvery, oldAfter, oldHook, oldWait })
 }
 
 func TestIdleSetThenClearedOnExit(t *testing.T) {
@@ -147,8 +147,8 @@ func TestIdleAfterPanicMeansNoWatch(t *testing.T) {
 	idleSampleEvery = 10 * time.Millisecond
 	IdleAfter = func(*Job) time.Duration { panic("boom") }
 	var logged bytes.Buffer
-	onExitLog = &logged
-	t.Cleanup(func() { onExitLog = os.Stderr })
+	hookLog = &logged
+	t.Cleanup(func() { hookLog = os.Stderr })
 	var called atomic.Bool
 	OnIdle = func(*Job) { called.Store(true) }
 	dir := newJobsDir(t)
@@ -160,7 +160,7 @@ func TestIdleAfterPanicMeansNoWatch(t *testing.T) {
 		t.Fatal("OnIdle called after IdleAfter panicked")
 	}
 	if !strings.Contains(logged.String(), "boom") {
-		t.Errorf("panic message %q not sent to onExitLog", logged.String())
+		t.Errorf("panic message %q not sent to hookLog", logged.String())
 	}
 }
 
@@ -222,7 +222,7 @@ func TestIdleHookSerialized(t *testing.T) {
 	IdleAfter = func(*Job) time.Duration { return 100 * time.Millisecond }
 	// Shorter than the block: an abandoned call must still hold back the
 	// next ones.
-	onExitWait = 50 * time.Millisecond
+	hookWait = 50 * time.Millisecond
 	hook, finished, peak, inFlight := blockingIdleHook(500 * time.Millisecond)
 	OnIdle = hook
 
@@ -241,13 +241,13 @@ func TestIdleHookSerialized(t *testing.T) {
 }
 
 // TestIdleClearQueuedAfterStuckHook: when the running call outlasts
-// onExitWait at the job's end, the clear call is queued behind it, so a
+// hookWait at the job's end, the clear call is queued behind it, so a
 // late "set" never returns after the clear.
 func TestIdleClearQueuedAfterStuckHook(t *testing.T) {
 	saveIdleHooks(t)
 	idleSampleEvery = 20 * time.Millisecond
 	IdleAfter = func(*Job) time.Duration { return 100 * time.Millisecond }
-	onExitWait = 50 * time.Millisecond
+	hookWait = 50 * time.Millisecond
 	hook, finished, peak, inFlight := blockingIdleHook(time.Second)
 	OnIdle = hook
 

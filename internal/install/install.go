@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/stanlrt/spindle/internal/cli"
@@ -85,10 +86,16 @@ func Run(e Env, o Options) error {
 		runClaude [][]string
 	)
 
-	if !s.HasAllow(claudecode.AllowRule) {
-		s.AddAllow(claudecode.AllowRule)
+	var allow []string
+	for _, rule := range claudecode.AllowRules {
+		if !s.HasAllow(rule) {
+			s.AddAllow(rule)
+			allow = append(allow, rule)
+		}
+	}
+	if len(allow) > 0 {
 		settingsW = true
-		changes = append(changes, fmt.Sprintf("allow %s in %s", claudecode.AllowRule, settingsPath))
+		changes = append(changes, allowLine(allow, settingsPath))
 	}
 
 	typ, old, has := s.StatusLine()
@@ -108,14 +115,11 @@ func Run(e Env, o Options) error {
 		settingsW = true
 		changes = append(changes, "statusline: "+qExe+" statusline")
 	case s.ShowsSpindle(e.Exe):
-		// Already spindle's: re-point it at this binary; the stored user
-		// command stays the last [[statusline.wrapped]] entry.
-		want := qExe + " statusline"
-		if strings.Contains(old, " --wrapped") {
-			if want, err = wrapped(); err != nil {
-				return err
-			}
-		}
+		// Already spindle's: re-point it at this binary and keep its
+		// arguments, so a wrapped command keeps the --settings path its
+		// stored [[statusline.wrapped]] entry is keyed by.
+		_, rest, _ := s.SpindleStatusline(e.Exe)
+		want := qExe + rest
 		if old != want {
 			s.SetStatusLineCommand(want)
 			settingsW = true
@@ -136,22 +140,29 @@ func Run(e Env, o Options) error {
 	if commandLine && s.SetStatusLineRefresh(claudecode.DefaultRefreshSeconds) {
 		settingsW = true
 		n := claudecode.DefaultRefreshSeconds
-		changes = append(changes, fmt.Sprintf("statusline refreshInterval %d s: the statusline re-runs every %d s, so an idle alert shows in a quiet session (undo: spindle doctor --fix statusline-refresh)", n, n))
+		changes = append(changes, fmt.Sprintf("statusline refreshInterval %d s: the statusline re-runs every %d s, so an idle alert shows in a quiet session (undo: spindle doctor --fix statusline-refresh; a later spindle install sets it again)", n, n))
 	}
 
-	if !s.EnabledPlugins()[claudecode.PluginKey] {
+	var marketplace []string // the marketplace add, whose failure is only a note
+	switch on, set := s.EnabledPlugins()[claudecode.PluginKey]; {
+	case on:
+	case set:
+		// Installed but disabled in the user settings: enable it.
+		runClaude = [][]string{claudecode.EnableArgs()}
+	default:
 		src := o.PluginDir
 		if src == "" {
 			src = defaultPluginSource
 		}
-		runClaude = [][]string{claudecode.MarketplaceAddArgs(src), claudecode.InstallArgs()}
-		for _, args := range runClaude {
-			line := "claude " + strings.Join(args, " ")
-			if e.Claude != nil {
-				changes = append(changes, line)
-			} else {
-				notes = append(notes, "run: "+line)
-			}
+		marketplace = claudecode.MarketplaceAddArgs(src)
+		runClaude = [][]string{marketplace, claudecode.InstallArgs()}
+	}
+	for _, args := range runClaude {
+		line := claudeLine(args)
+		if e.Claude != nil {
+			changes = append(changes, line)
+		} else {
+			notes = append(notes, "run: "+line)
 		}
 	}
 
@@ -194,13 +205,32 @@ func Run(e Env, o Options) error {
 	}
 	if e.Claude != nil {
 		for _, args := range runClaude {
-			if err := e.Claude(args...); err != nil {
-				return fmt.Errorf("install: claude %s: %w", strings.Join(args, " "), err)
+			err := e.Claude(args...)
+			switch {
+			case err == nil:
+			case slices.Equal(args, marketplace):
+				// The marketplace may already be added; the install
+				// that follows says whether the plugin is reachable.
+				fmt.Fprintf(e.Out, "! %s failed (%v); continuing\n", claudeLine(args), err)
+			default:
+				return fmt.Errorf("install: %s: %w", claudeLine(args), err)
 			}
 		}
 	}
 	fmt.Fprintln(e.Out, "spindle install: done")
 	return nil
+}
+
+// allowLine is the consent line for the allow rules install adds. It names
+// every rule and what it lets agents do, so consent is informed.
+func allowLine(rules []string, settingsPath string) string {
+	return fmt.Sprintf("allow %s in %s: agents run these spindle commands without a prompt; "+
+		"spindle run, spindle install and spindle doctor --fix still prompt", strings.Join(rules, ", "), settingsPath)
+}
+
+// claudeLine is the harness CLI command line for args.
+func claudeLine(args []string) string {
+	return claudecode.CLI + " " + strings.Join(args, " ")
 }
 
 func hasRun(notes []string) bool {

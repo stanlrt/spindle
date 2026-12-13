@@ -22,7 +22,11 @@ const boundedGrace = 200 * time.Millisecond
 // process environment and stdin fed from stdin. It returns stdout (stderr is
 // discarded). When timeout passes or ctx ends, it sends SIGTERM to the
 // recorded group, then SIGKILL after 200 ms, and returns what the command
-// printed so far with a non-nil error.
+// printed so far with a non-nil error. If Wait has not returned 400 ms
+// after SIGKILL (the signal failed, for example with EPERM), it returns nil
+// output with that error and leaves the command to the OS. A command that
+// exits 0 while a child keeps stdout open past the 200 ms grace returns its
+// output with exec.ErrWaitDelay.
 func RunBounded(ctx context.Context, argv, env []string, stdin []byte, timeout time.Duration) ([]byte, error) {
 	if len(argv) == 0 {
 		return nil, errors.New("jobs: bounded run needs a command")
@@ -35,7 +39,7 @@ func RunBounded(ctx context.Context, argv, env []string, stdin []byte, timeout t
 	cmd.Stdout = &out
 	cmd.WaitDelay = boundedGrace
 	if err := cmd.Start(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("jobs: start %s: %w", argv[0], err)
 	}
 	pgid := cmd.Process.Pid
 	start := procStart(pgid)
@@ -68,7 +72,14 @@ func RunBounded(ctx context.Context, argv, env []string, stdin []byte, timeout t
 	case <-done:
 	case <-grace.C:
 		signal(syscall.SIGKILL)
-		<-done
+		kill := time.NewTimer(2 * boundedGrace) // longer than WaitDelay
+		defer kill.Stop()
+		select {
+		case <-done:
+		case <-kill.C:
+			// Wait may still copy into out: do not read it.
+			return nil, cause
+		}
 	}
 	return out.Bytes(), cause
 }

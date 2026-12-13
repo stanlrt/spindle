@@ -981,7 +981,7 @@ func Start(ctx context.Context, repoRoot, planPath string, quick bool, label str
 			// The run directory is gone: no run.
 		case err != nil:
 			return nil, fmt.Errorf("active run %s: %w; repair %s, or move that run directory aside, then start again",
-				filepath.Base(old.Dir), err, filepath.Join(old.Dir, "state.json"))
+				filepath.Base(old.Dir), err, old.File())
 		case ors.Finished == nil:
 			if !replace {
 				return nil, fmt.Errorf("run %s is active and unfinished (use --new to abandon it)", ors.ID)

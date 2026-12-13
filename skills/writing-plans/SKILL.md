@@ -13,7 +13,7 @@ Run `spindle new <type> <slug>`. Write the plan to the plan path it prints. Neve
 
 Before the first task heading, write:
 
-- `Spec:` pointer.
+- `**Spec:**` pointer.
 - `**Goal:**` one line.
 - One `spindle-run` block with the `type` and `slug` you passed to `spindle new`. `type`: Conventional Commits type; `slug`: kebab-case, at most 5 words.
 - A shared-symbols table: every symbol two or more tasks use, with its one producer.

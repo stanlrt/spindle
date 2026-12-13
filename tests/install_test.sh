@@ -56,6 +56,7 @@ grep -q '^go build -o .*/spindle ./cmd/spindle$' "$FAKE_LOG" || { echo "FAIL: dr
 grep -q "go build -o $tmp/dry/" "$FAKE_LOG" && { echo "FAIL: dry run built into prefix"; exit 1; }
 grep -q '^spindle install --dry-run --plugin-dir ' "$FAKE_LOG" || { echo "FAIL: dry-run install line"; cat "$FAKE_LOG"; exit 1; }
 grep -q 'note: add' "$tmp/out4" && { echo "FAIL: dry run printed PATH note"; exit 1; }
+grep -qxF -- "note: paths above use a temp build; the real install uses $tmp/dry/spindle" "$tmp/out4" || { echo "FAIL: dry-run temp path note"; cat "$tmp/out4"; exit 1; }
 
 # 5. Outside a checkout: go install into the prefix, no --plugin-dir.
 reset_log

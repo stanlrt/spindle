@@ -87,7 +87,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	switch {
 	case !ok:
 		fmt.Fprintf(stderr, "spindle statusline: no stored statusline for %s\n", *settings)
-	case wrapsSelf(cmd):
+	case selfWrapped(cmd):
 		// Running ourselves would recurse; show the segment alone.
 	default:
 		out, _ = jobs.RunBounded(ctx, []string{"/bin/sh", "-c", cmd}, []string{WrappedEnv + "=1"}, in, wrappedLimit)
@@ -130,23 +130,46 @@ func segment(in []byte, lookup func(string) (string, bool), cwd string, sessionD
 // storedCommand returns the last user-file entry stored for settings. It
 // reads the user file only, so a broken repo config never hides it.
 func storedCommand(settings string) (string, bool) {
-	entries, err := config.UserStatusline()
-	if err != nil {
-		return "", false
-	}
-	for i := len(entries) - 1; i >= 0; i-- {
-		if entries[i].Settings == settings {
-			return entries[i].Command, true
-		}
-	}
-	return "", false
+	cmd, ok, err := config.WrappedCommand(settings)
+	return cmd, ok && err == nil
 }
 
-// wrapsSelf reports whether cmd runs `spindle statusline`: the first word's
-// binary name is "spindle" and the second word is "statusline".
-func wrapsSelf(cmd string) bool {
-	f := strings.Fields(cmd)
-	return len(f) >= 2 && filepath.Base(f[0]) == "spindle" && f[1] == "statusline"
+// SelfCommand parses cmd as `<bin> statusline ...`, where bin may be
+// wrapped in single quotes. It matches when bin's base name is "spindle"
+// (the plugin shim) or equals exe's base name; the directory is not
+// compared, so a moved or upgraded binary still matches. exe "" matches only
+// "spindle". It returns bin and the text after it, which starts with
+// " statusline". The installer and doctor of each harness use it, and so
+// does Run to skip a stored command that runs spindle again.
+func SelfCommand(cmd, exe string) (bin, rest string, ok bool) {
+	cmd = strings.TrimSpace(cmd)
+	if strings.HasPrefix(cmd, "'") {
+		end := strings.Index(cmd[1:], "'")
+		if end < 0 {
+			return "", "", false
+		}
+		bin, rest = cmd[1:1+end], cmd[2+end:]
+	} else {
+		var tail string
+		bin, tail, _ = strings.Cut(cmd, " ")
+		rest = " " + tail
+	}
+	name := filepath.Base(bin)
+	if name != "spindle" && (exe == "" || name != filepath.Base(exe)) {
+		return "", "", false
+	}
+	f := strings.Fields(rest)
+	if len(f) == 0 || f[0] != "statusline" || !strings.HasPrefix(rest, " ") {
+		return "", "", false
+	}
+	return bin, rest, true
+}
+
+// selfWrapped reports whether cmd runs `spindle statusline`. A binary
+// renamed from spindle is not caught here; the WrappedEnv guard stops it.
+func selfWrapped(cmd string) bool {
+	_, _, ok := SelfCommand(cmd, "")
+	return ok
 }
 
 // readStdin reads r to EOF, at most stdinMax bytes, for at most d. It keeps

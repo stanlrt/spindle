@@ -27,7 +27,7 @@ var IdleAfter func(j *Job) time.Duration
 // Idle field is set or cleared: on every sample while Idle is set, and once
 // when it is cleared (Idle nil). A panic in it is recovered. At most one
 // call per job runs at a time: a sample skips its call while the last one
-// still runs, and the clear call waits for it (up to onExitWait, then runs
+// still runs, and the clear call waits for it (up to hookWait, then runs
 // after it), so a "set" call never ends after the clear. Nil by default.
 var OnIdle func(j *Job)
 
@@ -149,9 +149,9 @@ func (w *idleWatch) busy() bool {
 }
 
 // clear removes Idle from the record, if set, and then calls the hook once
-// with a copy of the cleared record. It first waits up to onExitWait for a
+// with a copy of the cleared record. It first waits up to hookWait for a
 // running call; a call still running then gets the clear call queued after
-// it, so the clear is always the last call. It waits up to onExitWait for
+// it, so the clear is always the last call. It waits up to hookWait for
 // the clear call too.
 func (w *idleWatch) clear() {
 	if j, err := Get(w.jobsDir, w.id); err != nil || j.Idle == nil {
@@ -172,7 +172,7 @@ func (w *idleWatch) clear() {
 	if prev := w.inflight; w.busy() {
 		select {
 		case <-prev:
-		case <-time.After(onExitWait):
+		case <-time.After(hookWait):
 		}
 	}
 	if !w.busy() {
@@ -189,7 +189,7 @@ func (w *idleWatch) clear() {
 	}
 	select {
 	case <-w.inflight:
-	case <-time.After(onExitWait):
+	case <-time.After(hookWait):
 	}
 }
 
@@ -200,7 +200,7 @@ func idleAfterOf(job *Job) (d time.Duration) {
 	}
 	defer func() {
 		if r := recover(); r != nil {
-			fmt.Fprintf(onExitLog, "spindle: IdleAfter panicked for %s: %v\n", job.ID, r)
+			fmt.Fprintf(hookLog, "spindle: IdleAfter panicked for %s: %v\n", job.ID, r)
 			d = 0
 		}
 	}()

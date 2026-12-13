@@ -91,8 +91,8 @@ func TestOnIdleWritesGraphReason(t *testing.T) {
 	j := jobs.Job{ID: "j1", Step: "gate/check", Dir: root,
 		Log:  filepath.Join(store.JobsDir(), "j1.log"),
 		Idle: &jobs.IdleState{Since: time.Date(2026, 12, 14, 10, 7, 0, 0, time.UTC), WaitsOn: "pid 7 (sleep) waits in hrtimer_nanosleep"}}
-	old := jobs.OnIdle
-	t.Cleanup(func() { jobs.OnIdle = old })
+	oldIdle, oldAfter := jobs.OnIdle, jobs.IdleAfter
+	t.Cleanup(func() { jobs.OnIdle, jobs.IdleAfter = oldIdle, oldAfter })
 	InstallJobAlerts()
 	jobs.OnIdle(&j)
 	s, _ := Read(root)

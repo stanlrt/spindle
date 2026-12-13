@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
 
 	"github.com/stanlrt/spindle/internal/cli"
 	"github.com/stanlrt/spindle/internal/gitx"
@@ -49,7 +48,11 @@ func Run(e Env, w io.Writer, checks ...Check) int {
 		fmt.Fprintf(w, "%s: %s\n", kind, f.Text)
 	}
 
-	emit(Finding{Text: "spindle " + e.Exe})
+	if e.Exe == "" {
+		emit(Finding{Warn: true, Text: "spindle executable path unknown"})
+	} else {
+		emit(Finding{Text: "spindle " + e.Exe})
+	}
 	if e.RepoRoot != "" {
 		s, err := state.Active(e.RepoRoot)
 		switch {
@@ -92,9 +95,9 @@ func DoctorCommand(checks []Check, fixes []Fix) cli.Command {
 			}
 			if len(args) != 2 || args[0] != "--fix" {
 				fmt.Fprintln(stderr, "usage: spindle doctor [--fix NAME]")
+				listFixes(stderr, fixes)
 				return 2
 			}
-			names := make([]string, 0, len(fixes))
 			for _, f := range fixes {
 				if f.Name == args[1] {
 					if err := f.Run(stdout); err != nil {
@@ -103,11 +106,23 @@ func DoctorCommand(checks []Check, fixes []Fix) cli.Command {
 					}
 					return 0
 				}
-				names = append(names, f.Name)
 			}
-			fmt.Fprintf(stderr, "spindle doctor: unknown fix %q; fixes: %s\n", args[1], strings.Join(names, ", "))
+			fmt.Fprintf(stderr, "spindle doctor: unknown fix %q\n", args[1])
+			listFixes(stderr, fixes)
 			return 2
 		},
+	}
+}
+
+// listFixes prints each fix as "  <Name>  <Summary>", or "no fixes available".
+func listFixes(w io.Writer, fixes []Fix) {
+	if len(fixes) == 0 {
+		fmt.Fprintln(w, "no fixes available")
+		return
+	}
+	fmt.Fprintln(w, "fixes:")
+	for _, f := range fixes {
+		fmt.Fprintf(w, "  %s  %s\n", f.Name, f.Summary)
 	}
 }
 

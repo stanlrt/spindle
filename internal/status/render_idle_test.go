@@ -17,6 +17,8 @@ func TestRenderIdleAlert(t *testing.T) {
 		want string
 	}{
 		{LineEnv{Width: 120}, "⌛ idle: job j1 idle since 10:00: no CPU or output"},
+		{LineEnv{Width: 80}, "⌛ idle: job j1 idle since 10:00: no CPU or output"},
+		{LineEnv{Width: 80, ASCII: true}, "~ idle: job j1 idle since 10:00: no CPU or output"},
 		{LineEnv{Width: 40}, "⌛ idle"},
 		{LineEnv{Width: 40, ASCII: true}, "~ idle"},
 		{LineEnv{Width: 40, Color: true}, "\x1b[33m⌛ idle\x1b[0m"},

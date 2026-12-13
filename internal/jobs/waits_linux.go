@@ -38,6 +38,11 @@ func WaitsOn(pids []int) string {
 func waitLeaves(pids []int, in map[int]bool) []int {
 	parents := make(map[int]bool, len(pids))
 	for _, pid := range pids {
+		// A zombie child does not make its parent a non-leaf: it is dropped
+		// below, and its parent would be lost with it.
+		if !pidAlive(pid) {
+			continue
+		}
 		if ppid, ok := procParent(pid); ok && in[ppid] {
 			parents[ppid] = true
 		}

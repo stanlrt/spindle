@@ -395,15 +395,19 @@ human's return, never by a timer:
   `schema`, `run`, `active`, `outcome`, `updated`, `phase`, `alert`,
   `percent`, `done`, `total`, `batch`, `running`, `next` and `cost_usd`.
   `phase` is the run's top-level state; `alert` is the most urgent nested
-  state (needs-you, then an idle job, then a late step, then a queued job). The step graph
-  computes both, so renderers hold no logic. `total` may grow as the
+  state (needs-you, then an idle job, then a late step, then a queued
+  job). The step graph computes both, so renderers hold no logic. `total` may grow as the
   branch's classes become known (refactor review, gates), so `percent` can
   drop; it never shows 100 before finish. `check` and `status` never write
-  the file. A job supervisor patches only `alert`, for an idle job, under the
-  status lock with a 500 ms bound. The job record is the source of truth, and
-  every pass derives the same alert from it, so a job that ended since the
-  last pass may still show as running. A failed write never fails the pass. After a
-  finish or a replaced run the file keeps the last state with `active`
+  the file. Every write of the file, by a pass or a supervisor, takes the
+  status lock (`status.json.lock`): a pass waits up to 2 s for it. A job
+  supervisor patches only `alert`, for an idle job; it waits up to 500 ms
+  for the lock to set the alert and up to 2 s to clear it. The job record is the source of truth, and every pass
+  derives the same alert from it. A supervisor writes no other key, so a
+  job that ended since the last pass may still show as running. The patch
+  is best effort and the next pass is authoritative: a pass can overwrite
+  a patch, and a clear can drop a lower alert until the next pass. A
+  failed write never fails the pass. After a finish or a replaced run the file keeps the last state with `active`
   false; a crash leaves it as it was until the next pass. The file is a
   public contract: `schema` changes only when a key is renamed or removed;
   readers ignore unknown keys and refuse a `schema` they do not know.
@@ -417,8 +421,8 @@ human's return, never by a timer:
   command, it offers to wrap it: the installer stores the original command
   in the user config (`[[statusline.wrapped]]`, keyed by the settings file
   path) and sets the statusline to `<absolute spindle binary> statusline
-  --wrapped --settings <settings path>`. The wrapper reads stdin to EOF (cap 1 MB, 500 ms), runs the
-  stored command through the harness's shell with those bytes, in its own
+  --wrapped --settings <settings path>`. The wrapper reads stdin to EOF
+  (cap 1 MB, 500 ms), runs the stored command through the harness's shell with those bytes, in its own
   process group and with `SPINDLE_STATUS_WRAPPED=1` in its environment,
   prints its output unchanged, and appends the spindle segment to the last
   line after an ANSI reset, only inside a run. On its timeout, or when the
@@ -428,9 +432,9 @@ human's return, never by a timer:
   settings path and reads only the user file. Where the harness statusline
   re-renders only on events, the installer sets a refresh interval when the
   user has none (default 15 s), and says so. `spindle doctor --fix
-  statusline-refresh` removes it. Uninstall restores the stored command only while
-  the setting still holds the wrapper, else it warns and drops the stored
-  entry. The installer never points a statusline at the download shim. A
+  statusline-refresh` removes it while it still holds the installed value.
+  Uninstall restores the stored command only while the setting still holds
+  the wrapper, else it warns and drops the stored entry. The installer never points a statusline at the download shim. A
   statusline that reads `status.json` itself (the harness adapter keeps a
   list of known renderers) is left as is, and it skips its own spindle
   segment when `SPINDLE_STATUS_WRAPPED` is set. A harness whose statusline
@@ -487,7 +491,7 @@ Statusline layout (`spindle status --line`), width from `COLUMNS`
 Idle (`alert` kind `idle`): an idle job uses no CPU time and prints no
 output for `[deadlines] idle_minutes` (default 10, 0 off; Linux only). Its
 reason names what the job waits on: a lock wait and its holder (inside or
-outside the job), or each leaf's kernel wait channel.
+outside the job), or each leaf process's kernel wait channel.
 
 The digest reads run state, not the agent's memory.
 
@@ -846,8 +850,12 @@ step).
   bootstrap via hooks where supported (Claude Code; Codex hook trusted once
   via `/hooks`; Cursor; OpenCode plugin); opt-in marker-fenced block in the
   project's `AGENTS.md`.
-- The installer adds one permission allow rule for `spindle *` per harness,
-  with consent.
+- The installer adds permission allow rules, with consent, only for the
+  spindle commands that read state or record bookkeeping (`status`, `next`,
+  `done`, `check`, `check-ask`, `template`, `ask`, `jobs`, `doctor` without
+  `--fix`, `plan check`, `statusline`). `spindle run` is not allowed, because
+  it runs any command; `spindle install` and `doctor --fix` edit settings.
+  The consent line lists every rule.
 - Target detection and flags follow cache-aware-status-line's installer
   (native routes follow caveman, D7): detect each CLI on PATH or by its
   settings file, honour `CLAUDE_CONFIG_DIR` / `CODEX_HOME` and per-harness
@@ -885,7 +893,7 @@ step).
 | blocking stop hook | invariant 1 plus skill text |
 | session-start injection | skill descriptions + AGENTS.md block |
 | sandbox / network | state in `.spindle/`; network steps emitted as "needs approval" with the exact command |
-| permission prompts | one `spindle *` allow rule |
+| permission prompts | allow rules for read-only and bookkeeping spindle commands |
 | harness-owned worktree / detached HEAD | no branch creation; hand branch/PR to the harness UI |
 | artifacts | plain HTML file |
 | browser | §5.5 ladder |

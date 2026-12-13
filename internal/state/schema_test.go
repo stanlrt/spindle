@@ -70,7 +70,8 @@ func TestRunOfJobsDir(t *testing.T) {
 	if !ok || id != "20261214-000000-x" || gotRoot != s.Root {
 		t.Fatalf("got %q %q %v", gotRoot, id, ok)
 	}
-	for _, d := range []string{filepath.Join(root, "jobs"), filepath.Join(root, "x", "y", "runs", "bad id", "jobs"), ""} {
+	for _, d := range []string{filepath.Join(root, "jobs"), filepath.Join(root, "x", "y", "runs", "bad id", "jobs"),
+		filepath.Join(root, ".spindle", "runs", `a\b`, "jobs"), ""} {
 		if _, _, ok := RunOfJobsDir(d); ok {
 			t.Errorf("%q accepted", d)
 		}

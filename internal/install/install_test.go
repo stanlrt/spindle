@@ -3,6 +3,7 @@ package install
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -47,8 +48,10 @@ func TestFreshInstallWithYes(t *testing.T) {
 		t.Fatal(err)
 	}
 	s, _ := claudecode.Load(f.settings)
-	if !s.HasAllow(claudecode.AllowRule) {
-		t.Error("allow rule missing")
+	for _, rule := range claudecode.AllowRules {
+		if !s.HasAllow(rule) {
+			t.Errorf("allow rule %s missing", rule)
+		}
 	}
 	if _, cmd, _ := s.StatusLine(); cmd != "'/opt/bin/spindle' statusline" {
 		t.Errorf("statusline = %q", cmd)
@@ -122,7 +125,7 @@ func TestNoTTYWithoutYesChangesNothing(t *testing.T) {
 }
 
 func TestReinstallIsNoop(t *testing.T) {
-	f := newFixture(t, `{"permissions":{"allow":["Bash(spindle *)"]},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"enabledPlugins":{"spindle@spindle":true}}`)
+	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"enabledPlugins":{"spindle@spindle":true}}`)
 	if err := Run(f.env(""), Options{Yes: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +156,7 @@ func TestDryRunAndDeclineChangeNothing(t *testing.T) {
 }
 
 func TestNoClaudePrintsRunLines(t *testing.T) {
-	f := newFixture(t, `{"permissions":{"allow":["Bash(spindle *)"]},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15}}`)
+	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15}}`)
 	e := f.env("")
 	e.Claude = nil
 	if err := Run(e, Options{Yes: true}); err != nil {
@@ -201,7 +204,7 @@ func TestTomlString(t *testing.T) {
 func TestReinstallAfterPathChangeRepoints(t *testing.T) {
 	f := newFixture(t, "")
 	old := "'/old/spindle' statusline --wrapped --settings '" + f.settings + "'"
-	os.WriteFile(f.settings, []byte(`{"permissions":{"allow":["Bash(spindle *)"]},"statusLine":{"type":"command","command":`+jsonStr(old)+`,"refreshInterval":15},"enabledPlugins":{"spindle@spindle":true}}`), 0o644)
+	os.WriteFile(f.settings, []byte(`{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":`+jsonStr(old)+`,"refreshInterval":15},"enabledPlugins":{"spindle@spindle":true}}`), 0o644)
 	user := filepath.Join(f.home, ".config", "spindle", "config.toml")
 	os.MkdirAll(filepath.Dir(user), 0o755)
 	os.WriteFile(user, []byte("[[statusline.wrapped]]\nsettings = \""+f.settings+"\"\ncommand = \"node /h/line.js\"\n"), 0o644)
@@ -220,7 +223,7 @@ func TestReinstallAfterPathChangeRepoints(t *testing.T) {
 }
 
 func TestReinstallRepointsPlain(t *testing.T) {
-	f := newFixture(t, `{"permissions":{"allow":["Bash(spindle *)"]},"statusLine":{"type":"command","command":"/old/spindle statusline","refreshInterval":15},"enabledPlugins":{"spindle@spindle":true}}`)
+	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"/old/spindle statusline","refreshInterval":15},"enabledPlugins":{"spindle@spindle":true}}`)
 	if err := Run(f.env(""), Options{Yes: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +246,7 @@ func TestEmptyExeNeverMatchesArbitraryCommand(t *testing.T) {
 }
 
 func TestNotesOnlyDoesNotSayNothingToDo(t *testing.T) {
-	f := newFixture(t, `{"permissions":{"allow":["Bash(spindle *)"]},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15}}`)
+	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15}}`)
 	e := f.env("")
 	e.Claude = nil
 	if err := Run(e, Options{Yes: true}); err != nil {
@@ -286,3 +289,122 @@ func TestStatuslineMissingTypeAndCommandMessage(t *testing.T) {
 }
 
 func jsonStr(s string) string { b, _ := json.Marshal(s); return string(b) }
+
+// allAllowed is the permissions.allow array install writes, spelled out.
+const allAllowed = `["Bash(spindle status *)","Bash(spindle next *)","Bash(spindle done *)","Bash(spindle check *)",` +
+	`"Bash(spindle check-ask *)","Bash(spindle template *)","Bash(spindle ask *)","Bash(spindle jobs *)",` +
+	`"Bash(spindle doctor)","Bash(spindle plan check *)","Bash(spindle statusline *)"]`
+
+func TestAllowConsentLinePinned(t *testing.T) {
+	f := newFixture(t, `{"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"enabledPlugins":{"spindle@spindle":true}}`)
+	if err := Run(f.env(""), Options{DryRun: true}); err != nil {
+		t.Fatal(err)
+	}
+	want := "+ allow Bash(spindle status *), Bash(spindle next *), Bash(spindle done *), Bash(spindle check *), " +
+		"Bash(spindle check-ask *), Bash(spindle template *), Bash(spindle ask *), Bash(spindle jobs *), " +
+		"Bash(spindle doctor), Bash(spindle plan check *), Bash(spindle statusline *) in " + f.settings +
+		": agents run these spindle commands without a prompt; spindle run, spindle install and spindle doctor --fix still prompt\n"
+	if !strings.Contains(f.out.String(), want) {
+		t.Fatalf("out = %s\nwant line %s", f.out.String(), want)
+	}
+}
+
+func TestBroadRuleLeftAloneNarrowRulesAdded(t *testing.T) {
+	f := newFixture(t, `{"permissions":{"allow":["Bash(spindle *)","Bash(spindle next *)"]},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"enabledPlugins":{"spindle@spindle":true}}`)
+	if err := Run(f.env(""), Options{Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := claudecode.Load(f.settings)
+	if !s.HasAllow("Bash(spindle *)") {
+		t.Error("user's own rule removed")
+	}
+	if strings.Contains(f.out.String(), "Bash(spindle next *),") || !strings.Contains(f.out.String(), "+ allow Bash(spindle status *), Bash(spindle done *),") {
+		t.Errorf("consent line must list only the added rules:\n%s", f.out.String())
+	}
+}
+
+func TestRelativeConfigDirStoresAbsolutePaths(t *testing.T) {
+	f := newFixture(t, "")
+	t.Chdir(t.TempDir())
+	cwd, _ := os.Getwd()
+	e := f.env("")
+	e.Getenv = func(k string) string {
+		if k == "CLAUDE_CONFIG_DIR" {
+			return "cc"
+		}
+		return ""
+	}
+	settings := filepath.Join(cwd, "cc", "settings.json")
+	os.MkdirAll(filepath.Dir(settings), 0o755)
+	os.WriteFile(settings, []byte(`{"statusLine":{"type":"command","command":"node /h/line.js"},"enabledPlugins":{"spindle@spindle":true}}`), 0o644)
+	if err := Run(e, Options{Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := claudecode.Load(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, cmd, _ := s.StatusLine(); cmd != "'/opt/bin/spindle' statusline --wrapped --settings '"+settings+"'" {
+		t.Errorf("cmd = %q", cmd)
+	}
+	entries, err := config.UserStatusline()
+	if err != nil || len(entries) != 1 || entries[0].Settings != settings {
+		t.Fatalf("entries = %+v, err %v", entries, err)
+	}
+	if _, _, err := config.Load(t.TempDir()); err != nil {
+		t.Fatalf("user config no longer loads: %v", err)
+	}
+}
+
+func TestDisabledPluginIsEnabled(t *testing.T) {
+	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"enabledPlugins":{"spindle@spindle":false}}`)
+	if err := Run(f.env(""), Options{Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.claude) != 1 || strings.Join(f.claude[0], " ") != "plugin enable spindle@spindle" {
+		t.Fatalf("claude calls = %v", f.claude)
+	}
+	if !strings.Contains(f.out.String(), "+ claude plugin enable spindle@spindle") {
+		t.Errorf("out = %s", f.out.String())
+	}
+}
+
+func TestMarketplaceFailureContinues(t *testing.T) {
+	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15}}`)
+	e := f.env("")
+	e.Claude = func(args ...string) error {
+		f.claude = append(f.claude, args)
+		if args[1] == "marketplace" {
+			return errors.New("already added")
+		}
+		return nil
+	}
+	if err := Run(e, Options{Yes: true}); err != nil {
+		t.Fatalf("marketplace failure stopped install: %v", err)
+	}
+	if len(f.claude) != 2 || !strings.Contains(f.out.String(), "failed (already added); continuing") {
+		t.Fatalf("claude %v out %s", f.claude, f.out.String())
+	}
+	e.Claude = func(args ...string) error {
+		if args[1] == "install" {
+			return errors.New("boom")
+		}
+		return nil
+	}
+	if err := Run(e, Options{Yes: true}); err == nil || !strings.Contains(err.Error(), "claude plugin install") {
+		t.Fatalf("install failure: %v", err)
+	}
+}
+
+func TestRepointKeepsWrappedSettingsPath(t *testing.T) {
+	f := newFixture(t, "")
+	old := "'/old/spindle' statusline --wrapped --settings '/elsewhere/settings.json'"
+	os.WriteFile(f.settings, []byte(`{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":`+jsonStr(old)+`,"refreshInterval":15},"enabledPlugins":{"spindle@spindle":true}}`), 0o644)
+	if err := Run(f.env(""), Options{Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := claudecode.Load(f.settings)
+	if _, cmd, _ := s.StatusLine(); cmd != "'/opt/bin/spindle' statusline --wrapped --settings '/elsewhere/settings.json'" {
+		t.Errorf("cmd = %q", cmd)
+	}
+}

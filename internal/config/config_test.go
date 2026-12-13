@@ -731,3 +731,19 @@ func TestHarnessCapsNestedSearch(t *testing.T) {
 		t.Fatalf("explicit false ignored: %v", err)
 	}
 }
+
+func TestWrappedCommandLastMatch(t *testing.T) {
+	setUser(t, "[[statusline.wrapped]]\nsettings = \"/h/a.json\"\ncommand = \"old\"\n\n"+
+		"[[statusline.wrapped]]\nsettings = \"/h/b.json\"\ncommand = \"other\"\n\n"+
+		"[[statusline.wrapped]]\nsettings = \"/h/a.json\"\ncommand = \"new\"\n")
+	if cmd, ok, err := WrappedCommand("/h/a.json"); cmd != "new" || !ok || err != nil {
+		t.Fatalf("a: %q %v %v", cmd, ok, err)
+	}
+	if _, ok, err := WrappedCommand("/h/c.json"); ok || err != nil {
+		t.Fatalf("c: %v %v", ok, err)
+	}
+	setUser(t, "[[statusline.wrapped]\n")
+	if _, ok, err := WrappedCommand("/h/a.json"); ok || err == nil {
+		t.Fatalf("broken file: %v %v", ok, err)
+	}
+}

@@ -147,7 +147,7 @@ func TestUpdateErrorWritesNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	before, err := os.ReadFile(filepath.Join(s.Dir, stateFile))
+	before, err := os.ReadFile(s.File())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +159,7 @@ func TestUpdateErrorWritesNothing(t *testing.T) {
 	if !errors.Is(err, boom) {
 		t.Fatalf("Update error = %v, want boom", err)
 	}
-	after, err := os.ReadFile(filepath.Join(s.Dir, stateFile))
+	after, err := os.ReadFile(s.File())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -631,14 +631,18 @@ func TestWriteFileAtomicMode(t *testing.T) {
 	if err := WriteFileAtomicMode(dir, "private", []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if fi, err := os.Stat(filepath.Join(dir, "private")); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("mode %v, err %v", fi.Mode().Perm(), err)
+	if fi, err := os.Stat(filepath.Join(dir, "private")); err != nil {
+		t.Fatal(err)
+	} else if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("mode %v", fi.Mode().Perm())
 	}
 	if err := WriteFileAtomic(dir, "public", []byte("y")); err != nil {
 		t.Fatal(err)
 	}
-	if fi, err := os.Stat(filepath.Join(dir, "public")); err != nil || fi.Mode().Perm() != 0o644 {
-		t.Fatalf("mode %v, err %v", fi.Mode().Perm(), err)
+	if fi, err := os.Stat(filepath.Join(dir, "public")); err != nil {
+		t.Fatal(err)
+	} else if fi.Mode().Perm() != 0o644 {
+		t.Fatalf("mode %v", fi.Mode().Perm())
 	}
 	if b, _ := os.ReadFile(filepath.Join(dir, "private")); string(b) != "x" {
 		t.Fatalf("content %q", b)

@@ -66,3 +66,28 @@ func TestIdleWaitLine(t *testing.T) {
 		t.Fatalf("waiting = %q", d.Waiting)
 	}
 }
+
+func TestIdleAlertJobStepFallback(t *testing.T) {
+	j := jobs.Job{ID: "j9"}
+	if got := IdleAlert(j); got.Step != "job-j9" || got.Kind != AlertIdle || got.Reason != "" {
+		t.Fatalf("not idle: %+v", got)
+	}
+	j.Idle = &jobs.IdleState{Since: at(90)}
+	want := Alert{Kind: AlertIdle, Step: "job-j9", Reason: "job j9 idle since " + at(90).UTC().Format("15:04") + ": no CPU or output"}
+	if got := IdleAlert(j); got != want {
+		t.Fatalf("IdleAlert = %+v, want %+v", got, want)
+	}
+	j.Step = "task-1/code-check"
+	if got := IdleAlert(j); got.Step != "task-1/code-check" {
+		t.Fatalf("step = %q", got.Step)
+	}
+}
+
+func TestDeadIdleJobRaisesNoAlert(t *testing.T) {
+	in := checkingInput()
+	idleJob(&in, "")
+	in.JobAlive["j1"] = false
+	if got := Decide(in).Alert; got != nil && got.Kind == AlertIdle {
+		t.Fatalf("dead job raised %+v", got)
+	}
+}

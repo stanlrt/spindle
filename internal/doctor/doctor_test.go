@@ -61,3 +61,42 @@ func TestFixFlag(t *testing.T) {
 		t.Fatalf("unknown fix: code %d stderr %q", code, errb.String())
 	}
 }
+
+func TestUnknownExeWarns(t *testing.T) {
+	var out bytes.Buffer
+	if code := Run(Env{}, &out); code != 1 || out.String() != "warn: spindle executable path unknown\n" {
+		t.Fatalf("code %d\n%s", code, out.String())
+	}
+}
+
+func TestRunReadable(t *testing.T) {
+	repo := t.TempDir()
+	if _, err := state.NewRun(repo, &state.RunState{ID: "20261214-000000-x"}); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if code := Run(Env{RepoRoot: repo, Exe: "/opt/spindle"}, &out); code != 0 || !strings.Contains(out.String(), "ok: run 20261214-000000-x readable\n") {
+		t.Fatalf("code %d\n%s", code, out.String())
+	}
+}
+
+func TestRepoWithoutRun(t *testing.T) {
+	var out bytes.Buffer
+	if code := Run(Env{RepoRoot: t.TempDir(), Exe: "/opt/spindle"}, &out); code != 0 || out.String() != "ok: spindle /opt/spindle\n" {
+		t.Fatalf("code %d\n%s", code, out.String())
+	}
+}
+
+func TestUsageListsFixes(t *testing.T) {
+	fixes := []Fix{{Name: "one", Summary: "does one", Run: func(io.Writer) error { return nil }}}
+	var out, errb bytes.Buffer
+	if code := DoctorCommand(nil, fixes).Run(context.Background(), []string{"--fix"}, &out, &errb); code != 2 ||
+		!strings.Contains(errb.String(), "usage: spindle doctor [--fix NAME]") || !strings.Contains(errb.String(), "  one  does one\n") {
+		t.Fatalf("code %d stderr %q", code, errb.String())
+	}
+	errb.Reset()
+	if code := DoctorCommand(nil, nil).Run(context.Background(), []string{"--fix", "x"}, &out, &errb); code != 2 ||
+		!strings.Contains(errb.String(), "no fixes available") || strings.Contains(errb.String(), "fixes:") {
+		t.Fatalf("no fixes: code %d stderr %q", code, errb.String())
+	}
+}

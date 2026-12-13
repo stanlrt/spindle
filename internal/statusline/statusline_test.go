@@ -95,16 +95,28 @@ func TestWrappedNeedsSettings(t *testing.T) {
 	}
 }
 
-func TestSelfWrappedSkipped(t *testing.T) {
-	cases := []string{"spindle statusline", "/usr/bin/spindle statusline --wrapped --settings /x", "  ./bin/spindle   statusline"}
-	for _, c := range cases {
-		if !wrapsSelf(c) {
-			t.Errorf("wrapsSelf(%q) = false", c)
-		}
-	}
-	for _, c := range []string{"printf hi", "spindle status --line", "my-spindle statusline"} {
-		if wrapsSelf(c) {
-			t.Errorf("wrapsSelf(%q) = true", c)
+func TestSelfCommand(t *testing.T) {
+	for _, tc := range []struct {
+		cmd, exe, bin, rest string
+		ok                  bool
+	}{
+		{"spindle statusline", "", "spindle", " statusline", true},
+		{"/usr/bin/spindle statusline --wrapped --settings /x", "", "/usr/bin/spindle", " statusline --wrapped --settings /x", true},
+		{"  ./bin/spindle   statusline", "", "./bin/spindle", "   statusline", true},
+		{"'/old/dir/spindle' statusline --wrapped --settings '/s'", "/new/spindle", "/old/dir/spindle", " statusline --wrapped --settings '/s'", true},
+		{"'/a b/spindle' statusline", "", "/a b/spindle", " statusline", true},
+		{"/a/mytool statusline", "/new/mytool", "/a/mytool", " statusline", true},
+		{"/a/mytool statusline", "/new/spindle", "", "", false},
+		{"'/a/spindle'statusline", "", "", "", false},
+		{"'/a/spindle statusline", "", "", "", false},
+		{"printf hi", "", "", "", false},
+		{"spindle status --line", "", "", "", false},
+		{"my-spindle statusline", "", "", "", false},
+		{"node /h/line.js statusline", "", "", "", false},
+	} {
+		bin, rest, ok := SelfCommand(tc.cmd, tc.exe)
+		if bin != tc.bin || rest != tc.rest || ok != tc.ok {
+			t.Errorf("SelfCommand(%q, %q) = %q, %q, %v; want %q, %q, %v", tc.cmd, tc.exe, bin, rest, ok, tc.bin, tc.rest, tc.ok)
 		}
 	}
 }
@@ -120,10 +132,17 @@ func TestWrappedEnvSetPrintsNothing(t *testing.T) {
 func TestStdinReadBounded(t *testing.T) {
 	pr, pw := io.Pipe()
 	defer pw.Close()
-	go pw.Write([]byte("abc"))
+	// "abc" is ready at once; the pipe then blocks forever.
 	start := time.Now()
-	got := readStdin(pr, 100*time.Millisecond)
+	got := readStdin(io.MultiReader(strings.NewReader("abc"), pr), 100*time.Millisecond)
 	if string(got) != "abc" || time.Since(start) > 2*time.Second {
 		t.Fatalf("got %q after %s", got, time.Since(start))
+	}
+}
+
+func TestStdinReadCapped(t *testing.T) {
+	got := readStdin(strings.NewReader(strings.Repeat("x", stdinMax+5000)), 2*time.Second)
+	if len(got) != stdinMax {
+		t.Fatalf("read %d bytes, want %d", len(got), stdinMax)
 	}
 }

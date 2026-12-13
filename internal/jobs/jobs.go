@@ -56,19 +56,19 @@ var Admit func(ctx context.Context, j *Job) error
 // usage and ExitCode are recorded, and only when the child ran (PID > 0): a
 // job that was denied, stopped while queued, or failed to start has no cost to
 // record. A panic in it is recovered, and a call that
-// runs longer than onExitWait is abandoned, so it never blocks recording.
+// runs longer than hookWait is abandoned, so it never blocks recording.
 var OnExit func(j *Job)
 
 // startHook, when non-nil, is called by Start while it holds the job lock,
 // after the supervisor started and before its pid is recorded. Tests only.
 var startHook func(jobsDir, id string)
 
-// onExitWait bounds how long the supervisor waits for OnExit or OnIdle.
+// hookWait bounds how long the supervisor waits for OnExit or OnIdle.
 // Tests lower it.
-var onExitWait = 2 * time.Second
+var hookWait = 2 * time.Second
 
-// onExitLog receives the message for a panic in OnExit, OnIdle or IdleAfter.
-var onExitLog io.Writer = os.Stderr
+// hookLog receives the message for a panic in OnExit, OnIdle or IdleAfter.
+var hookLog io.Writer = os.Stderr
 
 func defaultSupervisorCommand(jobsDir, id string) (*exec.Cmd, error) {
 	exe, err := os.Executable()
@@ -240,12 +240,12 @@ func Supervise(ctx context.Context, jobsDir, id string) int {
 }
 
 // callHook runs the hook fn, named name in a panic message, on a copy of
-// job. It recovers a panic and gives up after onExitWait, so the supervisor
+// job. It recovers a panic and gives up after hookWait, so the supervisor
 // can always finish.
 func callHook(name string, fn func(*Job), job Job) {
 	select {
 	case <-callHookAsync(name, fn, job):
-	case <-time.After(onExitWait):
+	case <-time.After(hookWait):
 	}
 }
 
@@ -257,7 +257,7 @@ func callHookAsync(name string, fn func(*Job), job Job) <-chan struct{} {
 		defer close(done)
 		defer func() {
 			if r := recover(); r != nil {
-				fmt.Fprintf(onExitLog, "spindle: %s panicked for %s: %v\n", name, job.ID, r)
+				fmt.Fprintf(hookLog, "spindle: %s panicked for %s: %v\n", name, job.ID, r)
 			}
 		}()
 		fn(&job)

@@ -123,6 +123,22 @@ func UserFile() (string, error) {
 	return filepath.Join(dir, "spindle", "config.toml"), nil
 }
 
+// WrappedCommand returns the command of the last user-file
+// [[statusline.wrapped]] entry for settings. ok is false when there is none;
+// err is the error reading the user file.
+func WrappedCommand(settings string) (command string, ok bool, err error) {
+	entries, err := UserStatusline()
+	if err != nil {
+		return "", false, err
+	}
+	for i := len(entries) - 1; i >= 0; i-- {
+		if entries[i].Settings == settings {
+			return entries[i].Command, true, nil
+		}
+	}
+	return "", false, nil
+}
+
 // UserStatusline returns the [[statusline.wrapped]] entries of the user file
 // in file order; readers take the last match. A missing file returns nil, nil.
 // It reads no other layer and ignores every other key (Load checks those).
@@ -176,7 +192,8 @@ func sources(chosen map[srcKey]string) []Source {
 
 // applyData decodes one layer, merges it into c, rejects keys nothing
 // consumed, and validates the merged result. user is true only for the user
-// file layer, the one layer allowed to set [processes] and machine.systemd_scope.
+// file layer, the one layer allowed to set [processes], machine.systemd_scope
+// and [statusline].
 func (c *Config) applyData(name string, data []byte, chosen map[srcKey]string, user bool) error {
 	var l layer
 	md, err := toml.Decode(string(data), &l)

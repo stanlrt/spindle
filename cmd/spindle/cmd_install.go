@@ -6,6 +6,7 @@ import (
 	"os/exec"
 
 	"github.com/stanlrt/spindle/internal/cli"
+	"github.com/stanlrt/spindle/internal/harness/claudecode"
 	"github.com/stanlrt/spindle/internal/install"
 )
 
@@ -14,7 +15,7 @@ func init() {
 }
 
 func claudeRunner(ctx context.Context, stdout, stderr io.Writer) func(args ...string) error {
-	path, err := exec.LookPath("claude")
+	path, err := exec.LookPath(claudecode.CLI)
 	if err != nil {
 		return nil
 	}

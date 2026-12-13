@@ -4,6 +4,8 @@ package jobs
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -46,7 +48,8 @@ func TestBoundedTimeoutKillsGroup(t *testing.T) {
 }
 
 func TestBoundedStartFailureSignalsNothing(t *testing.T) {
-	if _, err := RunBounded(context.Background(), []string{"/nonexistent/binary"}, nil, nil, time.Second); err == nil {
-		t.Fatal("no error for a missing binary")
+	_, err := RunBounded(context.Background(), []string{"/nonexistent/binary"}, nil, nil, time.Second)
+	if !errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), "jobs: start /nonexistent/binary") {
+		t.Fatalf("start error not wrapped: %v", err)
 	}
 }

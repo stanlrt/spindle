@@ -145,3 +145,12 @@ func TestTreeCPUTicksSelf(t *testing.T) {
 		t.Fatal("treeCPUTicks not ok on linux")
 	}
 }
+
+func TestFdinfoHasLock(t *testing.T) {
+	if !fdinfoHasLock("pos:\t0\nflags:\t02\nmnt_id:\t29\nino:\t55\nlock:\t1: FLOCK  ADVISORY  WRITE 9 00:1f:55 0 EOF\n") {
+		t.Error("lock line not found")
+	}
+	if fdinfoHasLock("pos:\t0\nflags:\t02\nino:\t55\n") || fdinfoHasLock("") {
+		t.Error("lock reported without a lock line")
+	}
+}

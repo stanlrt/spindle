@@ -59,7 +59,9 @@ opts=()
 
 "$bin_dir/spindle" install ${opts[@]+"${opts[@]}"} ${plugin_args[@]+"${plugin_args[@]}"}
 
-if [ -z "$dry_run" ]; then
+if [ -n "$dry_run" ]; then
+  echo "note: paths above use a temp build; the real install uses $prefix/spindle"
+else
   case ":$PATH:" in
     *":$prefix:"*) ;;
     *) echo "note: add $prefix to PATH" ;;

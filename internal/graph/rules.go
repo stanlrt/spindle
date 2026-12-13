@@ -311,11 +311,7 @@ func (w *walker) alert() *Alert {
 	}
 	for _, j := range w.in.Jobs {
 		if w.in.JobAlive[j.ID] && j.Idle != nil {
-			step := j.Step
-			if step == "" {
-				step = "job-" + j.ID
-			}
-			all = append(all, Alert{Kind: AlertIdle, Step: step, Reason: IdleReason(j)})
+			all = append(all, IdleAlert(j))
 		}
 	}
 	all = append(all, w.queued...)
@@ -330,6 +326,17 @@ func (w *walker) alert() *Alert {
 		return nil
 	}
 	return &all[best]
+}
+
+// IdleAlert is the idle alert for job j. Its step is the job's step, else
+// "job-<id>"; it is set even when j is not idle, so a caller can clear the
+// alert by step. The supervisor patch and the pass both build it here.
+func IdleAlert(j jobs.Job) Alert {
+	step := j.Step
+	if step == "" {
+		step = "job-" + j.ID
+	}
+	return Alert{Kind: AlertIdle, Step: step, Reason: IdleReason(j)}
 }
 
 // IdleReason is the alert reason for an idle job: when it went quiet (UTC)

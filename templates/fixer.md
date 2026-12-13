@@ -17,15 +17,15 @@ Every rail is binding. A dispatch that breaks one is wrong.
 - **Own files only.** Edit only the files the findings cite and the files the task owns. If another file needs a change, stop and report it.
 - **Scoped tests only.** Run the tests that cover the amended code and the tests a change could plausibly break. Never run the whole suite or whole-repo lint. If you cannot tell which tests cover a file, name that in the report.
 - **Ask, don't guess.** If a finding is unclear, stop and report `needs-context` with the exact question. Ask the human only through `spindle ask` (template `question`).
-- **Long commands run through spindle.** Run long commands, browsers and long-lived tools through `spindle run --step <step id> -- <cmd>`. The dispatch gives the step id. Use the worker count the brief or the step prints.
+- **Long commands run through spindle.** Run long commands, browsers and long-lived tools through `spindle run --step <step id> -- <cmd>`. The dispatch gives the step id. Wait for the job to end, then read its output. Use the worker count the brief or the step prints.
 - **Kill by PID only.** Stop a process only by the PID you recorded, or with `spindle stop`. Never use `pkill`, `killall`, or a name pattern.
-- **No lingering work.** Before you report, stop every job, shell and tagged process you started, and check that none still runs.
+- **No lingering work.** Before you report, stop every job, shell and tagged process you started, and check with `spindle jobs` that none still runs.
 - **Read-only helpers.** Search subagents you start are read-only.
-- **Advisor only when stuck.** Consult the advisor only for a decision you cannot make, a recurring error, or real doubt about correctness. Routine steps do not need it.
+- **Advisor only when stuck.** When the step sets `advisor: true`, consult the advisor only for a decision you cannot make, a recurring error, or real doubt about correctness. Routine steps do not need it.
 
 ## Verify the fix
 
-Re-run the tests that cover the amended code. Append the commands and the tail of their output to the report file. Reviewers do not re-run tests, so your report is the evidence.
+For a behavior bug, add or extend a test that fails before the fix, when the brief has test steps. Re-run the tests that cover the amended code. Append the commands and the tail of their output to the report file. Reviewers do not re-run tests, so your report is the evidence.
 
 ## Self-review
 
@@ -62,10 +62,10 @@ Do not write `[[finding]]` entries; those belong to reviewers. The body states w
 ```report
 +++
 status = "done-with-concerns"
-files_changed = ["internal/example/example.go"]
+files_changed = ["src/example.ext"]
 tests = """
 $ run the covering test command from the brief
-ok  example  0.011s
+3 passed, 0 failed
 """
 concerns = ["Finding 2 (minor): the suggested rename would break the exported name; kept the name and noted it here."]
 +++

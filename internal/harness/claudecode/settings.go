@@ -14,10 +14,34 @@ import (
 	"strings"
 
 	"github.com/stanlrt/spindle/internal/state"
+	"github.com/stanlrt/spindle/internal/statusline"
 )
 
 const PluginKey = "spindle@spindle"
-const AllowRule = "Bash(spindle *)"
+
+// CLI is the name of the harness command-line tool.
+const CLI = "claude"
+
+// AllowRules are the permission rules install adds. They cover only the
+// spindle subcommands that read state or record bookkeeping. `spindle run`
+// is left out because `spindle run -- <cmd>` runs any command; `spindle
+// install` and `spindle doctor --fix` are left out because they edit user
+// settings. A trailing " *" also matches the bare command; the doctor rule
+// has none, so `spindle doctor --fix` still prompts. Change the list here
+// only; install prints it as the consent line.
+var AllowRules = []string{
+	"Bash(spindle status *)",
+	"Bash(spindle next *)",
+	"Bash(spindle done *)",
+	"Bash(spindle check *)",
+	"Bash(spindle check-ask *)",
+	"Bash(spindle template *)",
+	"Bash(spindle ask *)",
+	"Bash(spindle jobs *)",
+	"Bash(spindle doctor)",
+	"Bash(spindle plan check *)",
+	"Bash(spindle statusline *)",
+}
 
 var LegacyPlugins = []string{"superpowers", "superpowers-custom"}
 
@@ -25,9 +49,14 @@ var LegacyPlugins = []string{"superpowers", "superpowers-custom"}
 // the user has none. Change the default here only.
 const DefaultRefreshSeconds = 15
 
-// SettingsPath is $CLAUDE_CONFIG_DIR/settings.json, else <home>/.claude/settings.json.
+// SettingsPath is $CLAUDE_CONFIG_DIR/settings.json, else
+// <home>/.claude/settings.json. A relative CLAUDE_CONFIG_DIR is made absolute
+// against the working directory, so every path spindle stores is absolute.
 func SettingsPath(getenv func(string) string, home string) string {
 	if d := getenv("CLAUDE_CONFIG_DIR"); d != "" {
+		if abs, err := filepath.Abs(d); err == nil {
+			d = abs
+		}
 		return filepath.Join(d, "settings.json")
 	}
 	return filepath.Join(home, ".claude", "settings.json")
@@ -46,13 +75,16 @@ func SettingsFiles(getenv func(string) string, home, repoRoot string) []string {
 }
 
 // DisableHint is the command that disables the plugin key.
-func DisableHint(key string) string { return "claude plugin disable " + key }
+func DisableHint(key string) string { return CLI + " plugin disable " + key }
 
 // MarketplaceAddArgs are the claude arguments that add a marketplace source.
 func MarketplaceAddArgs(src string) []string { return []string{"plugin", "marketplace", "add", src} }
 
 // InstallArgs are the claude arguments that install the spindle plugin.
 func InstallArgs() []string { return []string{"plugin", "install", PluginKey} }
+
+// EnableArgs are the claude arguments that enable the installed spindle plugin.
+func EnableArgs() []string { return []string{"plugin", "enable", PluginKey} }
 
 // LegacyKeys lists the enabled keys whose part before '@' is in LegacyPlugins, sorted.
 func LegacyKeys(enabled map[string]bool) []string {
@@ -383,33 +415,22 @@ func (s *Settings) UnsetStatusLineRefresh(seconds int) bool {
 	return true
 }
 
-// ShowsSpindle: the statusLine command runs a binary named "spindle" (the
-// plugin shim) or named like exe, and passes " statusline" after it. The
-// directory is not compared, so a moved or upgraded install still matches.
-// An empty exe matches only the name "spindle". Install and doctor both use it.
+// SpindleStatusline parses the statusLine command with
+// statusline.SelfCommand: ok when it runs spindle's statusline, with the
+// binary path and the text after it.
+func (s *Settings) SpindleStatusline(exe string) (bin, rest string, ok bool) {
+	_, command, has := s.StatusLine()
+	if !has {
+		return "", "", false
+	}
+	return statusline.SelfCommand(command, exe)
+}
+
+// ShowsSpindle reports whether the statusLine command runs spindle's
+// statusline (see statusline.SelfCommand). Install and doctor both use it.
 func (s *Settings) ShowsSpindle(exe string) bool {
-	_, command, ok := s.StatusLine()
-	if !ok {
-		return false
-	}
-	command = strings.TrimSpace(command)
-	var bin, rest string
-	if strings.HasPrefix(command, "'") {
-		end := strings.Index(command[1:], "'")
-		if end < 0 {
-			return false
-		}
-		bin, rest = command[1:1+end], command[2+end:]
-	} else {
-		bin, rest, _ = strings.Cut(command, " ")
-		rest = " " + rest
-	}
-	name := filepath.Base(bin)
-	if name != "spindle" && (exe == "" || name != filepath.Base(exe)) {
-		return false
-	}
-	f := strings.Fields(rest)
-	return len(f) > 0 && f[0] == "statusline" && strings.HasPrefix(rest, " ")
+	_, _, ok := s.SpindleStatusline(exe)
+	return ok
 }
 
 // EnabledPlugins returns the enabledPlugins members that hold a boolean.

@@ -111,7 +111,7 @@ re-declare it.
 | `graph.AlertIdle` (= `"idle"`), `graph.IdleReason` | const, func | 5 | 6, 7 |
 | `status.FindRoot` | func | 6 | 10 |
 | `status.PatchJobAlert`, `status.InstallJobAlerts` | funcs | 7 | `cmd_jobalert.go` |
-| `claudecode.PluginKey`, `AllowRule` (= `"Bash(spindle *)"`), `LegacyPlugins`, `DefaultRefreshSeconds` (= 15), `SettingsPath`, `SettingsFiles`, `Load`, `Settings` (incl. `ShowsSpindle`, refresh get/set/unset), `LegacyKeys`, `SessionDir`, `DisableHint`, `MarketplaceAddArgs`, `InstallArgs` | consts, funcs | 8 | 10 (wiring), 11, 24 |
+| `claudecode.PluginKey`, `CLI` (= `"claude"`), `AllowRules` (read-only and bookkeeping subcommands; not `run`, `install`, `doctor --fix`), `LegacyPlugins`, `DefaultRefreshSeconds` (= 15), `SettingsPath`, `SettingsFiles`, `Load`, `Settings` (incl. `ShowsSpindle`, refresh get/set/unset), `LegacyKeys`, `SessionDir`, `DisableHint`, `MarketplaceAddArgs`, `InstallArgs` | consts, funcs | 8 | 10 (wiring), 11, 24 |
 | `statusline.WrappedEnv` (= `"SPINDLE_STATUS_WRAPPED"`), `statusline.SessionDirFunc` | const, type | 10 | — |
 | `doctor.Finding`, `doctor.Check`, `doctor.Fix`, `doctor.DoctorCommand` | types, func | 12 | 24 |
 | `claudecode.DoctorChecks`, `claudecode.RefreshFix` | funcs | 24 | `cmd_doctor.go` |
@@ -583,7 +583,7 @@ lock its own job held. Tier: **Opus** (path `internal/jobs`, user decision 4).
 id = "3"
 files = ["internal/jobs/waits.go", "internal/jobs/waits_linux.go", "internal/jobs/waits_other.go", "internal/jobs/waits_test.go"]
 produces = ["jobs.WaitsOn", "jobs.treeCPUTicks"]
-test = "GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test -count=1 -run 'Waits|Locks|CPUTicks' ./internal/jobs/"
+test = "GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test -count=1 -run 'Waits|Locks|CPUTicks|Fdinfo' ./internal/jobs/"
 risk = ["parsing-semantics", "platform-specific", "process-control"]
 ```
 
@@ -1294,7 +1294,7 @@ Spec §9 (settings paths, `CLAUDE_CONFIG_DIR`), §10.2. Tier: Sonnet.
 ```spindle-task
 id = "8"
 files = ["internal/harness/claudecode/settings.go", "internal/harness/claudecode/session.go", "internal/harness/claudecode/settings_test.go"]
-produces = ["claudecode.PluginKey", "claudecode.AllowRule", "claudecode.LegacyPlugins", "claudecode.DefaultRefreshSeconds", "claudecode.DisableHint", "claudecode.MarketplaceAddArgs", "claudecode.InstallArgs", "claudecode.SettingsPath", "claudecode.SettingsFiles", "claudecode.Load", "claudecode.Settings", "claudecode.LegacyKeys", "claudecode.SessionDir"]
+produces = ["claudecode.PluginKey", "claudecode.CLI", "claudecode.AllowRules", "claudecode.LegacyPlugins", "claudecode.DefaultRefreshSeconds", "claudecode.DisableHint", "claudecode.MarketplaceAddArgs", "claudecode.InstallArgs", "claudecode.SettingsPath", "claudecode.SettingsFiles", "claudecode.Load", "claudecode.Settings", "claudecode.LegacyKeys", "claudecode.SessionDir"]
 test = "GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test -count=1 ./internal/harness/claudecode/"
 risk = ["parsing-semantics"]
 ```
@@ -1305,6 +1305,9 @@ risk = ["parsing-semantics"]
 
 ```go
 const PluginKey = "spindle@spindle"
+// AllowRules: as built, a []string var of read-only and bookkeeping rules
+// (see internal/harness/claudecode/settings.go); the broad rule below was
+// replaced in the final fix wave because it also allowed `spindle run -- <cmd>`.
 const AllowRule = "Bash(spindle *)"
 var LegacyPlugins = []string{"superpowers", "superpowers-custom"}
 
@@ -1775,7 +1778,7 @@ Tier: Sonnet.
 id = "11"
 files = ["internal/install/install.go", "internal/install/install_test.go", "cmd/spindle/cmd_install.go"]
 produces = ["install.InstallCommand"]
-consumes = ["claudecode.Load", "claudecode.Settings", "claudecode.AllowRule", "claudecode.PluginKey", "claudecode.SettingsPath", "claudecode.LegacyKeys", "claudecode.DisableHint", "claudecode.MarketplaceAddArgs", "claudecode.InstallArgs", "claudecode.DefaultRefreshSeconds", "config.UserFile"]
+consumes = ["claudecode.Load", "claudecode.Settings", "claudecode.AllowRules", "claudecode.CLI", "claudecode.PluginKey", "claudecode.SettingsPath", "claudecode.LegacyKeys", "claudecode.DisableHint", "claudecode.MarketplaceAddArgs", "claudecode.InstallArgs", "claudecode.DefaultRefreshSeconds", "config.UserFile"]
 test = "GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test -count=1 ./internal/install/"
 risk = ["security"]
 ```
@@ -1784,7 +1787,9 @@ risk = ["security"]
 - Consumes: Task 8 API (`Load`, `Settings` methods including `ShowsSpindle`,
   `SetStatusLineRefresh`, `DisableHint`, `MarketplaceAddArgs`, `InstallArgs`,
   `DefaultRefreshSeconds`); `config.UserFile` (Task 2).
-- Produces: `func InstallCommand() cli.Command` (name `install`) and
+- Produces: `func InstallCommand(claude func(ctx context.Context, stdout, stderr io.Writer) func(args ...string) error) cli.Command`
+  (name `install`; cmd/spindle passes the harness CLI runner, nil when the
+  CLI is not on PATH) and
 
 ```go
 type Env struct {
@@ -1808,7 +1813,9 @@ Decisions:
   No planned change: print `spindle install: nothing to do`.
 - `quote(s)` wraps s in single quotes; a `'` inside s is an error.
 - Changes, in order:
-  1. `+ allow Bash(spindle *) in <settings>` when `!HasAllow(AllowRule)`.
+  1. `+ allow <each missing rule of AllowRules> in <settings>: agents run these
+     spindle commands without a prompt; spindle run, spindle install and
+     spindle doctor --fix still prompt`, listing only the rules it adds.
   2. Statusline: none → `+ statusline: <quote(exe)> statusline`;
      `ShowsSpindle(exe)` → nothing; any other command →
      `+ wrap statusline <old command>`: append to `config.UserFile()` (create
@@ -3332,8 +3339,10 @@ worktree, with a binary built from this branch into a temp prefix.
 2. Install, with this machine's rules passed in (the script ships none):
    `SPINDLE_GO_LOCK=/tmp/go-heavy.lock GOFLAGS=-p=1 GOMAXPROCS=2 ./install.sh --prefix <tmp>/bin --dry-run`
    prints the planned
-   changes and changes nothing; with `--yes` on a test `CLAUDE_CONFIG_DIR`
-   copy, the settings gain the allow rule, the wrapped statusline and
+   changes and changes nothing; with `--yes`, run with both
+   `CLAUDE_CONFIG_DIR=<tmp>/claude` (a copy of the real settings) and
+   `XDG_CONFIG_HOME=<tmp>/xdg`, so the real user config is never written;
+   the settings gain the allow rules, the wrapped statusline and
    `refreshInterval` 15 (with the notice), and the user config gains the
    `[[statusline.wrapped]]` block with its earlier content intact.
    `spindle doctor --fix statusline-refresh` removes the refresh again.
@@ -3351,8 +3360,10 @@ worktree, with a binary built from this branch into a temp prefix.
    `.spindle/spindle.toml`; in the scratch run, start
    `spindle run --step <id> -- flock F bash -c 'flock F sleep 120'` (F a
    scratch file, never `/tmp/go-heavy.lock`); within about 90 s, without
-   running `spindle next`, the statusline shows
-   `⌛ idle: ... held by pid <n> (flock), inside this job`. Stop the job with
+   running `spindle next`, the statusline shows `⌛ idle` (the reason shows
+   only when the harness passes a `COLUMNS` of 80 or more), and
+   `spindle next` shows the job's wait line with
+   `(idle: ... held by pid <n> (flock), inside this job)`. Stop the job with
    `spindle stop <job>` (by its recorded PID). The alert clears.
 6. Record each result, pass or fail, in `.superpowers/sdd/progress.md`; a
    failed hook fact becomes an issue and an Open-readings update before the
