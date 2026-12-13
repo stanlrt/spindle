@@ -56,6 +56,7 @@ type layer struct {
 type layerMachine struct {
 	MinFreeMB      *int     `toml:"min_free_mb"`
 	MaxCPUPressure *float64 `toml:"max_cpu_pressure"`
+	MaxWriters     *int     `toml:"max_writers"`
 	Contain        string   `toml:"contain"`
 	SystemdScope   *bool    `toml:"systemd_scope"`
 }
@@ -314,7 +315,7 @@ func capKey(harness, key string) string {
 func (ld *loader) apply(idx int, name string, l *layer, md *toml.MetaData) error {
 	c := ld.c
 	if idx > 1 {
-		for _, key := range [][]string{{"processes"}, {"machine", "systemd_scope"}, {"machine", "contain"}, {"statusline"}, {"harness"}} {
+		for _, key := range [][]string{{"processes"}, {"machine", "systemd_scope"}, {"machine", "contain"}, {"machine", "max_writers"}, {"statusline"}, {"harness"}} {
 			if md.IsDefined(key...) {
 				return fmt.Errorf("%s: user config only", strings.Join(key, "."))
 			}
@@ -356,6 +357,7 @@ func (ld *loader) apply(idx int, name string, l *layer, md *toml.MetaData) error
 
 	pick(md, &c.Machine.MinFreeMB, l.Machine.MinFreeMB, "machine", "min_free_mb")
 	pick(md, &c.Machine.MaxCPUPressure, l.Machine.MaxCPUPressure, "machine", "max_cpu_pressure")
+	pick(md, &c.Machine.MaxWriters, l.Machine.MaxWriters, "machine", "max_writers")
 	if md.IsDefined("machine", "contain") {
 		switch l.Machine.Contain {
 		case ContainAuto, ContainOn, ContainOff:
@@ -484,6 +486,7 @@ func (ld *loader) applyHarnesses(idx int, l *layer, md *toml.MetaData) error {
 		var raw struct {
 			Tiers        map[string]toml.Primitive `toml:"tiers"`
 			Capabilities CapOverrides              `toml:"capabilities"`
+			AgentType    string                    `toml:"agent_type"`
 		}
 		if err := md.PrimitiveDecode(l.Harnesses[h], &raw); err != nil {
 			return fmt.Errorf("harnesses.%s: %w", h, err)
@@ -506,6 +509,9 @@ func (ld *loader) applyHarnesses(idx int, l *layer, md *toml.MetaData) error {
 			entry.Tiers = map[string]TierModel{}
 		}
 		maps.Copy(entry.Tiers, tiers)
+		if md.IsDefined("harnesses", h, "agent_type") {
+			entry.AgentType = raw.AgentType
+		}
 		for _, ck := range capKeys {
 			if v := *ck.field(&raw.Capabilities); v != nil {
 				*ck.field(&entry.Capabilities) = v
@@ -888,6 +894,9 @@ func (c *Config) validate() error {
 	}
 	if v := c.Machine.MinFreeMB; v != nil && *v <= 0 {
 		return fmt.Errorf("machine.min_free_mb must be positive, got %d", *v)
+	}
+	if v := c.Machine.MaxWriters; v != nil && *v <= 0 {
+		return fmt.Errorf("machine.max_writers must be positive, got %d", *v)
 	}
 	if v := c.Machine.MaxCPUPressure; v != nil && (*v <= 0 || *v > 100) {
 		return fmt.Errorf("machine.max_cpu_pressure must be in (0, 100], got %v", *v)

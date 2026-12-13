@@ -64,6 +64,12 @@ type HarnessCaps struct {
 	NestedSearch bool
 }
 
+// AgentType returns the dispatch agent type for harness, from its merged
+// [harnesses.<harness>] agent_type. An unknown harness returns "".
+func (c *Config) AgentType(harness string) string {
+	return c.Harnesses[harness].AgentType
+}
+
 // HarnessCaps is the single read point for harness capabilities: all false,
 // then each key a layer set in [harnesses.<harness>.capabilities], in layer
 // order. The built-in layer is the adapter's declaration.
@@ -136,6 +142,9 @@ const (
 type Machine struct {
 	MinFreeMB      *int     `toml:"min_free_mb"`
 	MaxCPUPressure *float64 `toml:"max_cpu_pressure"`
+	// MaxWriters caps how many writers run at once. Only the built-in and user
+	// layers may set it; it must be positive.
+	MaxWriters *int `toml:"max_writers"`
 	// Contain controls whether a job runs in a resource-contained scope:
 	// auto probes at job start, on probes and warns when containment is
 	// unavailable, off skips it. Only the built-in and user layers may set it.

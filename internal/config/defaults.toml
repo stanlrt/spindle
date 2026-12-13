@@ -12,6 +12,10 @@ ui_text           = "fast"
 ui_vision         = "strong"
 plan_consultant   = "strong"
 
+# agent_type "claude": the general-purpose type refuses to write .md reports.
+[harnesses.claude-code]
+agent_type = "claude"
+
 [harnesses.claude-code.tiers]
 fast   = "haiku"
 mid    = "sonnet"
