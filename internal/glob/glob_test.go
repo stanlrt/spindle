@@ -54,10 +54,29 @@ func TestMatch(t *testing.T) {
 		{"go.mod", "x/go.mod", false},
 		// malformed pattern never matches
 		{"[", "a", false},
+		// a literal name with wildcard characters matches itself
+		{"app/[id]/page.tsx", "app/[id]/page.tsx", true},
+		{"app/[id]/page.tsx", "app/i/page.tsx", true},
+		{"app/[id]", "app/[id]/page.tsx", true},
 	}
 	for _, tt := range tests {
 		if got := Match(tt.pattern, tt.path); got != tt.want {
 			t.Errorf("Match(%q, %q) = %v, want %v", tt.pattern, tt.path, got, tt.want)
+		}
+	}
+}
+
+func TestLiteralPathspec(t *testing.T) {
+	tests := []struct {
+		in, want string
+	}{
+		{"app/[id]/page.tsx", ":(literal)app/[id]/page.tsx"},
+		{"*.md", ":(literal)*.md"},
+		{"plain/path.go", ":(literal)plain/path.go"},
+	}
+	for _, tt := range tests {
+		if got := LiteralPathspec(tt.in); got != tt.want {
+			t.Errorf("LiteralPathspec(%q) = %q, want %q", tt.in, got, tt.want)
 		}
 	}
 }
@@ -90,7 +109,7 @@ func TestPathspecMatchesGit(t *testing.T) {
 	t.Setenv("GIT_COMMITTER_EMAIL", "t@example.com")
 
 	dir := t.TempDir()
-	files := []string{"sub", "sub.txt", "lib/a.go", "lib/x/b.md", "d/sub/z.go", "docs/a/x.txt", "docs/top.md", "README.md", "x/y/c.md", "ab/c", "a1", "a/b", "a/q/r/b", "x/y/c1.go"}
+	files := []string{"sub", "sub.txt", "lib/a.go", "lib/x/b.md", "d/sub/z.go", "docs/a/x.txt", "docs/top.md", "README.md", "x/y/c.md", "ab/c", "a1", "a/b", "a/q/r/b", "x/y/c1.go", "app/[id]/page.tsx", "app/i/page.tsx"}
 	for _, f := range files {
 		p := filepath.Join(dir, filepath.FromSlash(f))
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -107,7 +126,7 @@ func TestPathspecMatchesGit(t *testing.T) {
 		}
 	}
 
-	for _, pattern := range []string{"lib", "lib/", "sub", "docs/**", "**/*.md", "lib/**", "*.md", "", "a*", "a?", "a/**/b", "**", "x/**/c.md", "x/y/c?.go", "x/y/c[0-9].go", "d/sub", "docs"} {
+	for _, pattern := range []string{"lib", "lib/", "sub", "docs/**", "**/*.md", "lib/**", "*.md", "", "a*", "a?", "a/**/b", "**", "x/**/c.md", "x/y/c?.go", "x/y/c[0-9].go", "d/sub", "docs", "app/[id]/page.tsx", "app/[id]"} {
 		cmd := exec.Command("git", "-C", dir, "ls-files", "-z", "--", ToPathspec(pattern))
 		out, err := cmd.Output()
 		if err != nil {

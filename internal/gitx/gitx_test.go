@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stanlrt/spindle/internal/glob"
 	"github.com/stanlrt/spindle/internal/workspace"
 )
 
@@ -219,6 +220,37 @@ func TestDiffHelpers(t *testing.T) {
 	}
 	if n != 3 {
 		t.Errorf("DiffNumstatLines with binary = %d, want 3", n)
+	}
+}
+
+// Literal file paths with wildcard characters select only that file, and a
+// pathspec that already carries magic is passed to git unchanged.
+func TestDiffNamesLiteralAndMagicPathspecs(t *testing.T) {
+	r := newRepo(t)
+	ctx := context.Background()
+	base := runGit(t, r.Root, "rev-parse", "HEAD^{tree}")
+
+	writeFile(t, filepath.Join(r.Root, "app", "[id]", "page.tsx"), "page\n")
+	writeFile(t, filepath.Join(r.Root, "app", "i", "page.tsx"), "other\n")
+	writeFile(t, filepath.Join(r.Root, "new.go"), "package x\n")
+	runGit(t, r.Root, "add", "-A")
+	runGit(t, r.Root, "commit", "-q", "-m", "brackets")
+	head := runGit(t, r.Root, "rev-parse", "HEAD^{tree}")
+
+	names, err := r.DiffNames(ctx, base, head, glob.LiteralPathspec("app/[id]/page.tsx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(names, ",") != "app/[id]/page.tsx" {
+		t.Errorf("DiffNames literal = %q, want only app/[id]/page.tsx", names)
+	}
+
+	names, err = r.DiffNames(ctx, base, head, ":(glob)*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(names, ",") != "new.go" {
+		t.Errorf("DiffNames magic pathspec = %q, want new.go", names)
 	}
 }
 

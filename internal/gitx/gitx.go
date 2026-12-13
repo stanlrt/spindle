@@ -80,13 +80,19 @@ func (r *Repo) CurrentBranch(ctx context.Context) (string, error) {
 	return name, nil
 }
 
-// pathArgs appends "--" and the glob pathspecs when paths are given.
+// pathArgs appends "--" and the pathspecs when paths are given. A path that
+// already carries pathspec magic (":(") is passed unchanged; any other is a
+// glob pattern and goes through glob.ToPathspec.
 func pathArgs(args []string, paths []string) []string {
 	if len(paths) == 0 {
 		return args
 	}
 	args = append(args, "--")
 	for _, p := range paths {
+		if strings.HasPrefix(p, ":(") {
+			args = append(args, p)
+			continue
+		}
 		args = append(args, glob.ToPathspec(p))
 	}
 	return args

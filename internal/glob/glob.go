@@ -15,14 +15,19 @@ import (
 // segment matches zero or more path segments, except a trailing "**" that
 // needs at least one segment (so "docs/**" matches docs/x but not docs). "*"
 // and "?" match within one segment, and wildcard patterns do not match
-// below a directory ("a*" does not match ab/c).
+// below a directory ("a*" does not match ab/c). Git checks a literal name
+// first, so a pattern equal to p, or to a leading directory of p, matches
+// before the wildcard rules apply: "app/[id]/page.tsx" matches that file.
 func Match(pattern, p string) bool {
 	if pattern == "" {
 		return true
 	}
+	base := strings.TrimSuffix(pattern, "/")
+	if p == base || strings.HasPrefix(p, base+"/") {
+		return true
+	}
 	if !strings.ContainsAny(pattern, `*?[\`) {
-		base := strings.TrimSuffix(pattern, "/")
-		return p == base || strings.HasPrefix(p, base+"/")
+		return false
 	}
 	return matchSegments(split(pattern), split(p))
 }
@@ -65,4 +70,11 @@ func matchSegments(pat, segs []string) bool {
 // applies the same rules as Match, literal names and the empty pattern included.
 func ToPathspec(pattern string) string {
 	return ":(glob)" + pattern
+}
+
+// LiteralPathspec returns path as a git pathspec with the :(literal) magic,
+// so git matches the name exactly, wildcard characters included. File paths
+// use it; config patterns use ToPathspec.
+func LiteralPathspec(path string) string {
+	return ":(literal)" + path
 }
