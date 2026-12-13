@@ -1,0 +1,12 @@
+# Known failures of the current engine (roadmap rule 9).
+# The list only shrinks: TestKnownFailingStillFail fails when an entry stops reproducing.
+# id | invariant | features | detail | seed | ref
+W1-a | stuck | drop-orphan | uncommitted paths | - | refactor-report.md "Known-failing for the statechart PR": W1 limit (a)
+W1-N1 | stuck | undeclared+drop | uncommitted paths | - | refactor-report.md "Known-failing for the statechart PR": W1 N1
+W1-N2 | pass-error | git-fault | * | - | refactor-report.md "Known-failing for the statechart PR": W1 N2
+final-multiwave | stuck | - | uncommitted paths | - | fuzz find A: multi-wave commit loss, only final/commit-<FixWaves> is committed (fix in the claude-code-min PR)
+final-multiwave-g53 | stuck | - | uncommitted paths | - | fuzz find A: multi-wave commit loss, graph seed 53 (fix in the claude-code-min PR)
+final-blocked-wave | stuck | - | uncommitted paths | - | fuzz find B: a blocked final fix wave's writes are never committed (fix in the claude-code-min PR)
+final-blocked-wave-g1 | stuck | - | uncommitted paths | - | fuzz find B: blocked fix wave writes, graph seed 1 (fix in the claude-code-min PR)
+final-blocked-wave-g2 | stuck | - | uncommitted paths | - | fuzz find B: blocked fix wave writes, graph seed 2 (fix in the claude-code-min PR)
+check-ask-finish | check-ask | - | no ids while finish | - | check-ask-finish
