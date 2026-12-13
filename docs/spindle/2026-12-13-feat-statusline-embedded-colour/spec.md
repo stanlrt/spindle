@@ -51,9 +51,9 @@ Plan: docs/spindle/2026-12-13-feat-statusline-embedded-colour/plan.md
     25 %, cyan (36) from 25 % to 89 %, green (32) from 90 %; empty cells grey;
     `◆` batch blue (34); agents green (32); jobs yellow (33); `→` next dim (2); cost
     magenta (35); `·` separators grey (90).
-  - Done `✓ spindle done` / `✓ done`, green. Abandoned `✗ spindle abandoned`
-    / `✗ abandoned`, grey. Needs-you `◉ spindle needs you: <reason>` /
-    `◉ needs you`, red. Idle and late `⧗`, queued `‖`, yellow. No glyph has an emoji form.
+  - Done `✓ spindle done` / `✓ done`, bold green (`1;32`). Abandoned `✕ spindle abandoned`
+    / `✕ abandoned`, grey. Needs-you `◉ spindle needs you: <reason>` /
+    `◉ needs you`, red. Idle and late `⧗`, queued `⏵⏵`, yellow. No glyph has an emoji form.
   - Drop order as width shrinks: cost, next, batch, bar. Percent, running and
     alerts always stay. Width fitting measures the text without colour codes.
   - ASCII fallback: spinner `| / - \`, bar `#` and `-`, agent `*`, job `%`,

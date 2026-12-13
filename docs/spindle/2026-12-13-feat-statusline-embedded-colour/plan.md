@@ -129,14 +129,14 @@ Decisions, all in `internal/status/render.go` (`RenderLine`, `normalLine`,
   (`●7`, `■2`; narrow joins the kinds with a space: `●2 ■1`). A kind with
   none is left out. Nothing running: `○`. No word in any tier. ASCII: agent
   `*`, job `%`, none `o`.
-- Glyphs: done `✓` (ASCII `+`), abandoned `✗` (`x`), needs-you `◉` (`!`),
-  idle and late `⧗` (`~`), queued `‖` (`=`). Batch prefix `◆ ` (ASCII `# `),
+- Glyphs: done `✓` (ASCII `+`), abandoned `✕` (`x`), needs-you `◉` (`!`),
+  idle and late `⧗` (`~`), queued `⏵⏵` (`=`). Batch prefix `◆ ` (ASCII `# `),
   next prefix `→ ` (ASCII `> `). No glyph may have an emoji presentation.
 - Colours when `env.Color`: spinner cyan `\x1b[36m`; filled cells and the
   percent grey `\x1b[90m` below 25, cyan from 25 to 89, green `\x1b[32m`
   from 90; empty cells grey; batch blue `\x1b[34m`; agents green; jobs yellow `\x1b[33m`;
   nothing-running `○` grey; next dim `\x1b[2m`; cost magenta `\x1b[35m`; separators grey. Each
-  coloured part is `code + text + "\x1b[0m"`. Done line green, abandoned
+  coloured part is `code + text + "\x1b[0m"`. Done line bold green `\x1b[1;32m`, abandoned
   grey, alerts as today (needs-you red, others yellow).
 - Drop order as width shrinks: cost, next, batch, bar. Fit on the plain parts
   (`termwidth.Width` without codes), then colour the kept parts. `capRunes`
