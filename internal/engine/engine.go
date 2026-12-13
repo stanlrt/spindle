@@ -867,6 +867,9 @@ func runPass(ctx context.Context, root string, o Options, mark bool) (graph.Deci
 	if err := p.save(); err != nil {
 		return graph.Decision{}, err
 	}
+	if p.mark {
+		p.stopGuardNotes()
+	}
 	var d graph.Decision
 	for i := 0; ; i++ {
 		in, err := p.facts()
@@ -906,6 +909,8 @@ func runPass(ctx context.Context, root string, o Options, mark bool) (graph.Deci
 			}
 		}
 	}
+	// Writer admission runs in check too, so check sees what next marks.
+	graph.HoldWriters(&d, p.rs, maxWriters(p.cfg))
 	if p.mark {
 		if err := p.markRunning(&d); err != nil {
 			return graph.Decision{}, err
@@ -913,6 +918,14 @@ func runPass(ctx context.Context, root string, o Options, mark bool) (graph.Deci
 		p.writeStatus(&d, p.liveSteps(all))
 	}
 	return d, nil
+}
+
+// maxWriters is cfg.Machine.MaxWriters, else 2.
+func maxWriters(cfg *config.Config) int {
+	if cfg != nil && cfg.Machine.MaxWriters != nil {
+		return *cfg.Machine.MaxWriters
+	}
+	return 2
 }
 
 // liveSteps lists the command steps that have an alive job.

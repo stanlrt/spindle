@@ -377,6 +377,11 @@ func (w *World) Next() (graph.Decision, error) {
 			}
 		}
 	}
+	maxW := 2
+	if w.cfg != nil && w.cfg.Machine.MaxWriters != nil {
+		maxW = *w.cfg.Machine.MaxWriters
+	}
+	graph.HoldWriters(&d, w.run, maxW)
 	w.markRunning(&d)
 	return d, nil
 }
