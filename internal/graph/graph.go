@@ -67,6 +67,22 @@ type Decision struct {
 	// Alert is the most urgent nested state, nil when there is none.
 	Alert    *Alert
 	Progress Progress
+	// JobLines holds one fact per command step that waits on a live job:
+	// queued, idle or running. It is set beside the Waiting line.
+	JobLines []JobLine
+	// Held lists steps the engine holds back; the engine fills it, Decide
+	// never sets it.
+	Held []string
+}
+
+// JobLine is the fact behind a command step's wait line: the step, its live
+// job and the job's deadline. Queued is set for a queued job with the queue
+// reason in Reason; Idle holds what an idle job waits on.
+type JobLine struct {
+	Step, Job    string
+	Deadline     time.Time
+	Queued       bool
+	Reason, Idle string
 }
 
 // RunPhase is the stage of the earliest main-path rule whose condition is

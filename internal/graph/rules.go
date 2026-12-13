@@ -88,6 +88,8 @@ type walker struct {
 	queued []Alert
 	// held maps files to the work holding them, set by scheduleLeaves.
 	held map[string][]holder
+	// jobLines holds the facts behind command steps' wait lines.
+	jobLines []JobLine
 }
 
 func (w *walker) result() Decision {
@@ -100,7 +102,7 @@ func (w *walker) result() Decision {
 		// that nothing in flight can release: never wait forever on holds.
 		w.emit(w.humanAction("human/stuck", "no step is ready and nothing is running; blocked by: "+strings.Join(w.waiting, "; ")))
 	}
-	d := Decision{Ready: w.ready, Waiting: w.waiting, Phase: w.phase, Alert: w.alert(), Progress: w.progress()}
+	d := Decision{Ready: w.ready, Waiting: w.waiting, Phase: w.phase, Alert: w.alert(), Progress: w.progress(), JobLines: w.jobLines}
 	if len(d.Ready) > 0 {
 		d.Waiting = nil
 	}
@@ -205,14 +207,18 @@ func (w *walker) emit(a Action) {
 	w.seen[id] = true
 	if a.Step.Kind == model.StepKindCommand {
 		if j := w.aliveJob(id); j != nil {
+			line := JobLine{Step: id, Job: j.ID, Deadline: j.Deadline}
 			if w.in.JobState[j.ID] == jobs.StateQueued {
+				line.Queued, line.Reason = true, j.QueueReason
 				w.queued = append(w.queued, Alert{Kind: AlertQueued, Step: id, Reason: j.QueueReason})
 				w.wait(fmt.Sprintf("%s: queued (%s)", id, j.QueueReason))
 			} else if j.Idle != nil {
-				w.wait(fmt.Sprintf("%s: job %s running (idle: %s)", id, j.ID, idleWaitsOn(j.Idle)))
+				line.Idle = idleWaitsOn(j.Idle)
+				w.wait(fmt.Sprintf("%s: job %s running (idle: %s)", id, j.ID, line.Idle))
 			} else {
 				w.wait(fmt.Sprintf("%s: job %s running", id, j.ID))
 			}
+			w.jobLines = append(w.jobLines, line)
 			return
 		}
 		if n := w.in.InfraExits[id]; n >= 2 {
@@ -406,7 +412,12 @@ func (w *walker) auto(id, routine string, task model.TaskID) Action {
 
 func (w *walker) command(id string, task model.TaskID, cmd string) Action {
 	return Action{Step: model.Step{ID: id, Kind: model.StepKindCommand, Task: task, Statuses: commandStatuses,
-		Run: "spindle run --step " + id + " -- " + shellLine(w.in.Cfg.Commands.ShellArgv(runtime.GOOS), cmd)}}
+		Run: RunLine(id, w.in.Cfg.Commands.ShellArgv(runtime.GOOS), cmd)}}
+}
+
+// RunLine returns the command that runs cmd as step through spindle run.
+func RunLine(step string, shell []string, cmd string) string {
+	return "spindle run --step " + step + " -- " + shellLine(shell, cmd)
 }
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
@@ -430,6 +441,14 @@ func isPlainShellRune(r rune) bool {
 	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_./=:-", r)
 }
 
+// shortTree returns the first 8 characters of a tree hash.
+func shortTree(tree string) string {
+	if len(tree) > 8 {
+		return tree[:8]
+	}
+	return tree
+}
+
 func allFiles(p *plan.Plan) []string {
 	var out []string
 	for _, id := range p.Leaves() {
@@ -446,7 +465,8 @@ func (w *walker) control() {
 		id := j.ID
 		switch {
 		case in.JobAlive[id] && in.JobStale[id]:
-			w.emit(Action{Step: model.Step{ID: "job-" + id + "/stop", Kind: model.StepKindControl, Statuses: stoppedStatus, Reason: "stale"}})
+			w.emit(Action{Step: model.Step{ID: "job-" + id + "/stop", Kind: model.StepKindControl, Statuses: stoppedStatus,
+				Reason: "stale: files in the job's scope changed since its tree " + shortTree(j.Tree)}})
 		case in.JobState[id] == jobs.StateDeadlineMissed:
 			w.emit(Action{Step: model.Step{ID: "job-" + id + "/chase", Kind: model.StepKindControl, Statuses: stoppedStatus,
 				Reason: fmt.Sprintf("deadline missed for %s", j.Step)}})
