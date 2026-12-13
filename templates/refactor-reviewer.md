@@ -67,13 +67,14 @@ A clean branch is a valid result. Say what is well shaped, so no one changes goo
 
 ## Report
 
-Write the full report to the path the dispatch gives. Front matter holds `status`, `[[finding]]` entries and `[[declined]]` entries. Each finding has `severity`, `path`, optional `line`, optional `id` and `summary`. Each declined entry has `path` and `reason`. Do not write `files_changed`, `tests` or `concerns`.
+Write the full report to the path the dispatch gives. The report file is mandatory, and it overrides any rule to return findings in the hand-back. Front matter holds `status`, `[[finding]]` entries and `[[declined]]` entries. `friction` is optional: one line per friction the run hit, such as a slow lock or a truncated log. Each finding has `severity`, `path`, optional `line`, optional `id` and `summary`. Each declined entry has `path` and `reason`. Do not write `files_changed`, `tests` or `concerns`.
 
 The body holds a Well-shaped section, the evidence for each finding, and a refactor verdict: clean, fix the local items, or fix the local items and triage the declined ones.
 
 ```report
 +++
 status = "pass"
+friction = ["the mechanical search for consumers was slow on the full repository"]
 
 [[declined]]
 path = "src/engine"

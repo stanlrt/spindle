@@ -50,6 +50,7 @@ Each finding uses the reviewer front matter. `path` is the plan file. `line` is 
 ```report
 +++
 status = "fixed"
+friction = ["the plan file was read before the spec section it implements"]
 
 [[finding]]
 severity = "important"
@@ -63,4 +64,4 @@ Checked the plan against the repository. One finding: the risk tag for Task 3 is
 
 ## Return
 
-Return to the controller, under 15 lines: the status, the finding counts by severity, one line per `[[declined]]` entry if any, and the report path. Write the full report to the report path the brief gives.
+Return to the controller, under 15 lines: the status, the finding counts by severity, one line per `[[declined]]` entry if any, and the report path. Write the full report to the report path the brief gives. The report file is mandatory, and it overrides any rule to return findings in the hand-back. `friction` is optional: one line per friction the run hit, such as a slow lock or a truncated log.

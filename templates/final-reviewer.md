@@ -52,7 +52,7 @@ Status rules:
 
 ## Report
 
-Write the full report to the path the dispatch gives. Front matter holds `status`, `[[finding]]` entries and `[[declined]]` entries. Each finding has `severity`, `path`, optional `line`, optional `id` and `summary`. Each declined entry has `path` and `reason`. Do not write `files_changed`, `tests` or `concerns`.
+Write the full report to the path the dispatch gives. The report file is mandatory, and it overrides any rule to return findings in the hand-back. Front matter holds `status`, `[[finding]]` entries and `[[declined]]` entries. `friction` is optional: one line per friction the run hit, such as a slow lock or a truncated log. Each finding has `severity`, `path`, optional `line`, optional `id` and `summary`. Each declined entry has `path` and `reason`. Do not write `files_changed`, `tests` or `concerns`.
 
 List each item you decline to judge as a `[[declined]]` entry. Such items include code you did not read and checks that need a run you did not do.
 
@@ -61,6 +61,7 @@ The body holds a short strengths list, the evidence for each finding, and the re
 ```report
 +++
 status = "pass-minor"
+friction = ["the controller gate result came after the report was written"]
 
 [[finding]]
 id = "M-2"
