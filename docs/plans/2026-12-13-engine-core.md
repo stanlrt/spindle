@@ -364,10 +364,12 @@ consumes F16c (`Job.MemoryMaxKB`, `Job.ScopeMode`). Task 20 consumes only
 and 20, F14, F16a–F16c, F18 and F19.
 
 No batch has two tasks writing the same internal package. Compile overlap
-remains: `graph` imports `jobs`, so F18 compiles the package F16b edits.
-The changes are additive (`graph` calls no function F16b changes), but in
-one shared tree F18's tests fail while F16b's files are mid-edit: run F18
-and F16b in their own worktrees, or re-run F18's tests after F16b reports. Several tasks add
+remains: `graph` imports `jobs` and `config`, and `batches` imports
+`config`, so F18 compiles the packages F16a and F16b edit. The changes are
+additive (`graph` calls no function F16a or F16b changes), but in one
+shared tree F18's tests fail while their files are mid-edit: run F18 apart
+from F16a and F16b in separate worktrees, or re-run F18's tests after each
+of them reports. Several tasks add
 one-line files to `cmd/spindle`, which no implementer compiles. Run at most 3
 implementers at once (machine load).
 
@@ -1757,12 +1759,12 @@ Decisions:
   package takes no lock.
 - `Read(root string) (*Snapshot, error)`: missing file → `nil, nil`; bad JSON
   or a `schema` above `Schema` → error. No lock, no git.
-- `RenderLine(s *Snapshot) string`: one line, ASCII only, no ANSI codes, at
-  most 80 bytes (the `next` id is cut and ends with `...`). `""` when `s` is
-  nil or not active. With an alert: `spindle <percent>% | <kind>: <step>`.
-  Otherwise: `spindle <percent>% | <phase>[ <batch>] | <n> running | next
-  <first id>[ +<count-1>][ | $<cost, 2 decimals>[~]]` (`next -` when empty;
-  `~` marks an estimated cost).
+- `RenderLine(s *Snapshot, env LineEnv) string` (implemented, 73fff9a):
+  the spec §3.9 statusline layout, with width tiers (`env.Width`; 0 =
+  narrow), the ASCII fallback (`env.ASCII`) and colour on alert lines only
+  (`env.Color`). `LineEnvFor(lookup, tty) LineEnv` reads `COLUMNS`,
+  `SPINDLE_ASCII`, `TERM` and `NO_COLOR`. `""` outside a run; a finished
+  run shows the done line.
 - `RenderBrief(s *Snapshot, evs []state.LedgerEvent, since time.Time)
   string`, at most 7 lines:
   ```
@@ -1992,7 +1994,7 @@ Agents never pick artifact paths (spec §1.1 principle 1):
 `graph.Decision.Phase`/`Alert`/`Progress` (F14), `state.StepRecord.Reason`/`Blocks`/`Question`,
 `state.KindQuestion`, `state.KindAnswer`, `(*state.Store).QuestionPath`,
 `(*state.Store).AnswerPath`, `workspace.StatusFile`, `workspace.QuestionLog` (F15),
-`status.Build`, `status.Write`, `status.Read` (Task 19), `ask.ParseFile`,
+`status.Build`, `status.Write`, `status.Read`, `status.Cost` (Task 19), `ask.ParseFile`,
 `ask.Validate`, `ask.Render` (with a width), `ask.ParseAnswerFile`,
 `ask.CheckAnswer` (Task 20), `metrics.ReadAll`, `pathclass.Classify`,
 `jobs.Tagged`, `jobs.SweepTagged`, `jobs.Unspared`, `jobs.Selector`,
@@ -2046,7 +2048,7 @@ Decisions:
      runs on every pass anyway). `Check` decides as if those records were
      dropped;
   2. sweeps leftovers (with `mark` true): `jobs.SweepTagged(store.JobsDir(),
-     jobs.RunToken(root, rs.ID), <StepEnd per step id from its latest live
+     jobs.RunToken(repoRoot, rs.ID), <StepEnd per step id from its latest live
      record: Running = State running, Ended; a step id whose only records
      sit under `@r<n>` keys gets `{Running: false, Ended: <latest Ended
      among them>}`>, Finished != nil, <cfg.Processes.Spare as
@@ -2142,7 +2144,7 @@ Decisions:
   unknown step; step not running; status not in the record's `Statuses`; a
   live job whose `Step` is this step (D15 / §3.5); a live unspared process
   of this step (`jobs.Unspared(jobs.Tagged(store.JobsDir(),
-  jobs.Selector{Run: jobs.RunToken(root, rs.ID), Step: step}), <spare>)`
+  jobs.Selector{Run: jobs.RunToken(repoRoot, rs.ID), Step: step}), <spare>)`
   non-empty, `<spare>` = `cfg.Processes.Spare` as `[]jobs.Spare`, which includes untagged leftovers its jobs recorded: `step <id>
   still has processes: <pid list> (spindle stop --step <id>)`;
   spare-listed processes and shared helpers do not block `done`, and the
@@ -2196,24 +2198,29 @@ Decisions:
     summary with `metrics.WriteRunSummary`, then `jobs.Stop` every alive
     job of the run (one `note` ledger event `stopped job <id> at run end`
     each; the sweep never touches alive jobs, and no pass runs after the
-    finish), then `jobs.SweepTagged(store.JobsDir(), jobs.RunToken(root,
+    finish), then `jobs.SweepTagged(store.JobsDir(), jobs.RunToken(repoRoot,
     rs.ID), nil, true, nil)`, all before releasing the lock. `Start` with `replace` stops and
     sweeps the replaced run the same way. Every `Start` also sweeps the
-    scratch jobs (`<workspace.Scratch>/jobs`, token `jobs.RunToken(root,
+    scratch jobs (`<workspace.Scratch>/jobs`, token `jobs.RunToken(repoRoot,
     "")`) with `steps` nil and `runFinished` false, so only the owner-dead
-    clause applies.
+    clause applies (for an ownerless scratch job, the job's own end
+    replaces it, F16a).
   Calls `metrics.Record` with the token split and `config.Prices`.
 - Status snapshot (`status.go`): when a pass marks a step running, it
   copies `Step.Reason` into `StepRecord.Reason`. At the end of every
   `Start`, `Next`, `Done` and recording `Ask` pass, after the last state
   write and still under `engine.lock`, the engine writes `status.json` with
-  `status.Write(root, status.Build(prev, run, decision, live, cost, now))`,
-  only when the run is the current run (`state.Active`). `prev` =
-  `status.Read` (nil on any error). `Next` passes its final decision and the
+  `status.Write(repoRoot, status.Build(prev, run, decision, live, cost,
+  now))`, only when the run is the current run (`state.Active`). `prev` =
+  `status.Read(repoRoot)` (nil on any error). `Next` passes its final decision and the
   command steps with an alive job; `Start`, `Done` and `Ask` pass a nil
   decision (Task 19 carries phase, alert, progress and `next` from `prev`).
-  `cost` = the sum of `CostUSD` over `metrics.ReadAll` entries of this run
-  (nil when none is priced; estimated when any is). `Check` and `CheckAsk`
+  `cost` = `status.Cost{USD, Estimated}`: `USD` points to the sum of
+  `CostUSD` over `metrics.ReadAll` entries of this run (nil when none is
+  priced), and `Estimated` is true when any is estimated. The engine never
+  renders the statusline: `spindle status --line` calls
+  `status.RenderLine(s, status.LineEnvFor(os.LookupEnv, <stdout is a tty>))`
+  (Task 19). `Check` and `CheckAsk`
   never write it. A write error prints `spindle: status.json: <err>` to
   stderr and changes neither the exit code nor the pass result.
 - `Ask(ctx, repoRoot, file string, opts AskOpts, o Options) (string,
@@ -2376,6 +2383,9 @@ Decisions:
   job stops it and kills its `setsid` leftover; `done` succeeds while a
   spare-listed leftover lives, and `done finish merged` then kills it; a
   leftover of a step whose records moved to `@r1` dies on the next pass.
+  Sweep tests use `Options.Now` = `time.Now` (or a clock offset from it),
+  since the sweep compares `Job.Started` (real time) with
+  `StepRecord.Ended` (from `Options.Now`).
 - Task 13 consumer notes: after `replanned`, the leaf's old records
   (including `human/consultant-<id>`) sit under `@r1` keys and the next cap
   hit emits the consultant again; a fix step's record carries `Tier` and
@@ -2940,7 +2950,7 @@ Final signatures (every consumer, Task 14 included, uses these; `jobs` does
 not import `config`):
 
 ```go
-func RunToken(root, runID string) string // "<runID>-<h>" or "scratch-<h>", h = first 12 hex of sha256(abs root)
+func RunToken(root, runID string) string // "run-<runID>-<h>" or "scratch-<h>", h = first 12 hex of sha256(resolved root)
 type Selector struct{ Run, Step, Job string }
 type Spare struct{ Exe, Arg string }     // Arg optional: argv word substring
 func Tagged(jobsDir string, sel Selector) ([]TagProc, error)
@@ -2956,13 +2966,20 @@ type Processes struct{ Spare []SpareEntry }
 - Tag. `Start(jobsDir, run, step string, argv []string, dir, tree string,
   deadline time.Duration)` gains `run`, the run token: `RunCommand` passes
   `RunToken(root, <base name of workspace.CurrentRunDir, or "" outside a
-  run>)`. The worktree hash keeps two worktrees with the same run id apart
-  (spec §3.5). The only callers are `command.go` and `jobs_test.go`; Task 14
-  does not call `Start`. The supervisor sets the child's environment (not
-  its own) to the inherited one with `SPINDLE_RUN=<run>`,
-  `SPINDLE_STEP=<step>` (empty without `--step`), `SPINDLE_JOB=<job id>`
-  and `SPINDLE_OWNER=<pid>:<start token>`; inherited `SPINDLE_RUN`,
-  `SPINDLE_STEP` and `SPINDLE_JOB` are replaced (a nested `spindle run`).
+  run>)`. `h` = first 12 hex of sha256 of
+  `filepath.EvalSymlinks(filepath.Abs(root))` (on error, of the `Abs`
+  path), so a root reached through a symlink gives the same token;
+  `RunToken` returns `"run-<runID>-<h>"`, or `"scratch-<h>"` when `runID` is
+  empty (a run id `scratch` cannot collide with the scratch token). The
+  worktree hash keeps two worktrees with the same run id apart (spec
+  §3.5). The only callers are `command.go` and `jobs_test.go`; Task 14
+  does not call `Start`. The child's environment is the inherited one with
+  `SPINDLE_RUN=<run>`, `SPINDLE_STEP=<step>` (empty without `--step`),
+  `SPINDLE_JOB=<job id>` and `SPINDLE_OWNER=<pid>:<start token>`; inherited
+  `SPINDLE_RUN`, `SPINDLE_STEP` and `SPINDLE_JOB` are replaced (a nested
+  `spindle run`). `Start` sets the same four values on the supervisor
+  command's environment as well (`SupervisorCommand`'s `cmd.Env`), so a
+  nested job's supervisor carries its own job's tag, not the outer job's.
   `Job.Run`, `Job.Owner` (`"<pid>:<start>"`, empty when none) are stored.
 - Owner. `Owner() (pid int, start string)`, computed in `Start` (the
   `spindle run` process), in order:
@@ -2980,7 +2997,10 @@ type Processes struct{ Spare []SpareEntry }
   uid (the user manager), or a session leader that is the current process,
   gives none (`0, ""`); this name check only refuses an owner, it never
   selects a kill. No shell-name list. `start` is `ProcStart(pid)`. An owner
-  is dead when its pid is gone or its start token differs. Windows: none.
+  is dead when its pid is gone or its start token differs. For a job with
+  no owner, the job's own end (supervisor and child both gone) replaces
+  the owner-dead clause: its tagged leftovers are swept once the job has
+  ended, and never while the job is alive. Windows: none.
 - `ProcRef{ PID int; Start string }`. `TagProc{ PID, PPID int; Start, Run,
   Step, Job, Owner, Exe string; Argv []string }` (`Exe` = resolved
   `/proc/<pid>/exe`; `Argv` from `/proc/<pid>/cmdline`, darwin
@@ -2994,7 +3014,12 @@ type Processes struct{ Spare []SpareEntry }
   or from a live leftover of J, or (F16c) it is in J's scope. A process
   belongs to step S when it belongs to a job of S (jobs listed from
   `jobsDir`) or its environ holds `SPINDLE_RUN=<run>` and
-  `SPINDLE_STEP=<S>`. Linux reads `/proc/<pid>/environ` (unreadable entries
+  `SPINDLE_STEP=<S>`. Own tags win: a process whose readable environ holds
+  a `SPINDLE_JOB` other than J, or a `SPINDLE_RUN` other than the
+  selection's run, is not J's, even when it is in J's `Leftovers` or
+  descends from J's supervisor or leftover, and the descent walk does not
+  pass through such a process (a nested job's supervisor and child belong
+  to the nested job only). Linux reads `/proc/<pid>/environ` (unreadable entries
   skipped) and `/proc/<pid>/stat`; darwin reads
   `unix.SysctlRaw("kern.procargs2", pid)` (argv and env apart; never parse
   `ps eww`); windows returns an empty list and a nil error. Zombies are
@@ -3012,14 +3037,18 @@ type Processes struct{ Spare []SpareEntry }
   base name. Names here only spare, never select.
 - Spare list. `config.Processes{ Spare []SpareEntry }` from
   `[[processes.spare]]` tables (`exe` an absolute executable path, `arg`
-  optional). It is read only from the user file: `applyData` gets a `user
-  bool` (true only for the `userConfigPath()` layer), and `apply` returns
+  optional). `validate` rejects an entry whose `exe` is empty or not
+  absolute (`processes.spare: exe must be an absolute path`). It is read
+  only from the user file: `applyData` gets a `user bool` (true only for the `userConfigPath()` layer), and `apply` returns
   `processes: user config only` when `!user` and `processes` is defined
   (the error reads `<path>: processes: user config only`). Default empty.
   A process matches an entry when its `Exe` equals `Exe` and, when `Arg` is
   set, one of its `Argv` words contains `Arg` (a `java` daemon is named by
-  its main class, not by the shared interpreter). Entries only spare,
-  never select. Callers convert `config.SpareEntry` to `jobs.Spare`.
+  its main class, not by the shared interpreter). A live descendant of a
+  spared process (parent chain, start tokens re-checked) is spared on the
+  same terms, so a spared build daemon's workers that serve a later step
+  survive; `Unspared` and `SweepTagged` apply this rule alike. Entries only
+  spare, never select. Callers convert `config.SpareEntry` to `jobs.Spare`.
 - `Unspared(procs, spare)` drops processes that match a `spare` entry and
   every `SharedHelper` helper process. `Done` (Task 14) refuses only on
   what it returns; the sweep kills the spared processes at run end or when
@@ -3032,7 +3061,9 @@ type Processes struct{ Spare []SpareEntry }
   steps, runFinished, spare)`, never age-based. It lists the jobs in
   `jobsDir` and decides each job's liveness under that job's lock
   (`lockJob`), so a starting child is either not started or recorded. A
-  process of an alive job is never killed. Any other process of the run
+  process of an alive job is never killed, and neither is a process whose
+  `SPINDLE_JOB` names an alive job in `jobsDir` (whatever `Leftovers` list
+  it). Any other process of the run
   (env tag, or a leftover of an ended or lost job) is killed when:
   `runFinished`; or its step is in `steps` with `Running` false, no alive
   job of that step exists, its job's `Started` is before `Ended` (a process
@@ -3068,15 +3099,28 @@ type Processes struct{ Spare []SpareEntry }
     alive job, even with a dead owner; kills a process of an ended job with
     a dead owner; spares a spare-listed process (`Exe` plus `Arg`) until
     `runFinished`; a process with the same `Exe` but without the `Arg` word
-    is killed;
-  - `Unspared` drops a spare-listed process and a helper, keeps the rest;
+    is killed; a spare-listed fake daemon that forks a child: after its
+    step ends, both survive until `runFinished`;
+  - `Unspared` drops a spare-listed process, its descendant and a helper,
+    keeps the rest;
+  - nested job: a job runs `sh -c '<test binary> run --step Y -- sleep
+    300'` and exits; after its step ends, `SweepTagged` kills nothing of
+    the alive inner job, and `KillTagged(dir, Selector{Run, Job: outer})`
+    signals neither the inner supervisor nor the inner child;
+  - `RunToken`: a symlink to a root and the root itself give one token;
+    an empty run id gives `scratch-<h>`, run id `scratch` gives
+    `run-scratch-<h>`;
+  - ownerless scratch job, sweep with `steps` nil and `runFinished`
+    false: its tagged leftover survives while the job is alive and is
+    killed once the job has ended (supervisor and child both gone);
   - the guard refuses the owner pid and the test process;
   - a tagged `chrome_crashpad_handler` (fake process table) of a finished
     step is spared while another unfinished step has a live `chrome`, then
     killed; an untagged process with the same name survives;
   - `stop --step` kills a tagged leftover;
   - config: `[[processes.spare]]` in the user file loads; in a repo file
-    it is the config error.
+    it is the config error; an empty or relative `exe` is the config error
+    `processes.spare: exe must be an absolute path`.
 
 ### F16b. Subreaper, reaping, leftovers and stop order (from Task 11; after F16a)
 
@@ -3105,10 +3149,13 @@ identity in `Tagged`, Stop's kill order.
   start token; a browser kept as a leftover spawns renderers after its ref
   was recorded). This finds programs that rewrite their process title over
   their environment (Chrome through its wrapper script; measured on the
-  development host, spec §12).
+  development host, spec §12). The walk follows F16a's own-tags rule: it
+  does not pass through a process carrying another job's `SPINDLE_JOB`.
 - Sampler: with the subreaper, double-forked descendants reparent to the
   supervisor, not the child, so the sampler's descendant walk starts at the
-  supervisor (`os.Getpid()`) and excludes the supervisor's own RSS.
+  supervisor (`os.Getpid()`) and excludes the supervisor's own RSS. The
+  walk also stops at a process carrying another job's `SPINDLE_JOB` (a
+  nested job's supervisor), so a nested job's RSS is not counted twice.
 - Leftovers: when the main child exits, the supervisor lists its remaining
   descendants and stores them as `Job.Leftovers []ProcRef` in the record
   (under the job lock, in the same update as the exit), then ends the job.
@@ -3119,7 +3166,7 @@ identity in `Tagged`, Stop's kill order.
   descendants, `Leftovers`, then `KillTagged(jobsDir, Selector{Run:
   rec.Run, Job: id}, 5*time.Second)`. Processes whose `SPINDLE_JOB` names
   another alive job (a nested `spindle run` whose supervisor reparented to
-  this one) are skipped.
+  this one; F16a tags that supervisor with its own job) are skipped.
 - Tests (linux):
   - a child that double-forks a short grandchild and exits 3 records exit
     3 and a non-zero peak (no lost exit status);
@@ -3130,7 +3177,8 @@ identity in `Tagged`, Stop's kill order.
     through `Leftovers`;
   - a second job of the same step is untouched when the first ends;
   - Stop kills the job's descendants and leftovers and nothing of a sibling
-    job or of a nested alive job;
+    job or of a nested alive job (the outer Stop leaves the inner job
+    alive);
   - a reparented double-forked grandchild that allocates 100 MB raises the
     job's `PeakRSSKB` above 100 MB.
 
@@ -3306,6 +3354,27 @@ Spec: §3.3 step 3.
   - a running `parent-<id>/fix-<n>` step holds its `Scope` files;
   - `batches.Deps` lists edges in plan order and `Compute` is unchanged;
   - quick mode (one leaf) is unchanged.
+
+**F18 fix round (spec-review-5 M1–M4).** These amend the rules above. The
+fix round applies them to the implementation under review:
+
+- M1, the file mutex is greedy: walk the ready leaves in ready order. A
+  leaf starts unless a running leaf, or a leaf already started earlier in
+  this walk, declares one of its files. Test: ready leaves A, B, C in that
+  order, where A and B share `x.go`, B and C share `y.go`, and A and C are
+  disjoint. A and C start; B waits.
+- M2, the `<symbol>` in `task-<id>: waits for task-<producer> (consumes
+  <symbol>)` is the first entry of the consumer's `Consumes` that the
+  producer's `Produces` holds.
+- M3, a leaf is running when it is not committed and has a live
+  `task-<id>/implement` or `task-<id>/fix-*` record, or an `ItemState`
+  with a `BaseTree`. A `chase stopped` that drops the implement record
+  therefore keeps the leaf's files held. Test: after the implement record
+  is dropped, a leaf that shares one of its files still waits.
+- M4, a `parent-<id>/fix-<n>` step is not emitted while a running leaf
+  declares a file of its `Scope`. It is in `Waiting` with the shared-file
+  line. Test: a running leaf that shares a file with a parent's `Scope`
+  holds back that parent's fix step.
 
 ### F19. `AnswerPath` takes the attempt (from Task 10 / F15) — committed c1874d8
 

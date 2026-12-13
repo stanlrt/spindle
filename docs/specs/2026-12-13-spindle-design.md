@@ -205,10 +205,11 @@ check. "Gates ran on old code" cannot happen by construction.
 - `spindle done` refuses while jobs started by that step are alive.
 - Process identity: no process outlives its step, and no process is ever
   chosen for a kill by its name. Every job runs with `SPINDLE_RUN=<run
-  token>` (`<run id>-<first 12 hex of sha256(abs worktree root)>` inside
-  a run, `scratch-<same 12 hex>` outside, so two worktrees with the same run
-  id never share a token), `SPINDLE_STEP=<step id>` (empty without `--step`),
-  `SPINDLE_JOB=<job id>` and `SPINDLE_OWNER=<pid>:<start token>` in its
+  token>` (`run-<run id>-<first 12 hex of sha256(resolved worktree
+  root)>` inside a run, `scratch-<same 12 hex>` outside; the root is made
+  absolute and its symlinks resolved, so two worktrees with the same run id
+  never share a token and one worktree reached two ways keeps one),
+  `SPINDLE_STEP=<step id>` (empty without `--step`), `SPINDLE_JOB=<job id>` and `SPINDLE_OWNER=<pid>:<start token>` in its
   environment; descendants inherit the tag through `setsid`, double-fork
   and reparenting. A job's processes are found by four means: membership
   of the job's systemd scope (its cgroup, when it has one); descent from
@@ -216,15 +217,22 @@ check. "Gates ran on old code" cannot happen by construction.
   and start token) when the job's main child exits, and their later
   descendants; and the env tag (Linux `/proc/<pid>/environ`, macOS
   `kern.procargs2`; Windows has no sweep). A step's processes are those of
-  its jobs plus those carrying its tag.
+  its jobs plus those carrying its tag. A process's own tags win: one that
+  carries another job's or another run's tag is not this job's, even when
+  this job recorded it as a leftover or it descends from this job's
+  supervisor.
   - Owner, in order: `SPINDLE_OWNER` inherited from the environment (a job
     started from inside a job), when that pid is still alive with that
     start token; the pid in the harness adapter's owner variable, accepted
-    only when it is an ancestor of `spindle run` (§10.2); the parent of `spindle run`'s session leader (harness tool shells run
+    only when it is an ancestor of `spindle run` (§10.2); the parent of
+    `spindle run`'s session leader (harness tool shells run
     as session leaders, and wrappers such as `flock` stay inside the
     session); else none. A candidate that is PID 1 or the user's `systemd
     --user`, or a session leader that is `spindle run` itself, gives no
-    owner. No name list decides the owner.
+    owner. No name list decides the owner. For a job with no owner, the
+    job's own end (supervisor and child both gone) replaces the owner-dead
+    clause below: its tagged leftovers are swept once the job has ended,
+    and never while the job is alive.
   - On Linux the supervisor is a child subreaper, so double-forked and
     `setsid` descendants stay under it; it reaps them without racing the
     wait on the main child. When the main child exits, the supervisor
@@ -232,7 +240,8 @@ check. "Gates ran on old code" cannot happen by construction.
     Stop and a deadline stop kill the job's own processes only (scope,
     process group, descendants, recorded leftovers, `SPINDLE_JOB` tag),
     never a process of another alive job. A nested `spindle run` replaces
-    the inherited run, step and job tags.
+    the inherited run, step and job tags, on its child and on its own
+    supervisor, so the nested job's processes carry only its own tags.
   - Containment and admission are one mechanism. Where a systemd user
     manager answers a probe at job start (`[machine] systemd_scope`, user
     file only: unset probes, `true` probes and warns when the scope is
@@ -260,18 +269,22 @@ check. "Gates ran on old code" cannot happen by construction.
     finished; or its step has no running record and no alive job, and the
     process's job started before that step's latest record ended (job
     start and record end read one wall clock); or its owner is dead (pid
-    gone, or the start token differs). At run end (finish or replacement)
+    gone, or the start token differs). A process whose job tag names an
+    alive job is never swept, whatever leftover list holds it. At run end (finish or replacement)
     spindle first stops the run's alive jobs, then sweeps. Every `start`
-    also sweeps jobs started outside a run, by the owner-dead clause only.
+    also sweeps jobs started outside a run, by the owner-dead clause only
+    (for an ownerless job, by its own end).
   - Spindle never signals the owner process or its ancestors (the agent and
     the harness), nor its own process or its ancestors, whatever the tags
     say.
   - Spare list: the user config's `[[processes.spare]]` entries (`exe`, an
     absolute executable path, and an optional `arg`, a substring of one
-    argv word) name processes the step-end sweep and `done` spare (build
-    daemons shared by later steps; `arg` tells a daemon from other
-    processes of a shared interpreter such as `java` or `node`); they die
-    at run end or when their owner dies. Entries only spare, never select,
+    argv word) name processes the step-end sweep and `done` spare, together
+    with their descendants (build daemons shared by later steps and the
+    workers they fork; `arg` tells a daemon from other processes of a
+    shared interpreter such as `java` or `node`); they die at run end or
+    when their owner dies. An `exe` that is empty or not absolute is a
+    config error. Entries only spare, never select,
     and a repo config file that sets the key is a config error. The engine
     also knows a fixed list of helpers that may be shared (Chrome's crash
     handler, shared when instances use one profile): `done` ignores them,
@@ -457,8 +470,11 @@ Statusline layout (`spindle status --line`), width from `COLUMNS`
   running count and the alert always stay. Reasons collapse to one line.
 - ASCII fallback (`SPINDLE_ASCII=1`, or `TERM` is `linux` or `dumb`):
   `*` running, `>` count, `!` needs you, `~` late, `=` queued, `+` done.
-- Colour only on alerts (yellow late/queued, red needs-you); none when
-  `NO_COLOR` is set or stdout is not a terminal. Outside a run: no output.
+- Colour only on alerts (yellow late/queued, red needs-you).
+  `--color=auto|always|never` (default auto: colour only when stdout is a
+  terminal); statusline wiring passes `always`, because harness
+  statuslines render ANSI colour through a pipe. `NO_COLOR` always wins.
+  Outside a run: no output.
 
 The digest reads run state, not the agent's memory.
 
