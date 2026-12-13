@@ -8,7 +8,7 @@ type = "fix"
 slug = "run-traps"
 ```
 
-Required repo config for this run: `[thresholds] max_files = 5, max_diff_lines = 2000`. Leaves above 3 files: 2.3, 4.3, 5.1, 6.1, 7.1, 7.2, 7.3, 8.1, 8.2, 9.1, 9.2.
+Required repo config for this run: `[thresholds] max_files = 5, max_diff_lines = 2000`. Leaves above 3 files: 2.3, 4.3, 5.1, 6.1, 7.1, 7.2, 7.3, 8.1, 8.2, 9.2.
 
 Base: main at `cfb8378` or later (seams merged). One Go package dir per leaf, except 5.1 (`internal/fuzz/world.go` changes with the engine, because `TestWorldTracksEngine` compares both levels on chase seeds) and leaves that change a testdata file of another package. Leaves that share a file sit in different parents and are ordered by a symbol edge. Engine goldens and stall expectations do not change: `WriteText` stays the decision dump they pin, and the CLI prints with the new `WriteNext`. The binary that runs this plan has no `spindle wait`: check `spindle jobs` in the foreground, then read `spindle logs <job>`. Each leaf ends with its exact `spindle run` line.
 
@@ -21,6 +21,7 @@ Base: main at `cfb8378` or later (seams merged). One Go package dir per leaf, ex
 | `engine.NextFormat` | 2.1 |
 | `engine.WriteCheck` | 2.1 |
 | `engine.writeNextStep` | 2.1 |
+| `engine.Reprint` | 2.2 |
 | `graph.Decision.JobLines` | 2.3 |
 | `graph.Decision.Held` | 2.3 |
 | `graph.RunLine` | 2.3 |
@@ -46,7 +47,8 @@ Base: main at `cfb8378` or later (seams merged). One Go package dir per leaf, ex
 | `runbind.Bind` | 9.1 |
 | `runbind.Unbind` | 9.1 |
 | `runbind.Find` | 9.1 |
-| `runbind.OtherRuns` | 9.1 |
+| `runbind.BindDir` | 9.1 |
+| `jobs.RegisterRunRoot` | 9.5 |
 
 ## Task 1: Jobs: wait and the run guard
 
@@ -158,7 +160,7 @@ Review Focus: no prompt for a ready step; archived `@r<n>` ids; `--json` with id
 ```spindle-task
 id = "2.2"
 files = ["internal/engine/command.go", "internal/engine/reprint.go", "internal/engine/reprint_test.go"]
-produces = []
+produces = ["engine.Reprint"]
 consumes = ["engine.WriteNext", "engine.NextFormat", "engine.WriteCheck", "engine.writeNextStep", "engine.AgentStopMain", "config.Config.AgentType"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestReprint|TestStall"'
 risk = ["concurrency"]
@@ -601,7 +603,7 @@ spindle run --step task-8.5/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$P
 
 ```spindle-task
 id = "9"
-integration_test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/runbind ./internal/engine ./internal/shellcheck ./internal/status ./internal/statusline'
+integration_test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/runbind ./internal/jobs ./internal/engine ./internal/shellcheck ./internal/status ./internal/statusline'
 ```
 
 ### Task 9.1: `internal/runbind`
@@ -609,18 +611,18 @@ integration_test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=
 Decisions (new package; imports `jobs`, `state`, `gitx`, `workspace`):
 - The owner is resolved as jobs resolve it: `jobs.Owner()` (the adapter-registered owner variable, accepted only as an ancestor; then the session leader's parent). The binding file is `<workspace.HostDir()>/owners/<pid>-<start token>`, JSON `{"root": "<worktree root>", "run_dir": "<abs run dir>"}`, written atomically.
 - `Bind(root, runDir string) error`: no owner is a no-op. `Unbind(runDir string) error` removes every binding that points at `runDir`.
-- `Find(cwd string) (root string, ok bool, err error)`: first the caller's own binding: valid when its run dir exists and the run's `state.json` has no `finished`; an invalid one is removed. Then the cwd walk-up (`gitx.Open(cwd)` and `workspace.CurrentRunDir`). Each call removes bindings whose owner is dead (`jobs.PIDAlive` with the start token).
-- `OtherRuns(root string) ([]Other, error)`, `type Other struct { Worktree, Run, Phase string }`: each `git worktree list --porcelain` entry other than `root` whose `.spindle/status.json` says `active`.
-Tests (`bind_test.go`, `others_test.go`): `TestFindFromOtherCwd` (bound owner, cwd in another checkout, finds the run root), `TestFindIgnoresDeadOwner` (and removes the file), `TestFindIgnoresFinishedRun`, `TestUnbind`, `TestOtherRuns` (two worktrees, one active).
+- `Find(cwd string) (root string, ok bool, err error)`: first the cwd's own repo (`gitx.Open(cwd)` and `workspace.CurrentRunDir`), when it holds a run whose `state.json` has no `finished`. Then the caller's own binding: valid when its run dir exists and the run has no `finished`; an invalid one is removed. The cwd wins, so a session that started a second run still drives the first one from its worktree. Each call removes bindings whose owner is dead (`jobs.PIDAlive` with the start token).
+- Bindings live in the dir that the package var `BindDir func() (string, error)` returns: by default `<workspace.HostDir()>/owners`. In a test binary (`testing.Testing()`) the default returns "", and Bind, Unbind and the binding step of Find do nothing. Tests that bind set `BindDir` to a `t.TempDir()`. So a `go test` started from a live session never writes, reads or removes a real binding (engine tests call `Start` through `e.start`; stall_test.go:480 and shellcheck command_test.go:82 expect no run).
+Tests (`bind_test.go`): `TestFindFromOtherCwd` (bound owner, cwd in another checkout, finds the run root), `TestFindPrefersCwdRun`, `TestFindIgnoresDeadOwner` (and removes the file), `TestFindIgnoresFinishedRun`, `TestUnbind`, `TestNoBindingInTestBinary` (default `BindDir`).
 Review Focus: a pid reused with another start token; HostDir missing; a binding whose worktree was removed; concurrent Bind and Find.
 
 ```spindle-task
 id = "9.1"
-files = ["internal/runbind/bind.go", "internal/runbind/others.go", "internal/runbind/bind_test.go", "internal/runbind/others_test.go"]
-produces = ["runbind.Bind", "runbind.Unbind", "runbind.Find", "runbind.OtherRuns"]
+files = ["internal/runbind/bind.go", "internal/runbind/bind_test.go"]
+produces = ["runbind.Bind", "runbind.Unbind", "runbind.Find", "runbind.BindDir"]
 consumes = []
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/runbind'
-risk = ["process-control", "concurrency", "security"]
+risk = ["concurrency", "security"]
 ```
 
 spindle run --step task-9.1/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/runbind'
@@ -628,19 +630,21 @@ spindle run --step task-9.1/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$P
 ### Task 9.2: Engine: bind at start, unbind at finish, discovery
 
 Decisions:
-- `Start` (engine.go) keeps the cwd's own repo root (never the binding, so a new run starts where it is asked) and calls `runbind.Bind(root, store.Dir)` after the run exists; a bind error is a ledger note, not a failure.
-- `finishRun` (record.go) calls `runbind.Unbind(p.store.Dir)`.
-- `cwdRoot` (new.go) returns `runbind.Find(cwd)` when it finds a run, else the cwd repo root as today. Every engine command that uses it (`check`, `check-ask`, `next`, `done`, `wait`, `ask`) then reaches the bound run from any cwd.
-Tests (`bind_engine_test.go`): start writes a binding; `check` from a second checkout with the same owner sees the run; finish removes the binding; `start` from another checkout ignores the binding.
+- `cwdRoot` (new.go) returns `runbind.Find(cwd)` when it finds a run, else the cwd repo root as today. The run commands that use it (`check`, `next`, `done`, `ask`, `wait`) then reach the bound run from any cwd.
+- `start` (command.go:38), `new` (new.go:90) and `plan check` (new.go:245) switch to the new `repoRoot()` (new.go: the cwd repo root, the old `cwdRoot`), so a new run, artifact or plan check stays where it is asked.
+- The `start` handler (command.go) calls `runbind.Bind(root, st.Dir)` after `Start` returns; a bind error is a ledger note (`st.AppendLedger`), not a failure. `Start` itself does not bind, so the engine tests that call it bind nothing.
+- `finishRun` (record.go) calls `runbind.Unbind(p.store.Dir)`; an abandoned run passes through it (engine.go:1160).
+- `func init()` (new.go) calls `jobs.RegisterRunRoot(runbind.Find)`.
+Tests (`bind_engine_test.go`, `runbind.BindDir` set to a temp dir): the `start` command writes a binding; `check` from a second checkout with the same owner sees the run; finish removes the binding; `start` and `new` from another checkout ignore the binding.
 Review Focus: `start --new` replacing a bound run; quick mode; a test owner env that is not an ancestor binds nothing.
 
 ```spindle-task
 id = "9.2"
-files = ["internal/engine/engine.go", "internal/engine/record.go", "internal/engine/new.go", "internal/engine/bind_engine_test.go"]
+files = ["internal/engine/command.go", "internal/engine/record.go", "internal/engine/new.go", "internal/engine/bind_engine_test.go"]
 produces = []
-consumes = ["runbind.Bind", "runbind.Unbind", "runbind.Find", "graph.HoldWriters", "engine.frictionEvents"]
+consumes = ["runbind.Bind", "runbind.Unbind", "runbind.Find", "runbind.BindDir", "jobs.RegisterRunRoot", "engine.Reprint", "engine.frictionEvents"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestBindEngine|TestStartQuick|TestStall"'
-risk = ["cross-module-invariant", "process-control"]
+risk = ["cross-module-invariant"]
 ```
 
 spindle run --step task-9.2/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestBindEngine|TestStartQuick|TestStall"'
@@ -655,7 +659,7 @@ Review Focus: the check stays inside its time budget; no binding and no repo all
 id = "9.3"
 files = ["internal/shellcheck/command.go", "internal/shellcheck/bind_shell_test.go"]
 produces = []
-consumes = ["runbind.Find", "shellcheck.RegisterCallDecoder"]
+consumes = ["runbind.Find", "runbind.BindDir", "shellcheck.RegisterCallDecoder"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/shellcheck'
 risk = ["security"]
 ```
@@ -664,7 +668,7 @@ spindle run --step task-9.3/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$P
 
 ### Task 9.4: `status` and the statusline find the bound run
 
-Decisions: `status.FindRoot(dir)` tries the caller's binding first (`runbind.Find(dir)`), then its walk-up for a status file; the statusline uses `FindRoot`, so it follows. When `status` finds no run, it prints one line per `runbind.OtherRuns` entry: `run <id> is active in <worktree> (<phase>): cd <worktree>`.
+Decisions: `status.FindRoot(dir)` tries `runbind.Find(dir)` first, then its walk-up for a status file; the statusline uses `FindRoot`, so it follows. When `status` finds no run, it prints one line per other active worktree: `run <id> is active in <worktree> (<phase>): cd <worktree>`. `otherRuns(root)` (status/command.go) takes each `git worktree list --porcelain` entry other than `root` and reads its snapshot with `Read` (status.go:289); it lists those with `Active`.
 Tests (`bind_status_test.go`): status from another checkout shows the bound run; no run lists the other worktree with the cd hint.
 Review Focus: statusline output unchanged when no binding exists; a status file from a finished run.
 
@@ -672,9 +676,26 @@ Review Focus: statusline output unchanged when no binding exists; a status file 
 id = "9.4"
 files = ["internal/status/command.go", "internal/status/bind_status_test.go"]
 produces = []
-consumes = ["runbind.Find", "runbind.OtherRuns"]
+consumes = ["runbind.Find", "runbind.BindDir"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/status ./internal/statusline'
 risk = []
 ```
 
 spindle run --step task-9.4/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/status ./internal/statusline'
+
+### Task 9.5: Job commands find the bound run
+
+Decisions: `runbind` imports `jobs`, so jobs cannot call it. `RegisterRunRoot(f func(cwd string) (string, bool, error))` (jobs/command.go) stores the finder; `openHere` (command.go:418) uses the root it finds, else the cwd repo as today. So `run`, `jobs`, `stop` and `logs` (callers at command.go:117, :205, :283, :355) reach the bound run, and the step guard sees it. When the found root does not contain the cwd, `run` starts the job in the root, so a run line typed in the main checkout tests the run's worktree.
+Tests (`runroot_test.go`): a registered finder sends `jobs` and `run --step` to the found root; a job started from outside the root runs in the root; no finder keeps today's cwd behavior.
+Review Focus: `run` with no `--step` from a cwd inside its own repo is unchanged; a finder error falls back to the cwd.
+
+```spindle-task
+id = "9.5"
+files = ["internal/jobs/command.go", "internal/jobs/runroot_test.go"]
+produces = ["jobs.RegisterRunRoot"]
+consumes = ["jobs.WaitJobs"]
+test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/jobs'
+risk = ["process-control", "cross-module-invariant"]
+```
+
+spindle run --step task-9.5/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/jobs'
