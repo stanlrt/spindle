@@ -95,7 +95,11 @@ The engine keeps the branch on the trunk without asking.
   the engine-internal `spindle internal sync`. `sync` is ready only when no
   other step runs and the tree is clean. A tree that stays dirty emits
   `human/sync-dirty` naming the paths.
-- Method, `[integration] sync`:
+- Method, `[integration] sync` (asked at `spindle init` with the
+  integration flow and merge policy; init proposes a default from the
+  forge's repo settings, for example "squash only" or "linear history
+  required"; the answer goes to the user file, and a repo file overrides
+  it per repo or team):
   - `"rebase-then-merge"` (default): rebase while the branch has never been
     pushed; once it has been pushed, merge the trunk into the branch. No
     force-push of a shared branch, and review anchors survive.
@@ -463,14 +467,33 @@ User decision (gap 47): a file count is not a size.
   step and every `spindle run` job of the run. Test strings and briefs no
   longer repeat environment prefixes.
 
-### S8.4 Cross-package changes
+### S8.4 Breaking changes stay green (decided 2026-12-13)
 
-- A cross-package change that follows one rule is one `mechanical` leaf:
-  no file or module limit.
-- Together-groups (a parent whose children commit as one) are deferred:
-  in the shared tree, uncommitted children leave the module red for every
-  other leaf, so a group only moves the red window. Revisit only if a real
-  plan cannot fit with `mechanical` and `after`.
+Symbol edges keep additive changes green: a consumer starts after its
+producer commits. A task that changes or removes a symbol others use
+breaks them in its own commit, whatever the order. Example: `Load(path)`
+becomes `Load(path, opts)` with ten callers in five packages.
+
+- One rule (a rename, passing a default everywhere): one `mechanical`
+  leaf, with no file or module limit.
+- Otherwise expand/contract: task A adds `LoadWithOptions` and keeps
+  `Load` calling it; tasks B, C, D move callers (each consumes the new
+  symbol); task E removes `Load` (`after = [B, C, D]`). Every commit is
+  green. writing-plans teaches the pattern.
+- Enforcement without a parser (core stays stack-agnostic):
+  1. A task that changes an existing symbol declares it:
+     `changes = ["config.Load"]`. `plan check` reports a changed symbol
+     that another unfinished task consumes, unless the plan holds the
+     expand/contract shape (a producer of the new symbol and a later
+     remover).
+  2. The plan reviewer greps the references of every changed symbol and
+     reports undeclared callers and breaking changes without the pattern.
+  3. A miss breaks the task's scoped code check; the fix cannot write the
+     callers' files, so it becomes a grant request (S11.4). A red tree is
+     never committed.
+- Together-groups (children committed as one) are dropped: in the shared
+  tree they only move the red window. A per-language references pack may
+  automate step 1 later (main spec §13, packs).
 
 ### S8.5 Limits are discoverable
 
@@ -585,12 +608,18 @@ happens next (S11.2). Plan edits are held until that `done` (S8.7).
 
 ### S11.4 File grants
 
-§4.7 gains one "ruling allowed" case: a `tests`-trait file that no
-unfinished leaf declares may be added to the leaf that needs it.
+§4.7 gains two "ruling allowed" cases (user decision 2026-12-13): a
+`tests`-trait file that no unfinished leaf declares, and a file in a
+directory that holds one of the leaf's declared files and that no
+unfinished leaf declares. Test files are granted outright. Same-directory
+files are granted provisionally: the task review gets one rule for them
+("is each granted file needed by the task's own goal?"); scope creep is an
+important finding, and its fix reverts the file and emits
+`human/grant-<task>`. No extra step or agent runs.
 
 - A writer that needs a file outside its leaf lists it in front matter:
   `needs_files = ["<path>", ...]`, with the reason in `concerns`.
-- A grantable file (the case above) is granted by the engine: it amends the
+- A grantable file (the cases above) is granted by the engine: it amends the
   plan (one engine commit in `commit` mode), logs a ruling, needs no plan
   review, does not count against `max_logic_files`, and resumes the writer
   with the file added at no fix-round cost.
