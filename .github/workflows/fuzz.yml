@@ -1,0 +1,62 @@
+name: fuzz
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    env:
+      SPINDLE_FUZZ_OUT: ${{ github.workspace }}/fuzz-out
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: mkdir -p fuzz-out
+      # The seeded property loops get most of the budget: each run starts at
+      # a seed offset taken from the run number, so every night tries seeds
+      # no earlier night ran. SPINDLE_FUZZ_BUDGET stops a loop between seeds.
+      - name: Graph property loop, 20 minutes of fresh seeds
+        run: |
+          set -o pipefail
+          export SPINDLE_FUZZ_SEED_START=$(( GITHUB_RUN_NUMBER * 1000000 ))
+          echo "graph seeds start at $SPINDLE_FUZZ_SEED_START"
+          SPINDLE_FUZZ_SEEDS=1000000 SPINDLE_FUZZ_BUDGET=20m \
+            go test ./internal/fuzz/ -run '^TestGraphProperty$' -count=1 -timeout 40m 2>&1 | tee fuzz-out/graph-property.log
+      - name: Engine property loop, 40 minutes of fresh seeds
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          export SPINDLE_FUZZ_SEED_START=$(( GITHUB_RUN_NUMBER * 10000 ))
+          echo "engine seeds start at $SPINDLE_FUZZ_SEED_START"
+          SPINDLE_FUZZ_SEEDS=10000 SPINDLE_FUZZ_BUDGET=40m \
+            go test ./internal/engine/ -run '^TestEngineProperty$' -count=1 -timeout 60m 2>&1 | tee fuzz-out/engine-property.log
+      # Coverage-guided fuzzing is secondary: nearly every mutation of a
+      # script reshapes its episode, so a short minimization time keeps the
+      # run executing new inputs instead of minimizing the first one.
+      - name: FuzzGraph, 10 minutes
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          go test ./internal/fuzz/ -run '^$' -fuzz '^FuzzGraph$' -fuzztime=10m -fuzzminimizetime=1s -timeout 20m 2>&1 | tee fuzz-out/fuzz-graph.log
+      # cancelled() also covers a job timeout.
+      - name: Upload failing seeds and corpus
+        if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-failures-${{ github.run_id }}
+          path: |
+            fuzz-out/
+            internal/fuzz/testdata/fuzz/
+          if-no-files-found: ignore
