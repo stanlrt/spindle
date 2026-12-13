@@ -410,3 +410,89 @@ func TestRepointKeepsWrappedSettingsPath(t *testing.T) {
 		t.Errorf("cmd = %q", cmd)
 	}
 }
+
+func TestEmbeddedForeignCommandLeftAlone(t *testing.T) {
+	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"node /h/line.js","refreshInterval":5},"enabledPlugins":{"spindle@spindle":true}}`)
+	env := f.env("")
+	env.StatuslineEmbedded = true
+	if err := Run(env, Options{Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := claudecode.Load(f.settings)
+	if _, cmd, _ := s.StatusLine(); cmd != "node /h/line.js" {
+		t.Errorf("cmd = %q, want unchanged", cmd)
+	}
+	if _, err := os.Stat(filepath.Join(f.home, ".config", "spindle", "config.toml")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("user file written: %v", err)
+	}
+	if _, err := os.Stat(f.settings + ".spindle-backup"); !errors.Is(err, os.ErrNotExist) {
+		t.Error("settings backed up although nothing written")
+	}
+	if !strings.Contains(f.out.String(), "! statusline embeds spindle (statusline.embedded); left as is") {
+		t.Errorf("out = %s", f.out.String())
+	}
+}
+
+func TestEmbeddedNoStatuslineSetsSpindle(t *testing.T) {
+	f := newFixture(t, `{"enabledPlugins":{"spindle@spindle":true}}`)
+	env := f.env("")
+	env.StatuslineEmbedded = true
+	if err := Run(env, Options{Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := claudecode.Load(f.settings)
+	if _, cmd, _ := s.StatusLine(); cmd != "'/opt/bin/spindle' statusline" {
+		t.Errorf("statusline = %q", cmd)
+	}
+}
+
+func TestEmbeddedOwnCommandRepoints(t *testing.T) {
+	f := newFixture(t, "")
+	old := "'/old/spindle' statusline --wrapped --settings '/elsewhere/settings.json'"
+	os.WriteFile(f.settings, []byte(`{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":`+jsonStr(old)+`,"refreshInterval":15},"enabledPlugins":{"spindle@spindle":true}}`), 0o644)
+	env := f.env("")
+	env.StatuslineEmbedded = true
+	if err := Run(env, Options{Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := claudecode.Load(f.settings)
+	if _, cmd, _ := s.StatusLine(); cmd != "'/opt/bin/spindle' statusline --wrapped --settings '/elsewhere/settings.json'" {
+		t.Errorf("cmd = %q", cmd)
+	}
+	if strings.Contains(f.out.String(), "embeds spindle") {
+		t.Errorf("embedded note printed for spindle's own command: %s", f.out.String())
+	}
+}
+
+func TestEmbeddedNonCommandLeftAlone(t *testing.T) {
+	f := newFixture(t, `{"statusLine":{"type":"text"},"enabledPlugins":{"spindle@spindle":true}}`)
+	env := f.env("")
+	env.StatuslineEmbedded = true
+	if err := Run(env, Options{Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := claudecode.Load(f.settings)
+	if typ, _, _ := s.StatusLine(); typ != "text" {
+		t.Errorf("type = %q", typ)
+	}
+	if !strings.Contains(f.out.String(), "statusline type text is not a command; left as is") {
+		t.Errorf("out = %s", f.out.String())
+	}
+	if strings.Contains(f.out.String(), "embeds spindle") {
+		t.Errorf("embedded note printed for non-command: %s", f.out.String())
+	}
+}
+
+func TestNotEmbeddedForeignCommandWraps(t *testing.T) {
+	f := newFixture(t, `{"statusLine":{"type":"command","command":"node /h/line.js"},"enabledPlugins":{"spindle@spindle":true}}`)
+	if err := Run(f.env(""), Options{Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := claudecode.Load(f.settings)
+	if _, cmd, _ := s.StatusLine(); !strings.Contains(cmd, "--wrapped") {
+		t.Errorf("cmd = %q, want wrapped", cmd)
+	}
+	if strings.Contains(f.out.String(), "embeds spindle") {
+		t.Errorf("embedded note printed when not embedded: %s", f.out.String())
+	}
+}
