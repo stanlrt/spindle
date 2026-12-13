@@ -116,10 +116,8 @@ func Decide(s Sample, c *Cost, run []Running, l Limits) (bool, string) {
 			return false, "waiting for an unknown-cost job to finish"
 		}
 	}
-	if c == nil || neverFits(s, c, l) {
-		if len(run) == 0 {
-			return true, ""
-		}
+	alone := c == nil || neverFits(s, c, l)
+	if alone && len(run) > 0 {
 		return false, "unknown cost, running alone"
 	}
 	now := nowFn()
@@ -131,8 +129,13 @@ func Decide(s Sample, c *Cost, run []Running, l Limits) (bool, string) {
 			reservedCores += r.CoresNeeded
 		}
 	}
+	// An unknown or never-fitting job needs nothing beyond the floor, but
+	// the floor and the pressure checks still apply to it.
+	var need float64
+	if !alone {
+		need = float64(c.PeakRSSKB) * rssMargin
+	}
 	if s.MemAvailableKB >= 0 {
-		need := float64(c.PeakRSSKB) * rssMargin
 		free := float64(s.MemAvailableKB-reservedKB) - float64(l.Floor)
 		if free-need <= 0 {
 			return false, fmt.Sprintf("need %s, have %s free above the %s floor",
@@ -142,15 +145,24 @@ func Decide(s Sample, c *Cost, run []Running, l Limits) (bool, string) {
 	if s.MemPressure10 >= memPressureLimit {
 		return false, fmt.Sprintf("memory pressure %.0f%% >= %.0f%%", s.MemPressure10, memPressureLimit)
 	}
-	need := coresNeeded(c)
+	if alone {
+		return true, ""
+	}
+	cores := coresNeeded(c)
+	// Pressure lags about reserveWindow, so admitted jobs' cores count under
+	// PSI as well: queued jobs never start in a burst. A lone job larger than
+	// the host still runs (nothing reserved).
+	if s.Cores > 0 && reservedCores > 0 && reservedCores+cores > float64(s.Cores) {
+		return false, fmt.Sprintf("%.1f cores reserved + %.1f needed > %d cores", reservedCores, cores, s.Cores)
+	}
 	switch {
 	case s.CPUPressure10 >= 0:
 		if s.CPUPressure10 >= l.MaxCPUPressure {
 			return false, fmt.Sprintf("cpu pressure %.0f%% >= %.0f%%", s.CPUPressure10, l.MaxCPUPressure)
 		}
 	case s.Load1 >= 0 && s.Cores > 0:
-		if s.Load1+reservedCores+need > float64(s.Cores) {
-			return false, fmt.Sprintf("load %.1f + %.1f reserved + %.1f needed > %d cores", s.Load1, reservedCores, need, s.Cores)
+		if s.Load1+reservedCores+cores > float64(s.Cores) {
+			return false, fmt.Sprintf("load %.1f + %.1f reserved + %.1f needed > %d cores", s.Load1, reservedCores, cores, s.Cores)
 		}
 	}
 	return true, ""
@@ -300,16 +312,31 @@ type costLine struct {
 	CPUSeconds  float64   `json:"cpu_seconds"`
 	WallSeconds float64   `json:"wall_seconds"`
 	Time        time.Time `json:"time"`
+	// Killed marks a run the system killed (out-of-memory kill or a signal
+	// exit that was not a stop): PeakRSSKB is then a lower bound (at least the
+	// cap for a scope kill), so the family learns it needs more. Its CPU and
+	// wall seconds are truncated and stay out of the medians.
+	Killed bool `json:"killed,omitempty"`
 }
 
 // Record appends the measured cost of job j to <histDir>/costs.jsonl. A job
 // that never ran or did not finish normally is skipped.
 func Record(histDir string, j *jobs.Job) error {
-	// A zero peak is not a measurement (some hosts report none).
-	if j.PID == 0 || j.Stopped || j.ChildStarted == nil || j.ExitCode == nil || j.PeakRSSKB <= 0 {
+	if j.PID == 0 || j.Stopped || j.ChildStarted == nil || j.ExitCode == nil {
 		return nil
 	}
-	if code := *j.ExitCode; code == 125 || code == 127 || code >= 128 {
+	// A killed run is the best evidence of a cost: the job needed at least
+	// what it used, and at least its cap after a scope kill.
+	code := *j.ExitCode
+	killed := j.OOMKilled || code > 128
+	peak := j.PeakRSSKB
+	if j.OOMKilled {
+		peak = max(peak, j.MemoryMaxKB)
+	} else if code == jobs.ExitAdmitDenied || code == jobs.ExitNotFound {
+		return nil
+	}
+	// A zero peak is not a measurement (some hosts report none).
+	if peak <= 0 {
 		return nil
 	}
 	wall := 0.0
@@ -317,8 +344,8 @@ func Record(histDir string, j *jobs.Job) error {
 		wall = j.Ended.Sub(*j.ChildStarted).Seconds()
 	}
 	b, err := json.Marshal(costLine{
-		Signature: j.Signature, Family: Family(j.Argv), PeakRSSKB: j.PeakRSSKB,
-		CPUSeconds: j.CPUSeconds, WallSeconds: wall, Time: nowFn(),
+		Signature: j.Signature, Family: Family(j.Argv), PeakRSSKB: peak,
+		CPUSeconds: j.CPUSeconds, WallSeconds: wall, Time: nowFn(), Killed: killed,
 	})
 	if err != nil {
 		return err
@@ -377,6 +404,9 @@ func fold(name string, lines []costLine) Cost {
 	var cpu, wall []float64
 	for _, l := range lines {
 		c.PeakRSSKB = max(c.PeakRSSKB, l.PeakRSSKB)
+		if l.Killed {
+			continue
+		}
 		cpu = append(cpu, l.CPUSeconds)
 		wall = append(wall, l.WallSeconds)
 	}
@@ -487,27 +517,38 @@ func lookupCost(histDir string, j *jobs.Job) *Cost {
 	return nil
 }
 
+// Grant is what Wait admitted: the cost the decision used (nil when the
+// command and its family have no history), the host sample it saw and the
+// limits it applied. Granted is false when the admission layer was broken and
+// the job starts without admission.
+type Grant struct {
+	Cost    *Cost
+	Sample  Sample
+	Limits  Limits
+	Granted bool
+}
+
 // Wait blocks until the machine has headroom for job j, then records j in
-// runDir and returns nil. It returns ctx's error when ctx ends, and
+// runDir and returns the Grant. It returns ctx's error when ctx ends, and
 // context.Canceled when the job is marked stopped. It never gives up on its
 // own.
-func Wait(ctx context.Context, histDir, runDir string, j *jobs.Job, l Limits) error {
+func Wait(ctx context.Context, histDir, runDir string, j *jobs.Job, l Limits) (Grant, error) {
 	lastReason := ""
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return Grant{}, err
 		}
 		if rec, err := jobs.Get(filepath.Dir(j.Log), j.ID); err == nil && rec.Stopped {
-			return context.Canceled
+			return Grant{}, context.Canceled
 		}
-		ok, reason, err := tryAdmit(histDir, runDir, j, l)
+		g, reason, err := tryAdmit(histDir, runDir, j, l)
 		if err != nil {
 			// A broken admission layer never denies a job.
 			logLine(j, "%v; starting without admission", err)
-			return nil
+			return Grant{}, nil
 		}
-		if ok {
-			return nil
+		if g.Granted {
+			return g, nil
 		}
 		if reason != lastReason {
 			if err := jobs.SetQueueReason(j, reason); err != nil {
@@ -518,22 +559,23 @@ func Wait(ctx context.Context, histDir, runDir string, j *jobs.Job, l Limits) er
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return Grant{}, ctx.Err()
 		case <-time.After(pollEvery):
 		}
 	}
 }
 
-// tryAdmit makes one atomic admission attempt under the host lock.
-func tryAdmit(histDir, runDir string, j *jobs.Job, l Limits) (bool, string, error) {
+// tryAdmit makes one atomic admission attempt under the host lock. A denial
+// returns a zero Grant and the reason.
+func tryAdmit(histDir, runDir string, j *jobs.Job, l Limits) (Grant, string, error) {
 	unlock, err := flock.Lock(filepath.Join(runDir, ".lock"), lockWait)
 	if err != nil {
-		return false, "", err
+		return Grant{}, "", err
 	}
 	defer unlock()
 	run, err := listRunning(runDir)
 	if err != nil {
-		return false, "", err
+		return Grant{}, "", err
 	}
 	s, err := hostFn()
 	if err != nil {
@@ -541,7 +583,7 @@ func tryAdmit(histDir, runDir string, j *jobs.Job, l Limits) (bool, string, erro
 	}
 	c := lookupCost(histDir, j)
 	if ok, reason := Decide(s, c, run, l); !ok {
-		return false, reason, nil
+		return Grant{}, reason, nil
 	}
 	r := Running{PID: os.Getpid(), Start: jobs.ProcStart(os.Getpid()), JobID: j.ID, Unknown: c == nil || neverFits(s, c, l), Admitted: nowFn()}
 	if c != nil {
@@ -550,12 +592,65 @@ func tryAdmit(histDir, runDir string, j *jobs.Job, l Limits) (bool, string, erro
 	}
 	b, err := json.Marshal(r)
 	if err != nil {
-		return false, "", err
+		return Grant{}, "", err
 	}
 	if err := os.WriteFile(runningPath(runDir, j.ID), b, 0o600); err != nil {
-		return false, "", fmt.Errorf("admit: write running file: %w", err)
+		return Grant{}, "", fmt.Errorf("admit: write running file: %w", err)
 	}
-	return true, "", nil
+	return Grant{Cost: c, Sample: s, Limits: l, Granted: true}, "", nil
+}
+
+const (
+	// capMarginFactor and capMarginKB size the cap above a learned peak: the
+	// larger of 1.5x and +512 MB.
+	capMarginFactor = 1.5
+	capMarginKB     = 512 * 1024
+)
+
+// memoryCapKB is the scope's memory cap for a job admitted with cost c:
+// max(1.5 x peak, peak + 512 MB), clamped to total memory minus the floor.
+// A command with no history, and one that never fits, gets the clamp itself.
+// The clamp uses total memory: admission, not the cap, protects the memory
+// that is free now. It is 0 (no cap) when total memory is unknown.
+func memoryCapKB(s Sample, c *Cost, l Limits) int64 {
+	if s.MemTotalKB <= 0 {
+		return 0
+	}
+	clamp := s.MemTotalKB - l.Floor
+	if clamp <= 0 {
+		return 0
+	}
+	if c == nil || neverFits(s, c, l) {
+		return clamp
+	}
+	peak := float64(c.PeakRSSKB)
+	return min(int64(math.Max(peak*capMarginFactor, peak+capMarginKB)), clamp)
+}
+
+// scopeMode maps [machine] systemd_scope to the jobs scope mode.
+func scopeMode(systemdScope *bool) string {
+	switch {
+	case systemdScope == nil:
+		return "auto"
+	case *systemdScope:
+		return "on"
+	}
+	return "off"
+}
+
+// insideAliveJob reports whether j was started inside the process tree of an
+// alive, running spindle job of the same run (Job.Parent, "<job id>@<run
+// token>", recorded by jobs.Start for a verified ancestor only; the environment is
+// never consulted, since it can be stale or forged).
+// Such a job runs in its parent's reservation: queueing it behind its own
+// parent would deadlock.
+func insideAliveJob(j *jobs.Job) bool {
+	id, run, _ := strings.Cut(j.Parent, "@")
+	if id == "" || run == "" || id == j.ID {
+		return false
+	}
+	rec, err := jobs.Get(filepath.Dir(j.Log), id)
+	return err == nil && jobs.Alive(rec) && rec.PID != 0 && rec.Run == run
 }
 
 // Install sets the jobs admission and exit hooks.
@@ -584,7 +679,18 @@ func admitJob(ctx context.Context, j *jobs.Job) error {
 		machine = cfg.Machine
 	}
 	s, _ := hostFn()
-	return Wait(ctx, histDir, runDir, j, LimitsFor(s, machine))
+	l := LimitsFor(s, machine)
+	var g Grant
+	if insideAliveJob(j) {
+		g = Grant{Cost: lookupCost(histDir, j), Sample: s, Limits: l, Granted: true}
+	} else if g, err = Wait(ctx, histDir, runDir, j, l); err != nil {
+		return err
+	}
+	if g.Granted {
+		j.MemoryMaxKB = memoryCapKB(g.Sample, g.Cost, g.Limits)
+		j.ScopeMode = scopeMode(machine.SystemdScope)
+	}
+	return nil
 }
 
 func onExit(j *jobs.Job) {

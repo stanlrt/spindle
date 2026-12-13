@@ -251,7 +251,6 @@ func TestRecordSkips(t *testing.T) {
 		"not started":  func(j *jobs.Job) { j.ChildStarted = nil },
 		"exit 125":     func(j *jobs.Job) { j.ExitCode = code(125) },
 		"exit 127":     func(j *jobs.Job) { j.ExitCode = code(127) },
-		"signal exit":  func(j *jobs.Job) { j.ExitCode = code(137) },
 		"no exit code": func(j *jobs.Job) { j.ExitCode = nil },
 		"zero peak":    func(j *jobs.Job) { j.PeakRSSKB = 0 },
 	}
@@ -437,7 +436,7 @@ func TestWaitConcurrentUnknownAdmitsOne(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := Wait(ctx, hist, runDir, j, lim()); err == nil {
+			if _, err := Wait(ctx, hist, runDir, j, lim()); err == nil {
 				admitted.Add(1)
 			}
 		}()
@@ -491,7 +490,7 @@ func TestWaitHostFlipsToOK(t *testing.T) {
 	if err := Record(hist, finished("go test ./a", gb, 2, 2)); err != nil {
 		t.Fatal(err)
 	}
-	if err := Wait(context.Background(), hist, runDir, j, lim()); err != nil {
+	if _, err := Wait(context.Background(), hist, runDir, j, lim()); err != nil {
 		t.Fatal(err)
 	}
 	if calls.Load() < 4 {
@@ -518,14 +517,14 @@ func TestWaitStopped(t *testing.T) {
 	fakeHost(t, func() (Sample, error) { return okSample(), nil })
 	jd, runDir := t.TempDir(), t.TempDir()
 	j := newJob(t, jd, "j1", "go test", true)
-	err := Wait(context.Background(), t.TempDir(), runDir, j, lim())
+	_, err := Wait(context.Background(), t.TempDir(), runDir, j, lim())
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	j2 := newJob(t, jd, "j2", "go test", false)
-	if err := Wait(ctx, t.TempDir(), runDir, j2, lim()); !errors.Is(err, context.Canceled) {
+	if _, err := Wait(ctx, t.TempDir(), runDir, j2, lim()); !errors.Is(err, context.Canceled) {
 		t.Fatalf("ctx err = %v", err)
 	}
 }
@@ -538,7 +537,7 @@ func TestWaitCostsErrorFallsBackToUnknown(t *testing.T) {
 	hist := filepath.Join(t.TempDir(), "afile")
 	writeFile(t, hist, "x")
 	j := newJob(t, jd, "j1", "go test ./a", false)
-	if err := Wait(context.Background(), hist, runDir, j, lim()); err != nil {
+	if _, err := Wait(context.Background(), hist, runDir, j, lim()); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(filepath.Join(runDir, fmt.Sprintf("%d-j1", os.Getpid())))
@@ -662,7 +661,7 @@ func TestWaitWritesSameReasonOnce(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	}()
-	if err := Wait(context.Background(), hist, runDir, j, lim()); err != nil {
+	if _, err := Wait(context.Background(), hist, runDir, j, lim()); err != nil {
 		t.Fatal(err)
 	}
 	close(stop)
