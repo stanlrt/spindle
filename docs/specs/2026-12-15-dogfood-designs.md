@@ -688,3 +688,26 @@ contract (S10, except the `report/<step>` row), plan format and checks
 | `max_writers`, `cpu_wait_minutes` | `[machine]` | user only | unset, 10 | new |
 | `min_version`, `allow_human_commits` | `[spindle]` | repo | unset, false | new |
 | `tests` trait | `[classes.<name>] traits` | repo or user | class `tests` carries it | new |
+
+## S16. Questions reach the human, one at a time
+
+Main spec: §5.6. Closes fix-pr gap 7 (user report: rendered questions
+printed by `spindle ask` never reached the human, because the harness
+collapses command output).
+
+- `spindle ask` is a linter plus a queue. It checks the question (§5.6
+  rules), records it, and queues it. It never shows a question by itself.
+- The queue presents one question at a time. Questions with `after =
+  "<question id>"` wait for that answer; others keep their recording order.
+  The engine (or, outside a run, the workspace question log) holds which
+  question is current.
+- Delivery is the controller's job, and the skill and `ask`'s output say
+  how: when no step is ready or running, ask the current question through
+  the harness question UI (the adapter maps options to it; check-ask allows
+  it then). Otherwise write the rendered text of the current question as a
+  plain chat message, alone, and keep working. `ask` prints that text
+  between `--- relay to the human verbatim ---` markers.
+- The answer (a choice number, or a note) is recorded with the existing
+  `done human/<id> answered`; outside a run, `spindle ask --answer <id>
+  <choice>`. Recording an answer makes the next queued question current,
+  and `next` prints it as a `relay:` line.
