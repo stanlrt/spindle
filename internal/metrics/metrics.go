@@ -22,9 +22,15 @@ const (
 	entriesFile = "metrics.jsonl"
 )
 
+// Schema marks the field names of an entry. It names the OpenTelemetry GenAI
+// semantic-conventions release (v1.45.0) that the gen_ai.* names were checked
+// against; those attributes are Development stability there.
+const Schema = "otel-genai-semconv-1.45.0"
+
 // Entry is one finished step. Token counts are pointers so that a missing
 // count is recorded as null rather than zero.
 type Entry struct {
+	Schema string         `json:"schema"`
 	Run    string         `json:"run"`
 	Label  string         `json:"label"`
 	Mode   string         `json:"mode"`
@@ -36,6 +42,8 @@ type Entry struct {
 	Tier   int            `json:"tier"`
 	Round  int            `json:"round"`
 	Status model.Status   `json:"status"`
+	// Risk holds the leaf's risk tags, filled by the engine for task steps.
+	Risk []string `json:"risk,omitempty"`
 
 	InputTokens  *int     `json:"gen_ai.usage.input_tokens"`
 	OutputTokens *int     `json:"gen_ai.usage.output_tokens"`
@@ -60,6 +68,7 @@ func Record(repoRoot string, e Entry, prices map[string]model.Price) error {
 		return fmt.Errorf("metrics: history dir: %w", err)
 	}
 
+	e.Schema = Schema
 	e.DurationS = e.Ended.Sub(e.Started).Seconds()
 	e.CostUSD = nil
 	e.CostEstimated = false

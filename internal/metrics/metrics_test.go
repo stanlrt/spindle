@@ -512,3 +512,67 @@ func TestWriteRunSummaryRejectsBadRunID(t *testing.T) {
 		}
 	}
 }
+
+func TestRecordWritesSchemaMarker(t *testing.T) {
+	repo := newRepo(t)
+	if err := Record(repo, baseEntry(), testPrices); err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+	hist, err := workspace.HistoryDir(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(hist, "metrics.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		t.Fatalf("line is not JSON: %v", err)
+	}
+	if obj["schema"] != Schema {
+		t.Errorf("schema = %v, want %q", obj["schema"], Schema)
+	}
+}
+
+func TestRecordRiskTagsRoundTrip(t *testing.T) {
+	repo := newRepo(t)
+	e := baseEntry()
+	e.Risk = []string{"concurrency", "security"}
+	if err := Record(repo, e, testPrices); err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+	entries, _, err := ReadAll(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("len(entries) = %d, want 1", len(entries))
+	}
+	got := entries[0].Risk
+	if len(got) != 2 || got[0] != "concurrency" || got[1] != "security" {
+		t.Errorf("Risk = %v, want [concurrency security]", got)
+	}
+}
+
+func TestRecordWithoutRiskOmitsKey(t *testing.T) {
+	repo := newRepo(t)
+	if err := Record(repo, baseEntry(), testPrices); err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+	hist, err := workspace.HistoryDir(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(hist, "metrics.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		t.Fatalf("line is not JSON: %v", err)
+	}
+	if _, ok := obj["risk"]; ok {
+		t.Errorf("risk key present for entry without tags: %s", raw)
+	}
+}
