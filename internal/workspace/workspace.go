@@ -41,10 +41,39 @@ func Ensure(root string) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", fmt.Errorf("workspace: create %s: %w", dir, err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("*\n"), 0o644); err != nil {
-		return "", fmt.Errorf("workspace: write .gitignore: %w", err)
+	if err := ensureGitignore(dir); err != nil {
+		return "", err
 	}
 	return dir, nil
+}
+
+const gitignoreBody = "*\n"
+
+// ensureGitignore writes the self-ignoring .gitignore only when it is missing
+// or different, so a call in the steady state writes nothing. A write goes to
+// a temp file that is renamed over the target, so a reader never sees a
+// half-written file.
+func ensureGitignore(dir string) error {
+	path := filepath.Join(dir, ".gitignore")
+	if b, err := os.ReadFile(path); err == nil && string(b) == gitignoreBody {
+		return nil
+	}
+	tmp, err := os.CreateTemp(dir, ".gitignore.tmp-*")
+	if err != nil {
+		return fmt.Errorf("workspace: write .gitignore: %w", err)
+	}
+	name := tmp.Name()
+	_, werr := tmp.WriteString(gitignoreBody)
+	cerr := tmp.Chmod(0o644)
+	if err := errors.Join(werr, cerr, tmp.Close()); err != nil {
+		os.Remove(name)
+		return fmt.Errorf("workspace: write .gitignore: %w", err)
+	}
+	if err := os.Rename(name, path); err != nil {
+		os.Remove(name)
+		return fmt.Errorf("workspace: write .gitignore: %w", err)
+	}
+	return nil
 }
 
 // Scratch ensures the workspace and returns <root>/.spindle/scratch/,
@@ -101,8 +130,10 @@ func CurrentRunDir(root string) (dir string, ok bool, err error) {
 }
 
 // mainCheckout returns the main checkout of the repository containing root:
-// the parent of the common git dir, which is the same from every linked
-// worktree. It errors on a bare repository.
+// its own top level, or from a linked worktree the first entry of
+// `git worktree list`, which is the same from every linked worktree. For a bare
+// repository with linked worktrees it is the common git dir, so the workspace
+// is per repository. It errors when root itself is a bare repository.
 func mainCheckout(root string) (string, error) {
 	bare, err := gitOut(root, "rev-parse", "--is-bare-repository")
 	if err != nil {
@@ -111,11 +142,31 @@ func mainCheckout(root string) (string, error) {
 	if bare == "true" {
 		return "", fmt.Errorf("workspace: %s is a bare repository; no main checkout", root)
 	}
+	gitDir, err := gitOut(root, "rev-parse", "--path-format=absolute", "--git-dir")
+	if err != nil {
+		return "", err
+	}
 	common, err := gitOut(root, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil {
 		return "", err
 	}
-	return filepath.Dir(common), nil
+	if gitDir == common {
+		// Not a linked worktree: its own top level is the main checkout (for a
+		// submodule `git worktree list` names the directory inside .git).
+		return gitOut(root, "rev-parse", "--show-toplevel")
+	}
+	list, err := gitOut(root, "worktree", "list", "--porcelain")
+	if err != nil {
+		return "", err
+	}
+	// The first entry is the main work tree; for a bare repository it is the
+	// bare directory itself, which is the per-repository location.
+	first, _, _ := strings.Cut(list, "\n")
+	path, ok := strings.CutPrefix(first, "worktree ")
+	if !ok || path == "" {
+		return "", fmt.Errorf("workspace: unexpected git worktree list output %q", first)
+	}
+	return path, nil
 }
 
 // HistoryPath returns the history directory path of the main checkout,
@@ -169,28 +220,18 @@ func ArtifactDir(root string, a Artifacts, day time.Time, typ model.ChangeType, 
 	if !model.ValidSlug(slug) {
 		return "", fmt.Errorf("workspace: invalid slug %q (kebab-case, at most 5 words)", slug)
 	}
-	abs, err := filepath.Abs(root)
+	base, err := ArtifactBase(root, a)
 	if err != nil {
-		return "", fmt.Errorf("workspace: resolve %s: %w", root, err)
+		return "", err
 	}
-	var base string
-	switch a.Mode {
-	case "commit":
-		if a.Dir == "" {
-			return "", errors.New("workspace: commit-mode artifacts need a dir")
-		}
-		base = filepath.Join(abs, a.Dir)
-	case "local":
-		mainDir, err := mainCheckout(abs)
+	if a.Mode == "local" {
+		mainDir, err := mainCheckout(root)
 		if err != nil {
 			return "", err
 		}
 		if _, err := Ensure(mainDir); err != nil {
 			return "", err
 		}
-		base = filepath.Join(mainDir, Dir, "artifacts")
-	default:
-		return "", fmt.Errorf("workspace: artifacts mode must be commit or local, got %q", a.Mode)
 	}
 	if err := os.MkdirAll(base, 0o755); err != nil {
 		return "", fmt.Errorf("workspace: create artifacts dir: %w", err)
@@ -211,5 +252,30 @@ func ArtifactDir(root string, a Artifacts, day time.Time, typ model.ChangeType, 
 		if !errors.Is(err, fs.ErrExist) {
 			return "", fmt.Errorf("workspace: create artifact dir: %w", err)
 		}
+	}
+}
+
+// ArtifactBase returns the directory artifact directories are created in,
+// creating nothing: <root>/<a.Dir> in commit mode, and
+// <main checkout>/.spindle/artifacts in local mode, shared by every worktree.
+func ArtifactBase(root string, a Artifacts) (string, error) {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return "", fmt.Errorf("workspace: resolve %s: %w", root, err)
+	}
+	switch a.Mode {
+	case "commit":
+		if a.Dir == "" {
+			return "", errors.New("workspace: commit-mode artifacts need a dir")
+		}
+		return filepath.Join(abs, a.Dir), nil
+	case "local":
+		mainDir, err := mainCheckout(abs)
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(mainDir, Dir, "artifacts"), nil
+	default:
+		return "", fmt.Errorf("workspace: artifacts mode must be commit or local, got %q", a.Mode)
 	}
 }

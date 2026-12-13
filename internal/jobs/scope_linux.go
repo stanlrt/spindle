@@ -54,10 +54,10 @@ func scopeArgv(unit string, memKB int64, abs string, args []string) []string {
 
 // buildChild returns the command that runs job's argv and the scope unit it
 // runs in. Mode "auto" or "on" runs it in a systemd user scope when the user
-// manager answers a probe; otherwise, and for a command that cannot be found
+// manager answers a probe (ctx ends the probe at once); otherwise, and for a command that cannot be found
 // (it then fails to start, exit 127), the command runs plain and the unit is
 // empty. A fallback is logged to log.
-func buildChild(job Job, mode string, memKB int64, log io.Writer) (*exec.Cmd, string) {
+func buildChild(ctx context.Context, job Job, mode string, memKB int64, log io.Writer) (*exec.Cmd, string) {
 	plain := exec.Command(job.Argv[0], job.Argv[1:]...)
 	plain.Dir = job.Dir
 	if mode != "auto" && mode != "on" {
@@ -68,7 +68,10 @@ func buildChild(job Job, mode string, memKB int64, log io.Writer) (*exec.Cmd, st
 		return plain, ""
 	}
 	unit := scopeUnit(job.Run, job.ID)
-	if err := probeScope(unit); err != nil {
+	if err := probeScope(ctx, unit); err != nil {
+		if ctx.Err() != nil {
+			return plain, "" // stopped during the probe: nothing to report
+		}
 		if mode == "on" {
 			fmt.Fprintf(log, "spindle: warning: systemd scope unavailable, running without it: %v\n", err)
 		} else {
@@ -99,12 +102,15 @@ func resolveArgv0(argv0, dir string) (string, error) {
 // probeScope starts a throwaway scope that runs `true`. systemd-run exits 1
 // both when it fails and when the command exits 1, so this probe is the only
 // failure test.
-func probeScope(unit string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), scopeProbeWait)
+func probeScope(ctx context.Context, unit string) error {
+	ctx, cancel := context.WithTimeout(ctx, scopeProbeWait)
 	defer cancel()
+	probe := unit + "-probe"
 	out, err := exec.CommandContext(ctx, "systemd-run", "--user", "--scope", "--quiet",
-		"--unit", unit+"-probe", "--", "true").CombinedOutput()
+		"--unit", probe, "--", "true").CombinedOutput()
 	if err != nil {
+		// A probe killed mid-start can leave its unit loaded or failed.
+		_, _ = scopeCtl("reset-failed", probe+".scope")
 		if msg := strings.TrimSpace(string(out)); msg != "" {
 			return fmt.Errorf("%w: %s", err, msg)
 		}
@@ -141,6 +147,20 @@ func scopePathOf(pid int, unit string) string {
 	return path
 }
 
+// scopePathViaSystemd asks the user manager for the control group of unit's
+// scope. It needs no live child, so Stop can find the scope after the child
+// is gone. The caller validates the path with ownScopePath.
+func scopePathViaSystemd(unit string) string {
+	if unit == "" {
+		return ""
+	}
+	out, err := scopeCtl("show", "-p", "ControlGroup", "--value", unit+".scope")
+	if err != nil || out == "" || !ownScopePath(out, unit) {
+		return ""
+	}
+	return out
+}
+
 // killScope kills the scope of rec that pid belongs to (see killScopePath).
 func killScope(jobsDir string, rec Job, pid int) error {
 	return killScopePath(jobsDir, rec, scopePathOf(pid, rec.Scope))
@@ -171,12 +191,15 @@ func killScopePath(jobsDir string, rec Job, path string) error {
 		return nil // the scope is already gone
 	}
 	g := newGuard()
-	procsFile := filepath.Join(dir, "cgroup.procs")
-	allowed, clean, err := scopeVictims(jobsDir, rec, procsFile, g)
+	allowed, v, err := scopeVictims(jobsDir, rec, dir, g)
 	if err != nil {
 		return fmt.Errorf("jobs: kill scope %s: %w", unit, err)
 	}
-	if !clean || g.inCgroup(path) {
+	// A guarded process, or this job's own supervisor, in or below the scope
+	// means no freeze: the freezer would stop the stopper too. A process of
+	// another alive job only rules out the whole-scope kill; the freeze still
+	// holds the scope still, so the per-pid kills below leave no escapee.
+	if v.hold || g.inCgroup(path) {
 		return killEach(unit, allowed)
 	}
 	freeze := filepath.Join(dir, "cgroup.freeze")
@@ -189,11 +212,11 @@ func killScopePath(jobsDir string, rec Job, path string) error {
 	}
 	defer writeCgroupFile(freeze, "0")
 	// Frozen: nothing forks or leaves now, so this listing is final.
-	allowed, clean, err = scopeVictims(jobsDir, rec, procsFile, g)
+	allowed, v, err = scopeVictims(jobsDir, rec, dir, g)
 	if err != nil {
 		return fmt.Errorf("jobs: kill scope %s: %w", unit, err)
 	}
-	if !clean {
+	if v.hold || v.foreign {
 		return killEach(unit, allowed) // a fatal signal ends a frozen task
 	}
 	killFile := filepath.Join(dir, "cgroup.kill")
@@ -207,38 +230,72 @@ func killScopePath(jobsDir string, rec Job, path string) error {
 	return nil
 }
 
-// scopeVictims lists the scope's processes and returns the ones that may be
-// killed. clean is false when a process must survive: rec's own supervisor,
-// one the guard refuses (logged), or one of another alive job.
-func scopeVictims(jobsDir string, rec Job, procsFile string, g guard) (allowed []TagProc, clean bool, err error) {
-	procs, err := scopeProcs(procsFile)
+// victimVerdict says why a scope cannot be killed whole: hold is a process
+// that must survive and must not be frozen with (this job's own supervisor, or
+// one the guard refuses, logged); foreign is a process of another alive job.
+type victimVerdict struct{ hold, foreign bool }
+
+// scopeVictims lists the processes of the scope cgroup at dir and of every
+// cgroup below it (cgroup.kill and the freezer act on the whole subtree) and
+// returns the ones that may be killed.
+func scopeVictims(jobsDir string, rec Job, dir string, g guard) (allowed []TagProc, v victimVerdict, err error) {
+	procs, err := scopeTreeProcs(dir)
 	if err != nil {
-		return nil, false, err
+		return nil, v, err
 	}
-	clean = true
 	for _, pid := range procs {
 		p, ok := readProc(pid, bootTime())
 		if !ok {
 			continue // gone since the listing
 		}
 		if pid == rec.SupervisorPID {
-			clean = false
+			v.hold = true
 			continue
 		}
 		if g.refuses(p.PID, p.Owner) {
 			g.log(p.PID)
-			clean = false
+			v.hold = true
 			continue
 		}
 		if p.Job != "" && p.Job != rec.ID {
 			if _, found, alive := jobLive(jobsDir, p.Job); found && alive {
-				clean = false
+				v.foreign = true
 				continue
 			}
 		}
 		allowed = append(allowed, p)
 	}
-	return allowed, clean, nil
+	return allowed, v, nil
+}
+
+// scopeTreeProcs lists the pids of every cgroup.procs file at or below dir.
+// The top file must be readable; a directory that vanishes meanwhile is skipped.
+func scopeTreeProcs(dir string) ([]int, error) {
+	top, err := scopeProcs(filepath.Join(dir, "cgroup.procs"))
+	if err != nil {
+		return nil, err
+	}
+	seen := map[int]bool{}
+	var out []int
+	add := func(pids []int) {
+		for _, p := range pids {
+			if !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
+		}
+	}
+	add(top)
+	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || !d.IsDir() || path == dir {
+			return nil
+		}
+		if pids, err := scopeProcs(filepath.Join(path, "cgroup.procs")); err == nil {
+			add(pids)
+		}
+		return nil
+	})
+	return out, nil
 }
 
 // inCgroup reports whether a process the guard protects lives in the cgroup

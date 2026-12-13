@@ -70,6 +70,7 @@ func LogsCommand() cli.Command {
 }
 
 func superviseMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	MarkCloseOnExec()
 	if len(args) != 2 {
 		fmt.Fprintf(stderr, "usage: spindle %s <jobs-dir> <id>\n", superviseName)
 		return 2
@@ -290,7 +291,8 @@ func stopStep(run string, dirs []string, step string, stdout, stderr io.Writer) 
 			return 1
 		}
 		for _, j := range js {
-			if j.Step != step || !Alive(j) {
+			// A scratch dir is shared by every run: only this run's jobs stop.
+			if j.Step != step || j.Run != run || !Alive(j) {
 				continue
 			}
 			if err := Stop(d, j.ID); err != nil {

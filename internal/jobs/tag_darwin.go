@@ -15,9 +15,9 @@ import (
 const zombieState = 5
 
 // listProcs lists the live processes of the current user. Argv and the
-// environment come from kern.procargs2, never from `ps eww`. A process's start
-// token is computed only when it carries a spindle tag, since darwin reads it
-// through ps.
+// environment come from kern.procargs2, never from `ps eww`. Every process gets
+// its start token from the same kernel record, so a process that scrubbed its
+// environment can still be matched and signalled by pid plus start token.
 func listProcs() ([]TagProc, error) {
 	kps, err := unix.SysctlKinfoProcSlice("kern.proc.all")
 	if err != nil {
@@ -31,18 +31,27 @@ func listProcs() ([]TagProc, error) {
 			continue
 		}
 		p := TagProc{PID: pid, PPID: int(kp.Eproc.Ppid)}
+		p.Start = timevalToken(int64(kp.Proc.P_starttime.Sec), int64(kp.Proc.P_starttime.Usec))
 		p.started = time.Unix(int64(kp.Proc.P_starttime.Sec), int64(kp.Proc.P_starttime.Usec)*1000)
 		if buf, err := unix.SysctlRaw("kern.procargs2", pid); err == nil {
 			exe, argv, env := parseProcArgs2(buf)
 			p.Exe, p.Argv = exe, argv
 			applyEnv(&p, env)
 		}
-		if p.Run != "" || p.Job != "" {
-			p.Start = procStart(pid)
-		}
 		out = append(out, p)
 	}
 	return out, nil
+}
+
+func init() { startOther = darwinStart }
+
+// darwinStart is the start token of pid, from kern.proc.pid.
+func darwinStart(pid int) string {
+	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil || int(kp.Proc.P_pid) != pid {
+		return ""
+	}
+	return timevalToken(int64(kp.Proc.P_starttime.Sec), int64(kp.Proc.P_starttime.Usec))
 }
 
 func procParent(pid int) (int, bool) {

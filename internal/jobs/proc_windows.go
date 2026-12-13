@@ -33,9 +33,23 @@ func exitStatus(ps *os.ProcessState) int {
 	return ps.ExitCode()
 }
 
-// procStart is empty on Windows, so the PID-reuse guard compares "" with "".
+// procStart returns the process creation time (GetProcessTimes) as a token,
+// or "" when pid is not open for query. Windows reuses PIDs fast, so every
+// comparison against a recorded start token needs it.
 func procStart(pid int) string {
-	return ""
+	if pid <= 0 {
+		return ""
+	}
+	h, err := syscall.OpenProcess(processQueryLimitedInformation, false, uint32(pid))
+	if err != nil {
+		return ""
+	}
+	defer syscall.CloseHandle(h)
+	var creation, exit, kernel, user syscall.Filetime
+	if err := syscall.GetProcessTimes(h, &creation, &exit, &kernel, &user); err != nil {
+		return ""
+	}
+	return filetimeToken(creation.HighDateTime, creation.LowDateTime)
 }
 
 // pidAlive reports whether pid is a running process.
@@ -68,12 +82,16 @@ func terminateSupervisor(job Job) error {
 // terminateChild kills the process tree rooted at the recorded PID. It acts
 // only while the supervisor runs: the supervisor holds a handle to the child,
 // so Windows cannot reuse the child's PID, and the recorded PID is still the
-// child. Without a live supervisor nothing is killed.
+// child. Without a live supervisor nothing is killed, and a child that still
+// runs is reported as an error: recording the job as stopped would be false.
 func terminateChild(job Job) error {
 	if job.PID <= 0 {
 		return fmt.Errorf("no recorded pid")
 	}
 	if !supervisorAlive(job) {
+		if childAlive(job) {
+			return fmt.Errorf("supervisor of the job is gone and child %d still runs; not signalling it", job.PID)
+		}
 		return nil
 	}
 	return taskkill(job.PID)

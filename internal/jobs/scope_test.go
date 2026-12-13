@@ -4,6 +4,7 @@ package jobs
 
 import (
 	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -87,7 +88,7 @@ func TestScopeArgv(t *testing.T) {
 func TestBuildChildScopeCommand(t *testing.T) {
 	fakeBin(t, "systemd-run", "exit 0") // probe succeeds
 	j := Job{ID: "j1x", Run: "run-a", Argv: []string{"sleep", "1"}, Dir: t.TempDir()}
-	cmd, unit := buildChild(j, "on", 2048, os.Stderr)
+	cmd, unit := buildChild(t.Context(), j, "on", 2048, os.Stderr)
 	if unit != scopeUnit("run-a", "j1x") {
 		t.Fatalf("unit = %q", unit)
 	}
@@ -106,13 +107,13 @@ func TestBuildChildScopeCommand(t *testing.T) {
 func TestBuildChildOffAndMissing(t *testing.T) {
 	j := Job{ID: "j1x", Run: "r", Argv: []string{"sleep", "1"}}
 	for _, mode := range []string{"", "off", "bogus"} {
-		cmd, unit := buildChild(j, mode, 100, os.Stderr)
+		cmd, unit := buildChild(t.Context(), j, mode, 100, os.Stderr)
 		if unit != "" || cmd.Args[0] != "sleep" {
 			t.Errorf("mode %q: unit %q args %q, want a plain child", mode, unit, cmd.Args)
 		}
 	}
 	missing := Job{ID: "j1x", Run: "r", Argv: []string{"no-such-command-spindle"}}
-	cmd, unit := buildChild(missing, "on", 100, os.Stderr)
+	cmd, unit := buildChild(t.Context(), missing, "on", 100, os.Stderr)
 	if unit != "" || cmd.Args[0] != "no-such-command-spindle" {
 		t.Errorf("missing command: unit %q args %q, want a plain child that fails to start", unit, cmd.Args)
 	}
@@ -122,7 +123,7 @@ func TestFailedProbeFallsBack(t *testing.T) {
 	fakeBin(t, "systemd-run", "exit 1")
 	for _, mode := range []string{"auto", "on"} {
 		var log strings.Builder
-		cmd, unit := buildChild(Job{ID: "j1x", Run: "r", Argv: []string{"sleep", "1"}}, mode, 100, &log)
+		cmd, unit := buildChild(t.Context(), Job{ID: "j1x", Run: "r", Argv: []string{"sleep", "1"}}, mode, 100, &log)
 		if unit != "" || cmd.Args[0] != "sleep" {
 			t.Errorf("%s: unit %q args %q, want the plain child", mode, unit, cmd.Args)
 		}
@@ -627,8 +628,8 @@ func TestKillScopeSparesNestedAliveJob(t *testing.T) {
 	if !nested.alive() || !nestedSup.alive() {
 		t.Errorf("nested job killed: process alive=%v supervisor alive=%v", nested.alive(), nestedSup.alive())
 	}
-	if got := f.read(t, "cgroup.freeze"); got != "" {
-		t.Errorf("cgroup.freeze written (%q) with a nested alive job inside", got)
+	if got := f.read(t, "cgroup.freeze"); got != "0" {
+		t.Errorf("cgroup.freeze = %q, want frozen then thawed (0) around the per-pid kills", got)
 	}
 }
 
@@ -870,4 +871,90 @@ func TestSweepScopeMembers(t *testing.T) {
 			t.Errorf("got %v, signals %v", got, s.list)
 		}
 	})
+}
+
+// A cancelled context ends the probe at once, with no fallback line.
+func TestProbeEndsOnCancel(t *testing.T) {
+	fakeBin(t, "systemd-run", "exec sleep 20")
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() { time.Sleep(100 * time.Millisecond); cancel() }()
+	var log strings.Builder
+	start := time.Now()
+	cmd, unit := buildChild(ctx, Job{ID: "j1x", Run: "r", Argv: []string{"sleep", "1"}}, "on", 100, &log)
+	if d := time.Since(start); d > 3*time.Second {
+		t.Errorf("probe took %v after cancel", d)
+	}
+	if unit != "" || cmd.Args[0] != "sleep" || log.Len() != 0 {
+		t.Errorf("unit %q args %q log %q, want a plain child and no log", unit, cmd.Args, log.String())
+	}
+}
+
+// A failed probe resets its own unit, by exact name.
+func TestFailedProbeResetsProbeUnit(t *testing.T) {
+	fs := t.TempDir()
+	fakeBin(t, "systemd-run", "exit 1")
+	fakeBin(t, "systemctl", `echo "$@" >> `+filepath.Join(fs, "ctl.log"))
+	unit := scopeUnit("r", "j1x")
+	buildChild(t.Context(), Job{ID: "j1x", Run: "r", Argv: []string{"sleep", "1"}}, "auto", 100, io.Discard)
+	b, _ := os.ReadFile(filepath.Join(fs, "ctl.log"))
+	if want := "--user reset-failed " + unit + "-probe.scope"; !strings.Contains(string(b), want) {
+		t.Errorf("systemctl calls %q, want %q", b, want)
+	}
+}
+
+// cgroup.procs of child cgroups count: the freezer and cgroup.kill act on
+// the whole subtree, so the guard and the other-job rule must see it.
+func TestKillScopeSeesChildCgroupProcs(t *testing.T) {
+	f := newScopeFixture(t, 93)
+	_, nestedSup := aliveJob(t, f.jobsDir, "jnest2", f.run, "inner")
+	nested := spawn(t, tags(f.run, "inner", "jnest2", ""), "sleep", uniqueSleep())
+	own := spawn(t, tags(f.run, "s", f.rec.ID, ""), "sleep", uniqueSleep())
+	f.procs(t, own.pid)
+	child := filepath.Join(f.dir, "child")
+	if err := os.MkdirAll(child, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(child, "cgroup.procs"), []byte(strconv.Itoa(nested.pid)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := killScopePath(f.jobsDir, f.rec, f.path); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.read(t, "cgroup.kill"); got != "" {
+		t.Errorf("cgroup.kill written (%q) with another job's process in a child cgroup", got)
+	}
+	if !nested.alive() || !nestedSup.alive() {
+		t.Error("nested job killed")
+	}
+	if !gone(own) {
+		t.Error("own process not killed")
+	}
+}
+
+// Stop finds the scope through the user manager when the child is gone.
+func TestStopGoneChildKillsScopeViaSystemd(t *testing.T) {
+	f := newScopeFixture(t, 94)
+	f.procs(t)
+	fakeBin(t, "systemctl", `echo `+f.path)
+	f.rec.PID, f.rec.ChildStart, f.rec.PGID = 1<<30, "stale", 0
+	f.rec.SupervisorPID = 0
+	writeJob(t, f.jobsDir, f.rec)
+	if err := Stop(f.jobsDir, f.rec.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.read(t, "cgroup.kill"); got != "1" {
+		t.Errorf("cgroup.kill = %q, want 1: the scope was not killed", got)
+	}
+}
+
+func TestScopePathViaSystemdRejectsForeign(t *testing.T) {
+	unit := "spindle-aabbccdd-j9"
+	fakeBin(t, "systemctl", `echo /user.slice/herdr.service`)
+	if got := scopePathViaSystemd(unit); got != "" {
+		t.Errorf("foreign path accepted: %q", got)
+	}
+	fakeBin(t, "systemctl", `echo /user.slice/`+unit+`.scope`)
+	if got := scopePathViaSystemd(unit); got != "/user.slice/"+unit+".scope" {
+		t.Errorf("own path = %q", got)
+	}
 }

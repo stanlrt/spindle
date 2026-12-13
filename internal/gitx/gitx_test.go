@@ -370,3 +370,32 @@ func TestSnapshotCommandPrintsSHA(t *testing.T) {
 		t.Errorf("extra args exit = %d, want 2", code)
 	}
 }
+
+func TestOpenCwd(t *testing.T) {
+	r := newRepo(t)
+	sub := filepath.Join(r.Root, "sub")
+	t.Chdir(sub)
+	got, wd, err := OpenCwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Root != r.Root {
+		t.Errorf("Root = %q, want %q", got.Root, r.Root)
+	}
+	if rwd, _ := filepath.EvalSymlinks(wd); rwd != sub {
+		t.Errorf("wd = %q, want %q", wd, sub)
+	}
+	t.Chdir(t.TempDir())
+	if _, _, err := OpenCwd(); err == nil {
+		t.Error("OpenCwd outside a repository succeeded")
+	}
+}
+
+// A git failure is an error, not "different".
+func TestDiffQuietErrorPath(t *testing.T) {
+	r := newRepo(t)
+	same, err := r.DiffQuiet(context.Background(), "no-such-rev", "HEAD")
+	if err == nil || same {
+		t.Errorf("DiffQuiet with a bad revision = %v, %v; want an error", same, err)
+	}
+}

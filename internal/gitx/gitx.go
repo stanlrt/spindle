@@ -31,6 +31,20 @@ func Open(dir string) (*Repo, error) {
 	return &Repo{Root: strings.TrimSpace(string(out))}, nil
 }
 
+// OpenCwd opens the working tree that contains the current directory and
+// returns it with that directory.
+func OpenCwd() (*Repo, string, error) {
+	wd, err := os.Getwd()
+	if err != nil {
+		return nil, "", fmt.Errorf("gitx: working directory: %w", err)
+	}
+	r, err := Open(wd)
+	if err != nil {
+		return nil, "", err
+	}
+	return r, wd, nil
+}
+
 // Run runs git in r.Root with env appended to the process environment and
 // returns the raw stdout. On failure the error carries git's stderr.
 func (r *Repo) Run(ctx context.Context, env []string, args ...string) ([]byte, error) {

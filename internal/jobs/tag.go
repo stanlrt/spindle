@@ -22,6 +22,8 @@ const (
 	envStep  = "SPINDLE_STEP"
 	envJob   = "SPINDLE_JOB"
 	envOwner = "SPINDLE_OWNER"
+	// envParent names the alive job a nested job was started from.
+	envParent = "SPINDLE_PARENT_JOB"
 )
 
 // ownerVars lists the harness owner variables: each names the pid of the
@@ -139,7 +141,7 @@ func tagEnv(base []string, j Job) []string {
 	out := make([]string, 0, len(base)+4)
 	for _, kv := range base {
 		switch name, _, _ := strings.Cut(kv, "="); name {
-		case envRun, envStep, envJob, envOwner:
+		case envRun, envStep, envJob, envOwner, envParent:
 		default:
 			out = append(out, kv)
 		}
@@ -147,6 +149,11 @@ func tagEnv(base []string, j Job) []string {
 	out = append(out, envRun+"="+j.Run, envStep+"="+j.Step, envJob+"="+j.ID)
 	if j.Owner != "" {
 		out = append(out, envOwner+"="+j.Owner)
+	}
+	// Only the job's own verified parent is exported; a value inherited from
+	// the caller never passes through.
+	if j.Parent != "" {
+		out = append(out, envParent+"="+j.Parent)
 	}
 	return out
 }
@@ -292,6 +299,8 @@ func ownerRefused(pid int) bool {
 }
 
 // ancestors returns the parents of pid, nearest first, without pid itself.
+var ancestorsOf = ancestors
+
 func ancestors(pid int) []int {
 	var out []int
 	for i := 0; i < 1024; i++ {

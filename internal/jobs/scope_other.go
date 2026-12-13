@@ -3,6 +3,7 @@
 package jobs
 
 import (
+	"context"
 	"io"
 	"os/exec"
 )
@@ -11,11 +12,13 @@ import (
 
 func scopeUnit(run, id string) string { return "" }
 
-func buildChild(job Job, mode string, memKB int64, log io.Writer) (*exec.Cmd, string) {
+func buildChild(ctx context.Context, job Job, mode string, memKB int64, log io.Writer) (*exec.Cmd, string) {
 	cmd := exec.Command(job.Argv[0], job.Argv[1:]...)
 	cmd.Dir = job.Dir
 	return cmd, ""
 }
+
+func scopePathViaSystemd(unit string) string { return "" }
 
 func scopePathOf(pid int, unit string) string { return "" }
 

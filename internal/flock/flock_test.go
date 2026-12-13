@@ -111,3 +111,38 @@ func TestLockKeepsFile(t *testing.T) {
 		t.Errorf("lock file must persist after unlock: %v", err)
 	}
 }
+
+// Waiting for another goroutine of this process is bounded by the timeout.
+func TestLockInProcessWaitTimesOut(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "l")
+	unlock, err := Lock(path, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	start := time.Now()
+	if _, err := Lock(path, 200*time.Millisecond); err == nil {
+		t.Fatal("second Lock succeeded while the first is held")
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Errorf("second Lock waited %v, want about 200ms", d)
+	}
+}
+
+// Two spellings of one path share a gate.
+func TestLockSpellingsShareGate(t *testing.T) {
+	dir := t.TempDir()
+	unlock, err := Lock(filepath.Join(dir, "l"), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	other := filepath.Join(dir, "sub", "..", "l")
+	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if u, err := Lock(other, 200*time.Millisecond); err == nil {
+		u()
+		t.Fatal("second spelling of the same path locked while held")
+	}
+}

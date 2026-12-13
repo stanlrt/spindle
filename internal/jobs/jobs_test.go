@@ -21,6 +21,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/stanlrt/spindle/internal/flock"
 	"github.com/stanlrt/spindle/internal/workspace"
 )
@@ -1370,5 +1372,138 @@ func TestInProcessSuperviseDoesNotReapOtherChildren(t *testing.T) {
 	var ee *exec.ExitError
 	if err := c.Wait(); !errors.As(err, &ee) || ee.ExitCode() != 4 {
 		t.Errorf("wait = %v, want exit 4 (status stolen by the supervisor)", err)
+	}
+}
+
+// TestMarkCloseOnExecMarksInheritedFDs: a descriptor opened without
+// close-on-exec (as a parent's lock file arrives) is marked by the call, and
+// stdio stays inheritable.
+func TestMarkCloseOnExecMarksInheritedFDs(t *testing.T) {
+	fd, err := syscall.Open(os.DevNull, syscall.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(fd)
+	if fd < 3 {
+		t.Skipf("descriptor %d is stdio", fd)
+	}
+	if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, 0); err != nil {
+		t.Fatal(err)
+	}
+	flags := func(fd int) int {
+		v, _ := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+		return v
+	}
+	if flags(fd)&unix.FD_CLOEXEC != 0 {
+		t.Fatal("setup: descriptor is already close-on-exec")
+	}
+	before := flags(2)
+	MarkCloseOnExec()
+	if flags(fd)&unix.FD_CLOEXEC == 0 {
+		t.Errorf("descriptor %d is not close-on-exec after MarkCloseOnExec", fd)
+	}
+	if flags(2) != before {
+		t.Errorf("stderr flags changed: %d -> %d", before, flags(2))
+	}
+}
+
+// A job started with the tags of an alive job records it as its parent and
+// exports SPINDLE_PARENT_JOB; a dead, unknown or absent parent leaves it empty.
+func TestStartRecordsAliveParent(t *testing.T) {
+	dir, run := newJobsDir(t), uniqueRun(t)
+	_, aliveSup := aliveJob(t, dir, "jpa1", run, "s")
+	_, otherSup := aliveJob(t, dir, "jpu1", run, "s")
+	endedJob(t, dir, "jpd1", run, "s", time.Now())
+	// The test process counts the first job's supervisor as its ancestor.
+	realAncestors := ancestorsOf
+	t.Cleanup(func() { ancestorsOf = realAncestors })
+	ancestorsOf = func(pid int) []int { return []int{aliveSup.pid} }
+
+	cases := []struct {
+		name, job, run, want string
+	}{
+		{"alive", "jpa1", run, "jpa1@" + run},
+		{"ended", "jpd1", run, ""},
+		{"unknown", "jpx1", run, ""},
+		{"other run", "jpa1", uniqueRun(t), ""},
+		{"absent", "", "", ""},
+		{"forged: alive but unrelated job", "jpu1", run, ""},
+	}
+	var last *exec.Cmd
+	oldSC := SupervisorCommand
+	SupervisorCommand = func(d, id string) (*exec.Cmd, error) {
+		cmd, err := oldSC(d, id)
+		last = cmd
+		return cmd, err
+	}
+	t.Cleanup(func() { SupervisorCommand = oldSC })
+	for _, c := range cases {
+		t.Setenv("SPINDLE_JOB", c.job)
+		t.Setenv("SPINDLE_RUN", c.run)
+		j, err := Start(dir, "run-p", "s", []string{"sleep", uniqueSleep()}, "/", "tree", time.Minute)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		t.Cleanup(func() { cleanupJob(t, dir, j.ID) })
+		rec, err := Get(dir, j.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec.Parent != c.want {
+			t.Errorf("%s: Parent = %q, want %q", c.name, rec.Parent, c.want)
+		}
+		got := ""
+		for _, kv := range last.Env {
+			if v, ok := strings.CutPrefix(kv, "SPINDLE_PARENT_JOB="); ok {
+				got = v
+			}
+		}
+		if got != c.want {
+			t.Errorf("%s: SPINDLE_PARENT_JOB = %q, want %q", c.name, got, c.want)
+		}
+	}
+	_ = otherSup
+}
+
+// A SPINDLE_PARENT_JOB inherited from the caller never reaches the supervisor
+// or the record when the caller's own tags name no verified parent.
+func TestStartDropsStaleParentEnv(t *testing.T) {
+	dir, run := newJobsDir(t), uniqueRun(t)
+	aliveJob(t, dir, "jps1", run, "s")
+	t.Setenv("SPINDLE_PARENT_JOB", "jps1@"+run)
+	t.Setenv("SPINDLE_JOB", "")
+	t.Setenv("SPINDLE_RUN", "")
+	var last *exec.Cmd
+	oldSC := SupervisorCommand
+	SupervisorCommand = func(d, id string) (*exec.Cmd, error) {
+		cmd, err := oldSC(d, id)
+		cmd.Env = os.Environ() // carries the stale value
+		last = cmd
+		return cmd, err
+	}
+	t.Cleanup(func() { SupervisorCommand = oldSC })
+	j, err := Start(dir, "run-p", "s", []string{"sleep", uniqueSleep()}, "/", "tree", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupJob(t, dir, j.ID) })
+	for _, kv := range last.Env {
+		if strings.HasPrefix(kv, "SPINDLE_PARENT_JOB=") {
+			t.Errorf("supervisor env kept %q", kv)
+		}
+	}
+	if rec, _ := Get(dir, j.ID); rec.Parent != "" {
+		t.Errorf("Parent = %q", rec.Parent)
+	}
+	// The child's env, built by the supervisor from the record, is stripped too.
+	env := tagEnv([]string{"SPINDLE_PARENT_JOB=old@x", "A=b"}, Job{ID: "j", Run: "r"})
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "SPINDLE_PARENT_JOB=") {
+			t.Errorf("tagEnv kept %q", kv)
+		}
+	}
+	env = tagEnv(nil, Job{ID: "j", Run: "r", Parent: "p@r"})
+	if !slices.Contains(env, "SPINDLE_PARENT_JOB=p@r") {
+		t.Errorf("tagEnv dropped the verified parent: %v", env)
 	}
 }

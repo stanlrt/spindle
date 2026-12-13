@@ -1174,3 +1174,83 @@ func TestWalkBelowKeepsOnlyUserProcesses(t *testing.T) {
 		t.Errorf("walkBelow = %v, want [101 102]", got)
 	}
 }
+
+// A job of the same step name that belongs to another run (the scratch dir
+// holds jobs of every run) is not stopped by `stop --step`.
+func TestStopStepSparesOtherRunsJob(t *testing.T) {
+	dir, run := newJobsDir(t), uniqueRun(t)
+	_, mine := aliveJob(t, dir, "jm1", run, "build")
+	_, theirs := aliveJob(t, dir, "jm2", uniqueRun(t), "build")
+	var out, errOut bytes.Buffer
+	if c := stopStep(run, []string{dir}, "build", &out, &errOut); c != 0 {
+		t.Fatalf("exit %d: %s", c, errOut.String())
+	}
+	if !gone(mine) {
+		t.Error("this run's job was not stopped")
+	}
+	if !theirs.alive() {
+		t.Error("another run's job of the same step was stopped")
+	}
+	if !strings.Contains(out.String(), "1 jobs") {
+		t.Errorf("out=%q", out.String())
+	}
+}
+
+func TestInfraExit(t *testing.T) {
+	code := func(c int) *int { return &c }
+	now := time.Now()
+	cases := []struct {
+		name string
+		j    Job
+		want bool
+	}{
+		{"clean exit", Job{Ended: &now, ExitCode: code(0)}, false},
+		{"failing exit", Job{Ended: &now, ExitCode: code(1)}, false},
+		{"not found 127", Job{Ended: &now, ExitCode: code(127)}, false},
+		{"admission denied", Job{Ended: &now, ExitCode: code(125)}, true},
+		{"killed", Job{Ended: &now, ExitCode: code(137)}, true},
+		{"terminated", Job{Ended: &now, ExitCode: code(143)}, true},
+		{"stale stop", Job{Ended: &now, ExitCode: code(143), Stopped: true}, false},
+		{"stopped lost", Job{Stopped: true}, false},
+		{"no exit code", Job{Ended: &now}, true},
+		{"oom with code", Job{Ended: &now, ExitCode: code(1), OOMKilled: true}, true},
+		{"lost", Job{SupervisorPID: 1 << 30, SupervisorStart: "x"}, true},
+	}
+	for _, c := range cases {
+		if got := InfraExit(&c.j); got != c.want {
+			t.Errorf("%s: InfraExit = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestStateConstantsMatchState(t *testing.T) {
+	now := time.Now()
+	code := 3
+	if got := State(Job{Ended: &now, ExitCode: &code}, now); got != StateExited+" 3" {
+		t.Errorf("exit state %q", got)
+	}
+	if got := State(Job{Ended: &now, Stopped: true}, now); got != StateStopped {
+		t.Errorf("stopped %q", got)
+	}
+	if got := State(Job{SupervisorPID: 1 << 30, SupervisorStart: "x"}, now); got != StateLost {
+		t.Errorf("lost %q", got)
+	}
+	j, _ := aliveJob(t, newJobsDir(t), "jsc1", uniqueRun(t), "s")
+	if got := State(j, now); got != StateRunning {
+		t.Errorf("running %q", got)
+	}
+	j.PID, j.QueuedAt = 0, &now
+	if got := State(j, now); got != StateQueued {
+		t.Errorf("queued %q", got)
+	}
+	j.QueuedAt, j.Deadline = nil, now.Add(-time.Second)
+	if got := State(j, now); got != StateDeadlineMissed {
+		t.Errorf("missed %q", got)
+	}
+}
+
+func TestExportedExitCodes(t *testing.T) {
+	if ExitAdmitDenied != 125 || ExitNotFound != 127 || ExitStopped != 143 {
+		t.Errorf("codes %d %d %d", ExitAdmitDenied, ExitNotFound, ExitStopped)
+	}
+}

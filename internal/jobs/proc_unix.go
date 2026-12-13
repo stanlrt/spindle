@@ -72,6 +72,13 @@ func procStart(pid int) string {
 		}
 		return f[19]
 	}
+	return startOther(pid)
+}
+
+// startOther is the start token on platforms without /proc. darwin replaces it
+// with the kernel's microsecond start time; the others read `ps`, which has
+// one-second resolution.
+var startOther = func(pid int) string {
 	out, err := exec.Command("ps", "-o", "lstart=", "-p", strconv.Itoa(pid)).Output()
 	if err != nil {
 		return ""

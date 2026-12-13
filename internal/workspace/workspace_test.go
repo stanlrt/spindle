@@ -396,3 +396,103 @@ func TestQuestionLogUnderScratch(t *testing.T) {
 		t.Errorf("scratch not created: %v", err)
 	}
 }
+
+func TestEnsureSteadyStateWritesNothing(t *testing.T) {
+	root := t.TempDir()
+	dir, err := Ensure(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gi := filepath.Join(dir, ".gitignore")
+	old := time.Now().Add(-time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(gi, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Ensure(root); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(gi)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fi.ModTime().Equal(old) {
+		t.Errorf(".gitignore rewritten: mtime %v, want %v", fi.ModTime(), old)
+	}
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp-") {
+			t.Errorf("temp file left: %s", e.Name())
+		}
+	}
+}
+
+func TestEnsureRepairsWrongGitignore(t *testing.T) {
+	root := t.TempDir()
+	dir, err := Ensure(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gi := filepath.Join(dir, ".gitignore")
+	if err := os.WriteFile(gi, []byte("junk\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Ensure(root); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(gi); string(b) != "*\n" {
+		t.Errorf(".gitignore = %q", b)
+	}
+}
+
+func TestArtifactBaseCreatesNothing(t *testing.T) {
+	repo := newRepo(t)
+	got, err := ArtifactBase(repo, Artifacts{Mode: "commit", Dir: "docs/a"})
+	if err != nil || got != filepath.Join(repo, "docs", "a") {
+		t.Errorf("commit: %q %v", got, err)
+	}
+	got, err = ArtifactBase(repo, Artifacts{Mode: "local"})
+	if err != nil || got != filepath.Join(repo, Dir, "artifacts") {
+		t.Errorf("local: %q %v", got, err)
+	}
+	for _, p := range []string{filepath.Join(repo, "docs"), filepath.Join(repo, Dir)} {
+		if _, err := os.Stat(p); err == nil {
+			t.Errorf("ArtifactBase created %s", p)
+		}
+	}
+	if _, err := ArtifactBase(repo, Artifacts{Mode: "bogus"}); err == nil {
+		t.Error("bogus mode accepted")
+	}
+}
+
+func TestHistoryPathFromWorktreeOfBareRepo(t *testing.T) {
+	gitEnv(t)
+	src := newRepo(t)
+	bare := filepath.Join(t.TempDir(), "r.git")
+	runGit(t, src, "clone", "-q", "--bare", src, bare)
+	wt := filepath.Join(t.TempDir(), "wt")
+	runGit(t, bare, "worktree", "add", "-q", wt, "HEAD")
+	got, err := HistoryPath(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := filepath.EvalSymlinks(bare)
+	gotDir, _ := filepath.EvalSymlinks(filepath.Dir(filepath.Dir(got)))
+	if gotDir != want || filepath.Base(got) != "history" {
+		t.Errorf("HistoryPath = %q, want under %q", got, want)
+	}
+}
+
+func TestHistoryPathInSubmoduleStaysInWorkTree(t *testing.T) {
+	gitEnv(t)
+	sub := newRepo(t)
+	super := newRepo(t)
+	runGit(t, super, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "mod")
+	got, err := HistoryPath(filepath.Join(super, "mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(super, "mod", Dir, "history")
+	if g, _ := filepath.EvalSymlinks(filepath.Dir(filepath.Dir(got))); g != filepath.Join(super, "mod") || filepath.Base(got) != "history" {
+		t.Errorf("HistoryPath = %q, want %q (not inside .git)", got, want)
+	}
+}

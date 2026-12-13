@@ -116,6 +116,9 @@ type Job struct {
 	ScopeMode   string `json:"scope_mode,omitempty"`
 	Scope       string `json:"scope,omitempty"`
 	OOMKilled   bool   `json:"oom_killed,omitempty"`
+	// Parent names the alive job this job was started from (a nested
+	// `spindle run`), as "<id>@<run token>"; empty for a top-level job.
+	Parent string `json:"parent,omitempty"`
 }
 
 // Start records a new job, starts its supervisor detached and returns at once.
@@ -133,11 +136,13 @@ func Start(jobsDir, run, step string, argv []string, dir, tree string, deadline 
 		return nil, fmt.Errorf("jobs: create %s: %w", jobsDir, err)
 	}
 	owner := ownerString(Owner())
+	parent := aliveParent(jobsDir)
 	job, err := createRecord(jobsDir, func(id string) Job {
 		return Job{
 			ID:        id,
 			Run:       run,
 			Owner:     owner,
+			Parent:    parent,
 			Step:      step,
 			Argv:      argv,
 			Signature: signature(argv, dir),
@@ -297,7 +302,7 @@ func supervise(ctx context.Context, jobsDir, id string) (int, error) {
 
 	// The child is built before the job lock is taken: the scope probe may
 	// take seconds, and a Stop must not wait on it.
-	cmd, unit := buildChild(job, mode, memKB, log)
+	cmd, unit := buildChild(ctx, job, mode, memKB, log)
 	cmd.Env = tagEnv(os.Environ(), job)
 	cmd.Stdout = log
 	cmd.Stderr = log
@@ -524,22 +529,22 @@ func childAlive(job Job) bool {
 func State(job Job, now time.Time) string {
 	switch {
 	case job.Ended != nil && job.Stopped:
-		return "stopped"
+		return StateStopped
 	case job.Ended != nil:
 		if job.ExitCode == nil {
-			return "exit ?"
+			return StateExited + " ?"
 		}
-		return fmt.Sprintf("exit %d", *job.ExitCode)
+		return fmt.Sprintf(StateExited+" %d", *job.ExitCode)
 	case job.Stopped:
-		return "stopped"
+		return StateStopped
 	case !supervisorAlive(job) && !childAlive(job):
-		return "lost"
+		return StateLost
 	case job.PID == 0 && job.QueuedAt != nil:
-		return "queued"
+		return StateQueued
 	case !job.Deadline.IsZero() && now.After(job.Deadline):
-		return "deadline missed"
+		return StateDeadlineMissed
 	default:
-		return "running"
+		return StateRunning
 	}
 }
 
@@ -586,7 +591,9 @@ func Stop(jobsDir, id string) error {
 		if err := update(jobsDir, id, func(j *Job) { j.Stopped = true }); err != nil {
 			return err
 		}
-		return killJobProcs(jobsDir, rec)
+		// The child is gone, so its cgroup cannot be read; the user manager
+		// still knows the scope's own cgroup, and escapees may live in it.
+		return errors.Join(killJobProcs(jobsDir, rec), killScopePath(jobsDir, rec, scopePathViaSystemd(rec.Scope)))
 	}
 	// The scope's cgroup is read while the child still exists; once the
 	// scope is checked to be the job's own unit it is killed last, after the
@@ -803,4 +810,35 @@ func SetQueueReason(j *Job, reason string) error {
 	}
 	j.QueueReason = reason
 	return nil
+}
+
+// aliveParent reads the job tags this process inherited, before tagEnv
+// replaces them, and returns "<id>@<run token>" when they name a job of
+// jobsDir that is still alive (supervisor or child, by pid and start token)
+// and whose supervisor is an ancestor of this process.
+// It returns "" for a dead, unknown or absent job.
+func aliveParent(jobsDir string) string {
+	id, run := os.Getenv(envJob), os.Getenv(envRun)
+	if id == "" || run == "" {
+		return ""
+	}
+	rec, found, alive := jobLive(jobsDir, id)
+	if !found || !alive || rec.Run != run {
+		return ""
+	}
+	// The environment alone proves nothing (it can be copied): the parent's
+	// supervisor, pid and start token, must be an ancestor of this process.
+	if rec.SupervisorPID <= 0 || rec.SupervisorStart == "" {
+		return ""
+	}
+	isAncestor := false
+	for _, a := range ancestorsOf(os.Getpid()) {
+		if a == rec.SupervisorPID && procStart(a) == rec.SupervisorStart {
+			isAncestor = true
+		}
+	}
+	if !isAncestor {
+		return ""
+	}
+	return id + "@" + run
 }
