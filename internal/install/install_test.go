@@ -2,8 +2,10 @@ package install
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -494,5 +496,30 @@ func TestNotEmbeddedForeignCommandWraps(t *testing.T) {
 	}
 	if strings.Contains(f.out.String(), "embeds spindle") {
 		t.Errorf("embedded note printed when not embedded: %s", f.out.String())
+	}
+}
+
+// TestInstallCommandStopsOnBadEmbeddedConfig: a user config whose
+// statusline.embedded does not decode makes install exit 1 before it touches
+// the settings file.
+func TestInstallCommandStopsOnBadEmbeddedConfig(t *testing.T) {
+	f := newFixture(t, "")
+	t.Setenv("HOME", f.home)
+	cfg := filepath.Join(f.home, ".config", "spindle", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(cfg), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg, []byte("[statusline]\nembedded = \"yes\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out, errb bytes.Buffer
+	if code := InstallCommand(nil).Run(context.Background(), nil, &out, &errb); code != 1 {
+		t.Fatalf("exit %d, want 1; stderr %q", code, errb.String())
+	}
+	if !strings.HasPrefix(errb.String(), "spindle install:") {
+		t.Errorf("stderr = %q, want a spindle install: error", errb.String())
+	}
+	if _, err := os.Stat(f.settings); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("settings written on a config error: %v", err)
 	}
 }

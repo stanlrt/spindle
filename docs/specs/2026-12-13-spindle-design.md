@@ -594,7 +594,7 @@ Statusline layout (`spindle status --line`), width from `COLUMNS`
   alerts always stay. Reasons collapse to one line. Width fitting measures
   the text without colour codes.
 - ASCII fallback (`SPINDLE_ASCII=1`, or `TERM` is `linux` or `dumb`): spinner
-  `| / - \`, bar `#` and `-`, agent `*`, job `%`, nothing running `o`, batch
+  `| / - \`, bar `#` and `-`, separator `|`, agent `*`, job `%`, nothing running `o`, batch
   `#`, next `>`, needs-you `!`, done `+`, abandoned `x`, idle and late `~`,
   queued `=`.
 - `--color=auto|always|never` (default auto: colour only when stdout is a

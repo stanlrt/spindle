@@ -3,6 +3,7 @@ package claudecode
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -238,7 +239,7 @@ func TestWrappedSettings(t *testing.T) {
 
 func TestDoctorEmbeddedStatusline(t *testing.T) {
 	exe := fakeExe(t)
-	embedded := func(v bool) func() bool { return func() bool { return v } }
+	embedded := func(v bool) func() (bool, error) { return func() (bool, error) { return v, nil } }
 	const own = "my-statusline --show-spindle"
 	const embeddedText = "statusline shows spindle (embedded in your own statusline command)"
 	withStatusline := func(sl string) (string, func(string) string) {
@@ -252,7 +253,7 @@ func TestDoctorEmbeddedStatusline(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name, sl string
-		embedded func() bool
+		embedded func() (bool, error)
 		want     string
 		wantOK   bool
 	}{
@@ -278,6 +279,17 @@ func TestDoctorEmbeddedStatusline(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("config error warns and takes not-embedded path", func(t *testing.T) {
+		home, getenv := withStatusline(`{"type":"command","command":"` + own + `"}`)
+		failing := func() (bool, error) { return false, errors.New(`statusline.embedded: want bool, got "yes"`) }
+		s := texts(DoctorChecks(getenv, home, exe, nil, failing)(""))
+		if !strings.Contains(s, `warn: cannot read the spindle user config: statusline.embedded: want bool, got "yes"`) ||
+			!strings.Contains(s, "warn: the statusline does not show spindle") ||
+			strings.Contains(s, embeddedText) {
+			t.Fatalf("config error hidden or embedded path taken:\n%s", s)
+		}
+	})
 
 	t.Run("refresh interval shown when embedded", func(t *testing.T) {
 		home, getenv := withStatusline(`{"type":"command","command":"` + own + `","refreshInterval":` + strconv.Itoa(DefaultRefreshSeconds) + `}`)

@@ -620,7 +620,7 @@ func ptrSnap(s Snapshot) *Snapshot { return &s }
 
 func TestLineEnvFor(t *testing.T) {
 	saved := clock
-	clock = func() time.Time { return time.Unix(6, 0) } // 6 mod 4 = frame 2
+	clock = func() time.Time { return time.Unix(6, 0) } // frame is the unix time; glyphs.spin takes it mod 4
 	t.Cleanup(func() { clock = saved })
 
 	env := func(kv map[string]string) func(string) (string, bool) {
@@ -632,17 +632,17 @@ func TestLineEnvFor(t *testing.T) {
 		tty  bool
 		want LineEnv
 	}{
-		{"unset", nil, false, LineEnv{Frame: 2}},
-		{"columns", map[string]string{"COLUMNS": " 132 "}, false, LineEnv{Width: 132, Frame: 2}},
-		{"columns junk", map[string]string{"COLUMNS": "wide"}, false, LineEnv{Frame: 2}},
-		{"columns zero", map[string]string{"COLUMNS": "0"}, false, LineEnv{Frame: 2}},
-		{"ascii flag", map[string]string{"SPINDLE_ASCII": "1"}, false, LineEnv{ASCII: true, Frame: 2}},
-		{"ascii linux term", map[string]string{"TERM": "linux"}, false, LineEnv{ASCII: true, Frame: 2}},
-		{"ascii dumb term", map[string]string{"TERM": "dumb"}, false, LineEnv{ASCII: true, Frame: 2}},
-		{"term xterm not ascii", map[string]string{"TERM": "xterm-256color"}, true, LineEnv{Color: true, Frame: 2}},
-		{"colour on tty", map[string]string{}, true, LineEnv{Color: true, Frame: 2}},
-		{"no colour without tty", map[string]string{}, false, LineEnv{Frame: 2}},
-		{"NO_COLOR set", map[string]string{"NO_COLOR": ""}, true, LineEnv{Frame: 2}},
+		{"unset", nil, false, LineEnv{Frame: 6}},
+		{"columns", map[string]string{"COLUMNS": " 132 "}, false, LineEnv{Width: 132, Frame: 6}},
+		{"columns junk", map[string]string{"COLUMNS": "wide"}, false, LineEnv{Frame: 6}},
+		{"columns zero", map[string]string{"COLUMNS": "0"}, false, LineEnv{Frame: 6}},
+		{"ascii flag", map[string]string{"SPINDLE_ASCII": "1"}, false, LineEnv{ASCII: true, Frame: 6}},
+		{"ascii linux term", map[string]string{"TERM": "linux"}, false, LineEnv{ASCII: true, Frame: 6}},
+		{"ascii dumb term", map[string]string{"TERM": "dumb"}, false, LineEnv{ASCII: true, Frame: 6}},
+		{"term xterm not ascii", map[string]string{"TERM": "xterm-256color"}, true, LineEnv{Color: true, Frame: 6}},
+		{"colour on tty", map[string]string{}, true, LineEnv{Color: true, Frame: 6}},
+		{"no colour without tty", map[string]string{}, false, LineEnv{Frame: 6}},
+		{"NO_COLOR set", map[string]string{"NO_COLOR": ""}, true, LineEnv{Frame: 6}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -911,5 +911,54 @@ func TestStatusCommandLineInactive(t *testing.T) {
 	var out, errb bytes.Buffer
 	if code := StatusCommand().Run(context.Background(), []string{"--line"}, &out, &errb); code != 0 || out.Len() != 0 {
 		t.Errorf("--line on inactive, not finished: code %d out %q", code, out.String())
+	}
+}
+
+// TestRenderLineASCIIGlyphs pins the ASCII agent, job, none and spinner
+// glyphs, which no golden covers.
+func TestRenderLineASCIIGlyphs(t *testing.T) {
+	s := lineSnap()
+	s.Running = []string{"task-7/implement", "task-8/code-check"}
+	s.Jobs = []string{"task-8/code-check"}
+	if got := RenderLine(&s, LineEnv{Width: 130, ASCII: true, Frame: 1}); !strings.HasPrefix(got, "/ spindle") || !strings.Contains(got, "*%") {
+		t.Errorf("ascii agent and job line = %q, want frame / and *%%", got)
+	}
+	s.Running = nil
+	s.Jobs = nil
+	if got := RenderLine(&s, LineEnv{Width: 130, ASCII: true, Frame: 3}); !strings.HasPrefix(got, `\ spindle`) || !strings.Contains(got, "o") {
+		t.Errorf("ascii none line = %q, want frame \\ and o", got)
+	}
+}
+
+// TestJobsKeySurvivesWriteRead checks that the jobs key reaches status.json
+// through Build and Write, survives Read, and still shows the job glyph.
+func TestJobsKeySurvivesWriteRead(t *testing.T) {
+	rs := newRS("r1")
+	rs.Steps["task-2/implement"] = agentRec("running")
+	rs.Steps["task-2/code-check"] = &state.StepRecord{Kind: model.StepKindCommand, State: "running"}
+	built := Build(nil, rs, nil, []string{"task-2/code-check", "task-2/implement"}, Cost{}, t0)
+	root := t.TempDir()
+	if err := Write(root, built); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(workspace.StatusFile(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"jobs"`) {
+		t.Errorf("status.json lacks the jobs key: %s", raw)
+	}
+	got, err := Read(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil {
+		t.Fatal("Read found no status.json")
+	}
+	if want := []string{"task-2/code-check"}; !reflect.DeepEqual(got.Jobs, want) {
+		t.Errorf("jobs after Read = %v, want %v", got.Jobs, want)
+	}
+	if line := stripANSI(RenderLine(got, LineEnv{Width: 120, Color: true})); !strings.Contains(line, "●■") {
+		t.Errorf("line after Read = %q, want the agent and job glyphs", line)
 	}
 }

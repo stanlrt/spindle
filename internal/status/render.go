@@ -18,7 +18,7 @@ var clock = time.Now
 
 // LineEnv is what the statusline depends on besides the snapshot. Width is
 // the terminal columns; 0 means unknown, which is the narrow tier. Frame
-// picks the spinner frame (index mod 4).
+// picks the spinner frame; glyphs.spin reduces it modulo the frame count.
 type LineEnv struct {
 	Width int
 	ASCII bool
@@ -44,7 +44,7 @@ func LineEnvFor(lookup func(string) (string, bool), tty bool) LineEnv {
 	}
 	_, noColor := lookup("NO_COLOR")
 	e.Color = tty && !noColor
-	e.Frame = int(clock().Unix() % 4)
+	e.Frame = int(clock().Unix())
 	return e
 }
 
@@ -195,21 +195,13 @@ func RenderLine(s *Snapshot, env LineEnv) string {
 		if t == tierNarrow {
 			word = strings.TrimPrefix(word, "spindle ")
 		}
-		return paintText(code, capRunes(glyph+" "+word, env.Width), env.Color)
+		return line{{capRunes(glyph+" "+word, env.Width), code}}.paint(env.Color)
 	}
 	if s.Alert != nil {
-		line, color := alertLine(s.Alert, t, g, env.Width)
-		return paintText(color, line, env.Color)
+		text, color := alertLine(s.Alert, t, g, env.Width)
+		return line{{text, color}}.paint(env.Color)
 	}
 	return normalLine(s, t, g, env)
-}
-
-// paintText wraps text in code when on is set.
-func paintText(code, text string, on bool) string {
-	if !on || code == "" || text == "" {
-		return text
-	}
-	return code + text + ansiReset
 }
 
 // normalLine is the spinner, the bar (wide and medium), the percent, the
@@ -306,6 +298,9 @@ func percentCode(p int) string {
 	}
 }
 
+// maxRepeatGlyphs is the most glyphs a kind repeats before it shows a count.
+const maxRepeatGlyphs = 5
+
 // runningLine is the agent glyph repeated per agent, then the job glyph
 // repeated per job, when a kind has 1 to 5 and the tier is not narrow.
 // Otherwise a kind is its glyph and count. When either kind is a count, the
@@ -326,14 +321,14 @@ func runningLine(s *Snapshot, t tier, g glyphs) line {
 		n           int
 		glyph, code string
 	}{{agents, g.agent, ansiGreen}, {jobs, g.job, ansiYellow}}
-	counted := t == tierNarrow || agents > 5 || jobs > 5
+	counted := t == tierNarrow || agents > maxRepeatGlyphs || jobs > maxRepeatGlyphs
 	var l line
 	for _, k := range kinds {
 		if k.n == 0 {
 			continue
 		}
 		text := strings.Repeat(k.glyph, k.n)
-		if t == tierNarrow || k.n > 5 {
+		if t == tierNarrow || k.n > maxRepeatGlyphs {
 			text = k.glyph + strconv.Itoa(k.n)
 		}
 		if counted && len(l) > 0 {
@@ -378,19 +373,19 @@ func fitAlert(glyph, label, reason string, width int) string {
 	if glyph != "" {
 		head = glyph + " " + label
 	}
-	line := head
+	text := head
 	if reason != "" {
-		line += ": " + reason
+		text += ": " + reason
 	}
-	if width <= 0 || termwidth.Width(line) <= width {
-		return line
+	if width <= 0 || termwidth.Width(text) <= width {
+		return text
 	}
 	if reason != "" {
 		if room := width - termwidth.Width(head+": ") - 3; room >= 1 {
 			return head + ": " + cutRunes(reason, room) + "..."
 		}
 	}
-	return capRunes(line, width)
+	return capRunes(text, width)
 }
 
 // friendly shows a task step id as "review task 11" (wide) or "review 11".
@@ -411,16 +406,10 @@ func friendly(id string, wide bool) string {
 	return step + " " + n
 }
 
-// capRunes cuts s to width runes, ending with "..." when it can. A width
+// capRunes cuts s to width cells, ending with "..." when it can. A width
 // of 0 means no limit.
 func capRunes(s string, width int) string {
-	if width <= 0 || termwidth.Width(s) <= width {
-		return s
-	}
-	if width > 3 {
-		return cutRunes(s, width-3) + "..."
-	}
-	return cutRunes(s, width)
+	return line{{s, ""}}.fit(width).plain()
 }
 
 func cutRunes(s string, n int) string {

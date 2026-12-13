@@ -102,7 +102,7 @@ func Run(e Env, o Options) error {
 	}
 
 	typ, old, has := s.StatusLine()
-	commandLine := !has || typ == "command" || typ == ""
+	commandLine := !has || claudecode.IsCommandType(typ)
 	wrapped := func() (string, error) {
 		qSettings, err := quote(settingsPath)
 		if err != nil {

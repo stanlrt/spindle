@@ -39,7 +39,8 @@ claude plugin disable superpowers@<marketplace>
 
 To show the spindle segment in your own statusline, run `spindle statusline`
 inside it. Give it the harness stdin JSON on stdin and the window width in
-`COLUMNS`. Empty output means no line (no run is active). Then set
+`COLUMNS`. Empty output means no active or just-finished run; a finished run
+prints its done or abandoned line. Then set
 `[statusline] embedded = true` in `~/.config/spindle/config.toml`: install
 leaves your statusline command alone and doctor accepts it.
 
