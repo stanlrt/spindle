@@ -53,6 +53,30 @@ as chart rows in or after the statechart PR, never as new rules in
 W1-b) change the current engine first, because each is a few lines and the
 fuzzer pins them (roadmap rule 9).
 
+### S0.2 Observed, not restated (seams session, 2026-12-13)
+
+Every relay of a fact spindle holds or can derive is a place to get it
+wrong (seams gaps 1, 2, 3, 13, 17, 18, 25, 31, 33, 34, 39, 41, 48, 54, 55,
+60). So the controller makes judgments only: rule on declined items, answer
+or relay the human, decide a chase. Every mechanical fact flows from
+artefacts and harness events, and chart transitions fire on them:
+
+| Fact | Observed from | Replaces |
+|---|---|---|
+| a writer or reviewer step finished, its status, concerns, findings | its report file appearing with valid front matter (the engine checks report paths of running agent steps each pass and in the read-only evaluation of `check` and `wait`) | `done <step> <status>`; status mismatches |
+| agent id, tokens | the subagent-stop hook payload and the agent transcript's usage records, written by the hook to a per-step fact file; hookless: optional `done --tokens` | typed agent ids and token counts |
+| a plan review's or plan fixer's fix | `plan.proposed.md` in the step dir with its base hash | hand-sequenced `done ... fixed` |
+| which step a shell command belongs to | the subagent-start hook maps the agent id to the step id from the dispatch prompt's first line (a per-run map file); `check-shell` reads it (UNVERIFIED: whether Claude Code's subagent-start payload carries the transcript path; fallback: the exact run line in the brief) | typed `--step` ids |
+| an agent was dispatched | the first fact above, or the subagent-start hook | (no command) |
+
+`spindle done` remains for judgments and for harnesses without the hooks:
+controller steps, human answers, chase decisions, and an explicit record
+when no report can appear. A `done` that restates an observed fact is
+accepted only when it matches and is otherwise refused with the observed
+value. In the statechart, observed artefacts are events of the roadmap §6.1
+fact-comparison layer; this is chart work (S14), except the parts S14 lists
+as outside.
+
 ## S1. Automatic plan fix and rebase
 
 Main spec: §3.1, §3.3, §4.2. Closes follow-up (6).
@@ -751,7 +775,9 @@ Item-table rows added:
 | `waiting-human` | `human-answered` (grant, sync-dirty, plan-fix) | – | per answer | grant: amend; plan-fix: emit `plan/fix-<n+1>`; replan: emit `task-<id>/replan` |
 | `running` | `report-missing` | (S10) | `running` | emit `report/<step>` |
 
-Run-level events, computed by comparing facts each pass (roadmap §6.1):
+Run-level events, computed by comparing facts each pass (roadmap §6.1),
+including the artefact facts of S0.2 (`report-written`,
+`proposed-plan-written`, `agent-started`, `agent-stopped(tokens)`):
 `plan-edited(valid|invalid)`, `plan-check(ok|fail)`, `trunk-moved`,
 `sync(clean|conflict)`, `resolved`, `plan-edit-step(started|done)`
 (adoption is held between them, S8.7), and `chase(stopped)` on a target
