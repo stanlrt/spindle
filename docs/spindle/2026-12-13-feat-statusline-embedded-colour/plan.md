@@ -187,7 +187,7 @@ done green; abandoned grey; needs-you red; idle, late and queued yellow);
 keep the `--color` and `NO_COLOR` sentences. Replace the layout bullets
 (wide, medium, narrow, alerts, drop order, ASCII fallback) with spec R4's
 layout (use Task 2.1's layout strings: `→ implement task 2.1` wide, `→ implement 2.1` medium), glyphs, agent and job form, drop order (cost, next, batch, bar)
-and ASCII fallback.
+and ASCII fallback. In the status-file bullet, replace `` `batch`, `running`, `next` and `cost_usd`. `` with `` `batch`, `running` (agent and job steps), `jobs` (the live command steps among `running`; left out when there are none), `next` and `cost_usd`. ``
 After the paragraph on wrapping the statusline, add: a user statusline that
 runs `spindle statusline` itself declares `[statusline] embedded = true` in
 the user config; then install leaves the command alone and doctor accepts
