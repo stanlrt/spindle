@@ -2,6 +2,7 @@ package graph
 
 import (
 	"fmt"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -405,10 +406,29 @@ func (w *walker) auto(id, routine string, task model.TaskID) Action {
 
 func (w *walker) command(id string, task model.TaskID, cmd string) Action {
 	return Action{Step: model.Step{ID: id, Kind: model.StepKindCommand, Task: task, Statuses: commandStatuses,
-		Run: fmt.Sprintf("spindle run --step %s -- sh -c %s", id, shellQuote(cmd))}}
+		Run: "spindle run --step " + id + " -- " + shellLine(w.in.Cfg.Commands.ShellArgv(runtime.GOOS), cmd)}}
 }
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+
+// shellLine renders a command step's argv for `spindle run --`: each shell
+// word as is when it holds only [A-Za-z0-9_./=:-], else single-quoted; the
+// command always single-quoted.
+func shellLine(shell []string, cmd string) string {
+	words := make([]string, 0, len(shell)+1)
+	for _, s := range shell {
+		if s != "" && strings.IndexFunc(s, func(r rune) bool { return !isPlainShellRune(r) }) < 0 {
+			words = append(words, s)
+		} else {
+			words = append(words, shellQuote(s))
+		}
+	}
+	return strings.Join(append(words, shellQuote(cmd)), " ")
+}
+
+func isPlainShellRune(r rune) bool {
+	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_./=:-", r)
+}
 
 func allFiles(p *plan.Plan) []string {
 	var out []string

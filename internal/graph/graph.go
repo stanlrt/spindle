@@ -4,7 +4,6 @@
 package graph
 
 import (
-	"slices"
 	"time"
 
 	"github.com/stanlrt/spindle/internal/batches"
@@ -15,10 +14,6 @@ import (
 	"github.com/stanlrt/spindle/internal/sizecheck"
 	"github.com/stanlrt/spindle/internal/state"
 )
-
-// advisorRung is the ladder rung that retries the base model with the harness
-// advisor on. The config package drops it when the capability is off.
-const advisorRung = "advisor"
 
 // Input is every fact Decide reads. The engine computes the maps (staleness,
 // job states, infrastructure exits) before the call.
@@ -108,25 +103,8 @@ type Progress struct {
 	Done, Total int
 }
 
-// StartTier is the ladder rung a leaf's first implement attempt starts at.
-// Each risk tag maps through cfg.Escalation.Start to a rung of the implementer
-// ladder; a tag with no entry, or whose rung is not in this ladder, gives
-// rung 1. The result is the highest rung over the tags (0 with none), clamped
-// to the ladder.
+// StartTier is the ladder rung a leaf's first implement attempt starts at; it
+// delegates to cfg.StartTier.
 func StartTier(cfg *config.Config, t *plan.Task) int {
-	ladder := cfg.Ladder(model.RoleImplementer, t.Files)
-	best := 0
-	for _, tag := range t.Risk {
-		rung := 1
-		if name, ok := cfg.Escalation.Start[tag]; ok {
-			if i := slices.Index(ladder, name); i >= 0 {
-				rung = i
-			}
-		}
-		best = max(best, rung)
-	}
-	if len(ladder) == 0 {
-		return 0
-	}
-	return min(best, len(ladder)-1)
+	return cfg.StartTier(t.Risk, t.Files)
 }
