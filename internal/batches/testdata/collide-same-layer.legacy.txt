@@ -1,0 +1,13 @@
+BATCH PLAN — 3 task(s), 2 batch(es), 1 parallel batch(es)
+source: collide-same-layer.deps.txt
+
+batch 1 (parallel): 1.1, 1.2
+    1.1 -> files: shared.go
+    1.2 -> files: other.go
+batch 2 (single): 2.1
+    2.1 -> files: shared.go
+
+file-collision splits (same layer, overlapping files):
+  2.1 and 1.1 both write shared.go — split into separate batches
+
+Each batch above is mutually independent AND file-disjoint: dispatch its tasks concurrently in the background, review each against only its own files, then commit each. Run batches in order.
