@@ -37,6 +37,19 @@ type modelRow struct {
 	Source string   `json:"source"`
 }
 
+// startRow is one risk tag's effective start rung as spindle models shows it.
+type startRow struct {
+	Tag    string `json:"tag"`
+	Rung   string `json:"rung"`
+	Source string `json:"source"`
+}
+
+// modelsOutput is the --json document: one row per role and one per risk tag.
+type modelsOutput struct {
+	Roles  []modelRow `json:"roles"`
+	Starts []startRow `json:"starts"`
+}
+
 // ModelsCommand is `spindle models [--json]`: the effective model per role,
 // its escalation ladder and the config layer that set it.
 func ModelsCommand() cli.Command {
@@ -78,7 +91,7 @@ func modelsMain(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	if asJSON {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
-		if err := enc.Encode(rows); err != nil {
+		if err := enc.Encode(modelsOutput{Roles: rows, Starts: startRows(cfg)}); err != nil {
 			fmt.Fprintf(stderr, "spindle models: %v\n", err)
 			return 1
 		}
@@ -123,12 +136,13 @@ func writeText(w io.Writer, rows []modelRow) {
 	}
 }
 
-// writeStarts prints one line per risk tag, in model.RiskTags order: the
+// startRows lists one row per risk tag, in model.RiskTags order: the
 // effective start rung on the implementer ladder and the layer that set it.
 // It mirrors graph.StartTier: a tag with no entry, or whose rung is not on the
 // ladder, starts at rung 1, clamped to the ladder.
-func writeStarts(w io.Writer, cfg *Config) {
+func startRows(cfg *Config) []startRow {
 	ladder := cfg.Ladder(model.RoleImplementer, nil)
+	var rows []startRow
 	for _, tag := range model.RiskTags() {
 		idx, layer := 1, "default"
 		if name, ok := cfg.Escalation.Start[tag]; ok {
@@ -141,7 +155,14 @@ func writeStarts(w io.Writer, cfg *Config) {
 		if len(ladder) > 0 {
 			rung = ladder[min(idx, len(ladder)-1)]
 		}
-		fmt.Fprintf(w, "start %s: %s (%s)\n", tag, rung, layer)
+		rows = append(rows, startRow{Tag: string(tag), Rung: rung, Source: layer})
+	}
+	return rows
+}
+
+func writeStarts(w io.Writer, cfg *Config) {
+	for _, r := range startRows(cfg) {
+		fmt.Fprintf(w, "start %s: %s (%s)\n", r.Tag, r.Rung, r.Source)
 	}
 }
 

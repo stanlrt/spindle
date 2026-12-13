@@ -83,9 +83,10 @@ type Deadlines struct {
 type Machine struct {
 	MinFreeMB      *int     `toml:"min_free_mb"`
 	MaxCPUPressure *float64 `toml:"max_cpu_pressure"`
-	// SystemdScope is true when the host has a systemd user session for background
-	// jobs. spindle init sets it; it defaults to false and F16 reads it.
-	SystemdScope bool `toml:"systemd_scope"`
+	// SystemdScope controls the systemd user scope a job runs in: nil probes
+	// at job start, true probes and warns when the scope is unavailable,
+	// false skips it. Only the user config file may set it.
+	SystemdScope *bool `toml:"systemd_scope"`
 }
 
 // Escalation holds the writer start rungs. Start maps a risk tag to the rung a

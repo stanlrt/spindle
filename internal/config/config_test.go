@@ -13,6 +13,8 @@ import (
 	"testing"
 
 	"github.com/stanlrt/spindle/internal/model"
+	"github.com/stanlrt/spindle/internal/pathclass"
+	"github.com/stanlrt/spindle/internal/plan"
 	"github.com/stanlrt/spindle/internal/workspace"
 )
 
@@ -276,6 +278,17 @@ func TestOverrides(t *testing.T) {
 	}
 }
 
+func TestOverridesMergeAcrossLayers(t *testing.T) {
+	setUser(t, "[[models.override]]\npaths = [\"src/**\"]\nimplementer = \"sonnet\"\n")
+	cfg, _ := mustLoad(t, repoWith(t, "[[models.override]]\npaths = [\"docs/**\"]\nimplementer = \"opus\"\n"))
+	if got := cfg.ModelFor(model.RoleImplementer, []string{"src/a.go"}).Model; got != "sonnet" {
+		t.Errorf("user override lost: model = %q, want sonnet", got)
+	}
+	if got := cfg.ModelFor(model.RoleImplementer, []string{"docs/a.md"}).Model; got != "opus" {
+		t.Errorf("repo override: model = %q, want opus", got)
+	}
+}
+
 func TestLadder(t *testing.T) {
 	cases := []struct {
 		name, repo string
@@ -312,6 +325,9 @@ func TestValidation(t *testing.T) {
 		{"unknown harness table", "[models.claud-code]\nimplementer = \"opus\"\n", `unknown harness "claud-code"`},
 		{"harness without table", "harness = \"nope\"\n", `harness "nope" has no models table`},
 		{"override without paths", "[[models.override]]\nimplementer = \"opus\"\n", "paths required"},
+		{"second override names its index", "[[models.override]]\npaths = [\"a/**\"]\nimplementer = \"opus\"\n[[models.override]]\npaths = [\"b/**\"]\ntask_reviewer = { model = \"opus\", escalate_to = [\"sonnet\"] }\n",
+			"override 2: task_reviewer cannot escalate"},
+		{"bad choice keeps the decoder error", "[models.claude-code]\nimplementer = 3\n", "toml:"},
 		{"reviewer escalates", "[models.claude-code]\ntask_reviewer = { model = \"opus\", escalate_to = [\"sonnet\"] }\n",
 			"escalate_to is only for implementer and fixer"},
 		{"bad choice type", "[models.claude-code]\nimplementer = 3\n", "want a model name or { model, effort, escalate_to } table"},
@@ -421,19 +437,39 @@ func TestEscalationStartLinesAdvisorRung(t *testing.T) {
 	}
 }
 
-func TestMachineSystemdScopeDefaultFalse(t *testing.T) {
+func TestMachineSystemdScopeUnsetIsNil(t *testing.T) {
 	setUser(t, "")
 	cfg, _ := mustLoad(t, repoWith(t, ""))
-	if cfg.Machine.SystemdScope {
-		t.Errorf("SystemdScope = true, want false by default")
+	if cfg.Machine.SystemdScope != nil {
+		t.Errorf("SystemdScope = %v, want nil (probe at job start)", *cfg.Machine.SystemdScope)
 	}
 }
 
 func TestMachineSystemdScopeUserLayer(t *testing.T) {
-	setUser(t, "[machine]\nsystemd_scope = true\n")
-	cfg, _ := mustLoad(t, repoWith(t, ""))
-	if !cfg.Machine.SystemdScope {
-		t.Errorf("SystemdScope = false, want true from user layer")
+	for body, want := range map[string]bool{"true": true, "false": false} {
+		setUser(t, "[machine]\nsystemd_scope = "+body+"\n")
+		cfg, _ := mustLoad(t, repoWith(t, ""))
+		if cfg.Machine.SystemdScope == nil || *cfg.Machine.SystemdScope != want {
+			t.Errorf("systemd_scope = %s: got %v, want %v", body, cfg.Machine.SystemdScope, want)
+		}
+	}
+}
+
+func TestMachineSystemdScopeRepoFileIsError(t *testing.T) {
+	setUser(t, "")
+	body := "[machine]\nsystemd_scope = true\n"
+	for name, root := range map[string]string{
+		"spindle.toml": repoWith(t, body),
+		".superpowers/spindle.toml": func() string {
+			r := repoWith(t, "")
+			writeFile(t, filepath.Join(r, workspace.Dir, "spindle.toml"), body)
+			return r
+		}(),
+	} {
+		_, _, err := Load(root)
+		if err == nil || !strings.Contains(err.Error(), "machine.systemd_scope: user config only") {
+			t.Errorf("%s: error = %v, want it to contain %q", name, err, "machine.systemd_scope: user config only")
+		}
 	}
 }
 
@@ -500,9 +536,13 @@ func TestModelsCommand(t *testing.T) {
 	if code := modelsMain(context.Background(), []string{"--json"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("exit %d, stderr %q", code, stderr.String())
 	}
-	var rows []modelRow
-	if err := json.Unmarshal(stdout.Bytes(), &rows); err != nil {
+	var doc modelsOutput
+	if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
 		t.Fatalf("json: %v\n%s", err, stdout.String())
+	}
+	rows := doc.Roles
+	if len(doc.Starts) != len(model.RiskTags()) || doc.Starts[0].Tag != string(model.RiskTags()[0]) || doc.Starts[0].Rung == "" {
+		t.Errorf("starts = %+v, want one row per risk tag", doc.Starts)
 	}
 	if len(rows) != len(allRoles) {
 		t.Fatalf("got %d rows, want %d", len(rows), len(allRoles))
@@ -573,6 +613,23 @@ func TestProcessesSpareExeMustBeAbsolute(t *testing.T) {
 		_, _, err := Load(repoWith(t, ""))
 		if err == nil || !strings.Contains(err.Error(), "processes.spare: exe must be an absolute path") {
 			t.Errorf("%s: error = %v, want %q", name, err, "processes.spare: exe must be an absolute path")
+		}
+	}
+}
+
+func TestThresholdsPlanLimits(t *testing.T) {
+	th := Thresholds{MaxDepth: 3, MaxChildren: 5, MaxLeaves: 7}
+	if got, want := th.PlanLimits(), (plan.Limits{MaxDepth: 3, MaxChildren: 5, MaxLeaves: 7}); got != want {
+		t.Errorf("PlanLimits = %+v, want %+v", got, want)
+	}
+}
+
+func TestDefaultsDefineSchemaClass(t *testing.T) {
+	setUser(t, "")
+	cfg, _ := mustLoad(t, repoWith(t, ""))
+	for _, class := range []string{pathclass.Schema, pathclass.Docs} {
+		if _, ok := cfg.Classes[class]; !ok {
+			t.Errorf("default classes lack %q", class)
 		}
 	}
 }

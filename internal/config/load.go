@@ -23,9 +23,6 @@ var defaultsTOML []byte
 // builtinLayer is the Source.Layer name of the embedded defaults.
 const builtinLayer = "built-in defaults"
 
-// knownHarnesses are the harness tables spindle accepts under [models].
-var knownHarnesses = []string{"claude-code", "codex", "agy"}
-
 // layer is one decoded config file. Every section is decoded as its real type
 // so unset keys stay zero; apply uses md.IsDefined to tell unset from zero.
 type layer struct {
@@ -61,7 +58,9 @@ type srcKey struct {
 // ($XDG_CONFIG_HOME/spindle/config.toml, falling back to
 // ~/.config/spindle/config.toml), then <repoRoot>/spindle.toml, then
 // <repoRoot>/<workspace.Dir>/spindle.toml. Missing files are skipped. It also returns
-// the layer that last set each models.<harness>.<role>.
+// the layer that last set each models.<harness>.<role>. Maps and
+// [[models.override]] tables merge across layers; later layers' overrides
+// come after earlier ones and so win on a clash.
 func Load(repoRoot string) (*Config, []Source, error) {
 	c := &Config{
 		Models:  map[string]map[string]ModelChoice{},
@@ -128,7 +127,7 @@ func sources(chosen map[srcKey]string) []Source {
 
 // applyData decodes one layer, merges it into c, rejects keys nothing
 // consumed, and validates the merged result. user is true only for the user
-// file layer, the one layer allowed to set [processes].
+// file layer, the one layer allowed to set [processes] and machine.systemd_scope.
 func (c *Config) applyData(name string, data []byte, chosen map[srcKey]string, user bool) error {
 	var l layer
 	md, err := toml.Decode(string(data), &l)
@@ -158,6 +157,9 @@ func (c *Config) apply(name string, l *layer, md *toml.MetaData, chosen map[srcK
 	if !user && md.IsDefined("processes") {
 		return errors.New("processes: user config only")
 	}
+	if !user && md.IsDefined("machine", "systemd_scope") {
+		return errors.New("machine.systemd_scope: user config only")
+	}
 	pick(md, &c.Harness, l.Harness, "harness")
 
 	pick(md, &c.Capabilities.Advisor, l.Capabilities.Advisor, "capabilities", "advisor")
@@ -171,10 +173,11 @@ func (c *Config) apply(name string, l *layer, md *toml.MetaData, chosen map[srcK
 			if err != nil {
 				return fmt.Errorf("models.override: %w", err)
 			}
-			c.Overrides = overrides
+			c.Overrides = append(c.Overrides, overrides...)
 			continue
 		}
-		if !slices.Contains(knownHarnesses, harness) {
+		// The built-in defaults define the harness tables spindle accepts.
+		if _, known := c.Models[harness]; !known && name != builtinLayer {
 			return fmt.Errorf("unknown harness %q in models", harness)
 		}
 		var roles map[string]toml.Primitive
@@ -267,7 +270,7 @@ func decodeChoice(md *toml.MetaData, prim toml.Primitive) (ModelChoice, error) {
 	}
 	var choice ModelChoice
 	if err := md.PrimitiveDecode(prim, &choice); err != nil {
-		return ModelChoice{}, errors.New("want a model name or { model, effort, escalate_to } table")
+		return ModelChoice{}, fmt.Errorf("want a model name or { model, effort, escalate_to } table: %w", err)
 	}
 	return choice, nil
 }
@@ -290,31 +293,32 @@ func decodeOverrides(md *toml.MetaData, prim toml.Primitive) ([]Override, error)
 	}
 	out := make([]Override, 0, len(tables))
 	for i, table := range tables {
+		at := func(err error) error { return fmt.Errorf("override %d: %w", i+1, err) }
 		o := Override{Roles: map[string]ModelChoice{}}
 		for _, key := range slices.Sorted(maps.Keys(table)) {
 			if key == "paths" {
 				if err := md.PrimitiveDecode(table[key], &o.Paths); err != nil {
-					return nil, fmt.Errorf("paths: %w", err)
+					return nil, at(fmt.Errorf("paths: %w", err))
 				}
 				continue
 			}
 			if !model.Role(key).Valid() {
-				return nil, fmt.Errorf("unknown role %q", key)
+				return nil, at(fmt.Errorf("unknown role %q", key))
 			}
 			choice, err := decodeChoice(md, table[key])
 			if err != nil {
-				return nil, fmt.Errorf("%s: %w", key, err)
+				return nil, at(fmt.Errorf("%s: %w", key, err))
 			}
 			if err := checkEscalation(key, choice); err != nil {
-				return nil, err
+				return nil, at(err)
 			}
 			o.Roles[key] = choice
 		}
 		if len(o.Paths) == 0 {
-			return nil, fmt.Errorf("override %d: paths required", i+1)
+			return nil, at(errors.New("paths required"))
 		}
 		if slices.Contains(o.Paths, "") {
-			return nil, errors.New("paths: empty pattern")
+			return nil, at(errors.New("paths: empty pattern"))
 		}
 		out = append(out, o)
 	}
