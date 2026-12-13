@@ -128,7 +128,7 @@ type Price struct {
 	Output float64 `toml:"output" json:"output"`
 }
 
-// ChangeType is a Conventional Commits type.
+// ChangeType is a change type tag. The allowed list is config [commit] types; the constants name the default list.
 type ChangeType string
 
 const (
@@ -141,21 +141,29 @@ const (
 	ChangeChore    ChangeType = "chore"
 )
 
-// Valid reports whether c is a Conventional Commits type this tool knows.
+// Valid reports whether c is a well-formed tag name. Membership in the
+// configured type list is checked elsewhere.
 func (c ChangeType) Valid() bool {
-	switch c {
-	case ChangeFeat, ChangeFix, ChangeRefactor, ChangePerf,
-		ChangeDocs, ChangeTest, ChangeChore:
-		return true
-	}
-	return false
+	return ValidTagName(string(c))
 }
 
-var slugPattern = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+){0,4}$`)
+// wordFragment is one lower-case alphanumeric word, shared by tags and slugs.
+const wordFragment = `[a-z0-9]+`
+
+var (
+	slugPattern = regexp.MustCompile(`^` + wordFragment + `(-` + wordFragment + `){0,4}$`)
+	tagPattern  = regexp.MustCompile(`^[a-z]` + `[a-z0-9]*(-` + wordFragment + `)*$`)
+)
 
 // ValidSlug reports whether s is kebab-case with at most five words.
 func ValidSlug(s string) bool {
 	return slugPattern.MatchString(s)
+}
+
+// ValidTagName reports whether s is a kebab-case tag. Unlike a slug, a tag
+// starts with a letter and has no cap on the number of words.
+func ValidTagName(s string) bool {
+	return tagPattern.MatchString(s)
 }
 
 // Step is one fully specified ready step: the unit that next prints.
