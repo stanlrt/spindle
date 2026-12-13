@@ -1,6 +1,6 @@
 # Fix the dogfood gaps outside the statechart
 
-**Spec:** `docs/specs/2026-12-15-dogfood-designs.md` S0.2 (fact file only), S2.2 (control reasons), S5, S6.2, S6.3, S6.4, S6.5 (Claude Code async wake hook), S7.2, S8.1 to S8.6, S11.1, S11.3, S11.5, S12, S13, S15 (keys of these sections), S16 (relay markers, lint, skill text); fuzz defects D1, D2, W1-N3, W1-b (`.spindle/notes/triage-fuzz-finds.md`); seams gaps 56, 57, 58, 61, 62, 64, 65, 68, 70; fix-pr gaps 5, 6, 8, 12.
+**Spec:** `docs/specs/2026-12-15-dogfood-designs.md` S0.2 (fact file only), S2.2 (control reasons), S5, S6.2, S6.3, S6.4, S6.5 (Claude Code async wake hook), S7.2, S8.1 to S8.6, S11.1, S11.3, S11.5, S12, S13, S15 (keys of these sections), S16 (relay markers, lint, skill text); fuzz defects D1, D2, W1-N3, W1-b (`.spindle/notes/triage-fuzz-finds.md`); seams gaps 56, 57, 58, 61, 62, 64, 65, 67 (interim finish steps), 68, 70; fix-pr gaps 5, 6, 8, 12.
 **Goal:** Close every dogfood gap the spec places outside the statechart, plus the four engine defects the fuzzer pins, so the next run needs no workaround.
 
 ```spindle-run
@@ -202,7 +202,7 @@ risk = ["cross-module-invariant"]
 
 spindle run --step task-3.1/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestW1|TestKnownFailingStillFail"'
 
-### Task 3.2: `check --agent-stop`, start warnings, output by capability
+### Task 3.2: `check --agent-stop`, start warnings, output by capability, finish steps
 
 Decisions:
 - `agentstop.go`: `type StopDecoder func(payload []byte) (step, agentID string, f state.StepFacts, background []string, ok bool)`; `RegisterStopDecoder(d StopDecoder)`. `stopGuardDir(store)` = `<run dir>/stop-guard`.
@@ -210,9 +210,10 @@ Decisions:
 - `start` prints each `config.StartRungWarnings` line after `started run`.
 - `command.go` builds the `engine.NextFormat` that `WriteNext` takes: with `subagent-stop-block` in `HarnessCaps.Hooks` the agent done flags are empty; else they are `--tokens <n>` or `--input-tokens <n> --output-tokens <n>` per caps `tokens`. The wake line is `wake: the harness wakes you; end the turn` with `async-wake`, else `wake: start spindle wait in the background, then end the turn`.
 - Gap 70 (`output.go`): a human step's block adds the answer format after its `done` line: `answer file: +++ TOML front matter: choice = <option number> (omit for an open answer), note = "<text>", accept = false (true accepts open findings), then +++; see spindle template question`.
+- Gap 67 (interim until the forges PR): the `finish` block prints numbered integration steps as exact commands, built in `command.go` into `NextFormat.Finish`: (1) sync onto the base branch: `git rebase <base>` when the branch has no upstream, else `git merge <base>`; (2) each configured `[gates]` command, unscoped; (3) `git push -u origin <branch>`; (4) write `<run dir>/change-body.md` from the repo template (`.github/pull_request_template.md` when present) and the run summary, then, when the `origin` URL is on GitHub, `gh pr create --body-file <run dir>/change-body.md`, else `open the change request with your forge's tool; spindle has no command for this forge yet`; (5) watch the checks of the head SHA (`git rev-parse HEAD`; on GitHub `gh pr checks --watch`); (6) `merge: ask the human (merge policy ask)`. The GitHub detection lives only here and moves to the forge adapter later.
 - `jobcmd.go`: the default job wait is caps `foreground_bound` minus 20 s (100 s when unset).
-Tests (`agentstop_test.go`): the human answer-format lines, each block reason, the third stop allowed, fail-open cases, facts written, done line per caps, wait default.
-Review Focus: a payload for a finished run; a report written but with bad front matter; counter files under concurrent stops; caps unset.
+Tests (`agentstop_test.go`): the finish steps for a pushed and an unpushed branch, a GitHub and a non-GitHub remote, the human answer-format lines, each block reason, the third stop allowed, fail-open cases, facts written, done line per caps, wait default.
+Review Focus: a payload for a finished run; a report with bad front matter; concurrent stops; caps unset; no gates configured in the finish steps.
 
 ```spindle-task
 id = "3.2"
@@ -603,7 +604,7 @@ integration_test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=
 
 ### Task 7.1: Skills
 
-Decisions: `writing-plans`: run `spindle plan` first (it prints the format and limits; the skill names no numbers); `kind`, `after`, `changes`, the constraints block; expand/contract for breaking changes (add the new symbol, move callers, remove the old after them). New `converting-plans` skill (gap 12): drop process and command rules the templates own (raw flock, background shells, commit steps), move shared rules to the constraints block, split to the limits, order shared files with `after`, run `spindle plan check`. `spindle` loop skill: for a human step, write the answer file in the format the block prints (`spindle template question` shows it); one question at a time; write the relay text alone in plain chat and keep working; use the question tool only when `next` says so. `skills_test.go` covers the new skill.
+Decisions: `writing-plans`: run `spindle plan` first (it prints the format and limits; the skill names no numbers); `kind`, `after`, `changes`, the constraints block; expand/contract for breaking changes (add the new symbol, move callers, remove the old after them). New `converting-plans` skill (gap 12): drop process and command rules the templates own (raw flock, background shells, commit steps), move shared rules to the constraints block, split to the limits, order shared files with `after`, run `spindle plan check`. `spindle` loop skill: for `finish`, run the printed integration steps in order without asking; only the merge waits for the human; for a human step, write the answer file in the format the block prints (`spindle template question` shows it); one question at a time; write the relay text alone in plain chat and keep working; use the question tool only when `next` says so. `skills_test.go` covers the new skill.
 Review Focus: no harness names; no numbers in writing-plans.
 
 ```spindle-task
