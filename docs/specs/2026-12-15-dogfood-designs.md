@@ -29,6 +29,16 @@ Each section below removes one cause. Principle 1 of the main spec (no
 mechanical choice in skill text) and principle 5 (never idle while work is
 ready) decide every trade-off here.
 
+### S0. Small CLI surface (user decision, 2026-12-13)
+
+Every command is surface a model can misuse. Misuse is prevented first by
+idempotent output, binding by identity, hooks that deny or rewrite, and the
+shape of the output, and only last by a new command. This addendum adds two
+public commands: `spindle wait` (S6.1) and `spindle verify` (S3, for CI).
+Everything else is a flag or an argument of an existing command, a hook
+entry point the adapter calls, or an engine-internal subcommand that is not
+in the usage text and that agents never type.
+
 ## S1. Automatic plan fix and rebase steps
 
 Main spec: §3.1, §3.3, §4.2. Closes follow-up (6).
@@ -62,9 +72,10 @@ The engine keeps the branch on the trunk's current head without asking.
   compares the merge base of the branch with the trunk head (the protected
   branch of §4.4, its remote-tracking ref after a `git fetch` when a remote
   exists). When the trunk moved, it emits `rebase`, a command step that runs
-  `spindle rebase`. A forge that reports the change request out of date
+  the engine-internal subcommand `spindle internal rebase` (not in the
+  usage text; `next` prints the whole line). A forge that reports the change request out of date
   (§8) emits the same step.
-- `spindle rebase` rebases in a temporary worktree of the branch, never in
+- The rebase runs in a temporary worktree of the branch, never in
   the run's worktree. With no conflict, it moves the branch ref and resets
   the run's worktree to it (the worktree holds no uncommitted work at these
   points; the step is not ready while any writer step runs or the tree is
@@ -88,35 +99,27 @@ The engine keeps the branch on the trunk's current head without asking.
 Main spec: §3.1, §3.3. Closes follow-ups (8), (8b), (20), (21); gaps 1, 13,
 14, 26, 32, 33.
 
-### S2.1 Issued and confirmed steps
+### S2.1 Reprint without a new command
 
-A step that `next` prints for the first time is **issued**. It becomes
-**running** when the controller confirms its dispatch:
+The CLI stays small (S0). Losing a block is made harmless with the commands
+that exist:
 
-- `spindle dispatched <step id>... [--agent <id>]` confirms one or more
-  steps. Where the harness has a pre-tool hook on its subagent tool (S5),
-  the adapter confirms the dispatch itself from the first prompt line,
-  which names the step id; the controller then runs nothing.
-- A command step is confirmed when its `spindle run --step` job starts.
-- A control or human step is confirmed by its `done` or `ask`.
-- `spindle next` prints the full block of every ready step **and** of every
-  issued step that is not confirmed. Printing is idempotent: a truncated
-  `next` loses nothing, because the next call prints the same blocks again.
-- The dispatch deadline (§3.5) starts at confirmation. An issued step that
-  stays unconfirmed for `[deadlines] confirm_minutes` (default 10) becomes
-  a `chase/<step>` control step whose reason says "issued, never
-  confirmed".
-- `done` on an issued step confirms it implicitly (a fast agent may finish
-  before the controller confirms).
+- `spindle next <step id>...` reprints the full block of each named step in
+  any state (ready, running, done, archived), with its brief, report and
+  job paths. It issues nothing new, takes no engine lock and writes
+  nothing. `next` with no argument behaves as today.
+- `next` ends with one line that lists every step id it printed
+  (`printed: task-3/implement task-4/review`), and each running line names
+  its step id, so a truncated view still shows which ids to reprint.
+- The shell guard (`check-shell`, S6.2) denies piping or truncating
+  `spindle next` or `spindle status` output (`| head`, `| tail`, `| cut`,
+  `| grep`), with the message `spindle output is short; run it whole`.
+- Where the harness has a pre-tool hook on its subagent tool (S5
+  `pre-tool-dispatch`), the adapter records the dispatch from the prompt's
+  first line (the step id) and the agent identity. This feeds S6.3 and S9;
+  it changes nothing in `next`.
 
-### S2.2 `spindle show`
-
-`spindle show <step id>` prints the full block of any step in any state
-(ready, issued, running, done, archived), with its brief, report and job
-paths. It is read-only and takes no engine lock. `next`'s running-wait line
-points to it.
-
-### S2.3 Block content
+### S2.2 Block content
 
 - Key fields come first, in this order: step id, kind, role, tier and
   model, effort, brief, report, the exact `done` line. The template name and
@@ -131,9 +134,9 @@ points to it.
   `stopped` stops the job, and its step runs again later as an
   infrastructure exit (§3.5).
 
-### S2.4 Stop hook text
+### S2.3 Stop hook text
 
-`spindle check` prints only the ready and issued step ids and one line:
+`spindle check` prints only the ready step ids and one line:
 `run spindle next`. It prints no brief, report or `done` line, so a
 controller that reads only the hook text cannot dispatch from it.
 
@@ -147,8 +150,9 @@ tamper-proof control.
   Claude Code: the project `settings.json` `enabledPlugins` entries), and
   `[spindle] min_version` in the committed repo file. It shows every change
   first.
-- Session check: the session-start hook runs `spindle session-check`. It
-  prints one warning line, and never blocks, when spindle is missing on
+- Session check: the session-start hook runs `spindle doctor --session`,
+  a quiet mode of the existing doctor. It prints one warning line, and
+  never blocks, when spindle is missing on
   PATH (the hook script itself prints this), older than `min_version`, or
   when a legacy plugin is active for the session. It prints nothing
   otherwise.
@@ -178,7 +182,7 @@ harness). Facts: `.spindle/notes/harness-facts-2026-12-13.md`.
   `finish` (only those the run has). Each item has an id, a title and a
   state: `pending`, `in_progress` or `done`. A task is `in_progress` while
   any of its steps is issued or running.
-- `spindle status --todo` prints the list. `next` and `done` append one
+- `next` and `done` append one
   `todo:` line only when the list changed since the last printed one (the
   hash is kept in run state). The line holds the exact payload of the active
   harness's todo tool, built by its adapter, so the controller copies it
@@ -212,10 +216,10 @@ set of hook features it wires. `spindle doctor` lists each guarantee as
 | `pre-tool-deny` on the shell tool | raw `flock` refusal (`check-shell`); background and watcher refusal (S6.2) | implementer contract; `done` refusal on tagged processes; S6.3 report check at `done` |
 | `pre-tool-agent-id` (the pre-tool payload names the calling subagent) | S6.2 applies to subagents only; S9 binding by identity | S6.2 applies to every caller during a run; S9 falls back to one live writer |
 | `pre-tool-rewrite` (the hook may replace the tool input) | S9: `spindle run` without `--step` gets the step added | S9 single-live-writer binding, else refusal |
-| `pre-tool-dispatch` (pre-tool hook on the subagent tool) | S2.1 dispatch confirmed automatically | `spindle dispatched` run by the controller |
+| `pre-tool-dispatch` (pre-tool hook on the subagent tool) | S2.1 records which agent runs which step (used by S6.3, S9) | S6.3 and S9 fall back as their rows say |
 | `subagent-stop-block` | S6.3: an agent cannot hand back with a missing report or live step jobs | `done` refusal, then a resume (S10) |
 | `context-inject` (session start, prompt submit) | session check (S3), return digest (§3.9) | `spindle status` on request |
-| `async-wake` (a hook or background task can wake an idle session) | S6.5 wake path | the controller runs `spindle wait-ready` as one bounded background task |
+| `async-wake` (a hook or background task can wake an idle session) | S6.5 wake path | the controller runs `spindle wait` (no job) as one bounded background task |
 
 Known per-harness facts (2026-12-13; UNVERIFIED items settle in each
 adapter's smoke test):
@@ -245,7 +249,8 @@ none of it. The fix removes each link.
 
 ### S6.1 `spindle wait`
 
-`spindle wait <job>... [--timeout <seconds>]` blocks until every named job
+`spindle wait <job>... [--timeout <seconds>]` (one new command; with no
+job it is the wake wait of S6.5) blocks until every named job
 ends, then exits with the first non-zero exit code among them (0 when all
 passed) and prints each job's exit and log path. On timeout it exits 124
 and prints `still running; run spindle wait again`. The default timeout is
@@ -270,7 +275,7 @@ The message names the replacement: `spindle run --step <step> -- <cmd>`,
 then `spindle wait <job>`. The controller (a call with no subagent
 identity) is allowed, because it owns the one wake task (S6.5). On a
 harness without `pre-tool-agent-id`, the guard applies to every caller
-except `spindle wait-ready` itself.
+except `spindle wait` itself.
 
 Where the harness has `pre-tool-rewrite`, the same hook adds `--step
 <step>` to a `spindle run` call that lacks it (S9). It rewrites nothing
@@ -279,8 +284,9 @@ else: arbitrary commands are never wrapped.
 ### S6.3 Subagent stop guard
 
 Where the harness has `subagent-stop-block`, the adapter's hook runs
-`spindle check-agent-stop` with the stopping agent's identity. It maps the
-agent to its step (the dispatch confirmation of S2.1 records the identity),
+`spindle check --agent-stop` (the existing stop-hook command, reading the
+hook payload on stdin) with the stopping agent's identity. It maps the
+agent to its step (the dispatch record of S2.1 holds the identity),
 and blocks the stop with the reason when:
 
 - the step's report file is missing or its front matter does not parse
@@ -306,17 +312,18 @@ are exempt: command steps run them under the job supervisor.
 Nothing woke the controller while spindle jobs finished (gap 36): the
 harness wakes a session only for its own events.
 
-- `spindle wait-ready [--timeout <minutes>]` blocks until `spindle check`
+- `spindle wait` with no job argument (`[--timeout <minutes>]`) blocks
+  until `spindle check`
   would exit 2 (a step is ready), a `human/*` step is emitted, or the run
   finishes; then it prints `run spindle next` and exits 0. On timeout
   (default 30 min) it exits 0 with `no change; run spindle next`. It takes
   no lock and polls run state every 5 s.
-- The loop skill: on `WAIT`, start `spindle wait-ready` as the
+- The loop skill: on `WAIT`, start `spindle wait` (no job) as the
   controller's one harness background task, then end the turn. Its
   completion wakes the session (Claude Code notifies on background task
   completion). Start a new one only after the last one ended.
 - Where the adapter declares `async-wake` through a hook, the adapter wires
-  `wait-ready` there instead, and the skill's background task is skipped
+  `spindle wait` there instead, and the skill's background task is skipped
   (`next` prints which one applies).
 
 ### S6.6 Loop skill
@@ -462,7 +469,7 @@ signature change):
 
 ### S8.5 Limits are discoverable
 
-- `spindle help plan` prints the plan format (task block keys, `after`,
+- `spindle plan` with no subcommand prints the plan format (task block keys, `after`,
   `kind`, constraints block, `commit = "together"`) and every limit with its
   effective value and config key.
 - The writing-plans skill tells planners to run it first. The skill names no
@@ -622,6 +629,7 @@ Main spec: §4.5, §10.1. Closes gaps 35, 37, 53.
 - `spindle start` and `spindle models` print one warning per risk tag
   whose effective start rung differs from what it was under the built-in
   capabilities, naming the capability that moved it.
-- A step keeps the tier it was issued with. `spindle reissue <step>` (only
-  for an issued, unconfirmed step) re-computes its tier from the current
-  config.
+- A step keeps the tier it was issued with until it has a dispatch record
+  or a job (S2.1). A ready step with neither re-computes its tier on each
+  `next` from the current config, so a config change takes effect without a
+  command.
