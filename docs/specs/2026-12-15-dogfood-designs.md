@@ -398,12 +398,20 @@ harness wakes a session only for its own events.
   `no change; run spindle next`. It takes no lock and polls every 5 s with
   the same read-only evaluation as `spindle check`, which reads the job
   table, so a job end shows without an engine pass.
-- The loop skill: on `WAIT`, start `spindle wait` as the controller's one
-  harness background task, then end the turn. Its completion wakes the
-  session (Claude Code notifies on background task completion). Start a
-  new one only after the last one ended.
-- Where the adapter declares `async-wake`, the adapter wires the wait there
-  instead, and `next`'s `WAIT` line says which applies.
+- Primary, where the adapter declares `async-wake`: the harness, not the
+  agent, starts the wait. On Claude Code the Stop hook is also registered
+  in the async rewake mode: when `spindle check` finds nothing ready but
+  work in flight, the async part runs `spindle wait` and exits 2 on a
+  change, which wakes the idle session with `run spindle next`. The agent
+  never starts a wait. (Documented: an async hook that exits 2 wakes an
+  idle session; exact payload and timing UNVERIFIED until the smoke test.)
+- Fallback, without `async-wake`: the loop skill says, on `WAIT`, start
+  `spindle wait` as the controller's one harness background task, then end
+  the turn. Its completion wakes the session (Claude Code notifies on
+  background task completion). Start a new one only after the last one
+  ended.
+- `next`'s `WAIT` line says which applies (`the harness wakes you` or
+  `start spindle wait in the background`).
 
 ### S6.6 Loop skill
 
