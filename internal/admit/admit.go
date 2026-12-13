@@ -45,13 +45,9 @@ const (
 	// familyLines is how many recent family lines a family cost folds.
 	familyLines = 50
 	// kbPerGB converts KB to GB.
-	kbPerGB = 1024 * 1024
-	// earlyoomHeadroomKB is kept above earlyoom's own threshold (256 MB).
-	earlyoomHeadroomKB = 256 * 1024
-	// earlyoomDefaultPercent is earlyoom's default -m value.
-	earlyoomDefaultPercent = 10.0
-	costsFile              = "costs.jsonl"
-	lockWait               = 10 * time.Second
+	kbPerGB   = 1024 * 1024
+	costsFile = "costs.jsonl"
+	lockWait  = 10 * time.Second
 )
 
 // pollEvery is the admission loop period.
@@ -176,16 +172,17 @@ func coresNeeded(c *Cost) float64 {
 }
 
 // Floor is the memory (KB) that must stay free: above the out-of-memory
-// killer's threshold when earlyoom runs, else the larger of 1 GB and 10% of
-// RAM. Under a cgroup limit MemTotalKB is the limit, while earlyoom's
-// percentage applies to host RAM; that case is rare and not corrected.
+// killer's threshold when oomThreshold finds one, else the larger of 1 GB and
+// 10% of RAM. Under a cgroup limit MemTotalKB is the limit, while the
+// killer's percentage applies to host RAM; that case is rare and not
+// corrected.
 func Floor(s Sample) int64 { return floorAt("/", s) }
 
 func floorAt(root string, s Sample) int64 {
 	if s.MemTotalKB <= 0 {
 		return kbPerGB
 	}
-	if th, ok := earlyoomThreshold(root); ok {
+	if th, ok := oomThreshold(root); ok {
 		kb := int64(-1)
 		if th.percent >= 0 {
 			kb = int64(th.percent / 100 * float64(s.MemTotalKB))
@@ -193,59 +190,18 @@ func floorAt(root string, s Sample) int64 {
 		if th.sizeKB >= 0 && (kb < 0 || th.sizeKB < kb) {
 			kb = th.sizeKB // the lower threshold applies
 		}
-		return kb + earlyoomHeadroomKB
+		return kb + th.headroomKB
 	}
 	return max(kbPerGB, s.MemTotalKB/10)
 }
 
-// threshold is earlyoom's memory limit: percent of RAM (-m) and/or KiB (-M);
-// -1 means that option is absent.
+// threshold is an out-of-memory killer's memory limit: percent of RAM and/or
+// KiB; -1 means that option is absent. headroomKB is kept above it and is
+// zero when no killer runs.
 type threshold struct {
-	percent float64
-	sizeKB  int64
-}
-
-// earlyoomThreshold finds a running earlyoom through <root>/proc/*/comm (read
-// only) and returns its -m and -M settings, or the default percentage when it
-// sets neither.
-func earlyoomThreshold(root string) (threshold, bool) {
-	dirs, _ := filepath.Glob(filepath.Join(root, "proc", "[0-9]*"))
-	for _, d := range dirs {
-		comm, err := os.ReadFile(filepath.Join(d, "comm"))
-		if err != nil || strings.TrimSpace(string(comm)) != "earlyoom" {
-			continue
-		}
-		cmd, _ := os.ReadFile(filepath.Join(d, "cmdline"))
-		args := strings.Split(string(cmd), "\x00")
-		th := threshold{percent: -1, sizeKB: -1}
-		for i, a := range args {
-			flag, ok := "", false
-			if len(a) >= 2 && (a[:2] == "-m" || a[:2] == "-M") {
-				flag, ok = a[:2], true
-			}
-			if !ok {
-				continue
-			}
-			val := a[2:]
-			if val == "" && i+1 < len(args) {
-				val = args[i+1]
-			}
-			v, ok := leadingNumber(val)
-			if !ok {
-				continue
-			}
-			if flag == "-m" && th.percent < 0 {
-				th.percent = v
-			} else if flag == "-M" && th.sizeKB < 0 {
-				th.sizeKB = int64(v)
-			}
-		}
-		if th.percent < 0 && th.sizeKB < 0 {
-			th.percent = earlyoomDefaultPercent
-		}
-		return th, true
-	}
-	return threshold{}, false
+	percent    float64
+	sizeKB     int64
+	headroomKB int64
 }
 
 // leadingNumber parses the number at the start of s ("15,10" gives 15).
