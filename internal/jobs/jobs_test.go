@@ -53,6 +53,12 @@ func TestMain(m *testing.M) {
 				return ctx.Err()
 			}
 		}
+		if os.Getenv("SPINDLE_TEST_ADMIT") == "scope" {
+			Admit = func(ctx context.Context, j *Job) error {
+				j.ScopeMode = "on"
+				return nil
+			}
+		}
 		code := Supervise(ctx, os.Args[n-2], os.Args[n-1])
 		stop()
 		os.Exit(code)
@@ -76,6 +82,10 @@ func TestMain(m *testing.M) {
 	}
 	if os.Getenv("SPINDLE_TEST_MEM") != "" {
 		memHolderMain()
+	}
+	// Scope-stopper mode (Linux, see scope_test.go).
+	if os.Getenv("SPINDLE_TEST_KILL_SCOPE") != "" && scopeStopperMain != nil {
+		scopeStopperMain()
 	}
 	base, err := os.MkdirTemp("", "jobs-test-")
 	if err != nil {
@@ -114,6 +124,9 @@ func TestMain(m *testing.M) {
 	os.RemoveAll(base)
 	os.Exit(code)
 }
+
+// scopeStopperMain is set on Linux by scope_test.go.
+var scopeStopperMain func()
 
 func newJobsDir(t *testing.T) string {
 	t.Helper()

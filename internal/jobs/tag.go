@@ -65,6 +65,25 @@ type TagProc struct {
 	Argv                              []string
 	// started is the wall-clock start time, zero when unknown.
 	started time.Time
+	// cgroup is the process's unified cgroup path (Linux), empty when unknown.
+	cgroup string
+}
+
+// ownScopePath reports whether path is the cgroup of scope unit: absolute,
+// clean, and its last element exactly <unit>.scope.
+func ownScopePath(path, unit string) bool {
+	if unit == "" || !strings.HasPrefix(path, "/") || filepath.Clean(path) != path {
+		return false
+	}
+	return filepath.Base(path) == unit+".scope"
+}
+
+// inScope reports whether p runs in job j's systemd scope. The unit is
+// recomputed from the run token and job id, so a record cannot name a
+// foreign unit. Scope membership only selects: every kill still goes through
+// the per-pid guard.
+func inScope(p TagProc, j Job) bool {
+	return j.Scope != "" && j.Scope == scopeUnit(j.Run, j.ID) && ownScopePath(p.cgroup, j.Scope)
 }
 
 // Selector picks processes: by run token and step, or by job. A selector
@@ -441,6 +460,9 @@ func belongsTo(p *TagProc, sel Selector, chosen []Job, desc map[string]map[int]b
 		if (p.Job != "" && p.Job != j.ID) || (p.Run != "" && p.Run != j.Run) {
 			continue
 		}
+		if inScope(*p, j) {
+			return true
+		}
 		for _, ref := range j.Leftovers {
 			if ref.PID == p.PID && startOf(p) == ref.Start {
 				return true
@@ -629,11 +651,16 @@ func SweepTagged(jobsDir, run string, steps map[string]StepEnd, runFinished bool
 		return s
 	}
 	liveSteps := map[string]bool{}
+	// scopeOf maps a scope's cgroup name to the record that owns it.
+	scopeOf := map[string]Job{}
 	type leftRef struct{ id, run, start string }
 	leftovers := map[int][]leftRef{}
 	for _, r := range recs {
 		if s := lookup(r.ID); s.live {
 			liveSteps[s.rec.Step] = true
+		}
+		if r.Scope != "" && r.Run == run {
+			scopeOf[r.Scope+".scope"] = r
 		}
 		for _, ref := range r.Leftovers {
 			leftovers[ref.PID] = append(leftovers[ref.PID], leftRef{r.ID, r.Run, ref.Start})
@@ -695,6 +722,14 @@ func SweepTagged(jobsDir, run string, steps map[string]StepEnd, runFinished bool
 				s := lookup(l.id)
 				rec := s.rec
 				m.job, m.live, belongs = &rec, s.live, true
+			}
+		}
+		if m.job == nil && p.Job == "" && (p.Run == "" || p.Run == run) {
+			if r, ok := scopeOf[filepath.Base(p.cgroup)]; ok && inScope(p, r) {
+				if s := lookup(r.ID); s.found {
+					rec := s.rec
+					m.job, m.live, belongs = &rec, s.live, true
+				}
 			}
 		}
 		if !belongs {

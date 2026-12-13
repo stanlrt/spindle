@@ -63,6 +63,7 @@ func readProc(pid int, btime time.Time) (TagProc, bool) {
 	name := strconv.Itoa(pid)
 	ppid, _ := strconv.Atoi(f[1])
 	p := TagProc{PID: pid, PPID: ppid, Start: f[19]}
+	p.cgroup, _ = cgroupPathOf(pid)
 	if ticks, err := strconv.ParseUint(f[19], 10, 64); err == nil && !btime.IsZero() {
 		p.started = btime.Add(time.Duration(ticks) * time.Second / clockTicks)
 	}

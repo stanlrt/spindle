@@ -71,9 +71,20 @@ func startSampler(pid, pgid int) (stop func() int64) {
 }
 
 // startSupervisorSampler samples the tree below the supervisor self, which
-// is the subreaper of the job's descendants.
-func startSupervisorSampler(self int, jobID string) (stop func() int64) {
-	return startSamplerFunc(func() (int64, error) { return supervisorTreeRSSKB(self, jobID) })
+// is the subreaper of the job's descendants. With a scope (sc not nil) every
+// sample also reads the scope's memory files, and the peak is the larger of
+// the tree's RSS and the scope's anon + shmem. sc is read only after stop.
+func startSupervisorSampler(self int, jobID string, sc *scopeStats) (stop func() int64) {
+	return startSamplerFunc(func() (int64, error) {
+		kb, err := supervisorTreeRSSKB(self, jobID)
+		if sc != nil {
+			sc.sample()
+			if sc.peakKB > kb {
+				return sc.peakKB, nil
+			}
+		}
+		return kb, err
+	})
 }
 
 // startSamplerFunc calls measure at start and every rssSampleEvery, and

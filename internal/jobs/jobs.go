@@ -108,6 +108,14 @@ type Job struct {
 	// Leftovers are the processes the supervisor recorded when the child
 	// exited: the sweep and KillTagged match them by pid and start token.
 	Leftovers []ProcRef `json:"leftovers,omitempty"`
+	// MemoryMaxKB and ScopeMode come from Admit (zero and empty without it):
+	// the scope's memory cap in KB (0 = none) and `auto`, `on` or `off`
+	// (empty = off). Scope is the systemd unit the child runs in, empty
+	// without one. OOMKilled is set when the scope was out-of-memory killed.
+	MemoryMaxKB int64  `json:"memory_max_kb,omitempty"`
+	ScopeMode   string `json:"scope_mode,omitempty"`
+	Scope       string `json:"scope,omitempty"`
+	OOMKilled   bool   `json:"oom_killed,omitempty"`
 }
 
 // Start records a new job, starts its supervisor detached and returns at once.
@@ -257,6 +265,8 @@ func supervise(ctx context.Context, jobsDir, id string) (int, error) {
 	}
 	defer log.Close()
 
+	var memKB int64
+	var mode string
 	if Admit != nil {
 		now := time.Now()
 		if err := update(jobsDir, id, func(j *Job) { j.QueuedAt = &now }); err != nil {
@@ -282,10 +292,12 @@ func supervise(ctx context.Context, jobsDir, id string) (int, error) {
 				return admitDeniedExitCode, endJob(jobsDir, id, admitDeniedExitCode, 0, 0)
 			}
 		}
+		memKB, mode = snapshot.MemoryMaxKB, snapshot.ScopeMode
 	}
 
-	cmd := exec.Command(job.Argv[0], job.Argv[1:]...)
-	cmd.Dir = job.Dir
+	// The child is built before the job lock is taken: the scope probe may
+	// take seconds, and a Stop must not wait on it.
+	cmd, unit := buildChild(job, mode, memKB, log)
 	cmd.Env = tagEnv(os.Environ(), job)
 	cmd.Stdout = log
 	cmd.Stderr = log
@@ -297,12 +309,16 @@ func supervise(ctx context.Context, jobsDir, id string) (int, error) {
 			fmt.Fprintf(log, "spindle: subreaper: %v\n", err)
 		}
 	}
-	started, code, err := startChild(jobsDir, id, cmd, log)
+	started, code, err := startChild(jobsDir, id, cmd, unit, memKB, mode, log)
 	if err != nil || !started {
 		return code, err
 	}
 
-	stopSampler := startSupervisorSampler(os.Getpid(), id)
+	var stats *scopeStats
+	if unit != "" {
+		stats = newScopeStats(cmd.Process.Pid, unit)
+	}
+	stopSampler := startSupervisorSampler(os.Getpid(), id, stats)
 	stopReaper := func() {}
 	if supervisorAdopts {
 		stopReaper = startReaper(cmd.Process.Pid)
@@ -321,6 +337,13 @@ func supervise(ctx context.Context, jobsDir, id string) (int, error) {
 	}
 	peak, cpu := usage(cmd.ProcessState)
 	peak = max(peak, sampled)
+	if unit != "" {
+		if finishScope(unit, stats.oomKill, memKB, log) {
+			if err := update(jobsDir, id, func(j *Job) { j.OOMKilled = true }); err != nil {
+				return code, err
+			}
+		}
+	}
 	return code, endJob(jobsDir, id, code, peak, cpu, leftovers...)
 }
 
@@ -350,9 +373,11 @@ func markStoppedIfCancelled(ctx context.Context, jobsDir, id string) (bool, erro
 
 // startChild starts cmd under the job lock, so a Stop that marked the job
 // stopped first wins. It records the child's PID, PGID and start time, and
-// sets the deadline (start + budget) at this moment. started is false when the job ended
-// before the child ran; code then holds the exit code already recorded.
-func startChild(jobsDir, id string, cmd *exec.Cmd, log *os.File) (started bool, code int, err error) {
+// sets the deadline (start + budget) at this moment. memKB and mode, the
+// values Admit set, and unit, the scope cmd runs in, go into the record with
+// them. started is false when the job ended before the child ran; code then
+// holds the exit code already recorded.
+func startChild(jobsDir, id string, cmd *exec.Cmd, unit string, memKB int64, mode string, log *os.File) (started bool, code int, err error) {
 	unlock, err := lockJob(jobsDir, id)
 	if err != nil {
 		return false, 1, err
@@ -374,6 +399,9 @@ func startChild(jobsDir, id string, cmd *exec.Cmd, log *os.File) (started bool, 
 	rec.PID = pid
 	rec.PGID = pid
 	rec.ChildStart = procStart(pid)
+	rec.MemoryMaxKB = memKB
+	rec.ScopeMode = mode
+	rec.Scope = unit
 	now := time.Now()
 	rec.ChildStarted = &now
 	rec.QueueReason = ""
@@ -560,8 +588,12 @@ func Stop(jobsDir, id string) error {
 		}
 		return killJobProcs(jobsDir, rec)
 	}
+	// The scope's cgroup is read while the child still exists; once the
+	// scope is checked to be the job's own unit it is killed last, after the
+	// group's SIGTERM and the descendant sweep.
+	scopePath := scopePathOf(rec.PID, rec.Scope)
 	termErr := terminateChild(rec)
-	if err := errors.Join(termErr, killJobProcs(jobsDir, rec)); err != nil {
+	if err := errors.Join(termErr, killJobProcs(jobsDir, rec), killScopePath(jobsDir, rec, scopePath)); err != nil {
 		return fmt.Errorf("jobs: stop %s: %w", id, err)
 	}
 	return finishStop(jobsDir, id)
