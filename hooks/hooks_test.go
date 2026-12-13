@@ -25,8 +25,16 @@ func TestMain(m *testing.M) {
 // fakeSpindle writes a spindle script that prints its args to stdout, a
 // line to stderr, and exits with rc.
 func fakeSpindle(t *testing.T, rc string) string {
+	return writeFake(t, "#!/usr/bin/env bash\necho \"fake $*\"\necho \"fake-err $*\" >&2\nexit "+rc+"\n")
+}
+
+// fakeEcho writes a spindle script that copies its stdin to stderr and exits with rc.
+func fakeEcho(t *testing.T, rc string) string {
+	return writeFake(t, "#!/usr/bin/env bash\ncat >&2\nexit "+rc+"\n")
+}
+
+func writeFake(t *testing.T, script string) string {
 	dir := t.TempDir()
-	script := "#!/usr/bin/env bash\necho \"fake $*\"\necho \"fake-err $*\" >&2\nexit " + rc + "\n"
 	if err := os.WriteFile(filepath.Join(dir, "spindle"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -34,9 +42,13 @@ func fakeSpindle(t *testing.T, rc string) string {
 }
 
 func runHook(t *testing.T, pathDir, mode string) (int, string, string) {
+	return runHookStdin(t, pathDir, mode, `{"stop_hook_active":false}`)
+}
+
+func runHookStdin(t *testing.T, pathDir, mode, stdin string) (int, string, string) {
 	cmd := exec.Command("bash", "run-hook", mode)
 	cmd.Env = []string{"PATH=" + pathDir + ":/usr/bin:/bin", "HOME=" + t.TempDir()}
-	cmd.Stdin = strings.NewReader(`{"stop_hook_active":false}`)
+	cmd.Stdin = strings.NewReader(stdin)
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	err := cmd.Run()
@@ -72,6 +84,22 @@ func TestCheckAsk(t *testing.T) {
 	}
 	if code, _, _ := runHook(t, t.TempDir(), "check-ask"); code != 0 {
 		t.Fatalf("missing binary: code %d", code)
+	}
+}
+
+func TestCheckShell(t *testing.T) {
+	payload := `{"tool_name":"Bash","tool_input":{"command":"flock /tmp/x true"}}`
+	code, _, errOut := runHookStdin(t, fakeEcho(t, "2"), "check-shell", payload)
+	if code != 2 || !strings.Contains(errOut, payload) {
+		t.Fatalf("rc 2: code %d stderr %q", code, errOut)
+	}
+	for _, rc := range []string{"0", "1"} {
+		if code, _, _ := runHookStdin(t, fakeEcho(t, rc), "check-shell", payload); code != 0 {
+			t.Errorf("check rc %s: hook code %d, want 0", rc, code)
+		}
+	}
+	if code, _, _ := runHookStdin(t, t.TempDir(), "check-shell", payload); code != 0 {
+		t.Errorf("missing binary: code %d, want 0", code)
 	}
 }
 
@@ -160,7 +188,7 @@ func TestHooksJSON(t *testing.T) {
 	if err := json.Unmarshal(b, &doc); err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]string{"SessionStart": "session-start", "Stop": "stop", "PreToolUse": "check-ask"}
+	want := map[string]string{"SessionStart": "session-start", "Stop": "stop"}
 	for event, mode := range want {
 		groups := doc.Hooks[event]
 		if len(groups) != 1 || len(groups[0].Hooks) != 1 ||
@@ -168,8 +196,20 @@ func TestHooksJSON(t *testing.T) {
 			t.Errorf("%s: %+v", event, groups)
 		}
 	}
-	if doc.Hooks["PreToolUse"][0].Matcher != "AskUserQuestion" {
-		t.Error("PreToolUse matcher is not AskUserQuestion")
+	wantPre := []struct{ matcher, mode string }{
+		{"AskUserQuestion", "check-ask"},
+		{"Bash", "check-shell"},
+	}
+	pre := doc.Hooks["PreToolUse"]
+	if len(pre) != len(wantPre) {
+		t.Fatalf("PreToolUse: %d entries, want %d", len(pre), len(wantPre))
+	}
+	for i, w := range wantPre {
+		g := pre[i]
+		if g.Matcher != w.matcher || len(g.Hooks) != 1 ||
+			g.Hooks[0].Command != `"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook" `+w.mode {
+			t.Errorf("PreToolUse[%d]: %+v, want matcher %s mode %s", i, g, w.matcher, w.mode)
+		}
 	}
 	var plugin struct{ Name string }
 	pb, _ := os.ReadFile("../.claude-plugin/plugin.json")

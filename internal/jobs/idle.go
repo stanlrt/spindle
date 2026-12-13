@@ -92,15 +92,10 @@ func startIdleWatch(jobsDir, id string, self int, logPath string) (stop func()) 
 				return true
 			}
 			if !idle && now.Sub(quietStart) >= after {
-				st := &IdleState{Since: quietStart, WaitsOn: WaitsOn(pids)}
-				if err := update(jobsDir, id, func(j *Job) { j.Idle = st }); err == nil {
-					idle = true
-				}
+				idle = w.markIdle(quietStart, idleWaitsOn(pids, &job))
 			}
-			if idle && w.hook != nil && !w.busy() {
-				if j, err := Get(jobsDir, id); err == nil && j.Idle != nil {
-					w.inflight = callHookAsync("OnIdle", w.hook, j)
-				}
+			if idle {
+				w.fireIdle()
 			}
 			return true
 		}
@@ -145,6 +140,24 @@ func (w *idleWatch) busy() bool {
 		return false
 	default:
 		return true
+	}
+}
+
+// markIdle records Idle in the job record: quiet since since, waiting on
+// waitsOn. It reports whether the record was written.
+func (w *idleWatch) markIdle(since time.Time, waitsOn string) bool {
+	st := &IdleState{Since: since, WaitsOn: waitsOn}
+	return update(w.jobsDir, w.id, func(j *Job) { j.Idle = st }) == nil
+}
+
+// fireIdle calls the hook with a copy of the record, unless no hook is set
+// or the last call still runs.
+func (w *idleWatch) fireIdle() {
+	if w.hook == nil || w.busy() {
+		return
+	}
+	if j, err := Get(w.jobsDir, w.id); err == nil && j.Idle != nil {
+		w.inflight = callHookAsync("OnIdle", w.hook, j)
 	}
 }
 
@@ -222,4 +235,22 @@ func joinPIDs(pids []int) string {
 		parts[i] = strconv.Itoa(p)
 	}
 	return strings.Join(parts, ",")
+}
+
+// idleWaitsOn is WaitsOn(pids) plus a note naming the exclusive locks the
+// job holds.
+func idleWaitsOn(pids []int, job *Job) string {
+	w := WaitsOn(pids)
+	if len(job.Exclusive) == 0 {
+		return w
+	}
+	quoted := make([]string, len(job.Exclusive))
+	for i, n := range job.Exclusive {
+		quoted[i] = strconv.Quote(n)
+	}
+	note := "holds exclusive " + strings.Join(quoted, ", ")
+	if w == "" {
+		return note
+	}
+	return w + "; " + note
 }

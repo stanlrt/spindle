@@ -44,6 +44,11 @@ func commitPaths(p *pass, paths []string, msg string) (sha string, committed boo
 	return sha, err == nil, err
 }
 
+// subject renders the configured commit subject for this run's plan.
+func (p *pass) subject(title string) string {
+	return p.cfg.Commit.Render(string(p.plan.Type), p.plan.Slug, title)
+}
+
 // message appends the engine trailer and the configured trailers.
 func (p *pass) message(subject string, trailer string) string {
 	lines := []string{subject, ""}
@@ -77,13 +82,14 @@ func (p *pass) commitPlanFolder(pl *plan.Plan) error {
 	if !ok {
 		return nil
 	}
-	msg := p.message(fmt.Sprintf("%s: update plan for %s", pl.Type, pl.Slug), "")
+	subject := p.cfg.Commit.Render(string(pl.Type), pl.Slug, "update plan for "+pl.Slug)
+	msg := p.message(subject, "")
 	sha, done, err := commitPaths(p, []string{folder}, msg)
 	if err != nil {
 		return err
 	}
 	if done {
-		p.ledger(state.LedgerEvent{Kind: state.KindCommit, Text: short(sha) + " " + fmt.Sprintf("%s: update plan for %s", pl.Type, pl.Slug)})
+		p.ledger(state.LedgerEvent{Kind: state.KindCommit, Text: short(sha) + " " + subject})
 	}
 	return nil
 }
@@ -190,7 +196,6 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	typ := p.plan.Type
 	switch {
 	case strings.HasPrefix(id, "task-"):
 		tid := a.Step.Task
@@ -217,7 +222,7 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		subject := fmt.Sprintf("%s: %s", typ, t.Title)
+		subject := p.subject(t.Title)
 		sha, done, err := commitPaths(p, changed, p.message(subject, "Spindle-Task: "+string(tid)))
 		if err != nil {
 			return false, err
@@ -251,7 +256,7 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		subject := fmt.Sprintf("%s: parent %s fix", typ, tid)
+		subject := p.subject(fmt.Sprintf("parent %s fix", tid))
 		sha, done, err := commitPaths(p, changed, p.message(subject, "Spindle-Task: "+string(tid)))
 		if err != nil {
 			return false, err
@@ -307,7 +312,7 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 			p.note(id, "", "files changed since the re-review of wave %s; reviews are stale", n)
 			return false, p.save()
 		}
-		subject := fmt.Sprintf("%s: fix wave %s", typ, n)
+		subject := p.subject("fix wave " + n)
 		sha, done, err := commitPaths(p, changed, p.message(subject, "Spindle-Wave: "+n))
 		if err != nil {
 			return false, err

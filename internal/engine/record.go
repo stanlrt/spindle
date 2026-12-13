@@ -127,7 +127,7 @@ func (p *pass) writeBrief(a *graph.Action, rec *state.StepRecord, tree string) e
 	task := p.leaf(s.Task)
 	switch {
 	case (isWriter(s.Role) || s.Role == model.RoleTaskReviewer || s.Role == model.RolePlanConsultant) && task != nil:
-		text, err := review.Brief(p.ctx, p.repo, p.plan, s.Task, "")
+		text, err := review.Brief(p.ctx, p.repo, p.plan, s.Task, "", p.cfg.Review.InstructionFiles)
 		if err != nil {
 			return err
 		}
@@ -148,7 +148,7 @@ func (p *pass) writeBrief(a *graph.Action, rec *state.StepRecord, tree string) e
 	}
 	switch s.Role {
 	case model.RoleTaskReviewer, model.RoleFinalReviewer, model.RoleRefactorReviewer:
-		opts := review.PackageOptions{Base: p.rs.BaseCommit, Head: tree, Cap: max(p.cfg.Review.ContextCap, 1)}
+		opts := review.PackageOptions{Base: p.rs.BaseCommit, Head: tree, Cap: max(p.cfg.Review.ContextCap, 1), InstructionFiles: p.cfg.Review.InstructionFiles}
 		if s.Role == model.RoleTaskReviewer && task != nil {
 			if it := p.rs.Items[s.Task]; it != nil && it.BaseTree != "" {
 				opts.Base = it.BaseTree
@@ -457,7 +457,7 @@ func (p *pass) checkReplanPlan(planPath string) error {
 	if err != nil {
 		return err
 	}
-	if errs := pl.Validate(p.cfg.Thresholds.PlanLimits()); len(errs) > 0 {
+	if errs := pl.Validate(p.cfg.PlanLimits()); len(errs) > 0 {
 		return errJoin(errs)
 	}
 	return nil
@@ -476,7 +476,7 @@ func (p *pass) replanned(rec *state.StepRecord, planPath string) error {
 	if err != nil {
 		return err
 	}
-	if errs := pl.Validate(p.cfg.Thresholds.PlanLimits()); len(errs) > 0 {
+	if errs := pl.Validate(p.cfg.PlanLimits()); len(errs) > 0 {
 		return errJoin(errs)
 	}
 	h, err := planHash(p.rs.PlanPath)

@@ -77,6 +77,7 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	// Owner mode: print Owner() and exit.
+	RegisterOwnerEnv(os.Getenv("SPINDLE_TEST_OWNER_ENV"))
 	if os.Getenv("SPINDLE_TEST_PRINT_OWNER") == "1" {
 		pid, start := Owner()
 		fmt.Printf("%d\n", pid)

@@ -94,7 +94,15 @@ func reapJobProcs(t *testing.T, run, id string) {
 func spawn(t *testing.T, env []string, argv ...string) *proc {
 	t.Helper()
 	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Env = append(os.Environ(), env...)
+	// The tag variables a surrounding spindle job exports are dropped, so a
+	// process spawned without tags is untagged whatever runs the tests.
+	var base []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "SPINDLE_RUN=") && !strings.HasPrefix(kv, "SPINDLE_STEP=") && !strings.HasPrefix(kv, "SPINDLE_JOB=") && !strings.HasPrefix(kv, "SPINDLE_OWNER=") {
+			base = append(base, kv)
+		}
+	}
+	cmd.Env = append(base, env...)
 	// Own process group, so cleanup kills the child and its descendants.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
@@ -349,12 +357,12 @@ func ownerOf(t *testing.T, extra []string, wrap ...string) int {
 	var env []string
 	for _, kv := range os.Environ() {
 		name, _, _ := strings.Cut(kv, "=")
-		if strings.HasPrefix(name, "SPINDLE_") || slices.Contains(ownerVars, name) {
+		if strings.HasPrefix(name, "SPINDLE_") {
 			continue
 		}
 		env = append(env, kv)
 	}
-	env = append(env, "SPINDLE_TEST_PRINT_OWNER=1")
+	env = append(env, "SPINDLE_TEST_PRINT_OWNER=1", "SPINDLE_TEST_OWNER_ENV=SPINDLE_TEST_HARNESS_PID")
 	env = append(env, extra...)
 	argv := append(slices.Clone(wrap), os.Args[0], "-test.run=^$")
 	cmd := exec.Command(argv[0], argv[1:]...)
@@ -371,7 +379,7 @@ func ownerOf(t *testing.T, extra []string, wrap ...string) int {
 }
 
 func TestOwnerHarnessVarAncestorWins(t *testing.T) {
-	if got := ownerOf(t, []string{"CLAUDE_PID=" + strconv.Itoa(os.Getpid())}); got != os.Getpid() {
+	if got := ownerOf(t, []string{"SPINDLE_TEST_HARNESS_PID=" + strconv.Itoa(os.Getpid())}); got != os.Getpid() {
 		t.Errorf("owner = %d, want ancestor %d", got, os.Getpid())
 	}
 }
@@ -379,7 +387,7 @@ func TestOwnerHarnessVarAncestorWins(t *testing.T) {
 func TestOwnerHarnessVarNonAncestorIgnored(t *testing.T) {
 	other := spawn(t, nil, "sleep", uniqueSleep())
 	base := ownerOf(t, nil)
-	if got := ownerOf(t, []string{"CLAUDE_PID=" + strconv.Itoa(other.pid)}); got == other.pid || got != base {
+	if got := ownerOf(t, []string{"SPINDLE_TEST_HARNESS_PID=" + strconv.Itoa(other.pid)}); got == other.pid || got != base {
 		t.Errorf("owner = %d, want baseline %d (non-ancestor must be ignored)", got, base)
 	}
 }
@@ -400,7 +408,7 @@ func TestOwnerSessionLeaderParent(t *testing.T) {
 func TestOwnerSessionLeaderIsSelfGivesNone(t *testing.T) {
 	var env []string
 	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, "SPINDLE_") && !strings.HasPrefix(kv, "CLAUDE_PID=") {
+		if !strings.HasPrefix(kv, "SPINDLE_") {
 			env = append(env, kv)
 		}
 	}
@@ -424,7 +432,7 @@ func TestOwnerInheritedLiveAndStale(t *testing.T) {
 	dead := spawn(t, nil, "true")
 	<-dead.done
 	stale := ownerString(dead.pid, dead.start)
-	if got := ownerOf(t, []string{"SPINDLE_OWNER=" + stale, "CLAUDE_PID=" + strconv.Itoa(os.Getpid())}); got != os.Getpid() {
+	if got := ownerOf(t, []string{"SPINDLE_OWNER=" + stale, "SPINDLE_TEST_HARNESS_PID=" + strconv.Itoa(os.Getpid())}); got != os.Getpid() {
 		t.Errorf("stale inherited owner not ignored: got %d, want %d", got, os.Getpid())
 	}
 }
@@ -583,6 +591,7 @@ func TestKillTaggedSkipsAliveJobOutsideSelection(t *testing.T) {
 }
 
 func TestUnsparedDropsSpareAndHelper(t *testing.T) {
+	useCrashpadHelper(t)
 	procs := []TagProc{
 		{PID: 1001, Exe: "/usr/bin/java", Argv: []string{"java", "org.GradleDaemon"}},
 		{PID: 1002, Exe: "/usr/bin/java", Argv: []string{"java", "Other"}},
@@ -649,6 +658,7 @@ func TestGuardRefusesOwnerAndSelf(t *testing.T) {
 }
 
 func TestSharedHelperSparedWhileOtherStepRuns(t *testing.T) {
+	useCrashpadHelper(t)
 	dir, run := newJobsDir(t), uniqueRun(t)
 	past := time.Now().Add(-time.Minute)
 	handler := TagProc{PID: 4000001, Start: "1", Run: run, Step: "a", Job: "jgone", Exe: "/opt/x/chrome_crashpad_handler", started: past}
@@ -1290,5 +1300,73 @@ func TestStateConstantsMatchState(t *testing.T) {
 func TestExportedExitCodes(t *testing.T) {
 	if ExitAdmitDenied != 125 || ExitNotFound != 127 || ExitStopped != 143 {
 		t.Errorf("codes %d %d %d", ExitAdmitDenied, ExitNotFound, ExitStopped)
+	}
+}
+
+// useCrashpadHelper registers the browser helper table the tests rely on.
+func useCrashpadHelper(t *testing.T) {
+	t.Helper()
+	SetSharedHelpers([]SharedHelper{{Helper: "chrome_crashpad_handler", Users: []string{"chrome"}}})
+	t.Cleanup(func() { SetSharedHelpers(nil) })
+}
+
+func TestRegisterOwnerEnvIgnoresEmptyAndRepeats(t *testing.T) {
+	t.Cleanup(func() {
+		registryMu.Lock()
+		ownerVars = nil
+		registryMu.Unlock()
+	})
+	RegisterOwnerEnv("", "B_PID", "A_PID", "A_PID")
+	if got := OwnerEnv(); !slices.Equal(got, []string{"A_PID", "B_PID"}) {
+		t.Errorf("OwnerEnv() = %v, want [A_PID B_PID]", got)
+	}
+}
+
+func TestOwnerEnvConcurrent(t *testing.T) {
+	t.Cleanup(func() {
+		registryMu.Lock()
+		ownerVars = nil
+		registryMu.Unlock()
+	})
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				RegisterOwnerEnv("C_PID")
+				_ = OwnerEnv()
+			}
+		}()
+	}
+	wg.Wait()
+	if got := OwnerEnv(); !slices.Equal(got, []string{"C_PID"}) {
+		t.Errorf("OwnerEnv() = %v, want [C_PID]", got)
+	}
+}
+
+func TestUnregisteredOwnerVarIsIgnored(t *testing.T) {
+	env := []string{"SPINDLE_TEST_HARNESS_PID=" + strconv.Itoa(os.Getpid()), "SPINDLE_TEST_OWNER_ENV="}
+	if got, want := ownerOf(t, env), ownerOf(t, nil); got != want {
+		t.Errorf("owner = %d, want the generic owner %d", got, want)
+	}
+}
+
+func TestSharedHelpersDefaultEmpty(t *testing.T) {
+	SetSharedHelpers(nil)
+	if h := helperOf(TagProc{Exe: "/opt/x/chrome_crashpad_handler"}); h != nil {
+		t.Errorf("helperOf with no table = %+v, want nil", h)
+	}
+	list := []SharedHelper{{Helper: "crashpad", Users: []string{"app"}}}
+	SetSharedHelpers(list)
+	t.Cleanup(func() { SetSharedHelpers(nil) })
+	h := helperOf(TagProc{Exe: "/opt/app/crashpad"})
+	if h == nil || !slices.Equal(h.Users, []string{"app"}) {
+		t.Fatalf("helperOf = %+v, want users [app]", h)
+	}
+	list[0].Users[0] = "changed"
+	list[0].Helper = "other"
+	if h := helperOf(TagProc{Exe: "/opt/app/crashpad"}); h == nil || !slices.Equal(h.Users, []string{"app"}) {
+		t.Errorf("caller mutation reached the table: %+v", h)
 	}
 }

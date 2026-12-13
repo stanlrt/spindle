@@ -210,7 +210,7 @@ func batchesMain(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		}
 		return 3
 	}
-	if errs := p.Validate(cfg.Thresholds.PlanLimits()); len(errs) > 0 {
+	if errs := p.Validate(cfg.PlanLimits()); len(errs) > 0 {
 		for _, e := range errs {
 			fmt.Fprintf(stderr, "spindle batches: %v\n", e)
 		}

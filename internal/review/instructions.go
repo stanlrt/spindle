@@ -10,15 +10,14 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/stanlrt/spindle/internal/cli"
+	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/gitx"
 )
-
-// instructionNames are the instruction files, checked in every directory.
-var instructionNames = []string{"AGENTS.md", "CLAUDE.md"}
 
 // maxHops is how many symlink hops either resolver follows before giving up.
 const maxHops = 10
@@ -40,16 +39,18 @@ type File struct {
 	LinkTarget string
 }
 
-// InstructionFiles returns the instruction files (AGENTS.md, CLAUDE.md) that
-// govern paths: the repo root and each directory down to each path's
-// directory. tree "" reads the working tree; otherwise it names a tree-ish
-// whose blobs are read instead. Paths are repo-root-relative and need not
-// exist. Files are ordered by depth, then byte order, and each appears once.
-func InstructionFiles(ctx context.Context, r *gitx.Repo, tree string, paths []string) ([]File, error) {
+// InstructionFiles returns the configured instruction files (names, checked
+// in each directory) that govern paths: the repo root and each directory down
+// to each path's directory. tree "" reads the working tree; otherwise it
+// names a tree-ish whose blobs are read instead. Paths are repo-root-relative
+// and need not exist. Files are ordered by depth, then directory in byte
+// order, then the order of names, and each appears once. Empty names gives
+// no files.
+func InstructionFiles(ctx context.Context, r *gitx.Repo, tree string, paths, names []string) ([]File, error) {
 	src := source{ctx: ctx, repo: r, tree: tree}
 
 	var found []string
-	for _, c := range candidates(paths) {
+	for _, c := range candidates(paths, names) {
 		ok, err := src.isFile(c)
 		if err != nil {
 			return nil, err
@@ -173,7 +174,12 @@ func instructionFilesMain(ctx context.Context, args []string, stdout, stderr io.
 			return 2
 		}
 	}
-	files, err := InstructionFiles(ctx, repo, tree, paths)
+	cfg, _, err := config.Load(repo.Root)
+	if err != nil {
+		fmt.Fprintf(stderr, "spindle instruction-files: load config: %v\n", err)
+		return 1
+	}
+	files, err := InstructionFiles(ctx, repo, tree, paths, cfg.Review.InstructionFiles)
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle instruction-files: %v\n", err)
 		return 1
@@ -203,41 +209,66 @@ func parseInstructionArgs(args []string) (tree string, paths []string, ok bool) 
 	return tree, args, true
 }
 
-// candidates lists AGENTS.md and CLAUDE.md in the root and in every directory
-// on the way down to each path's directory, sorted by depth then byte order,
-// with duplicates removed.
-func candidates(paths []string) []string {
-	var all []string
+// candidates lists the configured instruction file names in the root and in
+// every directory on the way down to each path's directory, sorted by depth,
+// then directory in byte order, then the order of names, with duplicates
+// removed.
+func candidates(paths, names []string) []string {
+	type cand struct {
+		dir  string // "" for the root
+		name int    // index into names
+	}
+	join := func(c cand) string {
+		if c.dir == "" {
+			return names[c.name]
+		}
+		return c.dir + "/" + names[c.name]
+	}
+	// A repeated name would escape the dedupe below: drop it here.
+	var uniq []string
+	for _, n := range names {
+		if !slices.Contains(uniq, n) {
+			uniq = append(uniq, n)
+		}
+	}
+	names = uniq
+	var all []cand
 	for _, p := range paths {
 		p = strings.TrimPrefix(p, "./")
-		all = append(all, instructionNames...)
-		d := bashDirname(p)
-		if d == "." {
-			continue
-		}
-		acc := ""
-		for _, part := range strings.Split(d, "/") {
-			if acc != "" {
-				acc += "/"
+		dirs := []string{""}
+		if d := bashDirname(p); d != "." {
+			acc := ""
+			for _, part := range strings.Split(d, "/") {
+				if acc != "" {
+					acc += "/"
+				}
+				acc += part
+				dirs = append(dirs, acc)
 			}
-			acc += part
-			for _, name := range instructionNames {
-				all = append(all, acc+"/"+name)
+		}
+		for _, d := range dirs {
+			for i := range names {
+				all = append(all, cand{dir: d, name: i})
 			}
 		}
 	}
-	depth := func(s string) int { return strings.Count(s, "/") + 1 }
-	sort.Slice(all, func(i, j int) bool {
-		di, dj := depth(all[i]), depth(all[j])
-		if di != dj {
-			return di < dj
+	depth := func(c cand) int { return strings.Count(join(c), "/") + 1 }
+	sort.SliceStable(all, func(i, j int) bool {
+		a, b := all[i], all[j]
+		if da, db := depth(a), depth(b); da != db {
+			return da < db
 		}
-		return all[i] < all[j]
+		// The trailing slash keeps the order of the full paths: "pkg-x/f"
+		// sorts before "pkg/f".
+		if a.dir != b.dir {
+			return a.dir+"/" < b.dir+"/"
+		}
+		return a.name < b.name
 	})
 	var out []string
 	for i, c := range all {
 		if i == 0 || c != all[i-1] {
-			out = append(out, c)
+			out = append(out, join(c))
 		}
 	}
 	return out

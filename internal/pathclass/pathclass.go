@@ -49,15 +49,26 @@ func Classify(classes map[string][]string, paths []string) map[string][]string {
 	return out
 }
 
-// CodeChanged reports whether any path sits outside the Docs class, including
-// unclassified paths.
-func CodeChanged(classified map[string][]string) bool {
+// CodeChanged reports whether any path sits in a class not listed in docs,
+// including Unclassified. A path listed in a docs class and in a code class
+// counts as code.
+func CodeChanged(classified map[string][]string, docs []string) bool {
 	for name, paths := range classified {
-		if name != Docs && len(paths) > 0 {
+		if !slices.Contains(docs, name) && len(paths) > 0 {
 			return true
 		}
 	}
 	return false
+}
+
+// InClasses returns the sorted, unique paths that classified lists under any
+// of classes.
+func InClasses(classified map[string][]string, classes []string) []string {
+	var out []string
+	for _, c := range classes {
+		out = append(out, classified[c]...)
+	}
+	return uniqueSorted(out)
 }
 
 // ModuleRoots returns the sorted, unique module root of each path, relative to

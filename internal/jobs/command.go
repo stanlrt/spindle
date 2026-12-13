@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"text/tabwriter"
@@ -23,7 +24,7 @@ import (
 
 const superviseName = "__supervise"
 
-// RunCommand is `spindle run [--step ID] [--deadline 20m] -- CMD...`.
+// RunCommand is `spindle run [--step ID] [--deadline 20m] [--exclusive NAME]... -- CMD...`.
 func RunCommand() cli.Command {
 	return cli.Command{
 		Name:    "run",
@@ -83,8 +84,13 @@ func runMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	flags.SetOutput(stderr)
 	step := flags.String("step", "", "step ID the job belongs to")
 	deadline := flags.Duration("deadline", 20*time.Minute, "time after which a live job reports deadline missed (must be positive)")
+	var exclusive []string
+	flags.Func("exclusive", "name or absolute path of a lock the job holds while it runs (repeatable)", func(v string) error {
+		exclusive = append(exclusive, v)
+		return nil
+	})
 	flags.Usage = func() {
-		fmt.Fprintln(stderr, "usage: spindle run [--step ID] [--deadline 20m] -- CMD [ARG...]")
+		fmt.Fprintln(stderr, "usage: spindle run [--step ID] [--deadline 20m] [--exclusive NAME]... -- CMD [ARG...]")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); err != nil {
@@ -102,6 +108,12 @@ func runMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "spindle run: --deadline must be positive; every job has a deadline")
 		return 2
 	}
+	for _, x := range exclusive {
+		if !ValidExclusive(x) {
+			fmt.Fprintf(stderr, "spindle run: exclusive %q: want a name of 1-64 characters of [a-z0-9._-] or an absolute path\n", x)
+			return 2
+		}
+	}
 	repo, wd, err := openHere()
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle run: %v\n", err)
@@ -117,7 +129,7 @@ func runMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "spindle run: %v\n", err)
 		return 1
 	}
-	job, err := Start(dirs[0], run, *step, argv, wd, tree, *deadline)
+	job, err := StartExclusive(dirs[0], run, *step, argv, wd, tree, *deadline, exclusive)
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle run: %v\n", err)
 		return 1
@@ -161,6 +173,19 @@ func stateText(j Job, now time.Time) string {
 		return fmt.Sprintf("queued (%s)", j.QueueReason)
 	}
 	return s
+}
+
+// exclusiveText is `excl=a,^b` for a job that holds names a and inherits b,
+// or "" for a job with none.
+func exclusiveText(j Job) string {
+	names := slices.Clone(j.Exclusive)
+	for _, n := range j.ExclusiveInherited {
+		names = append(names, "^"+n)
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	return "excl=" + strings.Join(names, ",")
 }
 
 func jobsMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
@@ -213,10 +238,13 @@ func jobsMain(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 			Started time.Time `json:"started"`
 			Command []string  `json:"command"`
 			Log     string    `json:"log"`
+
+			Exclusive          []string `json:"exclusive,omitempty"`
+			ExclusiveInherited []string `json:"exclusive_inherited,omitempty"`
 		}
 		rows := make([]row, 0, len(all))
 		for _, j := range all {
-			rows = append(rows, row{j.ID, j.Step, State(j, now), j.QueueReason, j.Started, j.Argv, j.Log})
+			rows = append(rows, row{j.ID, j.Step, State(j, now), j.QueueReason, j.Started, j.Argv, j.Log, j.Exclusive, j.ExclusiveInherited})
 		}
 		b, err := json.MarshalIndent(rows, "", "  ")
 		if err != nil {
@@ -231,7 +259,11 @@ func jobsMain(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	fmt.Fprintln(tw, "ID\tSTEP\tSTATE\tAGE\tCOMMAND")
 	for _, j := range all {
 		age := now.Sub(j.Started).Round(time.Second)
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", j.ID, j.Step, stateText(j, now), age, strings.Join(j.Argv, " "))
+		cmd := strings.Join(j.Argv, " ")
+		if x := exclusiveText(j); x != "" {
+			cmd = x + " " + cmd
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", j.ID, j.Step, stateText(j, now), age, cmd)
 	}
 	if err := tw.Flush(); err != nil {
 		fmt.Fprintf(stderr, "spindle jobs: %v\n", err)

@@ -91,7 +91,7 @@ func TestCodeChanged(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := CodeChanged(tt.classified); got != tt.want {
+			if got := CodeChanged(tt.classified, []string{"docs"}); got != tt.want {
 				t.Errorf("CodeChanged = %v, want %v", got, tt.want)
 			}
 		})
@@ -221,5 +221,28 @@ func TestModuleRoots(t *testing.T) {
 				t.Errorf("ModuleRoots = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestTraitsByClassList(t *testing.T) {
+	notes := map[string][]string{"notes": {"notes/a.md"}}
+	if CodeChanged(notes, []string{"notes"}) {
+		t.Error("notes-only change with docs [notes] counted as code")
+	}
+	withSrc := map[string][]string{"notes": {"notes/a.md"}, "src": {"src/a.go"}}
+	if !CodeChanged(withSrc, []string{"notes"}) {
+		t.Error("src change with docs [notes] not counted as code")
+	}
+	if !CodeChanged(map[string][]string{"docs": {"docs/a.md"}}, nil) {
+		t.Error("docs path with nil docs not counted as code")
+	}
+	both := map[string][]string{"docs": {"a.md"}, "src": {"a.md"}}
+	if !CodeChanged(both, []string{"docs"}) {
+		t.Error("path in both docs and code class not counted as code")
+	}
+	classified := map[string][]string{"db": {"db/b.sql", "db/a.sql"}, "mig": {"db/a.sql"}, "src": {"x.go"}}
+	want := []string{"db/a.sql", "db/b.sql"}
+	if got := InClasses(classified, []string{"mig", "db"}); !slices.Equal(got, want) {
+		t.Errorf("InClasses = %v, want %v", got, want)
 	}
 }

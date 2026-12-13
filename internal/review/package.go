@@ -33,6 +33,8 @@ type PackageOptions struct {
 	Paths []string
 	// Cap is the most lines of function context kept per file. Must be > 0.
 	Cap int
+	// InstructionFiles are the file names checked in each directory.
+	InstructionFiles []string
 }
 
 // gitDiffArgs pins the output format of every diff call: no colour, no
@@ -82,7 +84,7 @@ func buildPackage(ctx context.Context, r *gitx.Repo, o PackageOptions) (builtPac
 		return builtPackage{}, err
 	}
 
-	files, err := InstructionFiles(ctx, r, o.Head, changed)
+	files, err := InstructionFiles(ctx, r, o.Head, changed, o.InstructionFiles)
 	if err != nil {
 		return builtPackage{}, fmt.Errorf("review: instruction files: %w", err)
 	}
@@ -292,7 +294,12 @@ func reviewPackageMain(ctx context.Context, args []string, stdout, stderr io.Wri
 		return 2
 	}
 	paths = rootRelativePathspecs(repo.Root, wd, paths)
-	capN, err := resolveContextCap(repo.Root)
+	cfg, _, err := config.Load(repo.Root)
+	if err != nil {
+		fmt.Fprintf(stderr, "spindle review-package: load config: %v\n", err)
+		return 2
+	}
+	capN, err := resolveContextCap(cfg.Review.ContextCap)
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle review-package: %v\n", err)
 		return 2
@@ -316,7 +323,7 @@ func reviewPackageMain(ctx context.Context, args []string, stdout, stderr io.Wri
 	}
 	out := filepath.Join(scratch, name)
 
-	built, err := buildPackage(ctx, repo, PackageOptions{Base: base, Head: head, Paths: paths, Cap: capN})
+	built, err := buildPackage(ctx, repo, PackageOptions{Base: base, Head: head, Paths: paths, Cap: capN, InstructionFiles: cfg.Review.InstructionFiles})
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle review-package: %v\n", err)
 		return 1
@@ -334,8 +341,9 @@ func reviewPackageMain(ctx context.Context, args []string, stdout, stderr io.Wri
 }
 
 // resolveContextCap reads SPINDLE_CONTEXT_CAP (an empty value counts as unset),
-// else review.context_cap from the layered config. Both must be positive.
-func resolveContextCap(root string) (int, error) {
+// else uses review.context_cap from the layered config (configCap). Both must
+// be positive.
+func resolveContextCap(configCap int) (int, error) {
 	if v := os.Getenv(contextCapEnv); v != "" {
 		n, ok := positiveInt(v)
 		if !ok {
@@ -343,14 +351,10 @@ func resolveContextCap(root string) (int, error) {
 		}
 		return n, nil
 	}
-	cfg, _, err := config.Load(root)
-	if err != nil {
-		return 0, fmt.Errorf("load config: %w", err)
+	if configCap <= 0 {
+		return 0, fmt.Errorf("review.context_cap must be a positive integer: %d", configCap)
 	}
-	if cfg.Review.ContextCap <= 0 {
-		return 0, fmt.Errorf("review.context_cap must be a positive integer: %d", cfg.Review.ContextCap)
-	}
-	return cfg.Review.ContextCap, nil
+	return configCap, nil
 }
 
 // positiveInt parses a string of digits whose value is above zero.

@@ -48,13 +48,36 @@ func TestValidEnums(t *testing.T) {
 	}
 
 	changes := map[ChangeType]bool{
-		"feat": true, "fix": true, "refactor": true, "perf": true,
-		"docs": true, "test": true, "chore": true,
-		"style": false, "": false,
+		"feat": true, "build": true, "style": true, "a-b": true,
+		"": false, "Feat": false, "-x": false, "a_b": false,
 	}
 	for c, want := range changes {
 		if got := c.Valid(); got != want {
 			t.Errorf("ChangeType(%q).Valid() = %v, want %v", c, got, want)
+		}
+	}
+}
+
+func TestValidTagName(t *testing.T) {
+	tests := []struct {
+		name string
+		want bool
+	}{
+		{"feat", true},
+		{"build", true},
+		{"style", true},
+		{"a-b", true},
+		{"", false},
+		{"Feat", false},
+		{"-x", false},
+		{"a_b", false},
+		{"a--b", false},
+		{"a-", false},
+		{"1a", false},
+	}
+	for _, tt := range tests {
+		if got := ValidTagName(tt.name); got != tt.want {
+			t.Errorf("ValidTagName(%q) = %v, want %v", tt.name, got, tt.want)
 		}
 	}
 }

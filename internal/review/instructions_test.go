@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/stanlrt/spindle/internal/gitx"
@@ -249,7 +250,7 @@ func TestInstructionFilesGolden(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			files, err := InstructionFiles(context.Background(), r, tree, c.paths)
+			files, err := InstructionFiles(context.Background(), r, tree, c.paths, testNames)
 			if err != nil {
 				t.Fatalf("InstructionFiles: %v", err)
 			}
@@ -396,5 +397,65 @@ func TestBashDirnameMatchesDirname(t *testing.T) {
 		if got := bashDirname(in); got != want {
 			t.Errorf("bashDirname(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// testNames are the default instruction file names.
+var testNames = []string{"AGENTS.md", "CLAUDE.md"}
+
+func TestInstructionFilesConfiguredNames(t *testing.T) {
+	repo := newTestRepo(t)
+	writeIn(t, filepath.Join(repo, "GEMINI.md"), "root gemini\n")
+	writeIn(t, filepath.Join(repo, "AGENTS.md"), "root agents\n")
+	writeIn(t, filepath.Join(repo, "pkg", "GEMINI.md"), "pkg gemini\n")
+	writeIn(t, filepath.Join(repo, "pkg", "x.go"), "package pkg\n")
+	commitAll(t, repo, "init")
+	r := openRepo(t, repo)
+	paths := []string{"pkg/x.go"}
+
+	list := func(names []string) []string {
+		files, err := InstructionFiles(context.Background(), r, "", paths, names)
+		if err != nil {
+			t.Fatalf("names %v: %v", names, err)
+		}
+		var got []string
+		for _, f := range files {
+			got = append(got, f.Path)
+		}
+		return got
+	}
+	for _, tt := range []struct {
+		names []string
+		want  []string
+	}{
+		{[]string{"GEMINI.md"}, []string{"GEMINI.md", "pkg/GEMINI.md"}},
+		{nil, nil},
+		{[]string{"GEMINI.md", "AGENTS.md"}, []string{"GEMINI.md", "AGENTS.md", "pkg/GEMINI.md"}},
+	} {
+		if got := list(tt.names); !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("names %v: got %v, want %v", tt.names, got, tt.want)
+		}
+	}
+}
+
+func TestInstructionFilesSiblingOrderAndDuplicates(t *testing.T) {
+	repo := newTestRepo(t)
+	writeIn(t, filepath.Join(repo, "pkg", "AGENTS.md"), "pkg\n")
+	writeIn(t, filepath.Join(repo, "pkg", "a.go"), "package pkg\n")
+	writeIn(t, filepath.Join(repo, "pkg-x", "AGENTS.md"), "pkg-x\n")
+	writeIn(t, filepath.Join(repo, "pkg-x", "b.go"), "package x\n")
+	commitAll(t, repo, "init")
+	r := openRepo(t, repo)
+	files, err := InstructionFiles(context.Background(), r, "", []string{"pkg/a.go", "pkg-x/b.go"}, []string{"AGENTS.md", "AGENTS.md"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, f := range files {
+		got = append(got, f.Path)
+	}
+	want := []string{"pkg-x/AGENTS.md", "pkg/AGENTS.md"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
 	}
 }

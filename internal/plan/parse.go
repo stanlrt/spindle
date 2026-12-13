@@ -101,9 +101,8 @@ func Parse(name string, src []byte) (*Plan, error) {
 	case run.Type == "":
 		return nil, errAt(name, at, "spindle-run: missing type")
 	case !model.ChangeType(run.Type).Valid():
-		// The allowed list mirrors the ChangeType constants in internal/model/model.go.
 		return nil, errAt(name, at, fmt.Sprintf(
-			"spindle-run: type %q is not a Conventional Commits type (allowed: feat, fix, refactor, perf, docs, test, chore)", run.Type))
+			"spindle-run: type %q is not a kebab-case tag", run.Type))
 	case run.Slug == "":
 		return nil, errAt(name, at, "spindle-run: missing slug")
 	case !model.ValidSlug(run.Slug):

@@ -129,7 +129,7 @@ func TestBrief(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := Brief(context.Background(), tt.repo, p, tt.id, tt.context)
+			got, err := Brief(context.Background(), tt.repo, p, tt.id, tt.context, testNames)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -153,7 +153,7 @@ func TestBrief(t *testing.T) {
 }
 
 func TestBriefStopsAtNextTask(t *testing.T) {
-	got, err := Brief(context.Background(), nil, parseBriefPlan(t), "1", "")
+	got, err := Brief(context.Background(), nil, parseBriefPlan(t), "1", "", testNames)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +163,7 @@ func TestBriefStopsAtNextTask(t *testing.T) {
 }
 
 func TestBriefUnknownTask(t *testing.T) {
-	_, err := Brief(context.Background(), nil, parseBriefPlan(t), "99", "")
+	_, err := Brief(context.Background(), nil, parseBriefPlan(t), "99", "", testNames)
 	if !errors.Is(err, ErrTaskNotFound) {
 		t.Fatalf("err = %v, want ErrTaskNotFound", err)
 	}
@@ -279,7 +279,7 @@ func TestBriefCommand(t *testing.T) {
 }
 
 func TestBriefAncestorHeadingsPrecedeTaskText(t *testing.T) {
-	got, err := Brief(context.Background(), nil, parseBriefPlan(t), "5.1", "")
+	got, err := Brief(context.Background(), nil, parseBriefPlan(t), "5.1", "", testNames)
 	if err != nil {
 		t.Fatal(err)
 	}

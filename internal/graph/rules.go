@@ -2,6 +2,7 @@ package graph
 
 import (
 	"fmt"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -384,16 +385,8 @@ func (w *walker) deadline() time.Time {
 // modelFor fills the model, effort and advisor flag of a step. The writer
 // ladder is indexed by tier; on the advisor rung the model is the base model.
 func (w *walker) modelFor(s model.Step, role model.Role, files []string, tier int) model.Step {
-	choice := w.in.Cfg.ModelFor(role, files)
-	s.Model, s.Effort = choice.Model, choice.Effort
-	if ladder := w.in.Cfg.Ladder(role, files); len(ladder) > 0 {
-		rung := ladder[min(tier, len(ladder)-1)]
-		if rung == advisorRung {
-			s.Model, s.Advisor = ladder[0], true
-		} else {
-			s.Model = rung
-		}
-	}
+	r := w.in.Cfg.Resolve(role, files, tier)
+	s.Model, s.Effort, s.Advisor = r.Model, r.Effort, r.Advisor
 	return s
 }
 
@@ -413,10 +406,29 @@ func (w *walker) auto(id, routine string, task model.TaskID) Action {
 
 func (w *walker) command(id string, task model.TaskID, cmd string) Action {
 	return Action{Step: model.Step{ID: id, Kind: model.StepKindCommand, Task: task, Statuses: commandStatuses,
-		Run: fmt.Sprintf("spindle run --step %s -- sh -c %s", id, shellQuote(cmd))}}
+		Run: "spindle run --step " + id + " -- " + shellLine(w.in.Cfg.Commands.ShellArgv(runtime.GOOS), cmd)}}
 }
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+
+// shellLine renders a command step's argv for `spindle run --`: each shell
+// word as is when it holds only [A-Za-z0-9_./=:-], else single-quoted; the
+// command always single-quoted.
+func shellLine(shell []string, cmd string) string {
+	words := make([]string, 0, len(shell)+1)
+	for _, s := range shell {
+		if s != "" && strings.IndexFunc(s, func(r rune) bool { return !isPlainShellRune(r) }) < 0 {
+			words = append(words, s)
+		} else {
+			words = append(words, shellQuote(s))
+		}
+	}
+	return strings.Join(append(words, shellQuote(cmd)), " ")
+}
+
+func isPlainShellRune(r rune) bool {
+	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_./=:-", r)
+}
 
 func allFiles(p *plan.Plan) []string {
 	var out []string
@@ -1004,7 +1016,7 @@ func (w *walker) finalStage() {
 	if !w.quick {
 		reviews = append(reviews, finalReview)
 	}
-	if pathclass.CodeChanged(w.in.BranchClasses) {
+	if pathclass.CodeChanged(w.in.BranchClasses, w.in.Cfg.DocsClasses()) {
 		reviews = append(reviews, finalRefactor)
 	}
 	pending := false
@@ -1179,7 +1191,7 @@ func (w *walker) progress() Progress {
 	if !w.quick {
 		unit(w.unitDone(finalReview, passedStatuses))
 	}
-	if pathclass.CodeChanged(w.in.BranchClasses) {
+	if pathclass.CodeChanged(w.in.BranchClasses, w.in.Cfg.DocsClasses()) {
 		unit(w.unitDone(finalRefactor, passedStatuses))
 	}
 	for _, g := range w.gates() {
@@ -1237,7 +1249,7 @@ func (w *walker) reviewsPassed() bool {
 	if !w.quick && !w.unitDone(finalReview, passedStatuses) {
 		return false
 	}
-	return !pathclass.CodeChanged(w.in.BranchClasses) || w.unitDone(finalRefactor, passedStatuses)
+	return !pathclass.CodeChanged(w.in.BranchClasses, w.in.Cfg.DocsClasses()) || w.unitDone(finalRefactor, passedStatuses)
 }
 
 // scheduleLeaves is rule 6: it visits the uncommitted leaves longest

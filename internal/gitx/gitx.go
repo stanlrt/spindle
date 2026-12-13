@@ -94,6 +94,56 @@ func (r *Repo) CurrentBranch(ctx context.Context) (string, error) {
 	return name, nil
 }
 
+// DefaultBranch returns the target of refs/remotes/<remote>/HEAD without
+// the "<remote>/" prefix. The remote is the current branch's upstream
+// remote, else the only remote, else "origin". ok is false when that ref is
+// unset.
+func (r *Repo) DefaultBranch(ctx context.Context) (name string, ok bool) {
+	remote := r.defaultRemote(ctx)
+	ref, err := r.Git(ctx, "symbolic-ref", "--quiet", "--short", "refs/remotes/"+remote+"/HEAD")
+	if err != nil {
+		return "", false
+	}
+	name = strings.TrimPrefix(ref, remote+"/")
+	if name == "" || name == ref {
+		return "", false
+	}
+	return name, true
+}
+
+// defaultRemote picks the remote whose HEAD names the default branch. The
+// upstream remote is read from config, never split from "@{upstream}", since
+// a remote name may contain "/".
+func (r *Repo) defaultRemote(ctx context.Context) string {
+	if branch, err := r.CurrentBranch(ctx); err == nil && branch != "" {
+		if remote, err := r.Git(ctx, "config", "--get", "branch."+branch+".remote"); err == nil && remote != "" {
+			return remote
+		}
+	}
+	if out, err := r.Git(ctx, "remote"); err == nil {
+		var names []string
+		for _, n := range strings.Split(out, "\n") {
+			if n = strings.TrimSpace(n); n != "" {
+				names = append(names, n)
+			}
+		}
+		if len(names) == 1 {
+			return names[0]
+		}
+	}
+	return "origin"
+}
+
+// InitDefaultBranch returns git's init.defaultBranch; ok is false when unset.
+// It is a preference for new repositories, never this repository's trunk.
+func (r *Repo) InitDefaultBranch(ctx context.Context) (name string, ok bool) {
+	name, err := r.Git(ctx, "config", "--get", "init.defaultBranch")
+	if err != nil || name == "" {
+		return "", false
+	}
+	return name, true
+}
+
 // pathArgs appends "--" and the pathspecs when paths are given. A path that
 // already carries pathspec magic (":(") is passed unchanged; any other is a
 // glob pattern and goes through glob.ToPathspec.

@@ -1,44 +1,38 @@
 # Built-in defaults: the first config layer. Every other layer overrides these.
 harness = "claude-code"
 
-[capabilities]
-advisor = false
-resume = false
+[roles]
+implementer       = { tier = "fast", escalate_to = ["advisor", "mid", "strong"] }
+fixer             = { tier = "fast", escalate_to = ["advisor", "mid", "strong"] }
+plan_reviewer     = "strong"
+task_reviewer     = "strong"
+final_reviewer    = "strong"
+refactor_reviewer = "strong"
+ui_text           = "fast"
+ui_vision         = "strong"
+plan_consultant   = "strong"
+
+[harnesses.claude-code.tiers]
+fast   = "haiku"
+mid    = "sonnet"
+strong = "opus"
+
+[harnesses.claude-code.capabilities]
 nested_search = true
 
-[models.claude-code]
-implementer       = { model = "haiku", escalate_to = ["advisor", "sonnet", "opus"] }
-fixer             = { model = "haiku", escalate_to = ["advisor", "sonnet", "opus"] }
-plan_reviewer     = "opus"
-task_reviewer     = "opus"
-final_reviewer    = "opus"
-refactor_reviewer = "opus"
-ui_text           = "haiku"
-ui_vision         = "opus"
-plan_consultant   = "opus"
+# Unvalidated until the Codex adapter PR.
+[harnesses.codex.tiers]
+fast   = { model = "gpt-6.1-terra", effort = "high" }
+mid    = { model = "gpt-6.2-sol", effort = "high" }
+strong = { model = "gpt-6.2-sol", effort = "max" }
 
-# Codex and agy writers escalate to nothing until init validates the model lists.
-[models.codex]
-implementer       = { model = "gpt-6.1-terra", effort = "high", escalate_to = [] }
-fixer             = { model = "gpt-6.1-terra", effort = "high", escalate_to = [] }
-plan_reviewer     = { model = "gpt-6.2-sol", effort = "max" }
-task_reviewer     = { model = "gpt-6.2-sol", effort = "max" }
-final_reviewer    = { model = "gpt-6.2-sol", effort = "max" }
-refactor_reviewer = { model = "gpt-6.2-sol", effort = "max" }
-ui_text           = { model = "gpt-6.1-terra", effort = "medium" }
-ui_vision         = { model = "gpt-6.2-sol", effort = "max" }
-plan_consultant   = { model = "gpt-6.2-sol", effort = "max" }
+# Unvalidated until the agy adapter PR. mid is unmapped: it uses pro.
+[harnesses.agy.tiers]
+fast   = "flash"
+strong = "pro"
 
-[models.agy]
-implementer       = { model = "flash", escalate_to = [] }
-fixer             = { model = "flash", escalate_to = [] }
-plan_reviewer     = "pro"
-task_reviewer     = "pro"
-final_reviewer    = "pro"
-refactor_reviewer = "pro"
-ui_text           = "flash"
-ui_vision         = "pro"
-plan_consultant   = "pro"
+[harnesses.agy.capabilities]
+nested_search = true
 
 [thresholds]
 max_files = 3
@@ -51,6 +45,13 @@ max_leaves = 40
 max_fix_rounds = 5
 max_fix_waves = 3
 max_context_rounds = 2
+
+[machine]
+contain = "auto"
+
+[[processes.shared]]
+helper = "chrome_crashpad_handler"
+users = ["chrome", "headless_shell", "chromium"]
 
 [deadlines]
 agent_minutes = 30
@@ -76,9 +77,18 @@ tests = []
 
 [review]
 context_cap = 400
+instruction_files = ["AGENTS.md", "CLAUDE.md"]
 
 [commit]
 trailers = []
+subject = "{type}: {title}"
+types = ["feat", "fix", "refactor", "perf", "docs", "test", "chore"]
+
+[branch]
+name = "{type}/{slug}"
+protected = []
+
+[commands]
 
 [prices]
 
