@@ -33,8 +33,8 @@ Plan: docs/spindle/2026-12-13-feat-statusline-embedded-colour/plan.md
   today.
 - R4. The statusline gets a new look (chosen by the user from previews).
   Layout, colour off (colour on adds the codes below, nothing else):
-  - wide (>= 120): `◐ spindle ▰▰▰▰▰▰▰▰▱▱ 82% · ◆ batch 3/5 · ●●● 3 running · → implement 2.1 · $0.41`
-  - medium (80-119): `◐ ▰▰▰▰▱ 82% · ◆ b3/5 · ●●● · → impl 2.1`
+  - wide (>= 120): `◐ spindle ▰▰▰▰▰▰▰▰▱▱ 82% · ◆ batch 3/5 · ●●● 3 running · → implement task 2.1 · $0.41`
+  - medium (80-119): `◐ ▰▰▰▰▱ 82% · ◆ b3/5 · ●●● · → implement 2.1`
   - narrow (< 80): `◐ 82% ●+3`
   - Spinner: frames `◐ ◓ ◑ ◒`; the frame is the clock's Unix seconds mod 4,
     so it turns between refreshes.

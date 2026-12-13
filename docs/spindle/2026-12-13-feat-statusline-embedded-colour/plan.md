@@ -109,8 +109,8 @@ integration_test = "go test -p 1 ./internal/status/ ./internal/statusline/"
 Decisions, all in `internal/status/render.go` (`RenderLine`, `normalLine`,
 `alertLine`, `glyphSet`):
 - Layout, colour off: wide (>= 120)
-  `◐ spindle ▰▰▰▰▰▰▰▰▱▱ 82% · ◆ batch 3/5 · ●●● 3 running · → implement 2.1 · $0.41`;
-  medium (80-119) `◐ ▰▰▰▰▱ 82% · ◆ b3/5 · ●●● · → impl 2.1`; narrow (< 80)
+  `◐ spindle ▰▰▰▰▰▰▰▰▱▱ 82% · ◆ batch 3/5 · ●●● 3 running · → implement task 2.1 · $0.41`;
+  medium (80-119) `◐ ▰▰▰▰▱ 82% · ◆ b3/5 · ●●● · → implement 2.1`; narrow (< 80)
   `◐ 82% ●+3`. The `next` part is `→ ` plus `friendly(step, wide)` (no
   `next: ` word).
 - Spinner: `LineEnv` gains `Frame int`. `LineEnvFor` sets it to
@@ -137,9 +137,15 @@ Decisions, all in `internal/status/render.go` (`RenderLine`, `normalLine`,
 - Tests: update every expectation that pins the old glyphs or layout in
   `internal/status/status_test.go`, `internal/status/w1_test.go`,
   `internal/status/render_idle_test.go` and
-  `internal/statusline/statusline_test.go` (`TestPlainUsesSessionDir` runs
-  with colour on: `LineEnvFor(lookup, true)` and no `NO_COLOR`; set `Frame`
-  through `clock`, which tests already replace). Rename
+  `internal/statusline/statusline_test.go` (`TestPlainUsesSessionDir` runs with
+  colour on, `TestWrappedAppendsSegmentLastEntryWins` with `NO_COLOR`. Package
+  statusline cannot set `status.clock`, so each test accepts any of the four
+  spinner frames: build the four expected strings and check that the output
+  is one of them. In `TestLineEnvFor`, fix `clock`, as
+  `TestStatusCommandWalksUp` does, and add the expected `Frame` to each
+  `want`.) Regenerate the line goldens with
+  `go test -p 1 ./internal/status/ -run TestRenderLineGoldens -update` and
+  check the diff. Rename
   `TestRenderLineColourOnAlertsOnly` to `TestRenderLineColour` and cover the
   colours above. Update the comment at `render.go:76` ("used on alert lines
   only").
@@ -149,11 +155,11 @@ a tight width with colour on; ASCII fallback with colour off.
 
 ```spindle-task
 id = "2.1"
-files = ["internal/status/render.go", "internal/status/status_test.go", "internal/status/w1_test.go", "internal/status/render_idle_test.go", "internal/statusline/statusline_test.go"]
+files = ["internal/status/render.go", "internal/status/status_test.go", "internal/status/w1_test.go", "internal/status/render_idle_test.go", "internal/statusline/statusline_test.go", "internal/status/testdata/golden/"]
 produces = []
 consumes = []
 test = "go test -p 1 ./internal/status/ ./internal/statusline/"
-risk = []
+risk = ["parsing-semantics"]
 ```
 
 ## Task 3: Docs
@@ -172,7 +178,7 @@ to 89 %, green from 90 %; batch blue; running green; next dim; cost magenta;
 done green; abandoned grey; needs-you red; idle, late and queued yellow);
 keep the `--color` and `NO_COLOR` sentences. Replace the layout bullets
 (wide, medium, narrow, alerts, drop order, ASCII fallback) with spec R4's
-layout, glyphs, capped running form, drop order (cost, next, batch, bar)
+layout (use Task 2.1's layout strings: `→ implement task 2.1` wide, `→ implement 2.1` medium), glyphs, capped running form, drop order (cost, next, batch, bar)
 and ASCII fallback.
 After the paragraph on wrapping the statusline, add: a user statusline that
 runs `spindle statusline` itself declares `[statusline] embedded = true` in
