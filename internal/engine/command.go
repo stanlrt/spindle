@@ -40,7 +40,7 @@ func StartCommand() cli.Command {
 			fmt.Fprintf(stderr, "spindle start: %v\n", err)
 			return 1
 		}
-		st, err := Start(ctx, root, pos[0], *quick, *label, *replace, Options{})
+		st, err := Start(ctx, root, pos[0], *quick, *label, *replace, Options{Warn: stderr})
 		if err != nil {
 			fmt.Fprintf(stderr, "spindle start: %v\n", err)
 			return 1

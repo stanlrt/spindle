@@ -80,7 +80,7 @@ func newMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	typ, slug := model.ChangeType(pos[0]), pos[1]
 	if !typ.Valid() {
-		fmt.Fprintf(stderr, "spindle new: type %q is not a Conventional Commits type (feat, fix, refactor, perf, docs, test, chore)\n", pos[0])
+		fmt.Fprintf(stderr, "spindle new: type %q is not a kebab-case tag\n", pos[0])
 		return 2
 	}
 	if !model.ValidSlug(slug) {
@@ -95,6 +95,9 @@ func newMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	dir, planPath, err := NewArtifact(root, typ, slug, *quick, Options{})
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle new: %v\n", err)
+		if errors.Is(err, errBadType) {
+			return 2
+		}
 		return 1
 	}
 	switch {
@@ -115,20 +118,32 @@ func writeJSON(w io.Writer, v any) {
 	fmt.Fprintln(w, string(b))
 }
 
+// badTypeError is a change type outside [commit] types; `new` exits 2 on it.
+type badTypeError string
+
+func (e badTypeError) Error() string { return string(e) }
+
+var errBadType = badTypeError("")
+
+func (badTypeError) Is(target error) bool { _, ok := target.(badTypeError); return ok }
+
 // NewArtifact computes (and creates) the change folder of a new change and
 // returns it with the plan path. In quick mode it creates nothing and dir is
 // empty.
 func NewArtifact(root string, typ model.ChangeType, slug string, quick bool, o Options) (dir, planPath string, err error) {
+	cfg, _, err := config.Load(root)
+	if err != nil {
+		return "", "", err
+	}
+	if !slices.Contains(cfg.Commit.Types, string(typ)) {
+		return "", "", badTypeError(fmt.Sprintf("type %q is not in [commit] types (allowed: %s)", string(typ), strings.Join(cfg.Commit.Types, ", ")))
+	}
 	if quick {
 		scratch, err := workspace.Scratch(root)
 		if err != nil {
 			return "", "", err
 		}
 		return "", filepath.Join(scratch, fmt.Sprintf("quick-%s-%s.md", typ, slug)), nil
-	}
-	cfg, _, err := config.Load(root)
-	if err != nil {
-		return "", "", err
 	}
 	day := o.now()
 	base, err := artifactBase(root, cfg)
@@ -248,7 +263,7 @@ func planCheckMain(_ context.Context, args []string, stdout, stderr io.Writer) i
 	say := func(line int, format string, a ...any) {
 		fmt.Fprintf(stdout, "%s:%d: %s\n", path, line, fmt.Sprintf(format, a...))
 	}
-	for _, e := range pl.Validate(cfg.Thresholds.PlanLimits()) {
+	for _, e := range pl.Validate(cfg.PlanLimits()) {
 		line := 1
 		var pr *plan.Problem
 		if errors.As(e, &pr) && len(pr.Tasks) > 0 {

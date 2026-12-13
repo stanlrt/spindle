@@ -629,9 +629,9 @@ func TestProcessesSpareExeMustBeAbsolute(t *testing.T) {
 	}
 }
 
-func TestThresholdsPlanLimits(t *testing.T) {
+func TestPlanBounds(t *testing.T) {
 	th := Thresholds{MaxDepth: 3, MaxChildren: 5, MaxLeaves: 7}
-	if got, want := th.PlanLimits(), (plan.Limits{MaxDepth: 3, MaxChildren: 5, MaxLeaves: 7}); got != want {
+	if got, want := th.planBounds(), (plan.Limits{MaxDepth: 3, MaxChildren: 5, MaxLeaves: 7}); got != want {
 		t.Errorf("PlanLimits = %+v, want %+v", got, want)
 	}
 }
