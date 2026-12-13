@@ -62,6 +62,9 @@ Main spec: §3.1, §3.3, §4.2. Closes follow-up (6).
 - `spindle start` still refuses a plan that does not parse or whose
   `spindle-run` block is missing or invalid: without a type and slug there
   is no branch name. It prints every problem.
+- The quick gate (§4.1) runs before `start`, at `spindle new --quick` and in
+  the build path of the brainstorming skill, and routes an oversize task to
+  writing-plans. Inside a run, only plan-mode rules emit `plan/fix`.
 - A plan that parses but breaks a `plan check` rule (limits, ordering,
   ownership, size check) starts: the run enters `planning.fixing` (S14) and
   emits `plan/fix-1`, an agent step. This is the one path for every
@@ -78,8 +81,13 @@ Main spec: §3.1, §3.3, §4.2. Closes follow-up (6).
   edits the live plan by hand.
 - A proposed plan that still fails emits `plan/fix-<n+1>`. After
   `[planning] plan_fix_rounds` (default 3) rounds, or on `needs-human`, the
-  engine emits `human/plan-fix` with the remaining problems.
-- Size check and plan review run only on a plan that passes `plan check`.
+  engine emits `human/plan-fix` with the remaining problems. Its answer
+  emits `plan/fix-<n+1>` with the answer in the brief; the round cap does
+  not apply to that round. §4.3 changes accordingly: reviewers and fixers
+  write proposed plans; the controller applies no plan fix by hand, and
+  S8.7 drift covers human edits only.
+- The plan review runs only on a plan that passes `plan check` (which
+  includes the size check).
 
 ### S1.2 Trunk sync
 
@@ -114,10 +122,16 @@ The engine keeps the branch on the trunk without asking.
   genuine choice (both sides change the same behaviour incompatibly), with
   a question draft. After `resolved` the sync continues; a later conflict
   emits the next round.
-- Staleness after a sync: a stamped result stays current when the branch's
+- Staleness after a sync: a review result stays current when the branch's
   own changes are unchanged (same `git patch-id` set) and the trunk delta
-  touches no file the result covered or cited. Every other result is stale
-  (§3.4).
+  touches no file the review covered or cited. Gate results never carry
+  over: gates run again on the new tree (cheap next to strong-tier reviews,
+  and `verify` needs a pass on the exact tree).
+- The start sync runs before the plan review, so the plan is reviewed
+  against the current trunk.
+- A tree that is dirty at two consecutive passes with nothing running emits
+  `human/sync-dirty`. The resolver runs any build through `spindle run`,
+  which keeps job admission.
 
 ## S2. Step output the controller cannot lose
 
@@ -126,9 +140,14 @@ Main spec: §3.1, §3.3. Closes follow-ups (8), (8b), (20), (21); gaps 1, 13,
 
 ### S2.1 Reprint by argument
 
-- `spindle next <step id>...` reprints the full block of each named step in
-  any state (ready, running, done, archived), with its brief, report and
-  job paths. It issues nothing, takes no engine lock and writes nothing.
+- `spindle next <step id>...` reprints the block of each named step. For a
+  running step the block starts with `RUNNING since <time>: do not dispatch
+  again unless the agent is lost`. For a ready step it prints only `ready,
+  not dispatched: run spindle next`, with no dispatch fields, so it never
+  causes a second dispatch. Done and archived steps print their record and
+  paths. It issues nothing, takes no engine lock and writes nothing; it
+  reads state files that every writer replaces atomically (write a copy,
+  then rename).
   `next` with no argument behaves as today: a step is running from the
   pass that prints it.
 - `next` ends with one line that lists every step id it printed
@@ -141,7 +160,9 @@ Main spec: §3.1, §3.3. Closes follow-ups (8), (8b), (20), (21); gaps 1, 13,
 ### S2.2 Block content
 
 - Key fields first, in this order: step id, kind, role, tier and model,
-  effort, brief, report, the exact `done` line. The rest follows.
+  effort, the exact dispatch prompt (line 1 the step id, last line the
+  `Report:` line of S10), brief, report, the exact `done` line. The
+  controller passes the prompt verbatim. The rest follows.
 - A step whose brief cannot be built is not printed as ready; `next` fails
   with the exact error and a ledger event. An empty `brief:` value is never
   printed.
@@ -181,11 +202,18 @@ tamper-proof control.
   covered tree (the tree of the evidence commit's parent), and the passing
   task reviews, final reviews and gates with their stamps. The head-SHA pin
   of §8.1 and the CI watch compare trees with `evidence.json` removed, so
-  the evidence commit restarts no gate. A later fix and push writes a new
-  evidence commit.
+  the evidence commit restarts no gate. §3.4 gains the same exemption: a
+  tree that differs from a stamped tree only in the evidence file counts as
+  that tree for staleness, finishing and `verify`, and writing the evidence
+  never triggers a pass. A later fix and push writes a new evidence commit.
+  The evidence commit carries `Spindle-Step: evidence`. Quick mode, which
+  has no change dir, writes `.spindle-evidence/<run id>.json` (committed).
+  Per-task commits are engine commits, so they carry the trailers.
 - `spindle verify [--base <ref>]` (for CI). The default base is the parent
-  of the first commit with a `Spindle-Run` trailer. It checks every
-  non-merge commit after the base: each carries both trailers (a human
+  of the first commit whose `Spindle-Run` equals the run id in HEAD's
+  evidence file (in `local` mode, the merge base with the trunk). It checks
+  `git rev-list --first-parent <base>..HEAD`, so trunk commits brought in
+  by a merge sync are not checked: each carries both trailers (a human
   commit carries `Spindle-Step: human` and counts as a violation unless
   `[spindle] allow_human_commits = true`); the last commit is an evidence
   commit that changes only `evidence.json`; its covered tree equals its
@@ -248,10 +276,10 @@ test; until then `doctor` reports the guarantee as `degraded`.
 | Harness | stop-block | pre-tool-deny | agent-id | subagent-stop-block | context-inject | async-wake |
 |---|---|---|---|---|---|---|
 | Claude Code | yes | yes (`Bash` matcher also covers Monitor) | yes (`agent_id`) | yes, with `agent_transcript_path`; for background subagents UNVERIFIED | yes | `asyncRewake` UNVERIFIED in detail; background task completion notifies (observed) |
-| Codex | yes (continue with reason) | yes (no `ask`) | UNVERIFIED in pre-tool | yes | yes | UNVERIFIED |
+| Codex | yes (continue with reason) | yes (no `ask`) | UNVERIFIED in pre-tool | yes (transcript path verified; background subagents UNVERIFIED) | yes | UNVERIFIED |
 | agy | yes (`continue`) | yes | yes (`rootConversationId`) | no event | session start only | UNVERIFIED |
 | Cursor (Grok Build docs) | no (follow-up message only) | yes | no | no | session start, post-tool | UNVERIFIED |
-| Copilot CLI | yes (`agentStop`) | yes | yes (`agentId`) | yes | session start, subagent start | UNVERIFIED |
+| Copilot CLI | yes (`agentStop`) | yes | yes (`agentId`) | yes (transcript path UNVERIFIED) | session start, subagent start | UNVERIFIED |
 | OpenCode | UNVERIFIED | yes (throw) | UNVERIFIED | UNVERIFIED | yes (V2 synthetic message) | UNVERIFIED |
 
 Core names no harness: each adapter registers its payload decoder and
@@ -270,11 +298,12 @@ removed below.
 
 ### S6.1 `spindle wait`
 
-`spindle wait <job>... [--timeout <seconds>]` blocks until every named job
+`spindle wait <job>... [--timeout <duration>]` (a Go duration such as
+`100s` or `30m`, in both modes) blocks until every named job
 ends, then exits with the first non-zero exit code among them (0 when all
 passed) and prints each job's exit and log path. On timeout it exits 124
 and prints `still running; run spindle wait again`. The default timeout is
-the adapter's foreground bound minus 20 s. Claude Code moves a foreground
+the adapter's foreground bound minus 20 s (100 s with the default bound). Claude Code moves a foreground
 command to the background at its timeout (seen at 180 s even with a 600 s
 tool timeout, gap 42), so its bound is min(`BASH_DEFAULT_TIMEOUT_MS` when
 set, 120 s) and the default is 100 s. Templates tell agents to start long
@@ -309,7 +338,7 @@ Where the harness has `subagent-stop-block`, the adapter's hook runs
 `spindle check --agent-stop` (the existing stop-hook command in a hook
 mode; it reads the payload on stdin). It reads the step id from the first
 line of the agent's first prompt in `agent_transcript_path` (the dispatch
-prompt's line 1 is the step id), and blocks the stop with the reason when:
+prompt's line 1 is the step id, S2.2), and blocks the stop with the reason when:
 
 - the step's report file is missing or its front matter does not parse
   (S10); the reason quotes the report path and the template rule;
@@ -321,7 +350,9 @@ prompt's line 1 is the step id), and blocks the stop with the reason when:
 It blocks at most twice per step, counted in its own file
 `.spindle/runs/<run>/stop-guard/<step>` (no engine lock), then allows the
 stop and writes a ledger note at the next pass, so a confused agent never
-loops. An agent with no step, or no run, is allowed. It fails open.
+loops. An agent with no step, or no run, is allowed; a subagent transcript with
+no step id while agent steps run writes a ledger note at the next pass. It
+fails open.
 
 ### S6.4 Plans and briefs never teach the trap
 
@@ -336,11 +367,13 @@ the job supervisor.
 Nothing woke the controller while spindle jobs finished (gap 36): the
 harness wakes a session only for its own events.
 
-- `spindle wait` with no job (`[--timeout <minutes>]`) records the set of
+- `spindle wait` with no job (`[--timeout <duration>]`) records the set of
   ready step ids, `human/*` step ids and the ledger length at start, and
   blocks until that set changes or the run finishes; then it prints `run
   spindle next` and exits 0. On timeout (default 30 min) it exits 0 with
-  `no change; run spindle next`. It takes no lock and polls every 5 s.
+  `no change; run spindle next`. It takes no lock and polls every 5 s with
+  the same read-only evaluation as `spindle check`, which reads the job
+  table, so a job end shows without an engine pass.
 - The loop skill: on `WAIT`, start `spindle wait` as the controller's one
   harness background task, then end the turn. Its completion wakes the
   session (Claude Code notifies on background task completion). Start a
@@ -365,7 +398,8 @@ Main spec: §3.5. Closes follow-up (18); gaps 11, 27.
   commands (roadmap rule 6) and are not admitted.
 - Writers allowed at once = clamp(floor((MemAvailable − admission floor +
   memory reserved by running writers' jobs) / footprint), 1, harness
-  concurrency capability). Footprint = median peak memory of this run's
+  concurrency capability; a new §10.1 row, fallback: no cap besides
+  memory). Footprint = median peak memory of this run's
   code-check command family, else the repo history for it, else unknown,
   which admits one writer until learned. CPU pressure above
   `[machine] max_cpu_pressure` admits no new writer while a writer runs.
@@ -389,6 +423,8 @@ Main spec: §3.5. Closes follow-up (18); gaps 11, 27.
   from other processes (`cpu pressure 89% from non-spindle processes`). The
   `WAIT` line and `status` blockers show it.
 - Queued jobs start oldest first within one host.
+- `cpu_wait_minutes` fires before the queue chase cap (§3.5); the chase
+  still covers memory-bound waits.
 
 ## S8. Plan format and size
 
@@ -407,7 +443,9 @@ User decision (gap 47): a file count is not a size.
   signature propagation, generated code, formatting); the brief states the
   rule. The engine derives two more kinds from the traits of the declared
   files: all `tests`-trait files is `tests`, all `docs`-trait files is
-  `docs`. A planner never declares them.
+  `docs`. A planner never declares them. `spindle init` proposes test globs
+  for the `tests` class per stack (the built-in class has none). Test
+  files do not count toward `max_modules`.
 - Leaf limits in plan mode, under `[thresholds]`:
   - `logic` leaves: at most `max_logic_files` (default 5) declared files
     without the `tests` trait, and at most `max_modules` (default 1) module
@@ -482,15 +520,17 @@ becomes `Load(path, opts)` with ten callers in five packages.
   green. writing-plans teaches the pattern.
 - Enforcement without a parser (core stays stack-agnostic):
   1. A task that changes an existing symbol declares it:
-     `changes = ["config.Load"]`. `plan check` reports a changed symbol
-     that another unfinished task consumes, unless the plan holds the
-     expand/contract shape (a producer of the new symbol and a later
-     remover).
+     `changes = ["config.Load"]` (a new task key, §4.2 and S8.5). Rule:
+     every unfinished task that consumes a changed symbol is ordered
+     before the changer (an `after` or symbol chain). The pattern meets
+     the rule by construction: B, C, D consume the new symbol, and remover
+     E is after them.
   2. The plan reviewer greps the references of every changed symbol and
      reports undeclared callers and breaking changes without the pattern.
-  3. A miss breaks the task's scoped code check; the fix cannot write the
-     callers' files, so it becomes a grant request (S11.4). A red tree is
-     never committed.
+  3. A task with `changes` runs the repo-wide build or typecheck gate
+     (unscoped) as its code check, so a missed caller in another package
+     fails that task, not another leaf. Its fix cannot write the callers'
+     files, so it becomes a grant request (S11.4).
 - Together-groups (children committed as one) are dropped: in the shared
   tree they only move the red window. A per-language references pack may
   automate step 1 later (main spec §13, packs).
@@ -555,8 +595,9 @@ Main spec: §3.2, §5.2. Closes follow-up (9); gaps 2, 17, 18, 25, 34, 38,
   block holds the resume prompt (`Write <report> as the template says;
   change no code.`) and whose statuses are `resumed` (the agent was resumed)
   and `restarted` (resume was unavailable; a fresh agent writes the report
-  from the tree). It costs no fix round. Invariants 1 and 5 hold, so the
-  run cannot stall on a lost turn.
+  from the tree). It costs no fix round and repeats at most twice, then
+  emits `human/report-<step>`. Invariants 1 and 5 hold after a refused
+  `done`; a turn lost before `done` still waits for the agent deadline.
 - Tokens: `done --tokens <n>` for a harness that reports one total;
   `--input-tokens/--output-tokens` otherwise. `done <step> --amend-tokens`
   adds counts to a done step (Claude Code delivers the counts after the
@@ -603,7 +644,8 @@ Main spec: §3.2, §4.1, §4.3, §4.7. Closes follow-ups (10)-(12); gaps 3-5,
 
 `task-<id>/replan` (controller) gets a template, `replan`: the uncommitted
 work stays in the tree; split or reshape the task within S8 limits; pass
-`--plan` only when the plan file moved; run the `done` line. It says what
+`--plan` only when the plan file moved; run the `done` line, which refuses
+a plan that fails `plan check` and names the problems. It says what
 happens next (S11.2). Plan edits are held until that `done` (S8.7).
 
 ### S11.4 File grants
@@ -611,7 +653,10 @@ happens next (S11.2). Plan edits are held until that `done` (S8.7).
 §4.7 gains two "ruling allowed" cases (user decision 2026-12-13): a
 `tests`-trait file that no unfinished leaf declares, and a file in a
 directory that holds one of the leaf's declared files and that no
-unfinished leaf declares. Test files are granted outright. Same-directory
+unfinished leaf declares. Files with the `schema` trait (or any trait that
+forces plan mode) are never granted. A grant of a file that a finished leaf
+declares also adds `after = ["<that leaf>"]`, so the engine's amendment
+passes `plan check`. Test files are granted outright. Same-directory
 files are granted provisionally: the task review gets one rule for them
 ("is each granted file needed by the task's own goal?"); scope creep is an
 important finding, and its fix reverts the file and emits
@@ -621,8 +666,16 @@ important finding, and its fix reverts the file and emits
   `needs_files = ["<path>", ...]`, with the reason in `concerns`.
 - A grantable file (the cases above) is granted by the engine: it amends the
   plan (one engine commit in `commit` mode), logs a ruling, needs no plan
-  review, does not count against `max_logic_files`, and resumes the writer
-  with the file added at no fix-round cost.
+  review, does not count against `max_logic_files`, and emits
+  `grant/<step>`, a ready control step whose block holds the resume prompt
+  (the granted paths; statuses `resumed`, `restarted`), at no fix-round
+  cost. A grantable file written without a request is granted the same way
+  and needs no resume.
+- While a plan-editing step runs (S8.7), grants queue and are applied right
+  after its adoption. A proposed plan records the plan hash it was based
+  on; on adoption, when the live plan changed since, the engine re-applies
+  its logged amendments (grants, narrowings) to it, runs `plan check`, then
+  adopts.
 - Any other file, requested or written undeclared, emits
   `human/grant-<task>`. Its options are: grant, replan the task, or revert
   the write. Requested and written files take the same path. This closes
@@ -634,7 +687,10 @@ When a plan edit removes a file from a leaf that has pending changes to it,
 the leaf keeps the file in its commit set until it commits, and the ledger
 records it. A file that no leaf owns and that has pending changes blocks
 `finish` with `human/orphan-files` naming each file and the leaf that last
-wrote it. This closes W1-b.
+wrote it. This closes W1-b. When a promoted leaf becomes a parent, the first child
+in `after` order that declares a file with pending changes commits them,
+and its task review covers them; a pending file no child declares falls
+under `human/orphan-files`.
 
 ## S12. Job tags and tests
 
@@ -671,8 +727,8 @@ adds:
 |---|---|---|
 | `planning` | `checking` → `fixing` (S1.1) → `reviewing` → `scheduled` | exit archives running plan steps (closes D2 by construction) |
 | `syncing` (between `planning` and `executing`, and before `final`) | `merging` or `rebasing` → `resolving` (S1.2) | exit marks stamps stale by the S1.2 rule |
-| `executing` | region `items` (the item table) ‖ region `plan` = `idle` / `reviewing(scope)` (S11.2) | – |
-| `final`, `gates`, `finishing` | unchanged | `finishing` entry checks orphan files (S11.5) |
+| `executing` | region `items` (the item table) ‖ region `plan` = `idle` → `fixing` (S8.7; `plan_fix_rounds` resets for each new invalid edit) → `reviewing(scope)` → `idle` | – |
+| `final`, `gates`, `finishing` | unchanged; a forge "out of date" report in `finishing` goes to `syncing`, then to `final` so stale checks run again | `finishing` entry checks orphan files (S11.5) |
 
 Scoped re-review needs the two orthogonal regions inside `executing`
 (stage 7 of the statechart plan, no longer optional).
@@ -684,9 +740,15 @@ Item-table rows added:
 | `ready` | `admission-full` | writer step, no headroom (S7.1) | `held` | record reason |
 | `held` | `admission-free` | headroom fits | `ready` | – |
 | `ready` | `plan-scope-review` | item affected (S11.2) | `waiting-plan` | – |
-| `waiting-plan` | `plan-review-pass` | – | `ready` | – |
-| `running` | `files-requested` | grantable (S11.4) | `running` | amend plan, resume writer |
-| `running` | `files-requested` or `undeclared-write` | not grantable | `waiting-human` | emit `human/grant-<task>` |
+| `pending` | `deps-met` | item affected by a running scoped review | `waiting-plan` | – |
+| `waiting-plan` | `plan-review-pass` or `plan-review-cap` | – | `ready` | cap: ledger and PR note (S11.1) |
+| `waiting-plan` | `plan-review-needs-human` | – | `waiting-human` | – |
+| `reviewed` | `scope-creep-finding` | granted file judged out of scope (S11.4) | `fixing` | fix reverts the file; emit `human/grant-<task>` |
+| `done` | `files-requested` | grantable (S11.4) | `granting` | amend plan, emit `grant/<step>` |
+| `granting` | `grant-resumed` | – | `running` | – |
+| `done` | `undeclared-write` | grantable | `done` | amend plan, ledger ruling |
+| `done` | `files-requested` or `undeclared-write` | not grantable | `waiting-human` | emit `human/grant-<task>` |
+| `waiting-human` | `human-answered` (grant, sync-dirty, plan-fix) | – | per answer | grant: amend; plan-fix: emit `plan/fix-<n+1>`; replan: emit `task-<id>/replan` |
 | `running` | `report-missing` | (S10) | `running` | emit `report/<step>` |
 
 Run-level events, computed by comparing facts each pass (roadmap §6.1):
@@ -698,7 +760,8 @@ that is not running, which is ignored (closes D1 by construction).
 Outside the chart, and able to land before it: `next <id>` and output
 shape (S2), `spindle wait` (S6.1), hooks and guards (S5, S6), report
 contract (S10, except the `report/<step>` row), plan format and checks
-(S8), job admission fairness (S7.2), templates and skills.
+(S8, except S8.7 adoption and the S8.1 promotion triggers, which are chart
+behaviour), job admission fairness (S7.2), templates and skills.
 
 ## S15. Config summary
 
@@ -711,10 +774,12 @@ contract (S10, except the `report/<step>` row), plan format and checks
 | `max_code_lines` | `[thresholds]` | repo or user | 15 | new |
 | `max_constraint_lines` | `[thresholds]` | repo or user | 40 | new |
 | `mechanical_churn` | `[thresholds]` | repo or user | 20 | new |
-| `review_diff_lines` | `[thresholds]` | repo or user | 300 | from `max_diff_lines` (removed; warning) |
-| `quick_max_files`, `quick_max_brief_lines` | `[thresholds]` | repo or user | 3, 150 | from `max_files` (warning) |
+| `review_diff_lines` | `[thresholds]` | repo or user | 300 | `max_diff_lines` is ignored with a warning naming `review_diff_lines` (meaning changed; value does not carry) |
+| `quick_max_files` | `[thresholds]` | repo or user | 3 | from `max_files` (warning) |
+| `quick_max_brief_lines` | `[thresholds]` | repo or user | 150 | new (copies the `max_brief_lines` default) |
 | `env` | `[commands]` | repo or user | `{}` | new |
-| `max_writers`, `cpu_wait_minutes` | `[machine]` | user only | unset, 10 | new |
+| `max_writers` | `[machine]` | user only | unset | new |
+| `cpu_wait_minutes` | `[machine]` | layers like `max_cpu_pressure` | 10 | new |
 | `min_version`, `allow_human_commits` | `[spindle]` | repo | unset, false | new |
 | `tests` trait | `[classes.<name>] traits` | repo or user | class `tests` carries it | new |
 
@@ -726,17 +791,27 @@ collapses command output).
 
 - `spindle ask` is a linter plus a queue. It checks the question (§5.6
   rules), records it, and queues it. It never shows a question by itself.
-- The queue presents one question at a time. Questions with `after =
-  "<question id>"` wait for that answer; others keep their recording order.
+- The queue presents one question at a time. Questions with `after_question` wait for that answer; others keep their recording order.
   The engine (or, outside a run, the workspace question log) holds which
   question is current.
 - Delivery is the controller's job, and the skill and `ask`'s output say
-  how: when no step is ready or running, ask the current question through
+  how: when the invariant 7 condition holds, ask the current question through
   the harness question UI (the adapter maps options to it; check-ask allows
   it then). Otherwise write the rendered text of the current question as a
   plain chat message, alone, and keep working. `ask` prints that text
   between `--- relay to the human verbatim ---` markers.
+- While a question is current and unanswered, every `next` prints it: a
+  `relay:` block while other work exists, or `ask now through the question
+  UI: <id>` when the invariant 7 condition allows the question tool
+  (nothing ready, no agent or control step running, no job alive). Engine
+  emitted `human/*` steps join the same queue in emission order. §4.3's
+  "single batched pre-flight question" becomes queued questions.
+- A question's ordering key is `after_question = "<id>"` (not `after`,
+  which orders tasks).
 - The answer (a choice number, or a note) is recorded with the existing
   `done human/<id> answered`; outside a run, `spindle ask --answer <id>
   <choice>`. Recording an answer makes the next queued question current,
   and `next` prints it as a `relay:` line.
+
+`[planning]` and `[spindle]` join the seams list of sections that layer
+like every other key.
