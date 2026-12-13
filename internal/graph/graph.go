@@ -91,12 +91,14 @@ const (
 // Alert kinds, most urgent first.
 const (
 	AlertNeedsYou = "needs-you"
+	AlertIdle     = "idle"
 	AlertLate     = "late"
 	AlertQueued   = "queued"
 )
 
 // Alert is the most urgent nested state of a run: a step that needs the
-// human, a late step or a queued job. Reason is the step's reason text.
+// human, an idle job, a late step or a queued job. Reason is the step's
+// reason text.
 type Alert struct {
 	Kind, Step, Reason string
 }
