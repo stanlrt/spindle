@@ -145,7 +145,7 @@ spindle run --step task-2.1/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$P
 ### Task 2.2: `next <id>...`, `check` text, `check --agent-stop`
 
 Decisions:
-- `next` text output uses `WriteNext` with `NextFormat{AgentType: cfg.AgentType(cfg.Harness)}`; `--json` unchanged. `check` uses `WriteCheck` (exit codes unchanged). `check --agent-stop` calls `AgentStopMain(ctx, stdin, stderr)` and returns its code.
+- `next` text output uses `WriteNext` with `NextFormat{AgentType: cfg.AgentType(cfg.Harness)}`; `--json` unchanged. `check` uses `WriteCheck` (exit codes unchanged). `check --agent-stop` calls `AgentStopMain(ctx, agentStopStdin, stderr)` and returns its code. `cli.Command.Run` gets no stdin, so `agentStopStdin` is a package var set to `os.Stdin`, like `stdin` in internal/shellcheck/command.go:22; the test swaps it.
 - `next <id>...` (`reprint.go`, `Reprint(ctx context.Context, root string, ids []string, w io.Writer) int`): no lock, writes nothing, reads `state.Active` + `Load`. A live running record prints `RUNNING since <started, RFC3339 UTC>: do not dispatch again unless the agent is lost`, then `writeNextStep` over a `model.Step` built from the record. The template is the role with underscores replaced by hyphens, the brief is `Store.BriefPath(id, attempt)`, and the report and model come from the record. A step `Check` lists as ready prints only `<id>: ready, not dispatched: run spindle next`. A done or archived record prints `STEP <id>`, `state`, `status`, `brief`, `report`, `job` when set. Unknown: `<id>: unknown step`. Ends with `printed:`. Exit 1 when any id is unknown.
 Tests (`reprint_test.go`): running, ready, done, unknown; a held run lock does not block it; state unchanged; template per role matches the graph's; `check --agent-stop` passes stdin through.
 Review Focus: no prompt for a ready step; archived `@r<n>` ids; `--json` with ids exits 2.
@@ -460,8 +460,8 @@ spindle run --step task-7.1/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$P
 Decisions (`internal/graph/admitw.go`: `HoldWriters(d *Decision, rs *state.RunState, max int)`. `runPass` calls it after `graph.Decide` and before `markRunning`, so `check` sees the same result. The fuzz `World` (internal/fuzz/world.go:355) calls it after its own Decide with `cfg.Machine.MaxWriters`, else 2):
 - `HoldWriters`: running writers = live running implement and fix records. Ready writer steps (role implementer or fixer) beyond `max - running`, in printed order, move from `d.Ready` to `d.Held` as `<id>: writer admission: <n> running, max_writers <max>`. `max` = `cfg.Machine.MaxWriters`, else 2.
 - `runPass` calls `p.stopGuardNotes()` when `p.mark`, before `graph.Decide`.
-- With no ready step left and any held step, the decision is WAIT (every held step waits on a running writer, S7.1); `check` exits 0.
-Tests (`internal/graph/admitw_test.go`): three ready implements with one running and max 2 hold two; held steps are not marked running; WAIT with only held steps; non-writer steps are never held.
+- With no ready step left and any held step, `HoldWriters` appends to `d.Waiting` one line per running writer, `<id>: running (holds writer admission)`, sorted by id, so the decision is WAIT (S7.1) and the oracle `non-empty` invariant (internal/fuzz/oracle/oracle.go:100: no ready, no waiting, not done) holds; `check` exits 0.
+Tests (`internal/graph/admitw_test.go`): three ready implements with one running and max 2 hold two; held steps are not marked running; WAIT with only held steps and a non-empty `Waiting`; non-writer steps are never held.
 Review Focus: a fixer for a task whose writer is running; a held step that becomes ready next pass keeps its order.
 
 ```spindle-task
