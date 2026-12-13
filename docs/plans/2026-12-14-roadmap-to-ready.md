@@ -508,3 +508,4 @@ commands and carry over as they are.
 2. Remote-VM executor: needed ASAP (target next day), own PR, built with spindle itself (dogfood: controller drives `spindle next/done` on the engine, fork templates as stopgap until the R1 skills land). Worktree executor after.
 3. Fuzzer (randomized invariant testing of Decide/Apply) as its own PR, then the staged statechart without the job lifecycle (A2 separate).
 4. Strong-tier start rung (Opus on Claude Code) for internal/{engine,graph,jobs} (config path override).
+5. Harness primitives only: spindle uses a harness's basic primitives (start an agent, hooks, statusline) and never its orchestration features (Claude Code Workflows, subagent worktree isolation, ultrareview) as transport or gates. Reason: asymmetry across harnesses, and their internals (resume, retry, base branch) are opaque. Users may still wrap such tools in their own merge-gate helpers.
