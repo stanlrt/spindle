@@ -268,10 +268,14 @@ human's return, never by a timer:
 - **Statusline:** the engine rewrites `.spindle/status.json` atomically on
   every state change (`percent`, `batch`, `running`, `next`, `eta`,
   `needs_human`); `spindle status --line` renders it as one line. Spindle
-  never replaces an existing statusline: statuslines read the file and add
-  a segment (cache-aware-status-line, github.com/stanlrt/cache-aware-status-line,
-  gets this segment). When none is installed, `spindle install` offers that
-  statusline. No tokens.
+  never replaces an existing statusline. `spindle install`: with no
+  statusline, installs `spindle statusline` (minimal renderer); with any
+  other statusline, offers `spindle statusline --wrap '<their command>'`,
+  which runs their command with the harness's stdin, prints its output
+  unchanged, and appends the spindle segment only inside a run (the original
+  command is saved; uninstall restores it); a statusline that reads
+  `status.json` natively (cache-aware-status-line,
+  github.com/stanlrt/cache-aware-status-line) is left as is. No tokens.
 - **Return digest:** a prompt-submit hook runs `spindle status --brief`
   when a human message arrives after more than `status.return_minutes`
   (default 10) of silence, and injects it, so the reply opens with done /
