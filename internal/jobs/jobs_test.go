@@ -60,6 +60,9 @@ func TestMain(m *testing.M) {
 		time.Sleep(time.Minute)
 		os.Exit(0)
 	}
+	if os.Getenv("SPINDLE_TEST_MEM") != "" {
+		memHolderMain()
+	}
 	base, err := os.MkdirTemp("", "jobs-test-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -131,6 +134,10 @@ func cleanupJob(t *testing.T, jobsDir, id string) {
 		t.Errorf("cleanup: read %s: %v", id, err)
 		return
 	}
+	if job.SupervisorPID == os.Getpid() {
+		t.Errorf("cleanupJob on in-process job %s would kill the test binary; use checkGroupGone", id)
+		return
+	}
 	if job.Ended == nil && job.PGID > 0 {
 		if err := Stop(jobsDir, id); err != nil {
 			t.Errorf("cleanup: stop %s: %v", id, err)
@@ -194,7 +201,8 @@ func waitEnded(t *testing.T, jobsDir, id string) Job {
 
 // superviseInProcess runs Supervise in a goroutine of this test process, so
 // package hooks such as Admit and OnExit apply. The record's supervisor is
-// this process, so the test must not call Stop on it.
+// this process, so the test must not call Stop or cleanupJob on it; use
+// checkGroupGone.
 func superviseInProcess(t *testing.T, jobsDir string, argv []string, budget time.Duration) (string, <-chan int) {
 	return superviseInProcessCtx(t, context.Background(), jobsDir, argv, budget)
 }

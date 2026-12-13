@@ -269,12 +269,15 @@ func supervise(ctx context.Context, jobsDir, id string) (int, error) {
 		return code, err
 	}
 
+	stopSampler := startSampler(cmd.Process.Pid, cmd.Process.Pid)
 	waitErr := cmd.Wait()
+	sampled := stopSampler()
 	code = exitStatus(cmd.ProcessState)
 	if waitErr != nil && cmd.ProcessState == nil {
 		fmt.Fprintf(log, "spindle: wait: %v\n", waitErr)
 	}
 	peak, cpu := usage(cmd.ProcessState)
+	peak = max(peak, sampled)
 	return code, endJob(jobsDir, id, code, peak, cpu)
 }
 
@@ -405,6 +408,17 @@ func List(jobsDir string) ([]Job, error) {
 func Alive(job Job) bool {
 	return job.Ended == nil && (supervisorAlive(job) || childAlive(job))
 }
+
+// PIDAlive reports whether pid runs and still has the start token start, as
+// ProcStart returned it. The token guards against PID reuse, so callers pass
+// the token they recorded with the PID (unlike the one-argument pidAlive).
+func PIDAlive(pid int, start string) bool {
+	return pidAlive(pid) && procStart(pid) == start
+}
+
+// ProcStart returns a token that is stable for the life of pid, or "" when
+// it is unknown.
+func ProcStart(pid int) string { return procStart(pid) }
 
 func supervisorAlive(job Job) bool {
 	if !pidAlive(job.SupervisorPID) {
