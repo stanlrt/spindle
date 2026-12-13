@@ -80,7 +80,7 @@ transport. Models plan, implement, review, fix, and talk to the human.
 
 | Command | Purpose |
 |---|---|
-| `spindle init` | Detect harness, forge, browser, capabilities, path classes and gates; write config; ask the human only what it cannot detect. |
+| `spindle init` | Detect harness, forge, browser, capabilities, path classes and gates; write config; ask the human only what it cannot detect. Onboarding asks the global questions once and writes the answers to the user file: the integration flow (§8; detected default) and the merge policy (§8.1; default `ask`; options `auto`, `ask`, `never`). Each question lists pros, cons and consequences per option (§5.6). A repo file may override both. |
 | `spindle new [--quick] <type> <slug>` | Create the change's artifact directory and print the spec and plan paths (idempotent within a day until the folder is committed or run); `--quick` prints the one-task plan path. Agents never pick artifact paths. |
 | `spindle plan check <plan.md>` | Parse and validate a plan (tree rules, leaf size checks); writing-plans runs it before `start`. |
 | `spindle next` | Print every ready step, fully specified (step id, role, model, effort, template, brief path, return channel). Prints `wait` only when nothing is ready, naming the jobs or agents waited on. |
@@ -181,9 +181,12 @@ Main path (plan mode):
    made stale.
 7. **UI tiers 1–2** (if UI paths), after the fix waves converge (§5.4).
 8. **Full gates** once, on the final tree, scoped by path class.
-9. **Finishing:** open the change request from the repo template, run the
-   merge gates on the head SHA (§8.1), handle their findings in the fix loop,
-   merge as the merge policy allows, sweep the worktree after merge.
+9. **Finishing:** integrate the branch with no question to the human and
+   drive it to green. Run the configured `[integration] flow` (§8): by
+   default open the change request from the repo template. Watch the checks
+   by head SHA, run the merge gates (§8.1) and handle review comments and
+   gate findings in the fix loop. Only the final merge into the trunk
+   follows `[merge] policy` (default `ask`). Sweep the worktree after merge.
 
 Quick mode is the same graph with one task, no batching, and no separate
 final correctness review (the task review covers the same diff). The refactor
@@ -951,6 +954,10 @@ kind = "shared"                      # shared | worktree | remote
 # pass_env     = ["CLOUD_TOKEN"]     # user file only: variables passed to the remote run
 # max_parallel = 4                   # optional; the helper's exit 75 is the real limit
 
+[integration]                        # §8
+flow = "change-request"              # change-request | merge | push
+                                     # init default: forge remote -> change-request, none -> merge
+
 [merge]                              # §8.1
 policy     = "ask"                   # ask | auto | never
 on_timeout = "fail"                  # fail | ask
@@ -1011,7 +1018,7 @@ rungs that are not stronger than the new tier. An override may also set
 only `effort` or `escalate_to`.
 
 `[roles]`, `[artifacts]`, `[prices]`, `[commit]`, `[branch]`, `[commands]`,
-`[review]`, `[executor]` (except `pass_env`), `[merge]`, `[[merge.gate]]`
+`[review]`, `[executor]` (except `pass_env`), `[integration]`, `[merge]`, `[[merge.gate]]`
 and `[status]` layer like every other key, so a repo file overrides the
 user file. `harness`, `[notify]`, `[machine] contain`, `[executor]
 pass_env`, `[processes]` and `[[statusline.wrapped]]` are read only from
@@ -1167,13 +1174,30 @@ resolve), merge state, the merge call, issue → branch, and the CI
 configuration files it reads for gate proposals at init. Adapters: GitHub
 (API / `gh`), GitLab (API / `glab`), Forgejo/Gitea/Codeberg (API / `tea`),
 `none` (local merge; CI = local gates). Detected from the remote at init.
+
+Finishing runs the flow that `[integration] flow` names. It needs no
+question to the human. The values are:
+
+- `change-request`: open a PR or MR through the forge adapter, then drive it
+  to green and merge it as `[merge] policy` allows.
+- `merge`: integrate the branch into the trunk directly. Merge locally,
+  then push when a remote exists. `[merge] policy` still governs the merge
+  step.
+- `push`: push the branch only. Spindle does not merge.
+
+Forge `none` supports `merge` and `push` only. A repo or user file that
+sets `change-request` with forge `none` is a config error. `spindle init`
+sets the default: a forge remote means `change-request`, no remote means
+`merge`.
 Jujutsu colocated repos work through their git backend. Tested in CI:
 GitHub, GitLab, Forgejo. Review findings export to SARIF 2.1.0 for forge
 code scanning (a forge step).
 
 ### 8.1 Merge gates
 
-Core decides when a change request merges. Core holds the merge policy,
+Core decides when a change request merges. Finishing integrates the
+branch and drives it to green on its own (§8). Only the final merge into
+the trunk follows the merge policy. Core holds the merge policy,
 polling, timeouts, the head-SHA pin, the fix loop and the merge decision.
 
 - `[merge] policy` is `ask` (the default: ask the human through `spindle
