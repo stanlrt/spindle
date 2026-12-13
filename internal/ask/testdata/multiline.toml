@@ -1,0 +1,30 @@
+id = "multi-line"
+question = "Which path?"
+context = """
+First paragraph of context.
+It continues here.
+
+Second context paragraph."""
+
+[[option]]
+label = "Path A"
+summary = """
+Take path A.
+
+It has a second line."""
+pros = ["Simple\nto start"]
+cons = ["Slow"]
+recommended = true
+why = "It is simple."
+
+[option.consequences]
+cost = "Low\ncost."
+
+[[option]]
+label = "Path B"
+summary = "Take path B."
+pros = ["Fast"]
+cons = ["Complex"]
+
+[option.consequences]
+cost = "High."

@@ -1,0 +1,20 @@
+Question multi-line: Which path?
+
+First paragraph of context. It continues here.
+
+Second context paragraph.
+
+1. Path A (recommended)
+   Take path A.
+   
+   It has a second line.
+   Why: It is simple.
+   Pros: Simple to start
+   Cons: Slow
+   Cost: Low cost.
+
+2. Path B
+   Take path B.
+   Pros: Fast
+   Cons: Complex
+   Cost: High.
