@@ -1,0 +1,674 @@
+// Package jobs runs long commands as supervised background jobs. Each job has
+// a detached supervisor process that runs the command in its own process
+// group, logs its output and records the exit. Jobs are stopped only through
+// the PIDs and PGID recorded in the job record.
+package jobs
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/stanlrt/spindle/internal/flock"
+	"github.com/stanlrt/spindle/internal/gitx"
+)
+
+const (
+	recordExt = ".json"
+	logExt    = ".log"
+	lockWait  = 5 * time.Second
+	lockPoll  = 50 * time.Millisecond
+
+	// stoppedExitCode is recorded when Stop ends a job: 128 + SIGTERM.
+	stoppedExitCode = 143
+	// notFoundExitCode is recorded when the child cannot be started.
+	notFoundExitCode = 127
+	// admitDeniedExitCode is recorded when Admit returns an error.
+	admitDeniedExitCode = 125
+	// stopGraceLimit bounds the wait for a terminated supervisor to exit.
+	stopGraceLimit = 5 * time.Second
+)
+
+// SupervisorCommand builds the detached supervisor process for job id. The
+// default re-executes this binary with the hidden __supervise command.
+// Production code never reassigns it.
+var SupervisorCommand func(jobsDir, id string) (*exec.Cmd, error) = defaultSupervisorCommand
+
+// Admit, when non-nil, gates a job's child. The supervisor marks the job
+// queued, calls Admit with the supervisor's context (cancelled by SIGINT or
+// SIGTERM), and starts the child only after Admit returns nil. An error ends
+// the job with exit code 125, except that a job marked Stopped, or an error
+// after the context ended, ends as stopped with exit code 143. Queue time does
+// not count toward the deadline. Nil by default.
+var Admit func(ctx context.Context, j *Job) error
+
+// OnExit, when non-nil, is called by the supervisor after the job's exit,
+// usage and ExitCode are recorded, and only when the child ran (PID > 0): a
+// job that was denied, stopped while queued, or failed to start has no cost to
+// record. A panic in it is recovered, and a call that
+// runs longer than onExitWait is abandoned, so it never blocks recording.
+var OnExit func(j *Job)
+
+// onExitWait bounds how long the supervisor waits for OnExit.
+const onExitWait = 2 * time.Second
+
+// onExitLog receives the message for a panic in OnExit.
+var onExitLog io.Writer = os.Stderr
+
+func defaultSupervisorCommand(jobsDir, id string) (*exec.Cmd, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, fmt.Errorf("jobs: locate executable: %w", err)
+	}
+	return exec.Command(exe, superviseName, jobsDir, id), nil
+}
+
+// Job is one supervised command. Its record is <jobsDir>/<ID>.json.
+type Job struct {
+	ID              string        `json:"id"`
+	Step            string        `json:"step"`
+	Argv            []string      `json:"argv"`
+	Signature       string        `json:"signature"`
+	Dir             string        `json:"dir"`
+	Tree            string        `json:"tree"`
+	SupervisorPID   int           `json:"supervisor_pid"`
+	PID             int           `json:"pid"`
+	PGID            int           `json:"pgid"`
+	SupervisorStart string        `json:"supervisor_start"`
+	ChildStart      string        `json:"child_start"`
+	Started         time.Time     `json:"started"`
+	QueuedAt        *time.Time    `json:"queued_at,omitempty"`
+	QueueReason     string        `json:"queue_reason,omitempty"`
+	ChildStarted    *time.Time    `json:"child_started,omitempty"`
+	Budget          time.Duration `json:"budget"`
+	Deadline        time.Time     `json:"deadline"`
+	Ended           *time.Time    `json:"ended,omitempty"`
+	ExitCode        *int          `json:"exit_code,omitempty"`
+	PeakRSSKB       int64         `json:"peak_rss_kb"`
+	CPUSeconds      float64       `json:"cpu_seconds"`
+	Stopped         bool          `json:"stopped"`
+	Error           string        `json:"error,omitempty"`
+	Log             string        `json:"log"`
+}
+
+// Start records a new job, starts its supervisor detached and returns at once.
+// deadline is the job's budget. Start itself accepts zero, which means no
+// deadline, but `spindle run` rejects a non-positive deadline. The record's
+// Deadline stays zero until the child starts; the supervisor then sets it to
+// start + budget, so queue time does not use the budget up.
+func Start(jobsDir, step string, argv []string, dir, tree string, deadline time.Duration) (*Job, error) {
+	if len(argv) == 0 {
+		return nil, errors.New("jobs: start needs a command")
+	}
+	if err := os.MkdirAll(jobsDir, 0o755); err != nil {
+		return nil, fmt.Errorf("jobs: create %s: %w", jobsDir, err)
+	}
+	job, err := createRecord(jobsDir, func(id string) Job {
+		return Job{
+			ID:        id,
+			Step:      step,
+			Argv:      argv,
+			Signature: signature(argv, dir),
+			Dir:       dir,
+			Tree:      tree,
+			Started:   time.Now(),
+			Budget:    deadline,
+			Log:       filepath.Join(jobsDir, id+logExt),
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	id := job.ID
+
+	cmd, err := SupervisorCommand(jobsDir, id)
+	if err != nil {
+		os.Remove(recordPath(jobsDir, id))
+		return nil, fmt.Errorf("jobs: supervisor command: %w", err)
+	}
+	null, err := os.Open(os.DevNull)
+	if err != nil {
+		os.Remove(recordPath(jobsDir, id))
+		return nil, fmt.Errorf("jobs: open %s: %w", os.DevNull, err)
+	}
+	defer null.Close()
+	cmd.Stdin = null
+	detach(cmd)
+	if err := cmd.Start(); err != nil {
+		os.Remove(recordPath(jobsDir, id))
+		return nil, fmt.Errorf("jobs: start supervisor: %w", err)
+	}
+	pid := cmd.Process.Pid
+	_ = cmd.Process.Release()
+	start := procStart(pid)
+	// The supervisor may already be writing the record, so retry briefly
+	// rather than leave its pid unrecorded.
+	var uerr error
+	for attempt := 0; attempt < 3; attempt++ {
+		uerr = update(jobsDir, id, func(j *Job) {
+			j.SupervisorPID = pid
+			j.SupervisorStart = start
+		})
+		if uerr == nil {
+			break
+		}
+		time.Sleep(lockPoll)
+	}
+	if uerr != nil {
+		return nil, uerr
+	}
+	job.SupervisorPID = pid
+	job.SupervisorStart = start
+	return &job, nil
+}
+
+// Supervise runs the child of job id and records its PID, PGID, exit, output
+// and resource use. It is the body of the hidden __supervise command and
+// returns the exit code to report. ctx ends the wait for admission: when it is
+// cancelled (the binary cancels it on SIGINT or SIGTERM), a queued job ends as
+// stopped.
+func Supervise(ctx context.Context, jobsDir, id string) int {
+	code, err := supervise(ctx, jobsDir, id)
+	if err != nil {
+		msg := fmt.Sprintf("spindle: supervise %s: %v", id, err)
+		fmt.Fprintln(os.Stderr, msg)
+		appendLog(filepath.Join(jobsDir, id+logExt), msg)
+	}
+	if OnExit != nil {
+		if job, err := Get(jobsDir, id); err == nil && job.Ended != nil && job.PID > 0 {
+			callOnExit(job)
+		}
+	}
+	return code
+}
+
+// callOnExit runs OnExit on a copy of job. It recovers a panic and gives up
+// after onExitWait, so the supervisor can always finish.
+func callOnExit(job Job) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() {
+			if r := recover(); r != nil {
+				fmt.Fprintf(onExitLog, "spindle: OnExit panicked for %s: %v\n", job.ID, r)
+			}
+		}()
+		OnExit(&job)
+	}()
+	select {
+	case <-done:
+	case <-time.After(onExitWait):
+	}
+}
+
+// appendLog adds one line to an existing log file. A missing log is skipped.
+func appendLog(path, line string) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	fmt.Fprintln(f, line)
+}
+
+func supervise(ctx context.Context, jobsDir, id string) (int, error) {
+	job, err := Get(jobsDir, id)
+	if err != nil {
+		return 1, err
+	}
+	log, err := os.OpenFile(job.Log, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return 1, fmt.Errorf("open log: %w", err)
+	}
+	defer log.Close()
+
+	if Admit != nil {
+		now := time.Now()
+		if err := update(jobsDir, id, func(j *Job) { j.QueuedAt = &now }); err != nil {
+			return 1, err
+		}
+		snapshot, err := Get(jobsDir, id)
+		if err != nil {
+			return 1, err
+		}
+		if err := Admit(ctx, &snapshot); err != nil {
+			// A stopped job, or a cancelled supervisor, takes the stopped path
+			// below: startChild sees Stopped and records 143, never 125.
+			stopped, serr := markStoppedIfCancelled(ctx, jobsDir, id)
+			if serr != nil {
+				return 1, serr
+			}
+			if !stopped {
+				fmt.Fprintf(log, "spindle: admit: %v\n", err)
+				msg := err.Error()
+				if err := update(jobsDir, id, func(j *Job) { j.Error = msg }); err != nil {
+					return 1, err
+				}
+				return admitDeniedExitCode, endJob(jobsDir, id, admitDeniedExitCode, 0, 0)
+			}
+		}
+	}
+
+	cmd := exec.Command(job.Argv[0], job.Argv[1:]...)
+	cmd.Dir = job.Dir
+	cmd.Stdout = log
+	cmd.Stderr = log
+	ownGroup(cmd)
+	started, code, err := startChild(jobsDir, id, cmd, log)
+	if err != nil || !started {
+		return code, err
+	}
+
+	waitErr := cmd.Wait()
+	code = exitStatus(cmd.ProcessState)
+	if waitErr != nil && cmd.ProcessState == nil {
+		fmt.Fprintf(log, "spindle: wait: %v\n", waitErr)
+	}
+	peak, cpu := usage(cmd.ProcessState)
+	return code, endJob(jobsDir, id, code, peak, cpu)
+}
+
+// markStoppedIfCancelled reports whether job id is stopped. When ctx is
+// cancelled but the record is not yet Stopped, it marks it so.
+func markStoppedIfCancelled(ctx context.Context, jobsDir, id string) (bool, error) {
+	stopped := false
+	err := update(jobsDir, id, func(j *Job) {
+		if ctx.Err() != nil {
+			j.Stopped = true
+		}
+		stopped = j.Stopped
+	})
+	return stopped, err
+}
+
+// startChild starts cmd under the job lock, so a Stop that marked the job
+// stopped first wins. It records the child's PID, PGID and start time, and
+// sets the deadline (start + budget) at this moment. started is false when the job ended
+// before the child ran; code then holds the exit code already recorded.
+func startChild(jobsDir, id string, cmd *exec.Cmd, log *os.File) (started bool, code int, err error) {
+	unlock, err := lockJob(jobsDir, id)
+	if err != nil {
+		return false, 1, err
+	}
+	defer unlock()
+	rec, err := readRecord(jobsDir, id)
+	if err != nil {
+		return false, 1, err
+	}
+	if rec.Stopped {
+		fmt.Fprintln(log, "spindle: stopped before the child started")
+		return false, stoppedExitCode, endJobLocked(jobsDir, id, stoppedExitCode, 0, 0)
+	}
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(log, "spindle: start %s: %v\n", cmd.Args[0], err)
+		return false, notFoundExitCode, endJobLocked(jobsDir, id, notFoundExitCode, 0, 0)
+	}
+	pid := cmd.Process.Pid
+	rec.PID = pid
+	rec.PGID = pid
+	rec.ChildStart = procStart(pid)
+	now := time.Now()
+	rec.ChildStarted = &now
+	rec.QueueReason = ""
+	if rec.Budget > 0 {
+		rec.Deadline = now.Add(rec.Budget)
+	}
+	if err := writeRecord(jobsDir, rec); err != nil {
+		// The child is not recorded, so nothing else can stop it. Kill the
+		// process we just started.
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return false, 1, err
+	}
+	return true, 0, nil
+}
+
+// endJob records the exit of job id.
+func endJob(jobsDir, id string, code int, peakRSSKB int64, cpuSeconds float64) error {
+	unlock, err := lockJob(jobsDir, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return endJobLocked(jobsDir, id, code, peakRSSKB, cpuSeconds)
+}
+
+// endJobLocked is endJob for a caller that already holds the job lock.
+func endJobLocked(jobsDir, id string, code int, peakRSSKB int64, cpuSeconds float64) error {
+	rec, err := readRecord(jobsDir, id)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	rec.Ended = &now
+	rec.ExitCode = &code
+	rec.PeakRSSKB = peakRSSKB
+	rec.CPUSeconds = cpuSeconds
+	return writeRecord(jobsDir, rec)
+}
+
+// Get reads the record of job id.
+func Get(jobsDir, id string) (Job, error) {
+	if !validID(id) {
+		return Job{}, fmt.Errorf("jobs: invalid job id %q", id)
+	}
+	return readRecord(jobsDir, id)
+}
+
+// List returns every job record in jobsDir, oldest first. A missing directory
+// holds no jobs.
+func List(jobsDir string) ([]Job, error) {
+	entries, err := os.ReadDir(jobsDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("jobs: read %s: %w", jobsDir, err)
+	}
+	var out []Job
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, recordExt) {
+			continue
+		}
+		id := strings.TrimSuffix(name, recordExt)
+		if !validID(id) {
+			continue
+		}
+		job, err := readRecord(jobsDir, id)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, job)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].Started.Equal(out[j].Started) {
+			return out[i].Started.Before(out[j].Started)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
+// Alive reports whether the job has not ended and either its supervisor or
+// its child still runs. The start times guard against PID reuse.
+func Alive(job Job) bool {
+	return job.Ended == nil && (supervisorAlive(job) || childAlive(job))
+}
+
+func supervisorAlive(job Job) bool {
+	if !pidAlive(job.SupervisorPID) {
+		return false
+	}
+	return procStart(job.SupervisorPID) == job.SupervisorStart
+}
+
+func childAlive(job Job) bool {
+	if !pidAlive(job.PID) {
+		return false
+	}
+	return procStart(job.PID) == job.ChildStart
+}
+
+// State names the job's condition at time now.
+func State(job Job, now time.Time) string {
+	switch {
+	case job.Ended != nil && job.Stopped:
+		return "stopped"
+	case job.Ended != nil:
+		if job.ExitCode == nil {
+			return "exit ?"
+		}
+		return fmt.Sprintf("exit %d", *job.ExitCode)
+	case job.Stopped:
+		return "stopped"
+	case !supervisorAlive(job) && !childAlive(job):
+		return "lost"
+	case job.PID == 0 && job.QueuedAt != nil:
+		return "queued"
+	case !job.Deadline.IsZero() && now.After(job.Deadline):
+		return "deadline missed"
+	default:
+		return "running"
+	}
+}
+
+// Stop ends a job through its recorded PGID (after SIGTERM, five seconds,
+// then SIGKILL). A job that has not started its child is marked stopped, so
+// its supervisor never starts the child. A job that has ended is left alone.
+func Stop(jobsDir, id string) error {
+	if _, err := Get(jobsDir, id); err != nil {
+		return err
+	}
+	unlock, err := lockJob(jobsDir, id)
+	if err != nil {
+		return err
+	}
+	rec, err := readRecord(jobsDir, id)
+	if err != nil {
+		unlock()
+		return err
+	}
+	if rec.Ended != nil {
+		unlock()
+		return nil
+	}
+	if rec.PID == 0 {
+		rec.Stopped = true
+		err = writeRecord(jobsDir, rec)
+		unlock()
+		if err != nil {
+			return err
+		}
+		return stopBeforeChild(jobsDir, id, rec)
+	}
+	unlock()
+
+	if procStart(rec.PID) != rec.ChildStart {
+		// The recorded PID now belongs to something else, or the child is gone.
+		// Never signal it; mark the job only.
+		return update(jobsDir, id, func(j *Job) { j.Stopped = true })
+	}
+	if err := terminateChild(rec); err != nil {
+		return fmt.Errorf("jobs: stop %s: %w", id, err)
+	}
+	return finishStop(jobsDir, id)
+}
+
+// stopBeforeChild ends a job whose child has not started: it terminates the
+// recorded supervisor, if one still runs, and records the end.
+func stopBeforeChild(jobsDir, id string, rec Job) error {
+	if supervisorAlive(rec) {
+		if err := terminateSupervisor(rec); err != nil {
+			return fmt.Errorf("jobs: stop %s: %w", id, err)
+		}
+		if !waitPIDGone(rec.SupervisorPID, stopGraceLimit) {
+			return fmt.Errorf("jobs: stop %s: supervisor %d did not exit", id, rec.SupervisorPID)
+		}
+	}
+	return finishStop(jobsDir, id)
+}
+
+// finishStop marks the job stopped and, when no supervisor is left to do it,
+// records the end itself.
+func finishStop(jobsDir, id string) error {
+	return update(jobsDir, id, func(j *Job) {
+		j.Stopped = true
+		if j.Ended == nil && !supervisorAlive(*j) {
+			now := time.Now()
+			code := stoppedExitCode
+			j.Ended = &now
+			j.ExitCode = &code
+		}
+	})
+}
+
+// waitPIDGone polls until pid stops running or limit passes.
+func waitPIDGone(pid int, limit time.Duration) bool {
+	deadline := time.Now().Add(limit)
+	for pidAlive(pid) {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(lockPoll)
+	}
+	return true
+}
+
+// signature is argv joined with spaces. Absolute arguments inside the
+// repository that holds dir are shown relative to its root.
+func signature(argv []string, dir string) string {
+	root := ""
+	if dir != "" {
+		if repo, err := gitx.Open(dir); err == nil {
+			root = repo.Root
+		}
+	}
+	parts := make([]string, len(argv))
+	for i, a := range argv {
+		parts[i] = a
+		if root == "" || !filepath.IsAbs(a) {
+			continue
+		}
+		rel, err := filepath.Rel(root, a)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		parts[i] = rel
+	}
+	return strings.Join(parts, " ")
+}
+
+func validID(id string) bool {
+	if len(id) < 2 || id[0] != 'j' {
+		return false
+	}
+	for _, r := range id[1:] {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'z') {
+			return false
+		}
+	}
+	return true
+}
+
+func recordPath(jobsDir, id string) string {
+	return filepath.Join(jobsDir, id+recordExt)
+}
+
+func lockPath(jobsDir, id string) string {
+	return filepath.Join(jobsDir, id+".lock")
+}
+
+// createRecord claims an unused ID by creating its record exclusively: the
+// record is written to a temp file, then linked into place, so it exists
+// complete or not at all, and two starts in one millisecond get different IDs.
+func createRecord(jobsDir string, build func(id string) Job) (Job, error) {
+	ms := time.Now().UnixMilli()
+	for {
+		job := build("j" + strconv.FormatInt(ms, 36))
+		tmp, err := writeTemp(jobsDir, job)
+		if err != nil {
+			return Job{}, err
+		}
+		err = os.Link(tmp, recordPath(jobsDir, job.ID))
+		os.Remove(tmp)
+		switch {
+		case err == nil:
+			return job, nil
+		case !errors.Is(err, fs.ErrExist):
+			return Job{}, fmt.Errorf("jobs: claim id: %w", err)
+		}
+		ms++
+	}
+}
+
+// lockJob takes the job's kernel lock on <jobsDir>/<id>.lock, waiting up to
+// lockWait. The kernel drops it when the holder dies.
+func lockJob(jobsDir, id string) (func(), error) {
+	unlock, err := flock.Lock(lockPath(jobsDir, id), lockWait)
+	if err != nil {
+		return nil, fmt.Errorf("jobs: %s: %w", id, err)
+	}
+	return unlock, nil
+}
+
+// update applies fn to the record of job id as one read-modify-write under the
+// job lock, so concurrent writers never drop each other's fields.
+func update(jobsDir, id string, fn func(*Job)) error {
+	unlock, err := lockJob(jobsDir, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	job, err := readRecord(jobsDir, id)
+	if err != nil {
+		return err
+	}
+	fn(&job)
+	return writeRecord(jobsDir, job)
+}
+
+func readRecord(jobsDir, id string) (Job, error) {
+	b, err := os.ReadFile(recordPath(jobsDir, id))
+	if err != nil {
+		return Job{}, fmt.Errorf("jobs: read %s: %w", id, err)
+	}
+	var job Job
+	if err := json.Unmarshal(b, &job); err != nil {
+		return Job{}, fmt.Errorf("jobs: parse %s: %w", id, err)
+	}
+	return job, nil
+}
+
+// writeRecord replaces the record atomically: a temp file, then rename.
+func writeRecord(jobsDir string, job Job) error {
+	tmp, err := writeTemp(jobsDir, job)
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, recordPath(jobsDir, job.ID)); err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("jobs: write %s: %w", job.ID, err)
+	}
+	return nil
+}
+
+// writeTemp writes job to a new temp file in jobsDir and returns its path.
+func writeTemp(jobsDir string, job Job) (string, error) {
+	b, err := json.MarshalIndent(job, "", "  ")
+	if err != nil {
+		return "", fmt.Errorf("jobs: encode %s: %w", job.ID, err)
+	}
+	f, err := os.CreateTemp(jobsDir, job.ID+".tmp-*")
+	if err != nil {
+		return "", fmt.Errorf("jobs: write %s: %w", job.ID, err)
+	}
+	tmp := f.Name()
+	_, werr := f.Write(append(b, '\n'))
+	cerr := f.Close()
+	if err := errors.Join(werr, cerr); err != nil {
+		os.Remove(tmp)
+		return "", fmt.Errorf("jobs: write %s: %w", job.ID, err)
+	}
+	return tmp, nil
+}
+
+// SetQueueReason records why job j waits for admission, as one locked update
+// of its record. The jobs directory is the directory of j.Log.
+func SetQueueReason(j *Job, reason string) error {
+	if err := update(filepath.Dir(j.Log), j.ID, func(r *Job) { r.QueueReason = reason }); err != nil {
+		return err
+	}
+	j.QueueReason = reason
+	return nil
+}

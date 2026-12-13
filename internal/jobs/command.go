@@ -1,0 +1,393 @@
+package jobs
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/stanlrt/spindle/internal/cli"
+	"github.com/stanlrt/spindle/internal/gitx"
+	"github.com/stanlrt/spindle/internal/workspace"
+)
+
+const superviseName = "__supervise"
+
+// RunCommand is `spindle run [--step ID] [--deadline 20m] -- CMD...`.
+func RunCommand() cli.Command {
+	return cli.Command{
+		Name:    "run",
+		Summary: "run a command as a tracked background job",
+		Run:     runMain,
+	}
+}
+
+// SuperviseCommand is the hidden `__supervise <jobs-dir> <id>` command that
+// `spindle run` uses to start a job's supervisor.
+func SuperviseCommand() cli.Command {
+	return cli.Command{
+		Name:   superviseName,
+		Hidden: true,
+		Run:    superviseMain,
+	}
+}
+
+// JobsCommand is `spindle jobs [--json]`.
+func JobsCommand() cli.Command {
+	return cli.Command{
+		Name:    "jobs",
+		Summary: "list jobs with their state",
+		Run:     jobsMain,
+	}
+}
+
+// StopCommand is `spindle stop <job-id>`.
+func StopCommand() cli.Command {
+	return cli.Command{
+		Name:    "stop",
+		Summary: "stop a running job by its recorded process group",
+		Run:     stopMain,
+	}
+}
+
+// LogsCommand is `spindle logs <job-id> [--tail N]`.
+func LogsCommand() cli.Command {
+	return cli.Command{
+		Name:    "logs",
+		Summary: "print a job's output",
+		Run:     logsMain,
+	}
+}
+
+func superviseMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) != 2 {
+		fmt.Fprintf(stderr, "usage: spindle %s <jobs-dir> <id>\n", superviseName)
+		return 2
+	}
+	return Supervise(ctx, args[0], args[1])
+}
+
+func runMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("run", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	step := flags.String("step", "", "step ID the job belongs to")
+	deadline := flags.Duration("deadline", 20*time.Minute, "time after which a live job reports deadline missed (must be positive)")
+	flags.Usage = func() {
+		fmt.Fprintln(stderr, "usage: spindle run [--step ID] [--deadline 20m] -- CMD [ARG...]")
+		flags.PrintDefaults()
+	}
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	argv := flags.Args()
+	if len(argv) == 0 {
+		flags.Usage()
+		return 2
+	}
+	if *deadline <= 0 {
+		fmt.Fprintln(stderr, "spindle run: --deadline must be positive; every job has a deadline")
+		return 2
+	}
+	repo, wd, err := openHere()
+	if err != nil {
+		fmt.Fprintf(stderr, "spindle run: %v\n", err)
+		return 1
+	}
+	dirs, err := jobDirs(repo.Root)
+	if err != nil {
+		fmt.Fprintf(stderr, "spindle run: %v\n", err)
+		return 1
+	}
+	tree, err := repo.Snapshot(ctx)
+	if err != nil {
+		fmt.Fprintf(stderr, "spindle run: %v\n", err)
+		return 1
+	}
+	job, err := Start(dirs[0], *step, argv, wd, tree, *deadline)
+	if err != nil {
+		fmt.Fprintf(stderr, "spindle run: %v\n", err)
+		return 1
+	}
+	pid, queued := awaitStart(dirs[0], job.ID, time.Second)
+	switch {
+	case pid > 0:
+		fmt.Fprintf(stdout, "job %s started (pid %d), log %s\n", job.ID, pid, job.Log)
+	case queued:
+		fmt.Fprintf(stdout, "job %s queued (supervisor pid %d), log %s\n", job.ID, job.SupervisorPID, job.Log)
+	default:
+		fmt.Fprintf(stdout, "job %s started (supervisor pid %d, child pid not yet recorded), log %s\n", job.ID, job.SupervisorPID, job.Log)
+	}
+	return 0
+}
+
+// awaitStart polls the record until the child PID is recorded, the job is
+// queued for admission, or limit passes. A queued job returns at once.
+func awaitStart(dir, id string, limit time.Duration) (pid int, queued bool) {
+	deadline := time.Now().Add(limit)
+	for {
+		if j, err := Get(dir, id); err == nil {
+			if j.PID > 0 {
+				return j.PID, false
+			}
+			if j.QueuedAt != nil {
+				return 0, true
+			}
+		}
+		if time.Now().After(deadline) {
+			return 0, false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// stateText is State, with the queue reason appended for a queued job.
+func stateText(j Job, now time.Time) string {
+	s := State(j, now)
+	if s == "queued" && j.QueueReason != "" {
+		return fmt.Sprintf("queued (%s)", j.QueueReason)
+	}
+	return s
+}
+
+func jobsMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("jobs", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	asJSON := flags.Bool("json", false, "print the jobs as JSON")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if flags.NArg() != 0 {
+		fmt.Fprintln(stderr, "usage: spindle jobs [--json]")
+		return 2
+	}
+	repo, _, err := openHere()
+	if err != nil {
+		fmt.Fprintf(stderr, "spindle jobs: %v\n", err)
+		return 1
+	}
+	dirs, err := jobDirs(repo.Root)
+	if err != nil {
+		fmt.Fprintf(stderr, "spindle jobs: %v\n", err)
+		return 1
+	}
+	var all []Job
+	for _, d := range dirs {
+		js, err := List(d)
+		if err != nil {
+			fmt.Fprintf(stderr, "spindle jobs: %v\n", err)
+			return 1
+		}
+		all = append(all, js...)
+	}
+	sort.SliceStable(all, func(i, j int) bool {
+		if !all[i].Started.Equal(all[j].Started) {
+			return all[i].Started.Before(all[j].Started)
+		}
+		return all[i].ID < all[j].ID
+	})
+	now := time.Now()
+
+	if *asJSON {
+		type row struct {
+			ID      string    `json:"id"`
+			Step    string    `json:"step"`
+			State   string    `json:"state"`
+			Reason  string    `json:"queue_reason,omitempty"`
+			Started time.Time `json:"started"`
+			Command []string  `json:"command"`
+			Log     string    `json:"log"`
+		}
+		rows := make([]row, 0, len(all))
+		for _, j := range all {
+			rows = append(rows, row{j.ID, j.Step, State(j, now), j.QueueReason, j.Started, j.Argv, j.Log})
+		}
+		b, err := json.MarshalIndent(rows, "", "  ")
+		if err != nil {
+			fmt.Fprintf(stderr, "spindle jobs: %v\n", err)
+			return 1
+		}
+		fmt.Fprintln(stdout, string(b))
+		return 0
+	}
+
+	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "ID\tSTEP\tSTATE\tAGE\tCOMMAND")
+	for _, j := range all {
+		age := now.Sub(j.Started).Round(time.Second)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", j.ID, j.Step, stateText(j, now), age, strings.Join(j.Argv, " "))
+	}
+	if err := tw.Flush(); err != nil {
+		fmt.Fprintf(stderr, "spindle jobs: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func stopMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	pos, err := parseArgs(newFlagSet("stop", stderr), args)
+	if err != nil || len(pos) != 1 {
+		fmt.Fprintln(stderr, "usage: spindle stop <job-id>")
+		return 2
+	}
+	id := pos[0]
+	repo, _, err := openHere()
+	if err != nil {
+		fmt.Fprintf(stderr, "spindle stop: %v\n", err)
+		return 1
+	}
+	dirs, err := jobDirs(repo.Root)
+	if err != nil {
+		fmt.Fprintf(stderr, "spindle stop: %v\n", err)
+		return 1
+	}
+	dir, job, err := findJob(dirs, id)
+	if err != nil {
+		fmt.Fprintf(stderr, "spindle stop: %v\n", err)
+		return 1
+	}
+	wasAlive := Alive(job)
+	if err := Stop(dir, id); err != nil {
+		fmt.Fprintf(stderr, "spindle stop: %v\n", err)
+		return 1
+	}
+	if wasAlive {
+		fmt.Fprintf(stdout, "stopped job %s\n", id)
+	} else {
+		fmt.Fprintf(stdout, "job %s already ended\n", id)
+	}
+	return 0
+}
+
+func logsMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	flags := newFlagSet("logs", stderr)
+	tail := flags.Int("tail", 0, "print only the last N lines (0 for all)")
+	pos, err := parseArgs(flags, args)
+	if err != nil || len(pos) != 1 || *tail < 0 {
+		fmt.Fprintln(stderr, "usage: spindle logs <job-id> [--tail N]")
+		return 2
+	}
+	id := pos[0]
+	repo, _, err := openHere()
+	if err != nil {
+		fmt.Fprintf(stderr, "spindle logs: %v\n", err)
+		return 1
+	}
+	dirs, err := jobDirs(repo.Root)
+	if err != nil {
+		fmt.Fprintf(stderr, "spindle logs: %v\n", err)
+		return 1
+	}
+	_, job, err := findJob(dirs, id)
+	if err != nil {
+		fmt.Fprintf(stderr, "spindle logs: %v\n", err)
+		return 1
+	}
+	data, err := os.ReadFile(job.Log)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		fmt.Fprintf(stderr, "spindle logs: %v\n", err)
+		return 1
+	}
+	stdout.Write(tailLines(data, *tail))
+	return 0
+}
+
+// tailLines returns the last n lines of b. n <= 0 returns b whole.
+func tailLines(b []byte, n int) []byte {
+	if n <= 0 {
+		return b
+	}
+	lines := bytes.SplitAfter(b, []byte("\n"))
+	if len(lines) > 0 && len(lines[len(lines)-1]) == 0 {
+		lines = lines[:len(lines)-1]
+	}
+	if len(lines) <= n {
+		return b
+	}
+	return bytes.Join(lines[len(lines)-n:], nil)
+}
+
+func newFlagSet(name string, stderr io.Writer) *flag.FlagSet {
+	flags := flag.NewFlagSet(name, flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	return flags
+}
+
+// parseArgs parses flags that may follow positional arguments, such as
+// `logs <id> --tail 5`.
+func parseArgs(fs *flag.FlagSet, args []string) ([]string, error) {
+	var pos []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		args = fs.Args()
+		if len(args) == 0 {
+			return pos, nil
+		}
+		pos = append(pos, args[0])
+		args = args[1:]
+	}
+}
+
+// openHere opens the git repository that contains the working directory.
+func openHere() (*gitx.Repo, string, error) {
+	wd, err := os.Getwd()
+	if err != nil {
+		return nil, "", err
+	}
+	repo, err := gitx.Open(wd)
+	if err != nil {
+		return nil, "", err
+	}
+	return repo, wd, nil
+}
+
+// jobDirs lists the job directories of a repository. The first entry is where
+// new jobs go: <run dir>/jobs when a run is current, else <scratch>/jobs.
+// The scratch directory is always last, so jobs started before a run began
+// stay visible.
+func jobDirs(root string) ([]string, error) {
+	scratch, err := workspace.Scratch(root)
+	if err != nil {
+		return nil, err
+	}
+	dirs := []string{filepath.Join(scratch, "jobs")}
+	run, ok, err := workspace.CurrentRunDir(root)
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		dirs = append([]string{filepath.Join(run, "jobs")}, dirs...)
+	}
+	return dirs, nil
+}
+
+// findJob returns the directory and record of job id, searching dirs in order.
+func findJob(dirs []string, id string) (string, Job, error) {
+	for _, d := range dirs {
+		job, err := Get(d, id)
+		if err == nil {
+			return d, job, nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", Job{}, err
+		}
+	}
+	return "", Job{}, fmt.Errorf("no job %q", id)
+}
