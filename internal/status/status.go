@@ -1,6 +1,11 @@
 // Package status builds, writes and reads .spindle/status.json, the public
 // progress snapshot (spec §3.9). Build decides every value; the renderers in
 // render.go only format them.
+//
+// Every write of status.json takes the status lock (status.json.lock): Write
+// waits up to 2 s for it, PatchJobAlert up to 500 ms for a set and 2 s for a
+// clear. The next pass is authoritative: a patch is a best-effort update
+// between passes.
 package status
 
 import (
@@ -12,6 +17,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/stanlrt/spindle/internal/flock"
 	"github.com/stanlrt/spindle/internal/graph"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/state"
@@ -223,11 +229,37 @@ func alertOf(a *graph.Alert) *Alert {
 	return &Alert{Kind: a.Kind, Step: a.Step, Reason: a.Reason}
 }
 
+// writeLockWait bounds how long Write waits for the status lock.
+const writeLockWait = 2 * time.Second
+
+// lockPath is the lock file that serializes every write of status.json.
+func lockPath(root string) string { return workspace.StatusFile(root) + ".lock" }
+
+// writeFile stores s atomically in the existing .spindle directory. The
+// caller holds the status lock.
+func writeFile(root string, s Snapshot) error {
+	path := workspace.StatusFile(root)
+	b, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return fmt.Errorf("status: encode: %w", err)
+	}
+	return state.WriteFileAtomic(filepath.Dir(path), filepath.Base(path), append(b, '\n'))
+}
+
 // Write stores s as <root>/.spindle/status.json. It writes nothing when the
 // content matches the file on disk, ignoring updated. The caller holds the
-// run's engine lock.
+// run's engine lock. Write also takes the status lock, which orders it
+// against PatchJobAlert; it fails when that lock stays busy for 2 s.
 func Write(root string, s Snapshot) error {
-	path := workspace.StatusFile(root)
+	dir := filepath.Dir(workspace.StatusFile(root))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("status: create %s: %w", dir, err)
+	}
+	unlock, err := flock.Lock(lockPath(root), writeLockWait)
+	if err != nil {
+		return fmt.Errorf("status: write: %w", err)
+	}
+	defer unlock()
 	if old, err := Read(root); err == nil && old != nil {
 		a, errA := canonical(*old)
 		b, errB := canonical(s)
@@ -235,15 +267,7 @@ func Write(root string, s Snapshot) error {
 			return nil
 		}
 	}
-	b, err := json.MarshalIndent(s, "", "  ")
-	if err != nil {
-		return fmt.Errorf("status: encode: %w", err)
-	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("status: create %s: %w", dir, err)
-	}
-	return state.WriteFileAtomic(dir, filepath.Base(path), append(b, '\n'))
+	return writeFile(root, s)
 }
 
 // canonical is the snapshot's JSON with updated cleared and null lists read

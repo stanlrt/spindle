@@ -75,14 +75,15 @@ transport. Models plan, implement, review, fix, and talk to the human.
 | `spindle jobs` / `spindle stop <job>` | List jobs; stop one by its recorded PID. |
 | `spindle check` | Stop-hook entry point: non-zero with the ready steps if the agent must not end its turn. Reports only: writes nothing and runs no step. |
 | `spindle status [--line \| --brief]` | Progress as percent of weighted steps, running and next steps, the most urgent alert, cost so far; one line or a digest (§3.9). |
-| `spindle statusline [--wrapped]` | Statusline renderer, or the wrapper around the user's own command statusline (§3.9). |
+| `spindle statusline [--wrapped --settings <path>]` | Statusline renderer, or the wrapper around the user's own command statusline for that settings file (§3.9). |
+| `spindle template <name>` | Print an agent prompt template embedded in the binary. |
 | `spindle ask <question.toml> [--step human/<topic>] [--blocks <ids>]` | Check and render a question to the human and record it as a `human/*` step; never blocks (§5.6). |
 | `spindle check-ask` | Pre-tool-hook entry point: non-zero with the step ids while the run can progress without the human (a step ready, an agent or control step running, or a job alive), so the harness's blocking question tool is refused (§3.6). Writes nothing; fails open. |
 | `spindle models` | Effective model per role and the config layer that set it. |
 | `spindle bench` | Run the same plan under two configurations and compare tokens, cost, fix rounds, wall time (§13.1). |
 | `spindle handoff-out` / `spindle integrate <task>` | Implementer side / controller side of the handoff contract (§7). |
 | `spindle install` | Wire every detected harness and remove legacy installs with consent (§9). |
-| `spindle doctor` | Report broken or conflicting installs, including active legacy installs (§9), and weaker enforcement where a hook capability is missing (§10.1). |
+| `spindle doctor [--fix <name>]` | Report broken or conflicting installs, including active legacy installs (§9), and weaker enforcement where a hook capability is missing (§10.1). `--fix` runs a named repair that a harness adapter offers. |
 
 ### 3.2 State
 
@@ -394,13 +395,19 @@ human's return, never by a timer:
   `schema`, `run`, `active`, `outcome`, `updated`, `phase`, `alert`,
   `percent`, `done`, `total`, `batch`, `running`, `next` and `cost_usd`.
   `phase` is the run's top-level state; `alert` is the most urgent nested
-  state (needs-you, then a late step, then a queued job). The step graph
-  computes both, so renderers hold no logic. `total` may grow as the
+  state (needs-you, then an idle job, then a late step, then a queued
+  job). The step graph computes both, so renderers hold no logic. `total` may grow as the
   branch's classes become known (refactor review, gates), so `percent` can
-  drop; it never shows 100 before finish. `check`, `status` and job
-  supervisors never write the file, so a job that ended since the last pass
-  may still show as running. A failed write never fails the pass. After a
-  finish or a replaced run the file keeps the last state with `active`
+  drop; it never shows 100 before finish. `check` and `status` never write
+  the file. Every write of the file, by a pass or a supervisor, takes the
+  status lock (`status.json.lock`): a pass waits up to 2 s for it. A job
+  supervisor patches only `alert`, for an idle job; it waits up to 500 ms
+  for the lock to set the alert and up to 2 s to clear it. The job record is the source of truth, and every pass
+  derives the same alert from it. A supervisor writes no other key, so a
+  job that ended since the last pass may still show as running. The patch
+  is best effort and the next pass is authoritative: a pass can overwrite
+  a patch, and a clear can drop a lower alert until the next pass. A
+  failed write never fails the pass. After a finish or a replaced run the file keeps the last state with `active`
   false; a crash leaves it as it was until the next pass. The file is a
   public contract: `schema` changes only when a key is renamed or removed;
   readers ignore unknown keys and refuse a `schema` they do not know.
@@ -414,16 +421,20 @@ human's return, never by a timer:
   command, it offers to wrap it: the installer stores the original command
   in the user config (`[[statusline.wrapped]]`, keyed by the settings file
   path) and sets the statusline to `<absolute spindle binary> statusline
-  --wrapped`. The wrapper reads stdin to EOF (cap 1 MB, 500 ms), runs the
-  stored command through the harness's shell with those bytes, in its own
+  --wrapped --settings <settings path>`. The wrapper reads stdin to EOF
+  (cap 1 MB, 500 ms), runs the stored command through the harness's shell with those bytes, in its own
   process group and with `SPINDLE_STATUS_WRAPPED=1` in its environment,
   prints its output unchanged, and appends the spindle segment to the last
   line after an ANSI reset, only inside a run. On its timeout, or when the
   harness stops it, it stops the child's process group by the recorded PID.
   It exits 0 whenever it printed anything. A reinstall that finds the
-  wrapper does nothing; uninstall restores the stored command only while
-  the setting still holds the wrapper, else it warns and drops the stored
-  entry. The installer never points a statusline at the download shim. A
+  wrapper does nothing. The wrapper uses the last stored entry for its
+  settings path and reads only the user file. Where the harness statusline
+  re-renders only on events, the installer sets a refresh interval when the
+  user has none (default 15 s), and says so. `spindle doctor --fix
+  statusline-refresh` removes it while it still holds the installed value.
+  Uninstall restores the stored command only while the setting still holds
+  the wrapper, else it warns and drops the stored entry. The installer never points a statusline at the download shim. A
   statusline that reads `status.json` itself (the harness adapter keeps a
   list of known renderers) is left as is, and it skips its own spindle
   segment when `SPINDLE_STATUS_WRAPPED` is set. A harness whose statusline
@@ -463,18 +474,24 @@ Statusline layout (`spindle status --line`), width from `COLUMNS`
 - medium (80-119): `⟳ 63% · b4/5 · ▶3 · next: review 11`
 - narrow (< 80): `⟳ 63% ▶3`
 - Alerts replace the normal line at every width, highest first:
-  needs-you `⚠ spindle needs you: <reason>` / `⚠ needs you`; late
+  needs-you `⚠ spindle needs you: <reason>` / `⚠ needs you`; idle
+  `⌛ idle: <reason>` / `⌛ idle`; late
   `⌛ chase: <reason>` / `⌛ late`; queued `⏸ queued: <reason>` / `⏸ <short>`;
   done `✓ spindle done` / `✓ done`.
 - Drop order as width shrinks: cost, next-step detail, batch; percent,
   running count and the alert always stay. Reasons collapse to one line.
 - ASCII fallback (`SPINDLE_ASCII=1`, or `TERM` is `linux` or `dumb`):
-  `*` running, `>` count, `!` needs you, `~` late, `=` queued, `+` done.
-- Colour only on alerts (yellow late/queued, red needs-you).
+  `*` running, `>` count, `!` needs you, `~` idle or late, `=` queued, `+` done.
+- Colour only on alerts (yellow idle/late/queued, red needs-you).
   `--color=auto|always|never` (default auto: colour only when stdout is a
   terminal); statusline wiring passes `always`, because harness
   statuslines render ANSI colour through a pipe. `NO_COLOR` always wins.
   Outside a run: no output.
+
+Idle (`alert` kind `idle`): an idle job uses no CPU time and prints no
+output for `[deadlines] idle_minutes` (default 10, 0 off; Linux only). Its
+reason names what the job waits on: a lock wait and its holder (inside or
+outside the job), or each leaf process's kernel wait channel.
 
 The digest reads run state, not the agent's memory.
 
@@ -511,9 +528,15 @@ writing-plans emits a task tree (depth ≤ 3, ≤ ~7 children per node, a leaf
 cap). Each node declares `files`, `produces` and `consumes` (by symbol).
 Prose stays markdown; each task's data is one fenced `spindle-task` TOML
 block (`id`, `files`, `produces`, `consumes`, `test`, `integration_test`,
-`open_questions`, `risk`), and the preamble has one `spindle-run` block (`type`, a
+`open_questions`, `risk`, `refs`), and the preamble has one `spindle-run` block (`type`, a
 Conventional Commits type; `slug`, kebab-case, at most 5 words). Siblings,
 including top-level tasks, own disjoint files.
+`refs = ["<path>", ...]` lists the approved design references of the task
+(for example the approved mock files). Spindle passes each path verbatim to
+the implementer brief and to every reviewer brief of that task.
+`spindle plan check` reports an error for a task that writes UI paths when
+the design doc of the run records an approved mock and the task has no
+`refs`.
 Rules checked by code: leaf criteria (§4.1), unique producer per symbol
 across the whole tree (catches duplication between distant subtrees), no
 cycles, file ownership disjoint among siblings, budgets. Parents fix shared
@@ -647,10 +670,15 @@ when stuck.
 
 ### 5.3 Visual work in brainstorming
 
-Two loops before any code: a **UI mock** (wireframe; artifact or HTML; the
-human comments, the agent revises) and a **visual preview** (accurate:
-animation, redesign; browser check, then human comments, then revise). The
-approved mock or preview goes back into the design.
+Two loops before any code: a **UI mock** (wireframe; the human comments, the
+agent revises) and a **visual preview** (accurate: animation, redesign;
+browser check, then human comments, then revise). In a repo that has UI code
+with reusable components, the agent builds the mock and the preview from the
+real components of the repo (a preview route or a component story). The
+approved mock then is the start of the implementation. A standalone mock
+(artifact or HTML) is allowed only when the repo has no UI code. The approved
+mock or preview goes back into the design, and the design doc records the
+approved mock files by path.
 
 ### 5.4 UI checks after code
 
@@ -658,9 +686,16 @@ Ladders, cheapest first; tokens only where scripts cannot judge:
 
 | Tier | What | When |
 |---|---|---|
-| 0 scripted | page loads, console clean, no failed requests, key selectors present, pixel diff vs base | every UI diff; runs with the final checks |
+| 0 scripted | page loads, console clean, no failed requests, key selectors present, pixel diff vs base and, when an approved mock exists, vs a render of the mock | every UI diff; runs with the final checks |
 | 1 text | accessibility-tree snapshot read by the fast tier against acceptance | UI diff with behavioural acceptance |
 | 2 vision | cropped, downscaled screenshots of affected views, strongest tier | visual-accuracy tasks, or pixel changes outside the expected area |
+
+When an approved mock exists, UI checks compare against it. Tier 0 runs the
+pixel diff against a render of the mock, not only against base. Tier 2 gets
+the mock and the screenshots of the implementation. It lists each mismatch by
+exact value: token, radius, colour, spacing, and which component the
+implementation reused or rebuilt. A reviewer that cannot open a ref reports
+`needs-human`. It never approves from a summary.
 
 Tiers 1–2 run once after fix waves converge; re-checks are scoped to views
 mapped from the files a fix touched; tier-2 rounds capped at 3; a per-run UI
@@ -756,6 +791,12 @@ dir  = "docs/spindle"
 [status]
 return_minutes = 10                  # return digest threshold (§3.9)
 
+[deadlines]
+idle_minutes = 10                    # idle alert; 0 off; Linux only (§3.9)
+
+[capabilities]
+nested_search = true                 # read through one accessor; per-harness tables later
+
 [notify]                             # user file or SPINDLE_WEBHOOK_URL only
 webhook = ""
 
@@ -827,8 +868,13 @@ step).
   bootstrap via hooks where supported (Claude Code; Codex hook trusted once
   via `/hooks`; Cursor; OpenCode plugin); opt-in marker-fenced block in the
   project's `AGENTS.md`.
-- The installer adds one permission allow rule for `spindle *` per harness,
-  with consent.
+- The installer adds permission allow rules, with consent, only for the
+  spindle commands that act on spindle's own run state and jobs (`status`,
+  `next`, `done`, `check`, `check-ask`, `template`, `ask`, `jobs`, `doctor`
+  without `--fix`, `plan check`, `statusline`, `start`, `new`, `stop`,
+  `logs`). `spindle run` is not allowed, because
+  it runs any command; `spindle install` and `doctor --fix` edit settings.
+  The consent line lists every rule.
 - Target detection and flags follow cache-aware-status-line's installer
   (native routes follow caveman, D7): detect each CLI on PATH or by its
   settings file, honour `CLAUDE_CONFIG_DIR` / `CODEX_HOME` and per-harness
@@ -866,7 +912,7 @@ step).
 | blocking stop hook | invariant 1 plus skill text |
 | session-start injection | skill descriptions + AGENTS.md block |
 | sandbox / network | state in `.spindle/`; network steps emitted as "needs approval" with the exact command |
-| permission prompts | one `spindle *` allow rule |
+| permission prompts | allow rules for spindle commands except `run`, `install` and `doctor --fix` |
 | harness-owned worktree / detached HEAD | no branch creation; hand branch/PR to the harness UI |
 | artifacts | plain HTML file |
 | browser | §5.5 ladder |

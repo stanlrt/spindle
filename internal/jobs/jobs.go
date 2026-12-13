@@ -56,18 +56,19 @@ var Admit func(ctx context.Context, j *Job) error
 // usage and ExitCode are recorded, and only when the child ran (PID > 0): a
 // job that was denied, stopped while queued, or failed to start has no cost to
 // record. A panic in it is recovered, and a call that
-// runs longer than onExitWait is abandoned, so it never blocks recording.
+// runs longer than hookWait is abandoned, so it never blocks recording.
 var OnExit func(j *Job)
 
 // startHook, when non-nil, is called by Start while it holds the job lock,
 // after the supervisor started and before its pid is recorded. Tests only.
 var startHook func(jobsDir, id string)
 
-// onExitWait bounds how long the supervisor waits for OnExit.
-const onExitWait = 2 * time.Second
+// hookWait bounds how long the supervisor waits for OnExit or OnIdle.
+// Tests lower it.
+var hookWait = 2 * time.Second
 
-// onExitLog receives the message for a panic in OnExit.
-var onExitLog io.Writer = os.Stderr
+// hookLog receives the message for a panic in OnExit, OnIdle or IdleAfter.
+var hookLog io.Writer = os.Stderr
 
 func defaultSupervisorCommand(jobsDir, id string) (*exec.Cmd, error) {
 	exe, err := os.Executable()
@@ -124,6 +125,9 @@ type Job struct {
 	// Parent names the alive job this job was started from (a nested
 	// `spindle run`), as "<id>@<run token>"; empty for a top-level job.
 	Parent string `json:"parent,omitempty"`
+	// Idle is set while the job's processes have been quiet for IdleAfter,
+	// and cleared when they act again or the job ends.
+	Idle *IdleState `json:"idle,omitempty"`
 }
 
 // Start records a new job, starts its supervisor detached and returns at once.
@@ -229,29 +233,36 @@ func Supervise(ctx context.Context, jobsDir, id string) int {
 	}
 	if OnExit != nil {
 		if job, err := Get(jobsDir, id); err == nil && job.Ended != nil && job.PID > 0 {
-			callOnExit(job)
+			callHook("OnExit", OnExit, job)
 		}
 	}
 	return code
 }
 
-// callOnExit runs OnExit on a copy of job. It recovers a panic and gives up
-// after onExitWait, so the supervisor can always finish.
-func callOnExit(job Job) {
+// callHook runs the hook fn, named name in a panic message, on a copy of
+// job. It recovers a panic and gives up after hookWait, so the supervisor
+// can always finish.
+func callHook(name string, fn func(*Job), job Job) {
+	select {
+	case <-callHookAsync(name, fn, job):
+	case <-time.After(hookWait):
+	}
+}
+
+// callHookAsync starts fn on a copy of job in its own goroutine, recovering
+// a panic, and returns a channel closed when the call returns.
+func callHookAsync(name string, fn func(*Job), job Job) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		defer func() {
 			if r := recover(); r != nil {
-				fmt.Fprintf(onExitLog, "spindle: OnExit panicked for %s: %v\n", job.ID, r)
+				fmt.Fprintf(hookLog, "spindle: %s panicked for %s: %v\n", name, job.ID, r)
 			}
 		}()
-		OnExit(&job)
+		fn(&job)
 	}()
-	select {
-	case <-done:
-	case <-time.After(onExitWait):
-	}
+	return done
 }
 
 // appendLog adds one line to an existing log file. A missing log is skipped.
@@ -329,11 +340,13 @@ func supervise(ctx context.Context, jobsDir, id string) (int, error) {
 		stats = newScopeStats(cmd.Process.Pid, unit)
 	}
 	stopSampler := startSupervisorSampler(os.Getpid(), id, stats)
+	stopIdle := startIdleWatch(jobsDir, id, os.Getpid(), job.Log)
 	stopReaper := func() {}
 	if supervisorAdopts {
 		stopReaper = startReaper(cmd.Process.Pid)
 	}
 	waitErr := cmd.Wait()
+	stopIdle()
 	stopReaper()
 	var leftovers []ProcRef
 	if supervisorAdopts {

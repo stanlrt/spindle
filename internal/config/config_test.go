@@ -92,11 +92,11 @@ func TestDefaultsLoad(t *testing.T) {
 	if cfg.Thresholds != wantThresholds {
 		t.Errorf("Thresholds = %+v, want %+v", cfg.Thresholds, wantThresholds)
 	}
-	if cfg.Deadlines != (Deadlines{AgentMinutes: 30, JobMinutes: 20, QueueMinutes: 30}) {
+	if cfg.Deadlines != (Deadlines{AgentMinutes: 30, JobMinutes: 20, QueueMinutes: 30, IdleMinutes: 10}) {
 		t.Errorf("Deadlines = %+v", cfg.Deadlines)
 	}
-	if cfg.Capabilities != (Capabilities{}) {
-		t.Errorf("Capabilities = %+v, want all false", cfg.Capabilities)
+	if cfg.Capabilities != (Capabilities{NestedSearch: true}) {
+		t.Errorf("Capabilities = %+v, want only nested_search true", cfg.Capabilities)
 	}
 	if cfg.Review.ContextCap != 400 {
 		t.Errorf("ContextCap = %d, want 400", cfg.Review.ContextCap)
@@ -357,7 +357,7 @@ func TestValidation(t *testing.T) {
 func TestQueueMinutesRepoLayer(t *testing.T) {
 	setUser(t, "")
 	cfg, _ := mustLoad(t, repoWith(t, "[deadlines]\nqueue_minutes = 45\n"))
-	if want := (Deadlines{AgentMinutes: 30, JobMinutes: 20, QueueMinutes: 45}); cfg.Deadlines != want {
+	if want := (Deadlines{AgentMinutes: 30, JobMinutes: 20, QueueMinutes: 45, IdleMinutes: 10}); cfg.Deadlines != want {
 		t.Errorf("Deadlines = %+v, want %+v", cfg.Deadlines, want)
 	}
 }
@@ -627,5 +627,123 @@ func TestDefaultsDefineSchemaClass(t *testing.T) {
 		if _, ok := cfg.Classes[class]; !ok {
 			t.Errorf("default classes lack %q", class)
 		}
+	}
+}
+
+func writeUser(t *testing.T, body string) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", home)
+	user := filepath.Join(home, "spindle", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(user), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(user, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return user
+}
+
+func TestIdleMinutesDefault(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	cfg, _, err := Load(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Deadlines.IdleMinutes != 10 {
+		t.Fatalf("IdleMinutes = %d, want 10", cfg.Deadlines.IdleMinutes)
+	}
+}
+
+func TestStatuslineWrappedUserOnly(t *testing.T) {
+	body := "# keep me\n[[statusline.wrapped]]\nsettings = \"/h/a.json\"\ncommand = \"old\"\n\n" +
+		"[[statusline.wrapped]]\nsettings = \"/h/a.json\"\ncommand = \"node /h/line.js\"\n"
+	user := writeUser(t, body)
+	repo := t.TempDir()
+	if _, _, err := Load(repo); err != nil {
+		t.Fatal(err)
+	}
+	got, err := UserStatusline()
+	want := []WrappedStatusline{{Settings: "/h/a.json", Command: "old"}, {Settings: "/h/a.json", Command: "node /h/line.js"}}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("UserStatusline = %+v, %v", got, err)
+	}
+	if p, _ := UserFile(); p != user {
+		t.Fatalf("UserFile = %q, want %q", p, user)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "spindle.toml"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Load(repo); err == nil || !strings.Contains(err.Error(), "statusline: user config only") {
+		t.Fatalf("repo statusline err = %v", err)
+	}
+}
+
+func TestUserStatuslineIgnoresBrokenRepo(t *testing.T) {
+	writeUser(t, "[[statusline.wrapped]]\nsettings = \"/h/a.json\"\ncommand = \"x\"\n")
+	repo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repo, "spindle.toml"), []byte("not = [valid"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := UserStatusline(); err != nil || len(got) != 1 {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+}
+
+func TestUserStatuslineMissingFile(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if got, err := UserStatusline(); err != nil || got != nil {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+}
+
+func TestStatuslineWrappedValidation(t *testing.T) {
+	for _, tc := range []struct{ body, want string }{
+		{"[[statusline.wrapped]]\nsettings = \"rel.json\"\ncommand = \"x\"\n", "statusline.wrapped[0]: settings must be an absolute path"},
+		{"[[statusline.wrapped]]\nsettings = \"/a.json\"\ncommand = \"\"\n", "statusline.wrapped[0]: command is empty"},
+		{"[deadlines]\nidle_minutes = -1\n", "deadlines.idle_minutes must be >= 0"},
+	} {
+		writeUser(t, tc.body)
+		if _, _, err := Load(t.TempDir()); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("body %q: err = %v, want %q", tc.body, err, tc.want)
+		}
+	}
+	writeUser(t, "[[statusline.wrapped]]\nsettings = \"rel.json\"\ncommand = \"x\"\n")
+	if _, err := UserStatusline(); err == nil || !strings.Contains(err.Error(), "statusline.wrapped[0]: settings must be an absolute path") {
+		t.Errorf("UserStatusline err = %v", err)
+	}
+}
+
+func TestHarnessCapsNestedSearch(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	repo := t.TempDir()
+	cfg, _, err := Load(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.HarnessCaps(cfg.Harness).NestedSearch {
+		t.Fatal("default NestedSearch is false")
+	}
+	if err := os.WriteFile(filepath.Join(repo, "spindle.toml"), []byte("[capabilities]\nnested_search = false\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, _, err = Load(repo); err != nil || cfg.HarnessCaps(cfg.Harness).NestedSearch {
+		t.Fatalf("explicit false ignored: %v", err)
+	}
+}
+
+func TestWrappedCommandLastMatch(t *testing.T) {
+	setUser(t, "[[statusline.wrapped]]\nsettings = \"/h/a.json\"\ncommand = \"old\"\n\n"+
+		"[[statusline.wrapped]]\nsettings = \"/h/b.json\"\ncommand = \"other\"\n\n"+
+		"[[statusline.wrapped]]\nsettings = \"/h/a.json\"\ncommand = \"new\"\n")
+	if cmd, ok, err := WrappedCommand("/h/a.json"); cmd != "new" || !ok || err != nil {
+		t.Fatalf("a: %q %v %v", cmd, ok, err)
+	}
+	if _, ok, err := WrappedCommand("/h/c.json"); ok || err != nil {
+		t.Fatalf("c: %v %v", ok, err)
+	}
+	setUser(t, "[[statusline.wrapped]\n")
+	if _, ok, err := WrappedCommand("/h/a.json"); ok || err == nil {
+		t.Fatalf("broken file: %v %v", ok, err)
 	}
 }

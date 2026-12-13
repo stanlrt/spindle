@@ -41,6 +41,12 @@ type layer struct {
 	Prices       map[string]model.Price    `toml:"prices"`
 	Artifacts    workspace.Artifacts       `toml:"artifacts"`
 	Processes    Processes                 `toml:"processes"`
+	Statusline   layerStatusline           `toml:"statusline"`
+}
+
+// layerStatusline decodes [[statusline.wrapped]].
+type layerStatusline struct {
+	Wrapped []WrappedStatusline `toml:"wrapped"`
 }
 
 // layerEscalation decodes [escalation]. Tags stay strings until apply checks
@@ -78,7 +84,7 @@ func Load(repoRoot string) (*Config, []Source, error) {
 		return nil, nil, err
 	}
 
-	user, err := userConfigPath()
+	user, err := UserFile()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -102,7 +108,10 @@ func Load(repoRoot string) (*Config, []Source, error) {
 	return c, sources(chosen), nil
 }
 
-func userConfigPath() (string, error) {
+// UserFile returns the path of the user config file:
+// $XDG_CONFIG_HOME/spindle/config.toml, falling back to
+// ~/.config/spindle/config.toml.
+func UserFile() (string, error) {
 	dir := os.Getenv("XDG_CONFIG_HOME")
 	if dir == "" {
 		home, err := os.UserHomeDir()
@@ -112,6 +121,62 @@ func userConfigPath() (string, error) {
 		dir = filepath.Join(home, ".config")
 	}
 	return filepath.Join(dir, "spindle", "config.toml"), nil
+}
+
+// WrappedCommand returns the command of the last user-file
+// [[statusline.wrapped]] entry for settings. ok is false when there is none;
+// err is the error reading the user file.
+func WrappedCommand(settings string) (command string, ok bool, err error) {
+	entries, err := UserStatusline()
+	if err != nil {
+		return "", false, err
+	}
+	for i := len(entries) - 1; i >= 0; i-- {
+		if entries[i].Settings == settings {
+			return entries[i].Command, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+// UserStatusline returns the [[statusline.wrapped]] entries of the user file
+// in file order; readers take the last match. A missing file returns nil, nil.
+// It reads no other layer and ignores every other key (Load checks those).
+func UserStatusline() ([]WrappedStatusline, error) {
+	path, err := UserFile()
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("config: read %s: %w", path, err)
+	}
+	var l struct {
+		Statusline layerStatusline `toml:"statusline"`
+	}
+	if _, err := toml.Decode(string(data), &l); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if err := checkWrapped(l.Statusline.Wrapped); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return l.Statusline.Wrapped, nil
+}
+
+// checkWrapped validates [[statusline.wrapped]] entries.
+func checkWrapped(entries []WrappedStatusline) error {
+	for i, e := range entries {
+		if !filepath.IsAbs(e.Settings) {
+			return fmt.Errorf("statusline.wrapped[%d]: settings must be an absolute path", i)
+		}
+		if e.Command == "" {
+			return fmt.Errorf("statusline.wrapped[%d]: command is empty", i)
+		}
+	}
+	return nil
 }
 
 func sources(chosen map[srcKey]string) []Source {
@@ -127,7 +192,8 @@ func sources(chosen map[srcKey]string) []Source {
 
 // applyData decodes one layer, merges it into c, rejects keys nothing
 // consumed, and validates the merged result. user is true only for the user
-// file layer, the one layer allowed to set [processes] and machine.systemd_scope.
+// file layer, the one layer allowed to set [processes], machine.systemd_scope
+// and [statusline].
 func (c *Config) applyData(name string, data []byte, chosen map[srcKey]string, user bool) error {
 	var l layer
 	md, err := toml.Decode(string(data), &l)
@@ -159,6 +225,12 @@ func (c *Config) apply(name string, l *layer, md *toml.MetaData, chosen map[srcK
 	}
 	if !user && md.IsDefined("machine", "systemd_scope") {
 		return errors.New("machine.systemd_scope: user config only")
+	}
+	if !user && md.IsDefined("statusline") {
+		return errors.New("statusline: user config only")
+	}
+	if err := checkWrapped(l.Statusline.Wrapped); err != nil {
+		return err
 	}
 	pick(md, &c.Harness, l.Harness, "harness")
 
@@ -217,6 +289,7 @@ func (c *Config) apply(name string, l *layer, md *toml.MetaData, chosen map[srcK
 	pick(md, &c.Deadlines.AgentMinutes, l.Deadlines.AgentMinutes, "deadlines", "agent_minutes")
 	pick(md, &c.Deadlines.JobMinutes, l.Deadlines.JobMinutes, "deadlines", "job_minutes")
 	pick(md, &c.Deadlines.QueueMinutes, l.Deadlines.QueueMinutes, "deadlines", "queue_minutes")
+	pick(md, &c.Deadlines.IdleMinutes, l.Deadlines.IdleMinutes, "deadlines", "idle_minutes")
 
 	pick(md, &c.Machine.MinFreeMB, l.Machine.MinFreeMB, "machine", "min_free_mb")
 	pick(md, &c.Machine.MaxCPUPressure, l.Machine.MaxCPUPressure, "machine", "max_cpu_pressure")
@@ -355,6 +428,9 @@ func (c *Config) validate() error {
 
 	if c.Deadlines.QueueMinutes <= 0 {
 		return fmt.Errorf("deadlines.queue_minutes must be positive, got %d", c.Deadlines.QueueMinutes)
+	}
+	if c.Deadlines.IdleMinutes < 0 {
+		return fmt.Errorf("deadlines.idle_minutes must be >= 0, got %d", c.Deadlines.IdleMinutes)
 	}
 	if v := c.Machine.MinFreeMB; v != nil && *v <= 0 {
 		return fmt.Errorf("machine.min_free_mb must be positive, got %d", *v)

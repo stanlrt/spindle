@@ -185,7 +185,7 @@ day. **L** is 1.5–4M tokens and 1–3 days. These are guesses scaled from
 | 2 | **statechart** PR, staged (section 6) | L | R1 | **spindle** |
 | 2b | **skills-rest** PR: brainstorming, finishing, debugging and TDD ports | M | R1 | spindle, separate worktree, parallel with 2 |
 | 3 | **forge-github** PR: GitHub and `none` adapters (PR from template, CI by SHA, comments), wired into finishing | M | 2b | spindle |
-| 4 | **harness-codex-agy** PR: adapters, installer routes, hooks or fallbacks, minimal `spindle init` (gates detection), smoke tests | M–L | 2, 3 | spindle |
+| 4 | **harness-codex-agy** PR: adapters, installer routes, hooks or fallbacks, minimal `spindle init` (gates detection), smoke tests, enable Codex nested subagents (`max_depth = 2`: per-invocation `-c` override where spindle starts Codex, else the narrowest Codex config scope with a printed notice and a `doctor` revert; verify project-scope support first; bench token cost vs context saved) | M–L | 2, 3 | spindle |
 | R2 | **Ready**: Claude Code, Codex and agy; GitHub; shared tree | – | 4 | – |
 | 5+ | Post-ready (section 5) | – | R2 | spindle |
 
@@ -483,7 +483,7 @@ commands and carry over as they are.
   4. Claude Code wiring: a Stop hook that calls `spindle check`, a PreToolUse
      hook on the blocking question tool that calls `spindle check-ask`, a
      SessionStart bootstrap, `statusLine` calling `spindle statusline`, and
-     the `spindle *` allow rule. Disable `superpowers-custom` for that repo.
+     the spindle allow rules (every command except `run`, `install` and `doctor --fix`). Disable `superpowers-custom` for that repo.
   5. A hand-written `.spindle/spindle.toml` with the gates
      (`scripts/check.sh`), `resume = true`, `advisor = true` (only after a
      real advisor call has worked), and the path override from decision 7.5.
@@ -507,4 +507,6 @@ commands and carry over as they are.
 1. "Ready" = Claude Code + Codex + agy (users move between them as models ship). Claude Code alone = R1.
 2. Remote-VM executor: needed ASAP (target next day), own PR, built with spindle itself (dogfood: controller drives `spindle next/done` on the engine, fork templates as stopgap until the R1 skills land). Worktree executor after.
 3. Fuzzer (randomized invariant testing of Decide/Apply) as its own PR, then the staged statechart without the job lifecycle (A2 separate).
-4. Opus start rung for internal/{engine,graph,jobs} (config path override).
+4. Strong-tier start rung (Opus on Claude Code) for internal/{engine,graph,jobs} (config path override).
+5. Harness primitives only: spindle uses a harness's basic primitives (start an agent, hooks, statusline) and never its orchestration features (Claude Code Workflows, subagent worktree isolation, ultrareview) as transport or gates. Reason: asymmetry across harnesses, and their internals (resume, retry, base branch) are opaque. Users may still wrap such tools in their own merge-gate helpers.
+6. UI fidelity (user incident 2026-12-14: throwaway HTML mock plus lossy controller summary cost 2 hours): (a) in a repo with a component library, the approved mock is built from the real components (preview route or story); HTML-only mocks only when the repo has no UI code; (b) task blocks carry `refs = [...]` (approved mock files) passed verbatim by path to implementer and reviewer briefs; `plan check` fails a UI task without refs when the run has an approved mock; (c) UI checks compare against the approved mock (tier 0 pixel diff vs the mock render; tier 2 reviewer lists exact-value mismatches: tokens, radii, colours, reused components). Spec §5.3/§5.4 amendment now; code in a UI PR after forges.

@@ -1,0 +1,354 @@
+package claudecode
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func env(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+
+func TestSettingsPath(t *testing.T) {
+	if got := SettingsPath(env(nil), "/h"); got != "/h/.claude/settings.json" {
+		t.Fatal(got)
+	}
+	if got := SettingsPath(env(map[string]string{"CLAUDE_CONFIG_DIR": "/alt"}), "/h"); got != "/alt/settings.json" {
+		t.Fatal(got)
+	}
+	got := SettingsFiles(env(nil), "/h", "/repo")
+	want := []string{"/h/.claude/settings.json", "/repo/.claude/settings.json", "/repo/.claude/settings.local.json"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatal(got)
+	}
+	if got := SettingsFiles(env(nil), "/h", ""); len(got) != 1 {
+		t.Fatal(got)
+	}
+}
+
+func TestEditKeepsOrderAndUnknownKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	src := `{"zeta": 1, "permissions": {"deny": ["x"], "allow": ["Read"]}, "statusLine": {"type": "command", "command": "node a.js", "padding": 0}, "alpha": {"b": 2}}`
+	os.WriteFile(path, []byte(src), 0o644)
+	s, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.AddAllow(testRule)
+	s.AddAllow(testRule)
+	s.SetStatusLineCommand("/bin/spindle statusline")
+	if !s.SetStatusLineRefresh(DefaultRefreshSeconds) || s.SetStatusLineRefresh(30) {
+		t.Error("refresh not set once")
+	}
+	if !s.ShowsSpindle("/bin/spindle") || !s.ShowsSpindle("/other/spindle") || !s.ShowsSpindle("") {
+		t.Error("ShowsSpindle wrong")
+	}
+	if s.UnsetStatusLineRefresh(30) {
+		t.Error("removed a refresh that differs")
+	}
+	if err := s.Save(); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(path)
+	out := string(b)
+	for _, want := range []string{`"Bash(spindle status *)"`, `"command": "/bin/spindle statusline"`, `"padding": 0`, `"deny"`, `"refreshInterval": 15`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %s in\n%s", want, out)
+		}
+	}
+	if strings.Count(out, "Bash(spindle status *)") != 1 {
+		t.Error("allow rule added twice")
+	}
+	if strings.Index(out, `"zeta"`) > strings.Index(out, `"alpha"`) {
+		t.Error("top-level order changed")
+	}
+	if strings.Index(out, `"deny"`) > strings.Index(out, `"allow"`) || !strings.HasSuffix(out, "}\n") {
+		t.Errorf("nested order or newline wrong:\n%s", out)
+	}
+	s2, _ := Load(path)
+	if typ, cmd, ok := s2.StatusLine(); !ok || typ != "command" || cmd != "/bin/spindle statusline" {
+		t.Fatal(typ, cmd, ok)
+	}
+}
+
+func TestMissingFileAndBadFile(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Load(filepath.Join(dir, "none.json"))
+	if err != nil || s.HasAllow(testRule) {
+		t.Fatal(err)
+	}
+	bad := filepath.Join(dir, "bad.json")
+	os.WriteFile(bad, []byte(`[1]`), 0o644)
+	if _, err := Load(bad); err == nil || !strings.Contains(err.Error(), bad) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestHarnessStrings(t *testing.T) {
+	if DisableHint("x@y") != "claude plugin disable x@y" ||
+		strings.Join(MarketplaceAddArgs("/src"), " ") != "plugin marketplace add /src" ||
+		strings.Join(InstallArgs(), " ") != "plugin install spindle@spindle" {
+		t.Fatal("harness strings changed")
+	}
+	path := filepath.Join(t.TempDir(), "s.json")
+	if err := os.WriteFile(path, []byte(`{"statusLine":{"type":"command","command":"'/a b/spindle' statusline","refreshInterval":15}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := Load(path)
+	if !s.ShowsSpindle("/a b/spindle") || !s.UnsetStatusLineRefresh(DefaultRefreshSeconds) {
+		t.Fatal("quoted exe or unset failed")
+	}
+	if _, ok := s.StatusLineRefresh(); ok {
+		t.Fatal("refresh still set")
+	}
+}
+
+func TestEnabledPlugins(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.json")
+	os.WriteFile(path, []byte(`{"enabledPlugins":{"a@b":true,"c@d":false}}`), 0o644)
+	s, _ := Load(path)
+	if got := s.EnabledPlugins(); !reflect.DeepEqual(got, map[string]bool{"a@b": true, "c@d": false}) {
+		t.Fatal(got)
+	}
+}
+
+func TestLegacyKeys(t *testing.T) {
+	got := LegacyKeys(map[string]bool{
+		"superpowers-custom@superpowers-custom": true, "superpowers@official": true,
+		"superpowers-custom@synced": false, "superpowers-extra@x": true, "spindle@spindle": true,
+	})
+	want := []string{"superpowers-custom@superpowers-custom", "superpowers@official"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatal(got)
+	}
+}
+
+func TestSessionDir(t *testing.T) {
+	d := t.TempDir()
+	if got, ok := SessionDir([]byte(`{"cwd":"/nope","workspace":{"current_dir":"` + d + `"}}`)); !ok || got != d {
+		t.Fatal(got, ok)
+	}
+	if got, ok := SessionDir([]byte(`{"cwd":"` + d + `"}`)); !ok || got != d {
+		t.Fatal(got, ok)
+	}
+	for _, in := range []string{``, `not json`, `{"cwd":"rel"}`, `{"cwd":"/does/not/exist"}`} {
+		if _, ok := SessionDir([]byte(in)); ok {
+			t.Errorf("%q accepted", in)
+		}
+	}
+}
+
+func TestAddAllowKeepsExistingBytes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.json")
+	os.WriteFile(path, []byte(`{"permissions":{"allow":["Bash(a && b > c)"]}}`), 0o644)
+	s, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.AddAllow("Bash(x && y)")
+	if err := s.Save(); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(path)
+	if !strings.Contains(string(b), `"Bash(a && b > c)"`) || !strings.Contains(string(b), `"Bash(x && y)"`) {
+		t.Fatalf("escaped:\n%s", b)
+	}
+}
+
+func TestSaveKeepsModeNewFile0644(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "s.json")
+	os.WriteFile(path, []byte(`{}`), 0o600)
+	s, _ := Load(path)
+	s.AddAllow(testRule)
+	if err := s.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	} else if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("mode %v", fi.Mode().Perm())
+	}
+	np := filepath.Join(dir, "new.json")
+	n, _ := Load(np)
+	n.AddAllow(testRule)
+	if err := n.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(np); err != nil {
+		t.Fatal(err)
+	} else if fi.Mode().Perm() != 0o644 {
+		t.Fatalf("new mode %v", fi.Mode().Perm())
+	}
+}
+
+func TestDuplicateKeysActOnLast(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.json")
+	os.WriteFile(path, []byte(`{"permissions":{"allow":["A"]},"permissions":{"allow":["B"]}}`), 0o644)
+	s, _ := Load(path)
+	if s.HasAllow("A") || !s.HasAllow("B") {
+		t.Fatal("did not read the last copy")
+	}
+	s.AddAllow("C")
+	s.Save()
+	b, _ := os.ReadFile(path)
+	if !strings.Contains(string(b), `"A"`) || strings.Count(string(b), `"C"`) != 1 {
+		t.Fatalf("%s", b)
+	}
+	s2, _ := Load(path)
+	if !s2.HasAllow("C") || s2.HasAllow("A") {
+		t.Fatal("edit hit the wrong copy")
+	}
+}
+
+func TestLoadRejectsWrongTypes(t *testing.T) {
+	for _, src := range []string{`{"permissions":[]}`, `{"permissions":{"allow":"Read"}}`, `{"statusLine":"x"}`, `{"enabledPlugins":1}`} {
+		path := filepath.Join(t.TempDir(), "s.json")
+		os.WriteFile(path, []byte(src), 0o644)
+		if _, err := Load(path); err == nil || !strings.Contains(err.Error(), path) {
+			t.Errorf("%s: err = %v", src, err)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "s.json")
+	os.WriteFile(path, []byte(`{"permissions":null,"statusLine":null}`), 0o644)
+	if _, err := Load(path); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSaveThroughSymlinkKeepsLink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "dotfiles", "settings.json")
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "settings.json")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skip("symlinks unsupported:", err)
+	}
+	s, err := Load(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.AddAllow(testRule)
+	if err := s.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("link replaced: %v %v", fi, err)
+	}
+	b, _ := os.ReadFile(target)
+	if !strings.Contains(string(b), testRule) {
+		t.Fatalf("target not updated:\n%s", b)
+	}
+	if fi, err := os.Stat(target); err != nil {
+		t.Fatal(err)
+	} else if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("target mode %v", fi.Mode().Perm())
+	}
+	if s.Path != link {
+		t.Fatalf("Path changed to %s", s.Path)
+	}
+}
+
+func TestSaveDanglingSymlinkErrors(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(dir, "settings.json")
+	missing := filepath.Join(dir, "gone", "settings.json")
+	if err := os.Symlink(missing, link); err != nil {
+		t.Skip("symlinks unsupported:", err)
+	}
+	s, err := Load(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.AddAllow(testRule)
+	if err := s.Save(); err == nil || !strings.Contains(err.Error(), link) {
+		t.Fatalf("err = %v", err)
+	}
+	if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("link replaced: %v %v", fi, err)
+	}
+	if _, err := os.Stat(missing); !os.IsNotExist(err) {
+		t.Fatalf("target created: %v", err)
+	}
+}
+
+// testRule is a permission rule for the generic allow-list tests.
+const testRule = "Bash(spindle status *)"
+
+func TestAllowRulesPinned(t *testing.T) {
+	want := []string{
+		"Bash(spindle status *)",
+		"Bash(spindle next *)",
+		"Bash(spindle done *)",
+		"Bash(spindle check *)",
+		"Bash(spindle check-ask *)",
+		"Bash(spindle template *)",
+		"Bash(spindle ask *)",
+		"Bash(spindle jobs *)",
+		"Bash(spindle doctor)",
+		"Bash(spindle plan check *)",
+		"Bash(spindle statusline *)",
+		"Bash(spindle start *)",
+		"Bash(spindle new *)",
+		"Bash(spindle stop *)",
+		"Bash(spindle logs *)",
+	}
+	if !reflect.DeepEqual(AllowRules, want) {
+		t.Fatalf("AllowRules = %q", AllowRules)
+	}
+	for _, r := range AllowRules {
+		for _, banned := range []string{"Bash(spindle *)", "Bash(spindle run", "Bash(spindle install", "Bash(spindle doctor *)"} {
+			if strings.HasPrefix(r, banned) {
+				t.Errorf("rule %q starts with %q", r, banned)
+			}
+		}
+	}
+}
+
+func TestSettingsPathAbsolute(t *testing.T) {
+	t.Chdir(t.TempDir())
+	cwd, _ := os.Getwd()
+	got := SettingsPath(func(k string) string {
+		if k == "CLAUDE_CONFIG_DIR" {
+			return "cc"
+		}
+		return ""
+	}, "/h")
+	if want := filepath.Join(cwd, "cc", "settings.json"); got != want {
+		t.Fatalf("SettingsPath = %q, want %q", got, want)
+	}
+	if got := SettingsPath(func(string) string { return "" }, "/h"); got != "/h/.claude/settings.json" {
+		t.Fatalf("default = %q", got)
+	}
+}
+
+func TestShowsSpindleByBinaryName(t *testing.T) {
+	for _, tc := range []struct {
+		cmd, exe string
+		want     bool
+	}{
+		{"'/old/dir/spindle' statusline --wrapped --settings '/s'", "/new/spindle", true},
+		{"/a/spindle statusline", "", true},
+		{"/a/mytool statusline", "/new/mytool", true},
+		{"/a/mytool statusline", "/new/spindle", false},
+		{"node /h/line.js statusline", "", false},
+		{"node /h/line.js", "/x/spindle", false},
+		{"'/a b/spindle' statusline", "", true},
+		{"spindle-other statusline", "", false},
+	} {
+		path := filepath.Join(t.TempDir(), "s.json")
+		b, _ := json.Marshal(map[string]any{"statusLine": map[string]any{"type": "command", "command": tc.cmd}})
+		os.WriteFile(path, b, 0o644)
+		s, _ := Load(path)
+		if got := s.ShowsSpindle(tc.exe); got != tc.want {
+			t.Errorf("ShowsSpindle(%q) on %q = %v, want %v", tc.exe, tc.cmd, got, tc.want)
+		}
+	}
+}

@@ -207,6 +207,8 @@ func (w *walker) emit(a Action) {
 			if w.in.JobState[j.ID] == jobs.StateQueued {
 				w.queued = append(w.queued, Alert{Kind: AlertQueued, Step: id, Reason: j.QueueReason})
 				w.wait(fmt.Sprintf("%s: queued (%s)", id, j.QueueReason))
+			} else if j.Idle != nil {
+				w.wait(fmt.Sprintf("%s: job %s running (idle: %s)", id, j.ID, idleWaitsOn(j.Idle)))
 			} else {
 				w.wait(fmt.Sprintf("%s: job %s running", id, j.ID))
 			}
@@ -287,9 +289,9 @@ func (w *walker) coversTask(id, task model.TaskID) bool {
 	return false
 }
 
-// alert returns the most urgent nested state: needs-you, then late, then
-// queued; within a kind the first by step id. It reads the walker's state,
-// so it runs before result drops Waiting.
+// alert returns the most urgent nested state: needs-you, then idle, then
+// late, then queued; within a kind the first by step id. It reads the
+// walker's state, so it runs before result drops Waiting.
 func (w *walker) alert() *Alert {
 	var all []Alert
 	add := func(id, reason string) {
@@ -307,8 +309,13 @@ func (w *walker) alert() *Alert {
 			}
 		}
 	}
+	for _, j := range w.in.Jobs {
+		if w.in.JobAlive[j.ID] && j.Idle != nil {
+			all = append(all, IdleAlert(j))
+		}
+	}
 	all = append(all, w.queued...)
-	rank := map[string]int{AlertNeedsYou: 0, AlertLate: 1, AlertQueued: 2}
+	rank := map[string]int{AlertNeedsYou: 0, AlertIdle: 1, AlertLate: 2, AlertQueued: 3}
 	best := -1
 	for i, a := range all {
 		if best < 0 || rank[a.Kind] < rank[all[best].Kind] || (a.Kind == all[best].Kind && a.Step < all[best].Step) {
@@ -319,6 +326,35 @@ func (w *walker) alert() *Alert {
 		return nil
 	}
 	return &all[best]
+}
+
+// IdleAlert is the idle alert for job j. Its step is the job's step, else
+// "job-<id>"; it is set even when j is not idle, so a caller can clear the
+// alert by step. The supervisor patch and the pass both build it here.
+func IdleAlert(j jobs.Job) Alert {
+	step := j.Step
+	if step == "" {
+		step = "job-" + j.ID
+	}
+	return Alert{Kind: AlertIdle, Step: step, Reason: IdleReason(j)}
+}
+
+// IdleReason is the alert reason for an idle job: when it went quiet (UTC)
+// and what its processes wait on. It is "" for a job that is not idle.
+func IdleReason(j jobs.Job) string {
+	if j.Idle == nil {
+		return ""
+	}
+	return fmt.Sprintf("job %s idle since %s: %s", j.ID, j.Idle.Since.UTC().Format("15:04"), idleWaitsOn(j.Idle))
+}
+
+// idleWaitsOn is what an idle job waits on, or a fallback when the sample
+// named nothing.
+func idleWaitsOn(s *jobs.IdleState) string {
+	if s.WaitsOn == "" {
+		return "no CPU or output"
+	}
+	return s.WaitsOn
 }
 
 // alertKind classifies a step that is ready or running; "" means it raises
@@ -884,6 +920,39 @@ func (w *walker) lastFixEnd() time.Time {
 	return last
 }
 
+// PendingWaves lists the finished final fix waves, done or blocked, that
+// ended after the latest finished final commit, in wave order. Their edits
+// are not committed yet: the next final commit holds them all.
+func PendingWaves(run *state.RunState) []string {
+	var last time.Time
+	for id, r := range run.Steps {
+		if !state.Archived(id) && strings.HasPrefix(id, "final/commit-") && r.State == state.StepDone && r.Ended.After(last) {
+			last = r.Ended
+		}
+	}
+	type wave struct {
+		id string
+		n  int
+	}
+	var waves []wave
+	for id, r := range run.Steps {
+		if state.Archived(id) || r.State != state.StepDone || !r.Ended.After(last) {
+			continue
+		}
+		var n int
+		if _, err := fmt.Sscanf(id, "final/fix-%d", &n); err != nil || id != fmt.Sprintf("final/fix-%d", n) {
+			continue
+		}
+		waves = append(waves, wave{id, n})
+	}
+	sort.Slice(waves, func(i, j int) bool { return waves[i].n < waves[j].n })
+	out := make([]string, len(waves))
+	for i, wv := range waves {
+		out[i] = wv.id
+	}
+	return out
+}
+
 // fixDone reports a finished writer record that did the work: done or
 // done-with-concerns, not a blocked one.
 func fixDone(r *state.StepRecord) bool {
@@ -959,11 +1028,14 @@ func (w *walker) finalStage() {
 		w.wave(append(inputs, run.MinorFindings...), "")
 		return
 	}
-	if run.FixWaves >= 1 && !w.isDone(fmt.Sprintf("final/commit-%d", run.FixWaves)) {
+	// One commit holds every wave since the last final commit, done or
+	// blocked, once the re-reviews pass. It is named after the latest wave.
+	if waves := PendingWaves(run); len(waves) > 0 {
 		if w.reviewsPassed() {
 			w.phase = RunGates // the wave a gate failure started
 		}
-		w.emit(w.auto(fmt.Sprintf("final/commit-%d", run.FixWaves), "commit", ""))
+		last := waves[len(waves)-1]
+		w.emit(w.auto("final/commit-"+strings.TrimPrefix(last, "final/fix-"), "commit", ""))
 		return
 	}
 

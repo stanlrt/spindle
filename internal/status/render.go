@@ -183,6 +183,8 @@ func alertLine(a *Alert, t tier, g glyphs, width int) (string, string) {
 		glyph, long, short, color = g.late, "chase", "late", ansiYellow
 	case graph.AlertQueued:
 		glyph, long, short, color = g.queued, "queued", friendly(a.Step, false), ansiYellow
+	case graph.AlertIdle:
+		glyph, long, short, color = g.late, "idle", "idle", ansiYellow
 	default:
 		long, short = ascii(a.Kind), ascii(a.Kind)
 	}

@@ -1,0 +1,347 @@
+// Package install implements `spindle install`: it plans every change to the
+// user's harness settings, prints each one, and applies them only with consent.
+package install
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/stanlrt/spindle/internal/cli"
+	"github.com/stanlrt/spindle/internal/config"
+	"github.com/stanlrt/spindle/internal/harness/claudecode"
+)
+
+// Env is everything Run reads from the outside world.
+type Env struct {
+	Getenv func(string) string
+	Home   string
+	Exe    string // absolute path of this binary
+	TTY    bool   // stdin is a terminal
+	In     io.Reader
+	Out    io.Writer
+	Claude func(args ...string) error // runs the harness CLI; nil when it is not on PATH
+}
+
+// Options are the install flags.
+type Options struct {
+	DryRun, Yes bool
+	PluginDir   string
+}
+
+const defaultPluginSource = "stanlrt/spindle"
+
+// quote wraps s in single quotes; a single quote inside s is an error.
+func quote(s string) (string, error) {
+	if strings.Contains(s, "'") {
+		return "", fmt.Errorf("install: path %q contains a single quote", s)
+	}
+	return "'" + s + "'", nil
+}
+
+// tomlString renders s as a TOML basic string.
+func tomlString(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch {
+		case r == '\\':
+			b.WriteString(`\\`)
+		case r == '"':
+			b.WriteString(`\"`)
+		case r < 0x20 || r == 0x7f:
+			fmt.Fprintf(&b, `\u%04X`, r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+// Run plans the changes, prints them and, with consent, applies them.
+func Run(e Env, o Options) error {
+	settingsPath := claudecode.SettingsPath(e.Getenv, e.Home)
+	s, err := claudecode.Load(settingsPath)
+	if err != nil {
+		return err
+	}
+	qExe, err := quote(e.Exe)
+	if err != nil {
+		return err
+	}
+
+	var (
+		changes   []string
+		notes     []string
+		settingsW bool    // settings need a write
+		wrapOld   *string // old statusline command to record in the user file
+		runClaude [][]string
+	)
+
+	var allow []string
+	for _, rule := range claudecode.AllowRules {
+		if !s.HasAllow(rule) {
+			s.AddAllow(rule)
+			allow = append(allow, rule)
+		}
+	}
+	if len(allow) > 0 {
+		settingsW = true
+		changes = append(changes, allowLine(allow, settingsPath))
+	}
+
+	typ, old, has := s.StatusLine()
+	commandLine := !has || typ == "command" || typ == ""
+	wrapped := func() (string, error) {
+		qSettings, err := quote(settingsPath)
+		if err != nil {
+			return "", err
+		}
+		return qExe + " statusline --wrapped --settings " + qSettings, nil
+	}
+	switch {
+	case !commandLine:
+		notes = append(notes, fmt.Sprintf("statusline type %s is not a command; left as is", typ))
+	case !has || old == "":
+		s.SetStatusLineCommand(qExe + " statusline")
+		settingsW = true
+		changes = append(changes, "statusline: "+qExe+" statusline")
+	case s.ShowsSpindle(e.Exe):
+		// Already spindle's: re-point it at this binary and keep its
+		// arguments, so a wrapped command keeps the --settings path its
+		// stored [[statusline.wrapped]] entry is keyed by.
+		_, rest, _ := s.SpindleStatusline(e.Exe)
+		want := qExe + rest
+		if old != want {
+			s.SetStatusLineCommand(want)
+			settingsW = true
+			changes = append(changes, "statusline: repoint to "+qExe)
+		}
+	default:
+		want, err := wrapped()
+		if err != nil {
+			return err
+		}
+		o := old
+		wrapOld = &o
+		s.SetStatusLineCommand(want)
+		settingsW = true
+		changes = append(changes, "wrap statusline "+old)
+	}
+
+	if commandLine && s.SetStatusLineRefresh(claudecode.DefaultRefreshSeconds) {
+		settingsW = true
+		n := claudecode.DefaultRefreshSeconds
+		changes = append(changes, fmt.Sprintf("statusline refreshInterval %d s: the statusline re-runs every %d s, so an idle alert shows in a quiet session (undo: spindle doctor --fix statusline-refresh; a later spindle install sets it again)", n, n))
+	}
+
+	var marketplace []string // the marketplace add, whose failure is only a note
+	switch on, set := s.EnabledPlugins()[claudecode.PluginKey]; {
+	case on:
+	case set:
+		// Installed but disabled in the user settings: enable it.
+		runClaude = [][]string{claudecode.EnableArgs()}
+	default:
+		src := o.PluginDir
+		if src == "" {
+			src = defaultPluginSource
+		}
+		marketplace = claudecode.MarketplaceAddArgs(src)
+		runClaude = [][]string{marketplace, claudecode.InstallArgs()}
+	}
+	for _, args := range runClaude {
+		line := claudeLine(args)
+		if e.Claude != nil {
+			changes = append(changes, line)
+		} else {
+			notes = append(notes, "run: "+line)
+		}
+	}
+
+	for _, key := range claudecode.LegacyKeys(s.EnabledPlugins()) {
+		notes = append(notes, fmt.Sprintf("%s is enabled; spindle replaces it. Disable it: %s", key, claudecode.DisableHint(key)))
+	}
+
+	for _, c := range changes {
+		fmt.Fprintln(e.Out, "+ "+c)
+	}
+	for _, n := range notes {
+		fmt.Fprintln(e.Out, "! "+n)
+	}
+	if len(changes) == 0 {
+		if hasRun(notes) {
+			fmt.Fprintln(e.Out, "spindle install: nothing to apply; run the commands above")
+		} else {
+			fmt.Fprintln(e.Out, "spindle install: nothing to do")
+		}
+		return nil
+	}
+
+	if o.DryRun || !consent(e, o) {
+		fmt.Fprintln(e.Out, "nothing changed; re-run with --yes to apply")
+		return nil
+	}
+
+	if wrapOld != nil {
+		if err := appendWrapped(settingsPath, *wrapOld); err != nil {
+			return err
+		}
+	}
+	if settingsW {
+		if err := backup(settingsPath); err != nil {
+			return err
+		}
+		if err := s.Save(); err != nil {
+			return err
+		}
+	}
+	if e.Claude != nil {
+		for _, args := range runClaude {
+			err := e.Claude(args...)
+			switch {
+			case err == nil:
+			case slices.Equal(args, marketplace):
+				// The marketplace may already be added; the install
+				// that follows says whether the plugin is reachable.
+				fmt.Fprintf(e.Out, "! %s failed (%v); continuing\n", claudeLine(args), err)
+			default:
+				return fmt.Errorf("install: %s: %w", claudeLine(args), err)
+			}
+		}
+	}
+	fmt.Fprintln(e.Out, "spindle install: done")
+	return nil
+}
+
+// allowLine is the consent line for the allow rules install adds. It names
+// every rule and what it lets agents do, so consent is informed.
+func allowLine(rules []string, settingsPath string) string {
+	return fmt.Sprintf("allow %s in %s: agents run these spindle commands without a prompt; "+
+		"spindle run, spindle install and spindle doctor --fix still prompt", strings.Join(rules, ", "), settingsPath)
+}
+
+// claudeLine is the harness CLI command line for args.
+func claudeLine(args []string) string {
+	return claudecode.CLI + " " + strings.Join(args, " ")
+}
+
+func hasRun(notes []string) bool {
+	for _, n := range notes {
+		if strings.HasPrefix(n, "run: ") {
+			return true
+		}
+	}
+	return false
+}
+
+// consent reports whether the user agreed to apply the changes.
+func consent(e Env, o Options) bool {
+	if o.Yes {
+		return true
+	}
+	if !e.TTY {
+		return false
+	}
+	fmt.Fprint(e.Out, "apply these changes? [y/N] ")
+	line, _ := bufio.NewReader(e.In).ReadString('\n')
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "y", "yes":
+		return true
+	}
+	return false
+}
+
+// backup copies path to path+".spindle-backup" unless that copy exists or
+// path does not exist yet.
+func backup(path string) error {
+	dst := path + ".spindle-backup"
+	if _, err := os.Lstat(dst); err == nil {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("install: back up %s: %w", path, err)
+	}
+	if err := os.WriteFile(dst, data, 0o600); err != nil {
+		return fmt.Errorf("install: back up %s: %w", path, err)
+	}
+	return nil
+}
+
+// appendWrapped appends a [[statusline.wrapped]] block to the user config
+// file. It never rewrites the file; readers take the last matching entry.
+func appendWrapped(settings, old string) error {
+	path, err := config.UserFile()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("install: %w", err)
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return fmt.Errorf("install: %w", err)
+	}
+	block := "\n[[statusline.wrapped]]\nsettings = " + tomlString(settings) + "\ncommand = " + tomlString(old) + "\n"
+	if _, err := f.WriteString(block); err != nil {
+		f.Close()
+		return fmt.Errorf("install: write %s: %w", path, err)
+	}
+	return f.Close()
+}
+
+// InstallCommand takes claude, which builds Env.Claude and returns nil when
+// the harness CLI is not available; cmd/spindle supplies it.
+func InstallCommand(claude func(ctx context.Context, stdout, stderr io.Writer) func(args ...string) error) cli.Command {
+	return cli.Command{
+		Name:    "install",
+		Summary: "wire spindle into the harness settings (shows every change first)",
+		Run: func(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+			fs := flag.NewFlagSet("install", flag.ContinueOnError)
+			fs.SetOutput(stderr)
+			var o Options
+			fs.BoolVar(&o.DryRun, "dry-run", false, "print the changes, change nothing")
+			fs.BoolVar(&o.Yes, "yes", false, "apply without asking")
+			fs.StringVar(&o.PluginDir, "plugin-dir", "", "plugin source directory (default "+defaultPluginSource+")")
+			if err := fs.Parse(args); err != nil {
+				return 2
+			}
+			home, err := os.UserHomeDir()
+			if err != nil {
+				fmt.Fprintln(stderr, "spindle install:", err)
+				return 1
+			}
+			exe, err := os.Executable()
+			if err == nil {
+				exe, err = filepath.EvalSymlinks(exe)
+			}
+			if err != nil {
+				fmt.Fprintln(stderr, "spindle install:", err)
+				return 1
+			}
+			env := Env{Getenv: os.Getenv, Home: home, Exe: exe, In: os.Stdin, Out: stdout}
+			if fi, err := os.Stdin.Stat(); err == nil {
+				env.TTY = fi.Mode()&os.ModeCharDevice != 0
+			}
+			if claude != nil {
+				env.Claude = claude(ctx, stdout, stderr)
+			}
+			if err := Run(env, o); err != nil {
+				fmt.Fprintln(stderr, err)
+				return 1
+			}
+			return 0
+		},
+	}
+}

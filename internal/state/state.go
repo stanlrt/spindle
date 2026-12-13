@@ -45,8 +45,22 @@ const ArchiveMarker = "@r"
 // Archived reports a Steps key that holds an archived record.
 func Archived(key string) bool { return strings.Contains(key, ArchiveMarker) }
 
+// Schema is the run-state format this binary reads and writes.
+const Schema = 1
+
+// SchemaError reports a run whose state.json uses another schema.
+type SchemaError struct {
+	Run       string
+	Got, Want int
+}
+
+func (e *SchemaError) Error() string {
+	return fmt.Sprintf("run %s uses state schema %d; this spindle reads schema %d: finish or abandon the run with the spindle binary that started it", e.Run, e.Got, e.Want)
+}
+
 // RunState is the content of state.json.
 type RunState struct {
+	Schema        int                         `json:"schema"`
 	ID            string                      `json:"id"`
 	PlanPath      string                      `json:"plan_path"`
 	Mode          string                      `json:"mode"`
@@ -219,13 +233,20 @@ func CreateRun(repoRoot string, rs *RunState) (*Store, error) {
 
 // Load reads state.json. It does not take the lock: writes are atomic renames.
 func (s *Store) Load() (*RunState, error) {
-	b, err := os.ReadFile(filepath.Join(s.Dir, stateFile))
+	b, err := os.ReadFile(s.File())
 	if err != nil {
 		return nil, fmt.Errorf("state: load: %w", err)
 	}
 	var rs RunState
 	if err := json.Unmarshal(b, &rs); err != nil {
 		return nil, fmt.Errorf("state: parse %s: %w", stateFile, err)
+	}
+	if rs.Schema == 0 {
+		// A state written before the field existed is schema 1.
+		rs.Schema = 1
+	}
+	if rs.Schema != Schema {
+		return nil, &SchemaError{Run: rs.ID, Got: rs.Schema, Want: Schema}
 	}
 	initMaps(&rs)
 	return &rs, nil
@@ -251,6 +272,7 @@ func (s *Store) Update(fn func(*RunState) error) error {
 }
 
 func (s *Store) save(rs *RunState) error {
+	rs.Schema = Schema
 	b, err := json.MarshalIndent(rs, "", "  ")
 	if err != nil {
 		return fmt.Errorf("state: encode: %w", err)
@@ -267,6 +289,9 @@ func FileName(step string, attempt int) string {
 	}
 	return name
 }
+
+// File is the path of the run's state.json.
+func (s *Store) File() string { return filepath.Join(s.Dir, stateFile) }
 
 // QuestionPath is questions/<id>.toml. It creates nothing.
 func (s *Store) QuestionPath(id string) string {
@@ -304,6 +329,32 @@ func (s *Store) JobsDir() string {
 	return filepath.Join(s.Dir, "jobs")
 }
 
+// RunOfJobsDir is the inverse of Open(root, runID).JobsDir(). It returns ok
+// only when runID is valid and the layout round-trips to the cleaned jobsDir.
+func RunOfJobsDir(jobsDir string) (root, runID string, ok bool) {
+	if jobsDir == "" {
+		return "", "", false
+	}
+	d := absOr(filepath.Clean(jobsDir))
+	runID = filepath.Base(filepath.Dir(d))
+	if !ValidRunID(runID) {
+		return "", "", false
+	}
+	ws := filepath.Dir(filepath.Dir(filepath.Dir(d)))
+	suffix := string(filepath.Separator) + workspace.Dir
+	if !strings.HasSuffix(ws, suffix) {
+		return "", "", false
+	}
+	root = strings.TrimSuffix(ws, suffix)
+	if root == "" {
+		root = string(filepath.Separator)
+	}
+	if Open(root, runID).JobsDir() != d {
+		return "", "", false
+	}
+	return root, runID, true
+}
+
 func initMaps(rs *RunState) {
 	if rs.Steps == nil {
 		rs.Steps = map[string]*StepRecord{}
@@ -328,10 +379,17 @@ func absOr(p string) string {
 	return p
 }
 
-// WriteFileAtomic writes data to dir/name through a temp file in the same
-// directory and a rename. On Windows the rename is retried 3 times at 20 ms
-// before the error is returned, because a reader may hold the file open.
+// WriteFileAtomic writes data to dir/name with mode 0644; see WriteFileAtomicMode.
 func WriteFileAtomic(dir, name string, data []byte) error {
+	return WriteFileAtomicMode(dir, name, data, 0o644)
+}
+
+// WriteFileAtomicMode writes data to dir/name through a temp file in the same
+// directory and a rename. The temp file gets perm before any data is written,
+// so the content is never wider than perm. On Windows the rename is retried
+// 3 times at 20 ms before the error is returned, because a reader may hold
+// the file open.
+func WriteFileAtomicMode(dir, name string, data []byte, perm os.FileMode) error {
 	tmp, err := os.CreateTemp(dir, name+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("state: write %s: %w", name, err)
@@ -342,7 +400,7 @@ func WriteFileAtomic(dir, name string, data []byte) error {
 		os.Remove(tmpName)
 		return fmt.Errorf("state: write %s: %w", name, err)
 	}
-	if err := tmp.Chmod(0o644); err != nil {
+	if err := tmp.Chmod(perm); err != nil {
 		return fail(err)
 	}
 	if _, err := tmp.Write(data); err != nil {

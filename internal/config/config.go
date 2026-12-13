@@ -35,6 +35,26 @@ type Config struct {
 	Processes Processes
 }
 
+// WrappedStatusline names the status-line command a settings file used before
+// spindle took the slot, so the wrapper can still run it. Settings is the
+// absolute path of that settings file.
+type WrappedStatusline struct {
+	Settings string `toml:"settings"`
+	Command  string `toml:"command"`
+}
+
+// HarnessCaps is what one harness supports.
+type HarnessCaps struct {
+	NestedSearch bool
+}
+
+// HarnessCaps is the single read point for harness capabilities. It ignores
+// harness until per-harness capability tables exist; then only this body
+// changes.
+func (c *Config) HarnessCaps(harness string) HarnessCaps {
+	return HarnessCaps{NestedSearch: c.Capabilities.NestedSearch}
+}
+
 // SpareEntry names a process the step-end sweep and `spindle done` spare. Exe
 // is an absolute executable path; Arg, when set, must be a substring of one
 // argv word (a daemon on a shared interpreter is named by its main class).
@@ -48,14 +68,13 @@ type Processes struct {
 	Spare []SpareEntry `toml:"spare"`
 }
 
-// Capabilities records what the harness supports. The defaults are false until
-// spindle init confirms them.
+// Capabilities records what the harness supports. Advisor and Resume default
+// to false until spindle init confirms them; NestedSearch defaults to true.
 type Capabilities struct {
 	Advisor bool `toml:"advisor"`
 	Resume  bool `toml:"resume"`
-	// NestedSearch is reserved for the harness layer (spec section 10.3): it
-	// decides whether dispatched agents keep a read-only search subagent. No
-	// code reads it yet.
+	// NestedSearch decides whether dispatched agents keep a read-only search
+	// subagent (spec section 10.3). Read it through HarnessCaps.
 	NestedSearch bool `toml:"nested_search"`
 }
 
@@ -74,11 +93,14 @@ type Thresholds struct {
 }
 
 // Deadlines are the time limits for agents, background jobs and queued work, in
-// minutes.
+// minutes, plus the idle limit for running jobs.
 type Deadlines struct {
 	AgentMinutes int `toml:"agent_minutes"`
 	JobMinutes   int `toml:"job_minutes"`
 	QueueMinutes int `toml:"queue_minutes"`
+	// IdleMinutes is the time without CPU use and without output after which a
+	// running job counts as idle. 0 disables the check.
+	IdleMinutes int `toml:"idle_minutes"`
 }
 
 // Machine holds the host limits that admission checks before starting work. A

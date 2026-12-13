@@ -67,7 +67,7 @@ func statusMain(_ context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintf(stderr, "spindle: status: %v\n", err)
 		return 1
 	}
-	root, found := findRoot(cwd)
+	root, found := FindRoot(cwd)
 	if !found {
 		return 0
 	}
@@ -118,9 +118,9 @@ func isTerminal(w io.Writer) bool {
 	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
 
-// findRoot returns the first directory from dir upward that holds a status
+// FindRoot returns the first directory from dir upward that holds a status
 // file.
-func findRoot(dir string) (string, bool) {
+func FindRoot(dir string) (string, bool) {
 	for {
 		if _, err := os.Stat(workspace.StatusFile(dir)); err == nil {
 			return dir, true

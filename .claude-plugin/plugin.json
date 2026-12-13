@@ -1,0 +1,9 @@
+{
+  "name": "spindle",
+  "description": "Deterministic workflow engine: plan review, cheap implementers, strong reviewers, one committing controller.",
+  "version": "0.1.0",
+  "author": {"name": "stanlrt"},
+  "homepage": "https://github.com/stanlrt/spindle",
+  "repository": "https://github.com/stanlrt/spindle",
+  "license": "MIT"
+}

@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Hook entry point for the spindle plugin.
+# Modes: session-start | stop | check-ask. Fails open unless a step is ready
+# (stop) or the blocking question tool is used while work is ready (check-ask).
+set -u
+
+# Every mode reads and discards the hook payload from stdin.
+cat >/dev/null
+
+# CDPATH= keeps cd silent; an unresolved script dir fails open.
+here="$(CDPATH= cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)" || exit 0
+root="$(dirname "$here")"
+spindle="$root/bin/spindle"
+mode="${1:-}"
+
+case "$mode" in
+  stop)
+    out="$("$spindle" check 2>&1)"
+    rc=$?
+    if [ "$rc" -eq 2 ]; then
+      echo "spindle: steps are ready. Run spindle next and act on every step before you end the turn." >&2
+      printf '%s\n' "$out" >&2
+      exit 2
+    fi
+    exit 0
+    ;;
+  check-ask)
+    "$spindle" check-ask
+    rc=$?
+    if [ "$rc" -eq 2 ]; then
+      exit 2
+    fi
+    exit 0
+    ;;
+  session-start)
+    awk '
+      NR == 1 && /^---$/ { infm = 1; next }
+      infm && /^---$/ { infm = 0; next }
+      infm { next }
+      { print }
+    ' "$root/skills/using-spindle/SKILL.md"
+    status="$("$spindle" status --brief 2>/dev/null)"
+    rc=$?
+    if [ "$rc" -eq 127 ]; then
+      echo "spindle binary not found: run install.sh."
+    elif [ -n "$status" ]; then
+      printf '\nCurrent spindle run:\n%s\n' "$status"
+    fi
+    exit 0
+    ;;
+  *)
+    echo "usage: run-hook <session-start|stop|check-ask>" >&2
+    exit 0
+    ;;
+esac
