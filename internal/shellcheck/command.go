@@ -8,8 +8,7 @@ import (
 	"time"
 
 	"github.com/stanlrt/spindle/internal/cli"
-	"github.com/stanlrt/spindle/internal/gitx"
-	"github.com/stanlrt/spindle/internal/state"
+	"github.com/stanlrt/spindle/internal/runbind"
 )
 
 const (
@@ -88,19 +87,12 @@ func refusal(call Call) string {
 	return ""
 }
 
-// runActive reports whether the repo of the working directory has a run that
-// has not finished.
+// runActive reports whether the run bound to the caller, or else the run of
+// the working directory's repo, has not finished. runbind.Find returns only a
+// run that exists and is unfinished. No binding and no repo mean no active run.
 func runActive() bool {
-	repo, err := gitx.Open(".")
-	if err != nil {
-		return false
-	}
-	st, err := state.Active(repo.Root)
-	if err != nil {
-		return false
-	}
-	rs, err := st.Load()
-	return err == nil && rs.Finished == nil
+	_, ok, _ := runbind.Find(".")
+	return ok
 }
 
 // CheckShellCommand is `spindle check-shell`: it reads stdin (at most 1 MB),
