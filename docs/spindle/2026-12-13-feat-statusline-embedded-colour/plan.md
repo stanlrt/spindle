@@ -1,7 +1,7 @@
 # Embedded statusline and a coloured progress line
 
 **Spec:** `docs/spindle/2026-12-13-feat-statusline-embedded-colour/spec.md` R1 to R5.
-**Goal:** Let a user statusline embed the spindle segment without doctor warnings or install wrapping, and give the progress line a spinner, a bar, capped running dots and colours.
+**Goal:** Let a user statusline embed the spindle segment without doctor warnings or install wrapping, and give the progress line a spinner, a bar, agent and job glyphs and colours.
 
 ```spindle-run
 type = "feat"
@@ -104,14 +104,14 @@ id = "2"
 integration_test = "go test -p 1 ./internal/status/ ./internal/statusline/"
 ```
 
-### Task 2.1: Spinner, bar, capped running dots and colours
+### Task 2.1: Spinner, bar, agent and job glyphs, colours
 
 Decisions, all in `internal/status/render.go` (`RenderLine`, `normalLine`,
 `alertLine`, `glyphSet`):
 - Layout, colour off: wide (>= 120)
-  `◐ spindle ▰▰▰▰▰▰▰▰▱▱ 82% · ◆ batch 3/5 · ●●● 3 running · → implement task 2.1 · $0.41`;
-  medium (80-119) `◐ ▰▰▰▰▱ 82% · ◆ b3/5 · ●●● · → implement 2.1`; narrow (< 80)
-  `◐ 82% ●+3`. The `next` part is `→ ` plus `friendly(step, wide)` (no
+  `◐ spindle ▰▰▰▰▰▰▰▰▱▱ 82% · ◆ batch 3/5 · ●●■ · → implement task 2.1 · $0.41`;
+  medium (80-119) `◐ ▰▰▰▰▱ 82% · ◆ b3/5 · ●●■ · → implement 2.1`; narrow (< 80)
+  `◐ 82% ●2 ■1`. The `next` part is `→ ` plus `friendly(step, wide)` (no
   `next: ` word).
 - Spinner: `LineEnv` gains `Frame int`. `LineEnvFor` sets it to
   `int(clock().Unix() % 4)`. Frames `◐ ◓ ◑ ◒` (ASCII `| / - \`), index
@@ -119,15 +119,23 @@ Decisions, all in `internal/status/render.go` (`RenderLine`, `normalLine`,
 - Bar: 10 cells wide, 5 medium, none narrow. Filled = round(percent / 10)
   wide, round(percent / 20) medium, clamped to the cell count. `▰` filled,
   `▱` empty (ASCII `#`, `-`).
-- Running count n: 1 to 5 and not narrow: n × `●` (wide adds ` N running`).
-  n > 5, or narrow at any n >= 1: `●+N` (wide `●+N running`). n = 0: `○`
-  (wide `○ 0 running`, narrow `○0`). ASCII: `*`, `*+N`, `o`.
-- Glyphs: done `✔` (ASCII `+`), abandoned `✗` (`x`), needs-you `◉` (`!`),
-  idle and late `⌛` (`~`), queued `⏸` (`=`). Batch prefix `◆ ` (ASCII `# `).
+- Agents and jobs: `Snapshot` (`internal/status/status.go`) gains
+  `Jobs []string` (json `jobs,omitempty`): the live command step ids that
+  `runningOf` adds from `live`. `Running` keeps its meaning (agents plus
+  jobs), so `RenderBrief` and the JSON readers are unchanged. Agents are
+  `Running` minus `Jobs`. For each kind with 1 to 5 steps, outside narrow,
+  the glyph repeats once per step: agents `●`, then jobs `■` (`●●■`). With
+  more than 5 of a kind, and always in narrow, that kind is glyph plus count
+  (`●7`, `■2`; narrow joins the kinds with a space: `●2 ■1`). A kind with
+  none is left out. Nothing running: `○`. No word in any tier. ASCII: agent
+  `*`, job `%`, none `o`.
+- Glyphs: done `✓` (ASCII `+`), abandoned `✗` (`x`), needs-you `◉` (`!`),
+  idle and late `⧗` (`~`), queued `‖` (`=`). Batch prefix `◆ ` (ASCII `# `),
+  next prefix `→ ` (ASCII `> `). No glyph may have an emoji presentation.
 - Colours when `env.Color`: spinner cyan `\x1b[36m`; filled cells and the
   percent grey `\x1b[90m` below 25, cyan from 25 to 89, green `\x1b[32m`
-  from 90; empty cells grey; batch blue `\x1b[34m`; running dots or count
-  green; next dim `\x1b[2m`; cost magenta `\x1b[35m`; separators grey. Each
+  from 90; empty cells grey; batch blue `\x1b[34m`; agents green; jobs yellow `\x1b[33m`;
+  nothing-running `○` grey; next dim `\x1b[2m`; cost magenta `\x1b[35m`; separators grey. Each
   coloured part is `code + text + "\x1b[0m"`. Done line green, abandoned
   grey, alerts as today (needs-you red, others yellow).
 - Drop order as width shrinks: cost, next, batch, bar. Fit on the plain parts
@@ -149,13 +157,13 @@ Decisions, all in `internal/status/render.go` (`RenderLine`, `normalLine`,
   `TestRenderLineColourOnAlertsOnly` to `TestRenderLineColour` and cover the
   colours above. Update the comment at `render.go:76` ("used on alert lines
   only").
-Review Focus: running 0, 5 and 6 at each tier; narrow always capped; bar
+Review Focus: agents 0, 5 and 6 with jobs 0 and 1 at each tier; narrow always counted; bar
 colour at 24, 25, 89 and 90 percent; drop order keeps percent and running at
 a tight width with colour on; ASCII fallback with colour off.
 
 ```spindle-task
 id = "2.1"
-files = ["internal/status/render.go", "internal/status/status_test.go", "internal/status/w1_test.go", "internal/status/render_idle_test.go", "internal/statusline/statusline_test.go", "internal/status/testdata/golden/"]
+files = ["internal/status/status.go", "internal/status/render.go", "internal/status/status_test.go", "internal/status/w1_test.go", "internal/status/render_idle_test.go", "internal/statusline/statusline_test.go", "internal/status/testdata/golden/"]
 produces = []
 consumes = []
 test = "go test -p 1 ./internal/status/ ./internal/statusline/"
@@ -174,11 +182,11 @@ integration_test = "go test -p 1 ./internal/status/"
 Decisions: in `docs/specs/2026-12-13-spindle-design.md`, replace the bullet
 "Colour only on alerts (yellow idle/late/queued, red needs-you)." with:
 the colours of spec R4 (spinner cyan; bar and percent grey below 25 %, cyan
-to 89 %, green from 90 %; batch blue; running green; next dim; cost magenta;
+to 89 %, green from 90 %; batch blue; agents green; jobs yellow; next dim; cost magenta;
 done green; abandoned grey; needs-you red; idle, late and queued yellow);
 keep the `--color` and `NO_COLOR` sentences. Replace the layout bullets
 (wide, medium, narrow, alerts, drop order, ASCII fallback) with spec R4's
-layout (use Task 2.1's layout strings: `→ implement task 2.1` wide, `→ implement 2.1` medium), glyphs, capped running form, drop order (cost, next, batch, bar)
+layout (use Task 2.1's layout strings: `→ implement task 2.1` wide, `→ implement 2.1` medium), glyphs, agent and job form, drop order (cost, next, batch, bar)
 and ASCII fallback.
 After the paragraph on wrapping the statusline, add: a user statusline that
 runs `spindle statusline` itself declares `[statusline] embedded = true` in

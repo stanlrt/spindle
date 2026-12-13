@@ -33,31 +33,32 @@ Plan: docs/spindle/2026-12-13-feat-statusline-embedded-colour/plan.md
   today.
 - R4. The statusline gets a new look (chosen by the user from previews).
   Layout, colour off (colour on adds the codes below, nothing else):
-  - wide (>= 120): `◐ spindle ▰▰▰▰▰▰▰▰▱▱ 82% · ◆ batch 3/5 · ●●● 3 running · → implement task 2.1 · $0.41`
-  - medium (80-119): `◐ ▰▰▰▰▱ 82% · ◆ b3/5 · ●●● · → implement 2.1`
-  - narrow (< 80): `◐ 82% ●+3`
+  - wide (>= 120): `◐ spindle ▰▰▰▰▰▰▰▰▱▱ 82% · ◆ batch 3/5 · ●●■ · → implement task 2.1 · $0.41`
+  - medium (80-119): `◐ ▰▰▰▰▱ 82% · ◆ b3/5 · ●●■ · → implement 2.1`
+  - narrow (< 80): `◐ 82% ●2 ■1`
   - Spinner: frames `◐ ◓ ◑ ◒`; the frame is the clock's Unix seconds mod 4,
     so it turns between refreshes.
   - Bar: 10 cells wide, 5 cells medium, none narrow; filled cells are
     round(percent / 10) (wide) or round(percent / 20) (medium); `▰` filled,
     `▱` empty.
-  - Running: with 1 to 5 running and not narrow, one `●` per running step
-    (wide adds ` N running`). With more than 5, and always in narrow, the
-    capped form `●+N` (wide `●+N running`). With none, `○` (wide
-    `○ 0 running`, narrow `○0`).
+  - Running: agents and jobs show apart. An agent is a running agent step
+    (`●`, green); a job is a live command step such as tests or lint (`■`,
+    yellow). For each kind with 1 to 5 running, outside narrow, the glyph
+    repeats once per step (`●●■`). With more than 5 of a kind, and always in
+    narrow, that kind shows as glyph and count (`●7`, `■2`). A kind with none
+    is left out; with nothing running at all, `○` (grey). No word follows.
   - Colours: spinner cyan (36); filled cells and percent grey (90) below
     25 %, cyan (36) from 25 % to 89 %, green (32) from 90 %; empty cells grey;
-    `◆` batch blue (34); running dots green (32); `→` next dim (2); cost
+    `◆` batch blue (34); agents green (32); jobs yellow (33); `→` next dim (2); cost
     magenta (35); `·` separators grey (90).
-  - Done `✔ spindle done` / `✔ done`, green. Abandoned `✗ spindle abandoned`
+  - Done `✓ spindle done` / `✓ done`, green. Abandoned `✗ spindle abandoned`
     / `✗ abandoned`, grey. Needs-you `◉ spindle needs you: <reason>` /
-    `◉ needs you`, red. Idle, late (`⌛`) and queued (`⏸`) keep their glyphs,
-    yellow.
+    `◉ needs you`, red. Idle and late `⧗`, queued `‖`, yellow. No glyph has an emoji form.
   - Drop order as width shrinks: cost, next, batch, bar. Percent, running and
     alerts always stay. Width fitting measures the text without colour codes.
-  - ASCII fallback: spinner `| / - \`, bar `#` and `-`, running `*` per step,
-    capped `*+N`, none `o`, needs-you `!`, done `+`, abandoned `x`, idle and
-    late `~`, queued `=`.
+  - ASCII fallback: spinner `| / - \`, bar `#` and `-`, agent `*`, job `%`,
+    nothing running `o`, batch `#`, next `>`, needs-you `!`, done `+`,
+    abandoned `x`, idle and late `~`, queued `=`.
   - With colour off (`NO_COLOR`, or not a terminal outside statusline wiring)
     the line has no escape codes.
 - R5. The design spec (`docs/specs/2026-12-13-spindle-design.md`, the
