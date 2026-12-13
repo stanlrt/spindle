@@ -1478,7 +1478,7 @@ Decisions:
      agent `final/fix-<FixWaves+1>` (role fixer, model = fixer ladder rung
      0, all findings at once: failed reports and every `MinorFindings`
      entry in `Inputs`). After a wave, only stale reviews re-run; when they
-     pass → auto `final/commit-<wave>`. `FixWaves > max_fix_waves` →
+     pass → auto `final/commit-<wave>`. `FixWaves >= max_fix_waves` →
      `human/fix-waves`.
   9. Gates: only when no review is open or stale and no fix wave is
      uncommitted (invariant 2). One command step `gate/<name>` per gate in
