@@ -340,7 +340,7 @@ func TestArtifactDirRejectsInvalidInput(t *testing.T) {
 		typ  model.ChangeType
 		slug string
 	}{
-		{"invalid type", model.ChangeType("style"), "ok"},
+		{"invalid type", model.ChangeType("Style"), "ok"},
 		{"six-word slug", model.ChangeFeat, "one-two-three-four-five-six"},
 		{"empty slug", model.ChangeFeat, ""},
 	}
