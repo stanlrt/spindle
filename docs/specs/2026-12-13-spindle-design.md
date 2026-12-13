@@ -528,9 +528,15 @@ writing-plans emits a task tree (depth ≤ 3, ≤ ~7 children per node, a leaf
 cap). Each node declares `files`, `produces` and `consumes` (by symbol).
 Prose stays markdown; each task's data is one fenced `spindle-task` TOML
 block (`id`, `files`, `produces`, `consumes`, `test`, `integration_test`,
-`open_questions`, `risk`), and the preamble has one `spindle-run` block (`type`, a
+`open_questions`, `risk`, `refs`), and the preamble has one `spindle-run` block (`type`, a
 Conventional Commits type; `slug`, kebab-case, at most 5 words). Siblings,
 including top-level tasks, own disjoint files.
+`refs = ["<path>", ...]` lists the approved design references of the task
+(for example the approved mock files). Spindle passes each path verbatim to
+the implementer brief and to every reviewer brief of that task.
+`spindle plan check` reports an error for a task that writes UI paths when
+the design doc of the run records an approved mock and the task has no
+`refs`.
 Rules checked by code: leaf criteria (§4.1), unique producer per symbol
 across the whole tree (catches duplication between distant subtrees), no
 cycles, file ownership disjoint among siblings, budgets. Parents fix shared
@@ -664,10 +670,15 @@ when stuck.
 
 ### 5.3 Visual work in brainstorming
 
-Two loops before any code: a **UI mock** (wireframe; artifact or HTML; the
-human comments, the agent revises) and a **visual preview** (accurate:
-animation, redesign; browser check, then human comments, then revise). The
-approved mock or preview goes back into the design.
+Two loops before any code: a **UI mock** (wireframe; the human comments, the
+agent revises) and a **visual preview** (accurate: animation, redesign;
+browser check, then human comments, then revise). In a repo that has UI code
+with reusable components, the agent builds the mock and the preview from the
+real components of the repo (a preview route or a component story). The
+approved mock then is the start of the implementation. A standalone mock
+(artifact or HTML) is allowed only when the repo has no UI code. The approved
+mock or preview goes back into the design, and the design doc records the
+approved mock files by path.
 
 ### 5.4 UI checks after code
 
@@ -675,9 +686,16 @@ Ladders, cheapest first; tokens only where scripts cannot judge:
 
 | Tier | What | When |
 |---|---|---|
-| 0 scripted | page loads, console clean, no failed requests, key selectors present, pixel diff vs base | every UI diff; runs with the final checks |
+| 0 scripted | page loads, console clean, no failed requests, key selectors present, pixel diff vs base and, when an approved mock exists, vs a render of the mock | every UI diff; runs with the final checks |
 | 1 text | accessibility-tree snapshot read by the fast tier against acceptance | UI diff with behavioural acceptance |
 | 2 vision | cropped, downscaled screenshots of affected views, strongest tier | visual-accuracy tasks, or pixel changes outside the expected area |
+
+When an approved mock exists, UI checks compare against it. Tier 0 runs the
+pixel diff against a render of the mock, not only against base. Tier 2 gets
+the mock and the screenshots of the implementation. It lists each mismatch by
+exact value: token, radius, colour, spacing, and which component the
+implementation reused or rebuilt. A reviewer that cannot open a ref reports
+`needs-human`. It never approves from a summary.
 
 Tiers 1–2 run once after fix waves converge; re-checks are scoped to views
 mapped from the files a fix touched; tier-2 rounds capped at 3; a per-run UI

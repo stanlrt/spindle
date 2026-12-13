@@ -19,6 +19,11 @@ Or install the binary and wire it in yourself:
 go install github.com/stanlrt/spindle/cmd/spindle@latest && spindle install
 ```
 
+Install auto-allows the read-only and bookkeeping commands of spindle. These
+commands still ask for permission: `spindle run` (it runs any command,
+including tests and gates), `spindle install` and `spindle doctor --fix`. Your
+own harness settings can allow them.
+
 `spindle install` shows every change to the harness settings before it applies
 it. Then check the setup with `spindle doctor`.
 
