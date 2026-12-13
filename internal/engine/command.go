@@ -14,6 +14,7 @@ import (
 	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/graph"
 	"github.com/stanlrt/spindle/internal/model"
+	"github.com/stanlrt/spindle/internal/runbind"
 	"github.com/stanlrt/spindle/internal/state"
 )
 
@@ -37,7 +38,7 @@ func StartCommand() cli.Command {
 			fmt.Fprintln(stderr, "usage: spindle start <plan.md> [--quick] [--label L] [--new]")
 			return 2
 		}
-		root, err := cwdRoot()
+		root, err := repoRoot()
 		if err != nil {
 			fmt.Fprintf(stderr, "spindle start: %v\n", err)
 			return 1
@@ -46,6 +47,13 @@ func StartCommand() cli.Command {
 		if err != nil {
 			fmt.Fprintf(stderr, "spindle start: %v\n", err)
 			return 1
+		}
+		// The binding lets the owner drive the run from another checkout;
+		// without it the run still works from its own worktree.
+		if err := runbind.Bind(root, st.Dir); err != nil {
+			if lerr := st.AppendLedger(state.LedgerEvent{Kind: state.KindNote, Text: fmt.Sprintf("bind run to its owner: %v", err)}); lerr != nil {
+				fmt.Fprintf(stderr, "spindle start: bind run to its owner: %v\n", err)
+			}
 		}
 		fmt.Fprintf(stdout, "started run %s\n", filepath.Base(st.Dir))
 		return 0

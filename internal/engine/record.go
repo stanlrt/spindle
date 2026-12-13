@@ -20,6 +20,7 @@ import (
 	"github.com/stanlrt/spindle/internal/plan"
 	"github.com/stanlrt/spindle/internal/report"
 	"github.com/stanlrt/spindle/internal/review"
+	"github.com/stanlrt/spindle/internal/runbind"
 	"github.com/stanlrt/spindle/internal/state"
 )
 
@@ -704,6 +705,11 @@ func (p *pass) finishRun(outcome string, all []jobs.Job) error {
 			}
 			p.note(j.Step, "", "stopped job %s at run end", j.ID)
 		}
+	}
+	// A leftover binding is harmless (Find skips finished runs), so an
+	// unbind error is a note, not a failure.
+	if err := runbind.Unbind(p.store.Dir); err != nil {
+		p.note("", "", "unbind run from its owner: %v", err)
 	}
 	_, err := jobs.SweepTagged(p.store.JobsDir(), jobs.RunToken(p.root, p.rs.ID), nil, true, nil)
 	return err
