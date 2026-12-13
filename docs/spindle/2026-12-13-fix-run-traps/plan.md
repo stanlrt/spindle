@@ -8,9 +8,9 @@ type = "fix"
 slug = "run-traps"
 ```
 
-Required repo config for this run: `[thresholds] max_files = 5, max_diff_lines = 2000`. Leaves above 3 files: 2.3, 4.3, 5.1, 6.1, 7.1, 7.2, 7.3, 8.1, 8.2, 9.2.
+Required repo config for this run: `[thresholds] max_files = 5, max_diff_lines = 2000`. Leaves above 3 files: 2.2, 2.3, 4.3, 5.1, 6.1, 7.1, 7.2, 7.3, 8.1, 8.2, 9.2.
 
-Base: main at `cfb8378` or later (seams merged). One Go package dir per leaf, except 5.1 (`internal/fuzz/world.go` and `internal/fuzz/run.go` change with the engine, because `TestWorldTracksEngine` compares both levels on chase seeds and the fuzz driver must not finish a chase the engine ended), 5.4 (the stuck-wording guard moves from the fuzz package to the graph package) and leaves that change a testdata file of another package. Leaves that share a file sit in different parents and are ordered by a symbol edge. Engine goldens and stall expectations do not change: `WriteText` stays the decision dump they pin, and the CLI prints with the new `WriteNext`. The binary that runs this plan has no `spindle wait`: check `spindle jobs` in the foreground, then read `spindle logs <job>`. Each leaf ends with its exact `spindle run` line.
+Base: main at `cfb8378` or later (seams merged). One Go package dir per leaf, except 5.1 (`internal/fuzz/world.go` and `internal/fuzz/run.go` change with the engine, because `TestWorldTracksEngine` compares both levels on chase seeds and the fuzz driver must not finish a chase the engine ended), 5.4 (the stuck-wording guard moves from the fuzz package to the graph package) and leaves that change a testdata file of another package. Leaves that share a file sit in different parents and are ordered by a symbol edge. Engine goldens and stall expectation files do not change: `WriteText` stays the decision dump they pin, and the CLI prints with the new `WriteNext`. Only the CLI assertions that read `check` stdout change (stall_test.go:221 in 2.2, engine_test.go:1188 in 7.4). The binary that runs this plan has no `spindle wait`: check `spindle jobs` in the foreground, then read `spindle logs <job>`. Each leaf ends with its exact `spindle run` line.
 
 | Symbol | Producer |
 |---|---|
@@ -154,12 +154,13 @@ spindle run --step task-2.1/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$P
 Decisions:
 - `next` text output uses `WriteNext` with `NextFormat{AgentType: cfg.AgentType(cfg.Harness)}`; `--json` unchanged. `check` uses `WriteCheck` (exit codes unchanged). `check --agent-stop` calls `AgentStopMain(ctx, agentStopStdin, stderr)` and returns its code. `cli.Command.Run` gets no stdin, so `agentStopStdin` is a package var set to `os.Stdin`, like `stdin` in internal/shellcheck/command.go:22; the test swaps it.
 - `next <id>...` (`reprint.go`, `Reprint(ctx context.Context, root string, ids []string, w io.Writer) int`): no lock, writes nothing, reads `state.Active` + `Load`. A live running record prints `RUNNING since <started, RFC3339 UTC>: do not dispatch again unless the agent is lost`, then `writeNextStep` over a `model.Step` built from the record. The template is the role with underscores replaced by hyphens, the brief is `Store.BriefPath(id, attempt)`, and the report and model come from the record. A step `Check` lists as ready prints only `<id>: ready, not dispatched: run spindle next`. A done or archived record prints `STEP <id>`, `state`, `status`, `brief`, `report`, `job` when set. Unknown: `<id>: unknown step`. Ends with `printed:`. Exit 1 when any id is unknown.
+- `stall_test.go` `TestStallIdleWhileReady` (:221): the ready-state assertion checks that stdout contains `task-1/code-check\n` (the `WriteCheck` form) in place of `STEP task-1/code-check`. Exit codes stay as asserted.
 Tests (`reprint_test.go`): running, ready, done, unknown; a held run lock does not block it; state unchanged; template per role matches the graph's; `check --agent-stop` passes stdin through.
 Review Focus: no prompt for a ready step; archived `@r<n>` ids; `--json` with ids exits 2.
 
 ```spindle-task
 id = "2.2"
-files = ["internal/engine/command.go", "internal/engine/reprint.go", "internal/engine/reprint_test.go"]
+files = ["internal/engine/command.go", "internal/engine/reprint.go", "internal/engine/reprint_test.go", "internal/engine/stall_test.go"]
 produces = ["engine.Reprint"]
 consumes = ["engine.WriteNext", "engine.NextFormat", "engine.WriteCheck", "engine.writeNextStep", "engine.AgentStopMain", "config.Config.AgentType"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestReprint|TestStall"'
@@ -491,6 +492,7 @@ Decisions (`internal/graph/admitw.go`: `HoldWriters(d *Decision, rs *state.RunSt
 - `runPass` calls `p.stopGuardNotes()` when `p.mark`, before `graph.Decide`.
 - With no ready step left and any held step, `HoldWriters` appends to `d.Waiting` one line per running writer, `<id>: running (holds writer admission)`, sorted by id, so the decision is WAIT (S7.1) and the oracle `non-empty` invariant (internal/fuzz/oracle/oracle.go:100: no ready, no waiting, not done) holds; `check` exits 0.
 Tests (`internal/graph/admitw_test.go`): three ready implements with one running and max 2 hold two; held steps are not marked running; WAIT with only held steps and a non-empty `Waiting`; non-writer steps are never held.
+Out of scope: engine tests that expect three parallel implements and the `TestWorldTracksEngine` coverage guard are 7.4's (its test skips `TestWorldTracksEngine`, and `TestStallIdleWhileReady`, which 2.2 updates).
 Review Focus: a fixer for a task whose writer is running; a held step that becomes ready next pass keeps its order.
 
 ```spindle-task
@@ -498,11 +500,11 @@ id = "7.2"
 files = ["internal/graph/admitw.go", "internal/graph/admitw_test.go", "internal/engine/engine.go", "internal/fuzz/world.go"]
 produces = ["graph.HoldWriters"]
 consumes = ["graph.Decision.Held", "config.Machine.MaxWriters", "engine.commitPlan", "engine.endMootChase", "engine.stopGuardNotes"]
-test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph ./internal/engine ./internal/fuzz -short -run "TestHoldWriters|TestStall|TestPlanRunGolden|TestWorldTracksEngine|TestWorld" -skip TestWorldStuckPathsParse'
+test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph ./internal/engine ./internal/fuzz -short -run "TestHoldWriters|TestStall|TestPlanRunGolden|TestWorld" -skip "TestWorldStuckPathsParse|TestWorldTracksEngine|TestStallIdleWhileReady"'
 risk = ["concurrency", "cross-module-invariant"]
 ```
 
-spindle run --step task-7.2/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph ./internal/engine ./internal/fuzz -short -run "TestHoldWriters|TestStall|TestPlanRunGolden|TestWorldTracksEngine|TestWorld" -skip TestWorldStuckPathsParse'
+spindle run --step task-7.2/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph ./internal/engine ./internal/fuzz -short -run "TestHoldWriters|TestStall|TestPlanRunGolden|TestWorld" -skip "TestWorldStuckPathsParse|TestWorldTracksEngine|TestStallIdleWhileReady"'
 
 ### Task 7.3: `max_writers` and the dispatch agent type
 
@@ -522,6 +524,28 @@ risk = []
 ```
 
 spindle run --step task-7.3/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/config'
+
+### Task 7.4: Engine tests under the writer cap (tests only)
+
+Decisions (test files only; no production code changes):
+- `engine_test.go`: add `userMaxWriters(t *testing.T, n int)`, shaped like `userSpare` (engine_test.go:1678): `t.Setenv("XDG_CONFIG_HOME", t.TempDir())` and write `[machine]\nmax_writers = <n>\n` to `<dir>/spindle/config.toml`. `max_writers` is user layer only (7.3), so a repo `spindle.toml` cannot set it.
+- `TestParallelPassesSerialize` (engine_test.go:1344) calls `userMaxWriters(t, 3)` before `startPlan`; the rest is unchanged. It tests the engine lock, not admission.
+- `TestCheckWritesNothing` (engine_test.go:1188): the `CheckCommand` assertion checks that stdout contains `task-1/commit\n` (the `WriteCheck` form) in place of `STEP task-1/commit`. Exit code 2 stays.
+- `w1r3_test.go`: `dropTask2` calls `userMaxWriters(e.t, 3)` first, so `TestInheritorIsNotPromotedForTheDroppedTasksOtherFiles`, `TestPendingFilesCountAsOtherDeclared`, `TestCommittedInheritanceIsRetired` and `TestDroppedWorkIsCommittedOncePerFile` get task-3.1/implement ready beside the two running writers. They test inheritance, not admission.
+- `world_tracks_test.go` `TestWorldTracksEngine`: run seeds 1..5 twice, as subtests `cap2/<seed>` (default cap: the third leaf is held, so engine and World are compared on held steps) and `cap3/<seed>` (`userMaxWriters(t, 3)` inside the subtest, before `newEngineBackend` and `config.Load`, so the engine and the World read the same cap). The `worldTracksPaths` and `done` guards take the union of both sets. Do not change `engineLeaves`, `enginePasses`, `fuzz.Script` or `HoldWriters`.
+- Add `TestWriterCapHoldsThirdImplement` (engine_test.go): three independent leaves, default config: `next` makes two implements ready and lists `task-3/implement` under `d.Held` with `writer admission: 0 running, max_writers 2`; after `task-1/implement` finishes, the next pass makes `task-3/implement` ready.
+Review Focus: every test that sets `max_writers` says why it is not about admission; the held-step test pins the default of 2; `t.Setenv` is not used in a parallel test.
+
+```spindle-task
+id = "7.4"
+files = ["internal/engine/engine_test.go", "internal/engine/w1r3_test.go", "internal/engine/world_tracks_test.go"]
+produces = []
+consumes = ["graph.HoldWriters", "config.Machine.MaxWriters", "engine.Reprint"]
+test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -short -run "TestParallelPassesSerialize|TestCheckWritesNothing|TestInheritorIsNotPromoted|TestPendingFilesCountAsOtherDeclared|TestCommittedInheritanceIsRetired|TestDroppedWorkIsCommittedOncePerFile|TestWorldTracksEngine|TestWriterCapHoldsThirdImplement|TestStall"'
+risk = ["cross-module-invariant"]
+```
+
+spindle run --step task-7.4/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -short -run "TestParallelPassesSerialize|TestCheckWritesNothing|TestInheritorIsNotPromoted|TestPendingFilesCountAsOtherDeclared|TestCommittedInheritanceIsRetired|TestDroppedWorkIsCommittedOncePerFile|TestWorldTracksEngine|TestWriterCapHoldsThirdImplement|TestStall"'
 
 ## Task 8: Shell guard and subagent stop guard
 
