@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -46,9 +47,11 @@ const (
 // ErrNoRun means the workspace has no active run.
 var ErrNoRun = state.ErrNoRun
 
-// Options carries the clock. A nil Now means time.Now.
+// Options carries the clock and the warning sink. A nil Warn discards
+// warnings.
 type Options struct {
-	Now func() time.Time
+	Now  func() time.Time
+	Warn io.Writer
 }
 
 func (o Options) now() time.Time {
@@ -130,6 +133,7 @@ func (p *pass) load() error {
 		return err
 	}
 	p.rs, p.cfg = rs, cfg
+	jobs.SetSharedHelpers(sharedOf(cfg))
 	p.loadPlan()
 	return nil
 }
@@ -143,7 +147,7 @@ func (p *pass) loadPlan() {
 		p.errs = []error{err}
 		return
 	}
-	for _, e := range pl.Validate(p.cfg.Thresholds.PlanLimits()) {
+	for _, e := range pl.Validate(p.cfg.PlanLimits()) {
 		p.errs = append(p.errs, e)
 	}
 	derive(pl, p.cfg)
@@ -158,7 +162,7 @@ func derive(pl *plan.Plan, cfg *config.Config) {
 		if slices.Contains(t.Risk, model.RiskDataMigration) {
 			continue
 		}
-		if len(pathclass.Classify(cfg.Classes, t.Files)[pathclass.Schema]) > 0 {
+		if len(pathclass.InClasses(pathclass.Classify(cfg.Classes, t.Files), cfg.TraitClasses(pathclass.Schema))) > 0 {
 			t.Risk = append(slices.Clone(t.Risk), model.RiskDataMigration)
 		}
 	}
@@ -584,6 +588,33 @@ func (p *pass) metric(rec *state.StepRecord) {
 	}
 }
 
+// sharedOf maps the configured shared helpers to the jobs type.
+func sharedOf(cfg *config.Config) []jobs.SharedHelper {
+	out := make([]jobs.SharedHelper, len(cfg.Processes.Shared))
+	for i, h := range cfg.Processes.Shared {
+		out[i] = jobs.SharedHelper{Helper: h.Helper, Users: slices.Clone(h.Users)}
+	}
+	return out
+}
+
+// protectedBranches returns cfg.Branch.Protected when set; else the remote
+// HEAD's target when it is set; else the union of init.defaultBranch (when
+// set), "main" and "master", sorted and unique.
+func protectedBranches(ctx context.Context, repo *gitx.Repo, cfg *config.Config) []string {
+	if len(cfg.Branch.Protected) > 0 {
+		return cfg.Branch.Protected
+	}
+	if name, ok := repo.DefaultBranch(ctx); ok {
+		return []string{name}
+	}
+	set := []string{"main", "master"}
+	if name, ok := repo.InitDefaultBranch(ctx); ok {
+		set = append(set, name)
+	}
+	slices.Sort(set)
+	return slices.Compact(set)
+}
+
 // sparesOf converts the configured spare entries.
 func sparesOf(cfg *config.Config) []jobs.Spare {
 	out := make([]jobs.Spare, len(cfg.Processes.Spare))
@@ -932,11 +963,17 @@ func Start(ctx context.Context, repoRoot, planPath string, quick bool, label str
 	if err != nil {
 		return nil, err
 	}
+	jobs.SetSharedHelpers(sharedOf(cfg))
+	if o.Warn != nil {
+		for _, w := range cfg.Warnings {
+			fmt.Fprintf(o.Warn, "spindle: warning: %s\n", w)
+		}
+	}
 	pl, err := plan.ParseFile(abs)
 	if err != nil {
 		return nil, err
 	}
-	if errs := pl.Validate(cfg.Thresholds.PlanLimits()); len(errs) > 0 {
+	if errs := pl.Validate(cfg.PlanLimits()); len(errs) > 0 {
 		return nil, errJoin(errs)
 	}
 	if quick && len(pl.Tasks) != 1 {
@@ -994,13 +1031,17 @@ func Start(ctx context.Context, repoRoot, planPath string, quick bool, label str
 	if err != nil {
 		return nil, err
 	}
-	if branch == "" || branch == "main" || branch == "master" {
-		name := fmt.Sprintf("%s/%s", pl.Type, pl.Slug)
+	if branch == "" || slices.Contains(protectedBranches(ctx, repo, cfg), branch) {
+		base := cfg.Branch.Render(string(pl.Type), pl.Slug)
+		name := base
 		for n := 2; ; n++ {
+			if _, err := repo.Git(ctx, "check-ref-format", "--branch", name); err != nil {
+				return nil, fmt.Errorf("branch.name renders an invalid branch name %q", name)
+			}
 			if _, err := repo.Git(ctx, "rev-parse", "--verify", "--quiet", "refs/heads/"+name); err != nil {
 				break
 			}
-			name = fmt.Sprintf("%s/%s-%d", pl.Type, pl.Slug, n)
+			name = fmt.Sprintf("%s-%d", base, n)
 		}
 		if _, err := repo.Git(ctx, "switch", "-c", name); err != nil {
 			return nil, err
@@ -1017,7 +1058,7 @@ func Start(ctx context.Context, repoRoot, planPath string, quick bool, label str
 					paths = append(paths, folder+"/"+f)
 				}
 			}
-			sub := fmt.Sprintf("%s: spec and plan for %s", pl.Type, pl.Slug)
+			sub := cfg.Commit.Render(string(pl.Type), pl.Slug, "spec and plan for "+pl.Slug)
 			if _, _, err := commitPaths(boot, paths, boot.message(sub, "")); err != nil {
 				return nil, err
 			}

@@ -457,7 +457,7 @@ func (p *pass) checkReplanPlan(planPath string) error {
 	if err != nil {
 		return err
 	}
-	if errs := pl.Validate(p.cfg.Thresholds.PlanLimits()); len(errs) > 0 {
+	if errs := pl.Validate(p.cfg.PlanLimits()); len(errs) > 0 {
 		return errJoin(errs)
 	}
 	return nil
@@ -476,7 +476,7 @@ func (p *pass) replanned(rec *state.StepRecord, planPath string) error {
 	if err != nil {
 		return err
 	}
-	if errs := pl.Validate(p.cfg.Thresholds.PlanLimits()); len(errs) > 0 {
+	if errs := pl.Validate(p.cfg.PlanLimits()); len(errs) > 0 {
 		return errJoin(errs)
 	}
 	h, err := planHash(p.rs.PlanPath)
