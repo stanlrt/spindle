@@ -1,6 +1,6 @@
 # Fix the dogfood gaps outside the statechart
 
-**Spec:** `docs/specs/2026-12-15-dogfood-designs.md` S0.2 (fact file only), S2.2 (control reasons), S5, S6.2, S6.3, S6.4, S6.5 (Claude Code async wake hook), S7.2, S8.1 to S8.6, S11.1, S11.3, S11.5, S12, S13, S15 (keys of these sections), S16 (relay markers, lint, skill text); fuzz defects D1, D2, W1-N3, W1-b (`.spindle/notes/triage-fuzz-finds.md`); seams gaps 56, 57, 58; fix-pr gaps 5, 6, 8, 12.
+**Spec:** `docs/specs/2026-12-15-dogfood-designs.md` S0.2 (fact file only), S2.2 (control reasons), S5, S6.2, S6.3, S6.4, S6.5 (Claude Code async wake hook), S7.2, S8.1 to S8.6, S11.1, S11.3, S11.5, S12, S13, S15 (keys of these sections), S16 (relay markers, lint, skill text); fuzz defects D1, D2, W1-N3, W1-b (`.spindle/notes/triage-fuzz-finds.md`); seams gaps 56, 57, 58, 61, 62, 64, 65; fix-pr gaps 5, 6, 8, 12.
 **Goal:** Close every dogfood gap the spec places outside the statechart, plus the four engine defects the fuzzer pins, so the next run needs no workaround.
 
 ```spindle-run
@@ -8,7 +8,7 @@ type = "fix"
 slug = "dogfood-gaps"
 ```
 
-Requires repo config: `[thresholds] max_files = 5, max_diff_lines = 2000`. Leaves above 3 files: 1.1, 3.1, 3.2, 4.3, 4.6, 5.1, 5.2, 5.3, 6.1, 6.2, 6.4, 7.1, 7.2, 7.3 (every other leaf has at most 3).
+Requires repo config: `[thresholds] max_files = 5, max_diff_lines = 2000`. Leaves above 3 files: 1.1, 3.1, 3.2, 4.3, 4.6, 5.1, 5.2, 5.3, 6.1, 6.2, 6.4, 6.5, 7.1, 7.2, 7.3 (every other leaf has at most 3).
 
 Base: main after the seams PR and plan `2026-12-13-fix-run-traps` merged (`WriteNext` with `NextFormat`, `spindle wait`, the run guard, `AmendTokens`, the brief run line exist). One Go package dir per leaf, except 1.1 (`internal/fuzz/world.go` must change with the engine, `TestWorldTracksEngine`), 4.6 (`cmd/spindle/main_test.go` pins `spindle plan` exit code) and 6.2 (`templates/question.md`). Leaves that share a file sit in different parents and are ordered by a symbol edge. Each leaf ends with its exact `spindle run` line.
 
@@ -131,10 +131,11 @@ integration_test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=
 Decisions:
 - Gap 58 (`engine.go` `facts`): an alive job whose state is queued is never stale.
 - Gap 57: `scopeOf` already gives `parent-*` the subtree's declared files, so write the failing test first: after `parent-<id>/check` passes, a change outside the subtree must leave it current, and a queued check job must not be stopped as stale. The likely cause is the gap-58 path (an alive queued job's `JobStale` is computed against its enqueue tree, so a busy tree stops and re-runs it); the other candidate is a record collected while `p.plan` was nil (empty scope covers every path). Fix whichever the test shows, in `engine.go`; when the cause is in `graph/rules.go`, report `blocked-design` naming it.
+- Gap 65 (bug against main spec §3.2): every adopted plan change is committed in artifacts `commit` mode. `adoptPlan` calls new `commitAdoptedPlan(pl)`: the change folder as today when the plan sits in one, else the plan file alone (same message, same `human/auto-plan-commit` path on failure). A plan that no longer parses is not adopted, so it is never committed.
 - `loadPlan` validates with `plan.Limits.Done` = committed leaves, so `max_leaves` counts unfinished leaves.
 - `env.go`: `func init()` calls `jobs.RegisterEnvSource(func(root string) []string)`, which loads config and returns `[commands] env` as sorted `K=V` pairs (nil on error).
 - Each pass notes stop-guard events once: for each `stopGuardDir` file `<step>.gaveup` or `no-step-<n>` without a `.noted` twin, write a ledger note (`stop guard allowed <step> after 2 blocks`, `subagent stopped with no step id`) and create the twin.
-Tests (`pass_b1_test.go`): queued job not stale, parent check stays current, `max_leaves` with committed leaves, env source output, notes written once.
+Tests (`pass_b1_test.go`): a commit after drift, after `done plan-review fixed` and after a replan, and for a plan outside the artifacts dir; queued job not stale, parent check stays current, `max_leaves` with committed leaves, env source output, notes written once.
 Review Focus: a job that leaves the queue on this pass; a parent with nested parents; env with an invalid key ignored; notes on a finished run.
 
 ```spindle-task
@@ -156,16 +157,17 @@ Decisions (`internal/engine/record.go`):
 - The plan-review brief names the proposed path and says `run spindle plan check <path> until it prints ok`.
 - Writer and reviewer briefs start with `## Constraints` and `plan.Plan.Constraints` when set.
 - With `AdvisorMode == "ambient"`, a `logic` leaf with a risk tag gets `## Advisor`: `Call the advisor before your first edit, and when stuck after one failed attempt.`
+- Gap 61: the task-review package covers every file the task's implement and fix rounds wrote: declared files, `ItemState.Kept`, and each file changed between the item's `BaseTree` and the review tree that no other uncommitted leaf declares (the live plan file excluded).
 - Task-review briefs add `## Review depth` with `sizecheck.ReviewHints` over `gitx.Repo.DiffNumstat(BaseTree, tree, files)`: lines outside `tests`-trait files, pure renames excluded.
 - S0.2: with no `--agent-id`/token flags, `done` takes them from `ReadFacts`; a given flag that differs from a stored fact is refused: `--tokens <n> does not match the observed <m>`.
-Tests (`record_b1_test.go`): the three refusals and adoption, cap note, constraints and advisor sections, review depth text, facts used and mismatch refused.
+Tests (`record_b1_test.go`): the review package lists an undeclared file a fixer wrote; the three refusals and adoption, cap note, constraints and advisor sections, review depth text, facts used and mismatch refused.
 Review Focus: a proposed plan that changes the plan path folder; constraints absent; tokens split versus total facts; facts for an archived attempt.
 
 ```spindle-task
 id = "2.2"
 files = ["internal/engine/record.go", "internal/engine/record_b1_test.go"]
 produces = []
-consumes = ["engine.endMootChase", "engine.PlanProblems", "plan.Plan.Constraints", "sizecheck.ReviewHints", "gitx.Repo.DiffNumstat", "state.Store.StepDir", "state.StepFacts", "config.HarnessCaps.AdvisorMode"]
+consumes = ["engine.endMootChase", "state.ItemState.Kept", "engine.PlanProblems", "plan.Plan.Constraints", "sizecheck.ReviewHints", "gitx.Repo.DiffNumstat", "state.Store.StepDir", "state.StepFacts", "config.HarnessCaps.AdvisorMode"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestRecordB1|TestStallPlanReviewFixedBounded|TestBrief"'
 risk = ["parsing-semantics", "concurrency"]
 ```
@@ -497,11 +499,11 @@ risk = ["concurrency", "platform-specific"]
 
 spindle run --step task-5.7/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/admit'
 
-## Task 6: Jobs, questions, command environment
+## Task 6: Jobs, questions, command environment, status
 
 ```spindle-task
 id = "6"
-integration_test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/jobs ./internal/ask ./internal/config ./templates'
+integration_test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/jobs ./internal/ask ./internal/config ./internal/status ./templates'
 ```
 
 ### Task 6.1: Job env, restamp, tag scrub
@@ -570,6 +572,25 @@ risk = []
 ```
 
 spindle run --step task-6.4/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/config ./internal/sizecheck'
+
+### Task 6.5: Status: elapsed time, percent never falls
+
+Decisions (`internal/status`):
+- Gap 62: `Snapshot` gains `Started time.Time` (the run's `Created`), `PhaseSince time.Time` and `PhaseSeconds map[string]int64`. `Build` carries them from `prev` (same run); when the phase changes it adds `now - PhaseSince` to the old phase and resets `PhaseSince`. `RenderBrief` adds `elapsed <total> (<phase> <d>, ...)` in phase order, durations as `1h02m`/`12m`/`40s`; nothing when `Started` is zero.
+- Gap 64: within a run the shown `Percent` is `max(prev.Percent, computed)` until the run finishes (100); a new run starts from the computed value.
+Tests (`status_b1_test.go`; regenerate `brief-since.txt` and `snapshot.json`): phase durations across three builds, a percent that would fall is held, another run resets it.
+Review Focus: a snapshot from an older schema without the new fields; `RenderLine` unchanged; other goldens stay byte-identical.
+
+```spindle-task
+id = "6.5"
+files = ["internal/status/status.go", "internal/status/render.go", "internal/status/status_b1_test.go", "internal/status/testdata/golden/brief-since.txt", "internal/status/testdata/golden/snapshot.json"]
+produces = []
+consumes = []
+test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/status'
+risk = []
+```
+
+spindle run --step task-6.5/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/status'
 
 ## Task 7: Skills and templates
 
