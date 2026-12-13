@@ -38,6 +38,18 @@ transport. Models plan, implement, review, fix, and talk to the human.
    adapters and capability detection.
 9. **Defaults, not lock-in.** Models per role, thresholds, gates, path
    classes and escalation ladders are configuration with sensible defaults.
+   Engine code reads harness, model and platform specifics from config
+   defaults or from adapters; it hardcodes none of them.
+10. **Spindle sends nothing.** Spindle itself opens a network connection
+    only for: the forge adapter, git remote operations on the user's
+    remotes, the user's notification webhook (§3.9), the binary download by
+    the installer and the plugin shim (§9), and tool installs the user
+    consents to (§5.5). Commands the user configures (gates, executor and
+    merge-gate helpers, the harness) open their own connections. Spindle
+    has no telemetry. Bench data stays local in the run ledger and the run
+    history. A future `spindle bench export` writes a redacted file (numbers,
+    model names, step kinds; no paths, code or prompts) that the user may
+    share by hand.
 
 ## 2. Decision log
 
@@ -47,7 +59,7 @@ transport. Models plan, implement, review, fix, and talk to the human.
 | D2 | Full rewrite from scratch; port only what makes sense. Upstream (obra/superpowers) is an optional idea source, not a merge target. |
 | D3 | Engine language: **Go** (typed; trivial cross-compiling; light builds on a shared 4-core VPS). No Python. State-machine `switch` statements use the `exhaustive` linter. |
 | D4 | Architecture: a `spindle next` / `spindle done` state machine (§3). |
-| D5 | Executors: shared tree, worktree per implementer, and remote VM, all three, via one handoff contract (§7). |
+| D5 | Executors: shared tree, worktree per implementer, and remote VM, all three, via one handoff contract (§7). A remote executor is a user-supplied helper executable that speaks a versioned JSON protocol; core has no cloud adapters. |
 | D6 | Harness tiers: tested in CI — Claude Code, Codex, Antigravity CLI (agy), GitHub Copilot CLI. Best effort — Cursor, OpenCode. Others: skills only via `npx skills add`. Gemini CLI is dropped (dead for consumers since 2026-06). |
 | D7 | Install like caveman (JuliusBrussee/caveman): one installer, then each agent's native route. Written from facts, not copied code (§9). |
 | D8 | Forge-agnostic: GitHub, GitLab, Forgejo/Gitea/Codeberg adapters plus `none` (§8). |
@@ -59,6 +71,8 @@ transport. Models plan, implement, review, fix, and talk to the human.
 | D14 | Worktree is removed only after its PR merges, or after a local merge; a sweep removes merged worktrees before a new one is created. |
 | D15 | Process rules: kill only by recorded PID; long commands run in the background; no lingering shells at report time — enforced by `spindle run` (§3.5). |
 | D16 | The browser is a detected capability, never bundled (§5.5). |
+| D17 | Merge gates: core holds the merge policy, polling, timeouts, head-SHA pin and fix loop. The forge adapter supplies only forge-universal gates and the merge call. Every other gate is a user helper with a versioned JSON protocol (§8.1). |
+| D18 | Model rungs are abstract capability tiers (`fast`, `mid`, `strong`). Each harness maps tiers to its own model names (§6). |
 
 ## 3. Engine
 
@@ -82,6 +96,8 @@ transport. Models plan, implement, review, fix, and talk to the human.
 | `spindle models` | Effective model per role and the config layer that set it. |
 | `spindle bench` | Run the same plan under two configurations and compare tokens, cost, fix rounds, wall time (§13.1). |
 | `spindle handoff-out` / `spindle integrate <task>` | Implementer side / controller side of the handoff contract (§7). |
+| `spindle executor drive <step>` / `spindle executor test <helper>` | Run a remote writer step through the executor helper, as the step's job / check a helper against the protocol (§7.1). |
+| `spindle gate drive <name>` / `spindle gate test <cmd>` | Run one merge gate as its step's job / check a gate command against the protocol (§8.1). |
 | `spindle install` | Wire every detected harness and remove legacy installs with consent (§9). |
 | `spindle doctor [--fix <name>]` | Report broken or conflicting installs, including active legacy installs (§9), and weaker enforcement where a hook capability is missing (§10.1). `--fix` runs a named repair that a harness adapter offers. |
 
@@ -123,7 +139,10 @@ writable in sandboxed harnesses (Codex default sandbox).
   fixes, replans, drift) so the plan never blocks finishing; in `local`
   mode they live in the main checkout's `.spindle/artifacts/` and are never
   committed. Quick mode keeps its one-task plan in the run directory only.
-  The branch is `<type>/<slug>`, and engine commits start with `<type>: `.
+  The branch name comes from the `[branch] name` template (default
+  `{type}/{slug}`), and every engine commit subject comes from the
+  `[commit] subject` template (default `{type}: {title}`, Conventional
+  Commits).
 
 ### 3.3 Step graph
 
@@ -134,7 +153,7 @@ when its inputs are satisfied and its condition holds.
 Main path (plan mode):
 
 1. **Size check** (code) — §4.1.
-2. **Plan review** (strongest tier) — checks the plan against the codebase
+2. **Plan review** (strong tier) — checks the plan against the codebase
    for duplication of existing code, duplication across tasks, defects the
    plan mandates, wrong boundaries, gaps.
 3. **Scheduling** (code) — from declared files and real produce/consume
@@ -150,7 +169,7 @@ Main path (plan mode):
    leaf back.
 4. **Per task:** pre-review code check (scoped tests, lint, typecheck on the
    task's files) → implement (fast tier, returns a patch) → task review
-   (strongest tier; spec compliance + quality; plus a per-task UI check if
+   (strong tier; spec compliance + quality; plus a per-task UI check if
    the task's acceptance is visual) → fix rounds → controller commit.
    **Parent check** (code): when the last child of a parent node commits,
    run the parent's integration test.
@@ -161,9 +180,9 @@ Main path (plan mode):
    made stale.
 7. **UI tiers 1–2** (if UI paths), after the fix waves converge (§5.4).
 8. **Full gates** once, on the final tree, scoped by path class.
-9. **Finishing:** open the change request from the repo template, watch CI by
-   head SHA, handle review comments, merge when green and allowed, sweep the
-   worktree after merge.
+9. **Finishing:** open the change request from the repo template, run the
+   merge gates on the head SHA (§8.1), handle their findings in the fix loop,
+   merge as the merge policy allows, sweep the worktree after merge.
 
 Quick mode is the same graph with one task, no batching, and no separate
 final correctness review (the task review covers the same diff). The refactor
@@ -192,7 +211,10 @@ check. "Gates ran on old code" cannot happen by construction.
   history runs alone, then is learned. A cost that can never fit also runs
   alone. Admission keeps a host-derived memory floor free: above the
   out-of-memory killer's threshold when it is detectable, else the larger
-  of 1 GB and 10% of RAM. Each admission is atomic across the host and
+  of 1 GB and 10% of RAM. Detection is a platform detail: on Linux the
+  engine reads the thresholds of a running earlyoom from the process
+  table; other platforms and other killers use the generic floor, and
+  `[machine] min_free_mb` overrides the floor. Each admission is atomic across the host and
   reserves the admitted cost until pressure readings catch up, so queued
   jobs do not start in a burst. A queued job shows its reason in `next`;
   queue time does not count against its deadline, and a job queued longer
@@ -224,8 +246,9 @@ check. "Gates ran on old code" cannot happen by construction.
   supervisor.
   - Owner, in order: `SPINDLE_OWNER` inherited from the environment (a job
     started from inside a job), when that pid is still alive with that
-    start token; the pid in the harness adapter's owner variable, accepted
-    only when it is an ancestor of `spindle run` (§10.2); the parent of
+    start token; the pid in an owner variable that a harness adapter
+    registers, accepted only when it is an ancestor of `spindle run`
+    (§10.2; core knows no owner variable itself); the parent of
     `spindle run`'s session leader (harness tool shells run
     as session leaders, and wrappers such as `flock` stay inside the
     session); else none. A candidate that is PID 1 or the user's `systemd
@@ -243,10 +266,11 @@ check. "Gates ran on old code" cannot happen by construction.
     never a process of another alive job. A nested `spindle run` replaces
     the inherited run, step and job tags, on its child and on its own
     supervisor, so the nested job's processes carry only its own tags.
-  - Containment and admission are one mechanism. Where a systemd user
-    manager answers a probe at job start (`[machine] systemd_scope`, user
-    file only: unset probes, `true` probes and warns when the scope is
-    unavailable, `false` skips), each job runs in its own user scope with
+  - Containment and admission are one mechanism. `[machine] contain`
+    (user file only) is `auto` (the default: probe at job start), `on`
+    (probe and warn when containment is unavailable) or `off` (skip). The
+    platform picks the backend. On Linux, where a systemd user manager
+    answers the probe, each job runs in its own user scope with
     `MemoryMax` = max(1.5 × the learned peak of its command family, that
     peak + 512 MB), clamped to
     total memory minus the admission floor (a family with no history gets
@@ -286,11 +310,14 @@ check. "Gates ran on old code" cannot happen by construction.
     shared interpreter such as `java` or `node`); they die at run end or
     when their owner dies. An `exe` that is empty or not absolute is a
     config error. Entries only spare, never select,
-    and a repo config file that sets the key is a config error. The engine
-    also knows a fixed list of helpers that may be shared (Chrome's crash
+    and a repo config file that sets the key is a config error. Shared
+    helpers are a second list, `[[processes.shared]]` (`helper`, an
+    executable base name, and `users`, the executable base names that use
+    it; user file only; the built-in list holds one browser's crash
     handler, shared when instances use one profile): `done` ignores them,
     and the sweep spares one while another unfinished step still runs a
-    process that uses it.
+    process that uses it. A user list replaces the built-in list. Entries
+    only spare, never select.
   - Limits: processes launched outside spindle stay invisible. Without a
     scope and after the supervisor is gone, only the env tag and recorded
     leftovers remain: the tag misses programs that rewrite their process
@@ -333,26 +360,37 @@ needed a cron cleaner on the development host.
 
 ### 3.7 Path classes and conditional steps
 
-`spindle.toml` maps path globs to classes: `ui`, `backend`, `schema`,
-`infra`, `docs`, `tests`. `spindle init` proposes globs from the repo layout;
-the human confirms once. Classification runs per task (declared files) and
-per branch (actual diff, recomputed on every tree change).
+`spindle.toml` maps path globs to classes. Class names are the user's:
+the defaults are `ui`, `backend`, `schema`, `infra`, `docs`, `tests`.
+Behaviour keys on a class's **traits**, never on its name. A class is a
+glob list (`docs = ["docs/**"]`) or a table
+(`[classes.migrations] globs = [...]`, `traits = ["schema"]`). The traits
+are a closed list: `docs` (paths that are not code changes) and `schema`
+(forces plan mode and adds the `data-migration` risk tag). A class named
+`docs` or `schema` carries the trait of its name unless its table sets
+`traits`. `spindle init` proposes globs from the repo layout; the human
+confirms once. Classification runs per task (declared files) and per branch
+(actual diff, recomputed on every tree change).
 
 | Step | Runs when |
 |---|---|
 | Plan review, implement, task review, commit, final correctness review | always |
-| Refactor review | any code class (not docs-only) |
-| UI checks | `ui` in the diff |
-| Migration up/down/reapply | `schema` in the diff (also forces plan mode) |
-| Config lint / dry run | `infra` in the diff |
+| Refactor review | any path outside the `docs`-trait classes |
+| UI checks | a UI class in the diff (the `ui` trait arrives with UI checks) |
+| Migration up/down/reapply | a `schema`-trait class in the diff (also forces plan mode); runs as a class gate |
+| Config lint / dry run | runs as a class gate of the infrastructure class |
 | Full gates | always, scoped by class |
 
 ### 3.8 Gates and CI
 
 - Gates are configuration: `[gates]` per path class, proposed at init from
-  what CI actually runs (workflow files) plus package scripts, so local gates
-  match CI. A configured gate cannot be skipped: finishing needs its
-  current-SHA pass.
+  what CI actually runs (the forge adapter reads its CI configuration) plus
+  the repo's task runners (a stack-detector table built into `spindle
+  init`; it has no config key), so local gates match CI. A configured gate cannot be
+  skipped: finishing needs its current-SHA pass.
+- Command steps (code checks, parent checks, gates) run their command
+  through the shell in `[commands] shell`, an argv prefix. Unset, it is
+  `["sh", "-c"]` on unix and `["cmd", "/C"]` on Windows.
 - Implementers run only tests covering their files; the full suite runs once
   on the final tree (shared-machine rule).
 - CI is watched by head SHA through the forge adapter, with hard timeouts:
@@ -497,7 +535,7 @@ The digest reads run state, not the agent's memory.
 
 ### 3.10 Speed without lowering the bar
 
-- Scoped code check before any strongest-tier review.
+- Scoped code check before any strong-tier review.
 - Re-reviews read only the fix diff against open findings.
 - Minor findings collect for the final fix wave; they never cost a per-task
   round.
@@ -528,8 +566,10 @@ writing-plans emits a task tree (depth ≤ 3, ≤ ~7 children per node, a leaf
 cap). Each node declares `files`, `produces` and `consumes` (by symbol).
 Prose stays markdown; each task's data is one fenced `spindle-task` TOML
 block (`id`, `files`, `produces`, `consumes`, `test`, `integration_test`,
-`open_questions`, `risk`, `refs`), and the preamble has one `spindle-run` block (`type`, a
-Conventional Commits type; `slug`, kebab-case, at most 5 words). Siblings,
+`open_questions`, `risk`, `refs`), and the preamble has one `spindle-run` block (`type`, one of
+`[commit] types`, by default the Conventional Commits types `feat`, `fix`,
+`refactor`, `perf`, `docs`, `test`, `chore`; `slug`, kebab-case, at most 5
+words). Siblings,
 including top-level tasks, own disjoint files.
 `refs = ["<path>", ...]` lists the approved design references of the task
 (for example the approved mock files). Spindle passes each path verbatim to
@@ -547,23 +587,37 @@ possible".
 
 ### 4.3 Plan review
 
-Strongest tier, before any implementer, in both modes. Template is a port of
+Strong tier, before any implementer, in both modes. Template is a port of
 the fork's `plan-reviewer-prompt.md`. Evidence-backed plan fixes are applied
 to the plan by the controller and logged; questions that need the human join
 the single batched pre-flight question.
 
 ### 4.4 Branch guard
 
-Before the first edit, if the current branch is main/master, the engine
-creates a branch or worktree. "Go ahead" is not consent to commit on main.
+Before the first edit, if the current branch is protected, the engine
+creates a branch or worktree. The protected branches are `[branch]
+protected` when it is set. Else, when the remote's `HEAD` is known, the
+protected branch is its target. The remote is the current branch's upstream
+remote, else the only remote, else `origin`. Else the protected branches
+are the union of git's `init.defaultBranch` (when set), `main` and
+`master`: `init.defaultBranch` is a preference for new repositories, not
+this repository's trunk, so it never replaces the fallback. A detached HEAD
+also counts as protected. Protecting one branch too many costs only a new
+branch. "Go ahead" is not consent to commit
+on a protected branch.
 
 ### 4.5 Escalation
 
 Only writer roles (implementer, fixer) escalate, through a configured ladder.
-Default ladder: `advisor → sonnet → opus`. The `advisor` rung retries on the
-same model with the harness advisor on; it is used only if `spindle init`
-confirmed a working advisor (a real call returned an answer). Later rungs
-must be strictly stronger (validated against the harness model list).
+Rungs are capability tiers, `fast` < `mid` < `strong`, plus the `advisor`
+rung (§6). Default writer ladder: `fast`, then `advisor`, then each stronger
+tier. The `advisor` rung retries on the same model with the harness advisor
+on; it is used only when the active harness has the advisor capability
+(§10.1; `spindle init` confirms it with a real call that returned an
+answer). Later tier rungs must be strictly stronger tiers; a rung that is
+not stronger than the base is dropped from the ladder, and so is a tier
+rung that resolves to the same model and effort as the previous tier rung
+(on a harness that maps two tiers to one model, one rung, not two).
 Triggers: two failed reviews on the same work item → next rung; BLOCKED for a
 reasoning reason → next rung; BLOCKED for a design reason → plan consultant
 immediately; last rung fails → plan consultant, then `needs-human`.
@@ -587,13 +641,17 @@ fixed vocabulary. Each tag has one decision test:
 - `platform-specific`: code paths that differ by OS, architecture or tool
   version and cannot all run on the dev host.
 - `data-migration`: the engine adds it whenever a leaf declares a file in
-  the `schema` path class; planners do not write it.
+  a `schema`-trait path class; planners do not write it.
+
+The list is closed. A new tag needs a decision test and a spec change.
 
 The plan reviewer checks each leaf's tags against these tests; a missing or
 unjustified tag is a plan finding with the corrected list. The engine maps
-tags to the writer's start rung through `[escalation.start]` (tag → rung
-name); a tag not listed starts one rung above the base. On a ladder without
-the `advisor` rung, one rung up is the next model; `spindle models` prints
+tags to the writer's start rung through `[escalation.start]` (tag → tier, or
+`advisor`); a tag not listed starts one rung above the base. A tier that is
+not on the leaf's ladder maps to the first rung of that tier or stronger,
+else the last rung. On a ladder without the `advisor` rung, one rung up is
+the next tier; `spindle models` prints
 each tag's effective start rung. A leaf starts at the highest rung its tags
 give, clamped to the ladder; escalation continues from there. A fixer tier
 past the fixer ladder is clamped to its last rung. Models never pick
@@ -606,8 +664,8 @@ Rounds 1–2 resume the implementer on the same tier (it keeps its files and
 reasoning; cheaper, cache-friendly). Round 3, or any escalation, starts a
 fresh agent with a short summary of what was tried (breaks anchoring on its
 own mistake). Hard cap: 5 rounds, then plan consultant / `needs-human`.
-Resume uses each harness's mechanism (Codex `followup_task`; Claude Code
-messaging a running agent; capability-detected elsewhere).
+Resume uses the harness adapter's resume mechanism (§10.2), where the
+harness has the `resume` capability.
 
 ### 4.7 Rulings
 
@@ -631,8 +689,10 @@ Unclassifiable → ask.
 - Reviewers list what they declined to judge, with a reason (`[[declined]]`
   in the report); the controller rules on each.
 - Reviewers re-read evidence they cannot read instead of re-running tests.
-- Reviews and briefs carry the AGENTS.md / CLAUDE.md files governing the
-  changed files, as binding rules; hunks are widened to their enclosing
+- Reviews and briefs carry the instruction files governing the changed
+  files, as binding rules. The file names are `[review] instruction_files`
+  (default `["AGENTS.md", "CLAUDE.md"]`), checked in each directory from
+  the repo root down to each file; hunks are widened to their enclosing
   function (port of the fork's review-context scripts).
 - Final fix wave clears every severity.
 
@@ -688,7 +748,7 @@ Ladders, cheapest first; tokens only where scripts cannot judge:
 |---|---|---|
 | 0 scripted | page loads, console clean, no failed requests, key selectors present, pixel diff vs base and, when an approved mock exists, vs a render of the mock | every UI diff; runs with the final checks |
 | 1 text | accessibility-tree snapshot read by the fast tier against acceptance | UI diff with behavioural acceptance |
-| 2 vision | cropped, downscaled screenshots of affected views, strongest tier | visual-accuracy tasks, or pixel changes outside the expected area |
+| 2 vision | cropped, downscaled screenshots of affected views, strong tier | visual-accuracy tasks, or pixel changes outside the expected area |
 
 When an approved mock exists, UI checks compare against it. Tier 0 runs the
 pixel diff against a render of the mock, not only against base. Tier 2 gets
@@ -751,35 +811,103 @@ workspace's question log; the human's reply in chat is the answer.
 ## 6. Models and configuration
 
 Config layers, last wins: built-in defaults → user file → repo file →
-per-module path overrides → run flag. `spindle init` validates every model
-against the harness model list; `spindle models` shows effective values.
+per-module path overrides → run flag. `spindle init` validates every tier's
+model against the harness model list; `spindle models` shows effective
+values.
+
+Roles name capability tiers, never models: `fast`, `mid` and `strong`, in
+that order. Each harness entry maps the tiers to its own model names. So
+roles, `[[roles.override]]` and `[escalation.start]` are harness-agnostic,
+and a committed repo file works for a teammate on another harness. A model
+name appears only in a `[harnesses.<name>.tiers]` table. A tier that a
+harness does not map uses the next stronger mapped tier, else the next
+weaker one. A role's `effort` applies on the rungs of its base tier
+(including the `advisor` rung); escalated rungs use their tier's effort.
+
+Harness entries come from config. The built-in entries are defaults only;
+a user may add an entry for any harness name. `harness` names the active
+entry, and that entry needs a `tiers` table. `harness` is read only from
+the built-in defaults and the user file (later also from detection by
+`spindle init`); a repo file that sets it is a config error, so a committed
+repo file never forces a harness on a teammate. A repo file may still set
+`[harnesses.<name>.*]`, which is keyed per harness. Capabilities
+(`advisor`, `resume`, `nested_search`, headless run) are per harness: the
+harness adapter declares them (until each adapter package owns its
+declaration, the built-in `[harnesses.<name>.capabilities]` rows hold it),
+and a user or repo `[harnesses.<name>.capabilities]` table holds only
+overrides (§10.1).
 
 Built-in defaults:
 
 ```toml
-[models.claude-code]
-implementer       = { model = "haiku", escalate_to = ["advisor", "sonnet", "opus"] }
-fixer             = { model = "haiku", escalate_to = ["advisor", "sonnet", "opus"] }
-plan_reviewer     = "opus"
-task_reviewer     = "opus"
-final_reviewer    = "opus"
-refactor_reviewer = "opus"
-ui_text           = "haiku"
-ui_vision         = "opus"
-plan_consultant   = "opus"
+harness = "claude-code"              # built-in and user file only
 
-[models.codex]                       # Artificial Analysis, 2026-12
-implementer   = { model = "gpt-6.1-terra", effort = "high" }   # gpt-6-luna codes below Haiku
-task_reviewer = { model = "gpt-6.2-sol",   effort = "max" }    # gpt-6.3-astra: stronger, 2x Opus price
-# … same pattern for other roles
+[roles]
+implementer       = { tier = "fast", escalate_to = ["advisor", "mid", "strong"] }
+fixer             = { tier = "fast", escalate_to = ["advisor", "mid", "strong"] }
+plan_reviewer     = "strong"
+task_reviewer     = "strong"
+final_reviewer    = "strong"
+refactor_reviewer = "strong"
+ui_text           = "fast"
+ui_vision         = "strong"
+plan_consultant   = "strong"
 
-[models.agy]                         # agent files accept only flash | pro | inherit
-implementer   = "flash"
-task_reviewer = "pro"
+[harnesses.claude-code.tiers]
+fast   = "haiku"
+mid    = "sonnet"
+strong = "opus"
 
-[[models.override]]
-paths = ["src/payments/**"]
-implementer = { model = "sonnet" }
+[harnesses.claude-code.capabilities] # the adapter's declaration
+nested_search = true
+
+# Unvalidated until the Codex adapter PR (Artificial Analysis, 2026-12).
+[harnesses.codex.tiers]
+fast   = { model = "gpt-6.1-terra", effort = "high" }   # gpt-6-luna codes below the fast tier
+mid    = { model = "gpt-6.2-sol",   effort = "high" }
+strong = { model = "gpt-6.2-sol",   effort = "max" }    # gpt-6.3-astra: stronger, 2x the price
+
+# Unvalidated until the agy adapter PR. Agent files accept only flash | pro | inherit.
+[harnesses.agy.tiers]
+fast   = "flash"
+strong = "pro"                       # mid is unmapped: it uses pro
+
+[harnesses.agy.capabilities]
+nested_search = true
+
+[escalation.start]                   # risk tag → tier or "advisor"
+# concurrency = "mid"
+
+[commit]
+subject  = "{type}: {title}"         # placeholders: {type} {slug} {title}
+types    = ["feat", "fix", "refactor", "perf", "docs", "test", "chore"]
+trailers = []
+
+[branch]
+name      = "{type}/{slug}"          # placeholders: {type} {slug}; must hold {slug}
+protected = []                       # empty: the detected trunk (§4.4)
+
+[commands]
+# shell = ["sh", "-c"]               # unset: sh -c on unix, cmd /C on Windows (§3.8)
+
+[review]
+context_cap       = 400
+instruction_files = ["AGENTS.md", "CLAUDE.md"]
+
+[executor]                           # §7, §7.1
+kind = "shared"                      # shared | worktree | remote
+# helper       = "/abs/path/spindle-exec-ssh"   # remote only
+# pass_env     = ["CLOUD_TOKEN"]     # user file only: variables passed to the remote run
+# max_parallel = 4                   # optional; the helper's exit 75 is the real limit
+
+[merge]                              # §8.1
+policy     = "ask"                   # ask | auto | never
+on_timeout = "fail"                  # fail | ask
+
+# [[merge.gate]]                     # user merge gates; layer like [gates]
+# name    = "review-bot"
+# cmd     = ["/abs/path/review-gate"]
+# timeout = 30                       # minutes
 
 [artifacts]
 mode = "commit"                      # or "local": never committed
@@ -801,7 +929,13 @@ nested_search = true                 # read through one accessor; per-harness ta
 webhook = ""
 
 [machine]
-# systemd_scope = true               # user file only; unset: probe at job start (§3.5)
+contain = "auto"                     # user file only; auto | on | off (§3.5)
+# min_free_mb = 2048                 # overrides the admission floor
+# max_cpu_pressure = 40              # Linux PSI only; elsewhere load is used
+
+[[processes.shared]]                 # user file only; a user list replaces this one
+helper = "chrome_crashpad_handler"
+users  = ["chrome", "headless_shell", "chromium"]
 
 # [[processes.spare]]                # user file only; processes the step-end sweep spares (§3.5)
 # exe = "/usr/lib/jvm/java-21/bin/java"
@@ -812,10 +946,40 @@ webhook = ""
 # command  = "<the user's original statusline command>"
 ```
 
-`[artifacts]`, `[prices]` and `[status]` layer like every other key, so a
-repo file overrides the user file. `[notify]`, `[machine] systemd_scope`,
-`[processes]` and `[[statusline.wrapped]]` are read only from the user file
-(and `SPINDLE_WEBHOOK_URL`); a repo file that sets them is a config error.
+A path override, for example this repository's own repo file (user
+decision 4 of the roadmap: strong start rung for its core modules):
+
+```toml
+[[roles.override]]
+paths = ["internal/engine/**", "internal/graph/**", "internal/jobs/**"]
+implementer = { tier = "strong" }
+```
+
+An override that sets only `tier` keeps the base `escalate_to`, minus the
+rungs that are not stronger than the new tier. An override may also set
+only `effort` or `escalate_to`.
+
+`[roles]`, `[artifacts]`, `[prices]`, `[commit]`, `[branch]`, `[commands]`,
+`[review]`, `[executor]` (except `pass_env`), `[merge]`, `[[merge.gate]]`
+and `[status]` layer like every other key, so a repo file overrides the
+user file. `harness`, `[notify]`, `[machine] contain`, `[executor]
+pass_env`, `[processes]` and `[[statusline.wrapped]]` are read only from
+the built-in defaults and the user file (and `SPINDLE_WEBHOOK_URL`); a repo
+file that sets them is a config error.
+
+Config migration: a renamed key keeps working for one release. Spindle
+reads the old key in its own layer, applies it as the new key, and prints
+one deprecation warning that names the new key (`spindle start` and
+`spindle models` print them). Layer order decides across layers, as for
+every key. Within one layer, when the old and the new key set the same
+value, the new key wins and the warning names both. Old keys:
+`[models.<harness>]` role entries and `[[models.override]]` (model names map
+back to tiers through the active harness's `tiers` table; an entry with no
+model keeps no tier; a model in no tier is an error that says "add it to
+`[harnesses.<h>.tiers]` or use a tier name"), model names in
+`[escalation.start]`, the global `[capabilities]` table (applied to the
+active harness as overrides) and `[machine] systemd_scope` (`true` is `on`,
+`false` is `off`).
 
 Benchmark note (Artificial Analysis, 2026-12): Haiku 5.5 index 37, $1.87 per
 task; Opus 5.5 index 59; gpt-6.1-terra index 51 (38 at medium effort), $0.96
@@ -834,21 +998,175 @@ One contract for every executor:
 
 Executors (config value, all three in scope now): **shared tree** (today's
 model, cheapest); **worktree per implementer** (no collisions; per-worktree
-install cost); **remote VM** (no CPU contention; setup cost, secrets, needs a
-pushed base; per-harness dispatch). Implementers never commit to the feature
-branch; scratch commits on scratch refs are allowed as transport.
+install cost); **remote** (no CPU contention; setup cost, secrets, needs a
+pushed base; provided by an executor helper, §7.1). Implementers never
+commit to the feature branch; scratch commits on scratch refs are allowed
+as transport.
+
+### 7.1 Executor helper protocol
+
+A remote executor is a user-supplied helper executable (`[executor]
+helper`, §6). Core has no cloud or provider adapters. Core owns the
+handoff contract, deadlines, local admission and the fix loop; the helper
+owns the provider (cloud, hypervisor, SSH host, container). A reference
+helper, `spindle-exec-ssh` (a pool of SSH hosts), ships as a sample, not as
+part of core.
+
+**Step mapping.** With `[executor] kind = "remote"`, the engine emits each
+writer step (`task-<id>/implement`, `task-<id>/fix-<n>`) as a command step
+(an existing kind). `next` prints
+`spindle run --step <step id> -- spindle executor drive <step id>`. The
+driver, `spindle executor drive`, is the job; every helper call is a child
+process of the driver. So the job's tags, the sweep and the deadline apply
+to the helper calls, and there is no new step kind and no second
+supervisor. The driver job's deadline is `deadlines.agent_minutes`, since
+it stands in for an agent. The driver writes `patch.diff` and `report.md`
+into the step's handoff directory; then the controller runs
+`spindle done <step id> <status> --file <report>`, which runs
+`spindle integrate` (§7).
+
+**Calling convention** (shared with merge gates, §8.1). The driver runs
+`<helper> <verb>` with `SPINDLE_EXECUTOR_VERSION=1` in its environment,
+writes one JSON object to the helper's stdin and closes it, and reads one
+JSON object (at most 1 MB) from its stdout. Unknown reply keys are
+ignored. Stderr goes to the job log. Exit codes:
+
+- 0: the reply is valid.
+- 3: the helper does not support the protocol version. It names the
+  versions it supports on one stderr line; the run stops with an exact
+  error that quotes that line.
+- 75: no capacity now. The step is queued with the helper's message as its
+  reason (as admission queues jobs, §3.5); this is not a failure and uses
+  no retry.
+- Any other code: an infrastructure failure. The step runs again, and the
+  human is asked after a repeat (§3.5).
+
+On a non-zero exit, stdout holds `{"error": {"message": "<text>"}}`.
+
+**Verbs.** Times are RFC 3339 UTC; paths are absolute local paths.
+
+| Verb | Request | Reply | Bound |
+|---|---|---|---|
+| `acquire` | `{"key": "<run>/<task>/<n>", "run": "<run id>", "task": "<task id>"}` | `{"handle": "<opaque>", "spindle": "<version on the host>"}` | 10 min |
+| `run` | `{"handle", "base": {"sha": "<40 hex>", "bundle": "<path>"}, "brief": "<path>", "argv": ["..."], "env": {"K": "V"}, "deadline": "<time>"}` | `{}` | 60 s |
+| `status` | `{"handle"}` | `{"state": "running" \| "done" \| "failed" \| "lost", "exit": <int, when done or failed>}` | 60 s |
+| `fetch` | `{"handle", "dest": "<dir>"}` | `{"base": "<sha>"}`; writes `dest/patch.diff` (`git diff --binary` against `base.sha`, may be empty) and `dest/report.md`. The driver calls `fetch` after `done` and after `failed` (a report may exist); a missing `report.md` is an infrastructure failure | 60 s |
+| `release` | `{"handle"}` | `{}` | 60 s |
+
+- `argv` and `env`: the driver resolves the role, tier, model and effort as
+  `next` does (§6), then asks the active harness adapter for the argv of a
+  headless run (capability "headless run", §10.1). `env` holds the job's
+  tags plus the variables named in `[executor] pass_env`, which is read
+  only from the user file, so secrets never come from a repo file.
+- `base`: the driver writes a `git bundle` of the base commit locally; the
+  helper uploads it. Spindle needs no push. `brief` is a local path the
+  helper copies.
+- Idempotency: in the `acquire` key, `n` counts the task's handles that
+  were released or lost (it starts at 0), not the step attempt. A driver
+  that crashes after `acquire` replies but before it records the handle
+  therefore gets the same handle back on the re-run, and a lost handle
+  still gets a fresh one. `acquire` with a key it has seen returns the same
+  handle.
+  `run` on a handle that is already running is a no-op. `fetch` may be
+  repeated. `status` on an unknown handle replies `lost`, which is an
+  infrastructure failure. `release` on a released or unknown handle exits
+  0.
+- Handles: the driver records the handle in the task's item state (which
+  survives across fix rounds, not in one step's record) before it calls
+  `run`. The handle lives until the task commits, fails, or the run ends; a fix round calls `run` again on the same handle with the new base.
+  `resume` is off on the remote executor, so each round is a fresh agent
+  with a summary (§4.6). These events call `release` for every recorded
+  handle with no recorded release: the commit or failure of its task, the
+  sweep of an ended or lost driver job (§3.5), `spindle stop`, a deadline
+  stop, and run end. A driver or helper crash therefore leaks nothing.
+  On task commit, task failure, the sweep and run end, the engine pass
+  calls `release` after it releases the engine lock (as the webhook is
+  sent, §3.9), so a slow helper never stalls a pass. A failed `release` is
+  a ledger `note`; the handle stays recorded as unreleased, and the next
+  pass retries it until it succeeds. `spindle stop` and a deadline stop
+  call it from their own process, under the same retry rule.
+- Polling: the driver polls `status` every 15 s and prints one line per
+  poll, so the idle watcher (§3.9) does not flag it.
+- Deadlines: the helper enforces `deadline` on the remote side, because the
+  local deadline stops only local processes.
+- Head-SHA pin: `fetch` echoes `base`. `spindle integrate` refuses a patch
+  whose base differs from the recorded one, as an infrastructure failure.
+- Remote host: `acquire` delivers a host with git, the same spindle version
+  as the driver (the driver compares the `spindle` reply field and refuses
+  a mismatch), and the harness CLI with its credentials. The remote host's
+  own `spindle run` admits the implementer's jobs (§3.5).
+- `[executor] max_parallel` (optional) caps the drivers alive at once; the
+  helper's exit 75 is the real limit.
+
+**Conformance.** `spindle executor test <helper>` makes a throwaway repo
+and runs, with argv `["sh", "-c", "echo spindle-test > SPINDLE_TEST"]`:
+`acquire` twice with one key (same handle); `run`, then `status` until
+`done`; `fetch` (the patch applies to the base and adds `SPINDLE_TEST`;
+the reply echoes the base); `status` on an unknown handle (`lost`);
+`release` twice (exit 0 both times); one call with
+`SPINDLE_EXECUTOR_VERSION=999` (exit 3 and one stderr line). Every reply
+must parse. It reports each violation and exits non-zero on any.
 
 ## 8. Forge layer
 
 The core is plain git. A Go `forge` interface covers: create change request
 from the repo's template (`.github/`, `.gitlab/merge_request_templates/`,
 `.gitea/`, fallback body), CI status by SHA, review comments (list, reply,
-resolve), merge state, issue → branch. Adapters: GitHub (API / `gh`), GitLab
-(API / `glab`), Forgejo/Gitea/Codeberg (API / `tea`), `none` (local merge;
-CI = local gates). Detected from the remote at init. Jujutsu colocated repos
-work through their git backend. Tested in CI: GitHub, GitLab, Forgejo.
-Review findings export to SARIF 2.1.0 for forge code scanning (a forge
-step).
+resolve), merge state, the merge call, issue → branch, and the CI
+configuration files it reads for gate proposals at init. Adapters: GitHub
+(API / `gh`), GitLab (API / `glab`), Forgejo/Gitea/Codeberg (API / `tea`),
+`none` (local merge; CI = local gates). Detected from the remote at init.
+Jujutsu colocated repos work through their git backend. Tested in CI:
+GitHub, GitLab, Forgejo. Review findings export to SARIF 2.1.0 for forge
+code scanning (a forge step).
+
+### 8.1 Merge gates
+
+Core decides when a change request merges. Core holds the merge policy,
+polling, timeouts, the head-SHA pin, the fix loop and the merge decision.
+
+- `[merge] policy` is `ask` (the default: ask the human through `spindle
+  ask` once every gate passes), `auto` (merge when every gate passes) or
+  `never` (stop at a green change request). `[merge] on_timeout` names what
+  a gate that is still `pending` at its timeout does: `fail` (the default:
+  one important finding in the fix loop) or `ask`.
+- **Built-in gates** come from the forge adapter and are forge-universal
+  only: CI checks green on the head SHA, and every review thread resolved.
+  Forge `none` has no built-in remote gates: the local full gates (§3.8)
+  are its checks, and the merge is a local merge. User gates still run
+  there, with an empty `change_id`.
+- **User gates** are helpers: `[[merge.gate]]` with `name`, `cmd` (an argv
+  array) and `timeout` (minutes). They layer like `[gates]`. Each gate runs
+  as one command step, `spindle run --step gate/merge-<name> -- spindle
+  gate drive <name>`; the driver is the job, the helper its child, as in
+  §7.1. The driver job's deadline is the gate's `timeout`.
+- Calling convention: the §7.1 convention, with
+  `SPINDLE_GATE_VERSION=1`, verbs `check` and `reply`, and the same exit
+  codes (3 version, other non-zero infrastructure; 75 is not used).
+  - `check`: request `{"change_id", "head_sha", "repo"}` (`repo` is the
+    absolute repo path); reply `{"state": "pending" | "pass" | "fail",
+    "head_sha": "<sha judged>", "findings": [{"id", "severity", "file",
+    "line", "body"}]}`. `id` and `body` are required, and `id` stays the
+    same across polls. `severity` is `critical`, `important` (the default)
+    or `minor`. `file` and `line` are optional. A reply whose `head_sha` is
+    not the current head counts as `pending`.
+  - `reply`: request `{"id", "text", "resolve": true | false}`; reply
+    `{}`. It answers a finding, and resolves it when `resolve` is true.
+  - The driver polls `check` every 60 s and prints one line per poll.
+- Findings from every gate feed the normal fix loop in the `report.Finding`
+  shape (§3.2): `id`, `severity`, `file` as the path, `line`, `body` as the
+  summary. A fixer's thread reply goes through the gate's `reply` verb, or
+  through the forge adapter for a built-in gate. Spindle records each
+  `(gate, id, head_sha)` reply in the ledger and never sends it twice.
+- Head-SHA pin: every gate result is stamped with the head SHA it judged.
+  A new push restarts every gate; a result for an old SHA never counts
+  (§3.4).
+- `spindle gate test <cmd>` runs `check` with a fixture change id and head
+  SHA, checks the reply against the protocol (including the echoed
+  `head_sha`), calls `reply` once, and calls `check` with
+  `SPINDLE_GATE_VERSION=999` (exit 3).
+- Core text and core code name no review service. A hosted review service
+  is a user gate whose helper speaks this protocol.
 
 ## 9. Distribution and install
 
@@ -902,6 +1220,14 @@ step).
 
 ### 10.1 Capability table (filled by `spindle init`)
 
+Capabilities are per harness. Each harness adapter declares what its
+harness supports; `spindle init` confirms what needs a real call (the
+advisor). `[harnesses.<name>.capabilities]` holds only optional overrides,
+and an unset key keeps the adapter's value. A harness entry with no adapter
+declares nothing: every capability is off until an override sets it. The
+adapter also supplies the harness's owner variables (§3.5) and its model
+list; core holds the generic rules.
+
 | Capability | Fallback when missing |
 |---|---|
 | model per dispatch | role-named agent files; else inherit and tell the human once |
@@ -918,6 +1244,7 @@ step).
 | browser | §5.5 ladder |
 | advisor | rung skipped |
 | resume a running subagent | fresh agent each round |
+| headless run (a non-interactive CLI run with model and effort; the adapter builds its argv) | the remote executor (§7.1) is unavailable on that harness; `spindle init` says so |
 | statusline as a shell command | native provider from the harness adapter; else `status:` line in `next`/`done` output |
 | prompt-submit hook that adds context | none; `spindle status` on request |
 | push tool | OS notification or configured webhook; else none |
@@ -930,13 +1257,15 @@ injection into briefs, shell (single binary), todo tracking.
 
 ### 10.2 Known per-harness facts (to verify in CI smoke tests)
 
-- Claude Code: per-dispatch `model`; nested subagents up to 3 layers
+- Claude Code: per-dispatch `model`; resume by messaging a running agent;
+  nested subagents up to 3 layers
   (`CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH`); advisor (`advisorModel`, must be
   ≥ main model; works in subagents: UNVERIFIED); SessionStart and blocking
   Stop hooks; `statusLine.command` with JSON on stdin; `UserPromptSubmit`
   stdout added to context (both to confirm in the smoke test); Bash tool
-  commands carry `CLAUDE_PID` (the harness process, the owner variable of
-  §3.5) and run as session leaders (observed 2026-12-13).
+  commands carry `CLAUDE_PID` (the harness process; the Claude Code adapter
+  registers it as an owner variable, §3.5) and run as session leaders
+  (observed 2026-12-13).
 - Harness sandboxes: a sandbox that uses a PID namespace makes recorded
   PIDs namespace-local and may end a detached supervisor with the sandbox
   (UNVERIFIED for every harness's sandbox mode).
@@ -944,7 +1273,7 @@ injection into briefs, shell (single binary), todo tracking.
   "none"`; role files in `.codex/agents/*.toml`; `[agents]`
   `default_subagent_model`, `max_threads` (default 6), `max_depth` (default
   1: children cannot spawn — installer offers `2` with consent);
-  `followup_task` to resume; `wait_agent` in 5–10 minute stretches; default
+  `followup_task` to resume (the adapter's resume mechanism, §4.6); `wait_agent` in 5–10 minute stretches; default
   sandbox blocks network; statusline is built-in items plus
   `status_line_provider` (an MCP server tool), not a shell command;
   prompt-submit context injection UNVERIFIED.
@@ -964,7 +1293,10 @@ injection into briefs, shell (single binary), todo tracking.
 
 ### 10.3 Nested search
 
-`nested_search` per harness in config. True (Claude Code, agy, Cursor; Codex
+`nested_search` is a capability the harness adapter declares, like
+`advisor` and `resume`; config holds only an optional override (§10.1). The
+Codex adapter derives it from the Codex `max_depth` setting; offering that
+setting is the Codex adapter's job. True (Claude Code, agy, Cursor; Codex
 with `max_depth = 2`): implementers and reviewers keep the subagent tool for
 read-only search returning `file:line` findings. False (OpenCode, Copilot,
 Codex default): the controller searches before dispatch and puts findings in
@@ -1046,9 +1378,9 @@ task fails.
    full-code plans; no study tests Haiku-class executors on multi-file agentic
    work, and none decomposes total cost. So `spindle bench` is built early
    (order of work, step 2b) to compare B against A (full code for non-trivial
-   logic) on Haiku on real repos, measuring pass rate, fix rounds, escalations,
+   logic) on the fast tier (Haiku on Claude Code) on real repos, measuring pass rate, fix rounds, escalations,
    total tokens, cost and wall time. The escalation ladder (§4.5) and
-   per-module tier overrides (§6) are the safety net if Haiku struggles under B.
+   per-module tier overrides (§6) are the safety net if the fast tier struggles under B.
 2. Copilot Pro subscription needed to test model-per-role on Copilot CLI.
 3. UNVERIFIED harness facts in §10.2, settled by CI smoke tests.
 
