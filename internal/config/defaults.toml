@@ -4,7 +4,7 @@ harness = "claude-code"
 [capabilities]
 advisor = false
 resume = false
-nested_search = false
+nested_search = true
 
 [models.claude-code]
 implementer       = { model = "haiku", escalate_to = ["advisor", "sonnet", "opus"] }
@@ -56,6 +56,7 @@ max_context_rounds = 2
 agent_minutes = 30
 job_minutes = 20
 queue_minutes = 30
+idle_minutes = 10
 
 # [escalation.start] maps a risk tag to the rung a writer starts at. It is empty
 # by default: a tag with no entry starts one rung above the base.
