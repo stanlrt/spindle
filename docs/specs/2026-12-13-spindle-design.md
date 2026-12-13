@@ -262,6 +262,24 @@ controller passes the counts with
 per-model input and output prices; a total-only count is priced at the
 input price and flagged as estimated.
 
+Status reaches the human without being asked, driven by events and by the
+human's return, never by a timer:
+
+- **Statusline:** `spindle status --line` (one line: percent of estimated
+  work, batch, running steps, next step, ETA range), wired into the
+  harness statusline where one exists. No tokens.
+- **Return digest:** a prompt-submit hook runs `spindle status --brief`
+  when a human message arrives after more than `status.return_minutes`
+  (default 10) of silence, and injects it, so the reply opens with done /
+  running / next / blockers. Nothing runs while the human is away.
+- **Push:** `needs-human`, a plan-consultant escalation, and run end send a
+  notification (harness push tool, OS notification, or a configured
+  webhook). Nothing else pushes.
+- **Fallback** without hooks: the controller prints `spindle status --line`
+  after each `done` that completes a batch.
+
+The digest reads run state, not the agent's memory.
+
 ### 3.10 Speed without lowering the bar
 
 - Scoped code check before any strongest-tier review.
@@ -588,6 +606,9 @@ step).
 | browser | §5.5 ladder |
 | advisor | rung skipped |
 | resume a running subagent | fresh agent each round |
+| statusline command | status line printed after each completed batch |
+| prompt-submit hook (return digest) | status line printed after each completed batch |
+| push notification | OS notification or configured webhook; else none |
 
 Engine-owned regardless of harness: background jobs, state, instruction-file
 injection into briefs, shell (single binary), todo tracking.
