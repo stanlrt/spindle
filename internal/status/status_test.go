@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/stanlrt/spindle/internal/graph"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/state"
+	"github.com/stanlrt/spindle/internal/termwidth"
 	"github.com/stanlrt/spindle/internal/workspace"
 )
 
@@ -217,6 +219,9 @@ func TestBuildLiveCommandsInRunning(t *testing.T) {
 	want := []string{"task-2/code-check", "task-2/implement"}
 	if !reflect.DeepEqual(got.Running, want) {
 		t.Errorf("running = %v, want %v (sorted, no duplicates)", got.Running, want)
+	}
+	if wantJobs := []string{"task-2/code-check"}; !reflect.DeepEqual(got.Jobs, wantJobs) {
+		t.Errorf("jobs = %v, want %v (live commands that are not agents)", got.Jobs, wantJobs)
 	}
 }
 
@@ -471,7 +476,7 @@ func TestRenderLineNeverExceedsWidth(t *testing.T) {
 	}
 }
 
-func TestRenderLineColourOnAlertsOnly(t *testing.T) {
+func TestRenderLineColour(t *testing.T) {
 	needs := RenderLine(ptrSnap(needsSnap()), LineEnv{Width: 120, Color: true})
 	if !strings.HasPrefix(needs, "\x1b[31m") || !strings.HasSuffix(needs, "\x1b[0m") {
 		t.Errorf("needs-you not red-wrapped: %q", needs)
@@ -480,17 +485,144 @@ func TestRenderLineColourOnAlertsOnly(t *testing.T) {
 	if !strings.HasPrefix(late, "\x1b[33m") {
 		t.Errorf("late not yellow: %q", late)
 	}
-	if got := RenderLine(ptrSnap(lineSnap()), LineEnv{Width: 120, Color: true}); strings.Contains(got, "\x1b") {
-		t.Errorf("normal line coloured: %q", got)
+	abandoned := doneSnap()
+	abandoned.Outcome = string(model.StatusAbandoned)
+	for _, c := range []struct {
+		name string
+		snap Snapshot
+		want string
+	}{
+		{"done bold green", doneSnap(), "\x1b[1;32m✓ spindle done\x1b[0m"},
+		{"abandoned grey", abandoned, "\x1b[90m✕ spindle abandoned\x1b[0m"},
+		{"spinner cyan", lineSnap(), "\x1b[36m◐\x1b[0m "},
+		{"batch blue", lineSnap(), "\x1b[34m◆ batch 4/5\x1b[0m"},
+		{"agents green", lineSnap(), "\x1b[32m●●●\x1b[0m"},
+		{"next dim", lineSnap(), "\x1b[2m→ review task 11\x1b[0m"},
+		{"cost magenta", lineSnap(), "\x1b[35m$4.10\x1b[0m"},
+		{"separator grey", lineSnap(), "\x1b[90m·\x1b[0m"},
+		{"percent cyan", lineSnap(), "\x1b[36m63%\x1b[0m"},
+		{"empty cells grey", lineSnap(), "\x1b[90m▱▱▱▱\x1b[0m"},
+	} {
+		got := RenderLine(ptrSnap(c.snap), LineEnv{Width: 120, Color: true})
+		if !strings.Contains(got, c.want) {
+			t.Errorf("%s: %q lacks %q", c.name, got, c.want)
+		}
 	}
-	if got := RenderLine(ptrSnap(doneSnap()), LineEnv{Width: 120, Color: true}); strings.Contains(got, "\x1b") {
-		t.Errorf("done line coloured: %q", got)
+	jobs := lineSnap()
+	jobs.Running = []string{"task-7/implement", "task-8/code-check"}
+	jobs.Jobs = []string{"task-8/code-check"}
+	if got := RenderLine(ptrSnap(jobs), LineEnv{Width: 120, Color: true}); !strings.Contains(got, "\x1b[32m●\x1b[0m\x1b[33m■\x1b[0m") {
+		t.Errorf("agent and job glyphs not green then yellow: %q", got)
 	}
+	none := lineSnap()
+	none.Running = nil
+	if got := RenderLine(ptrSnap(none), LineEnv{Width: 120, Color: true}); !strings.Contains(got, "\x1b[90m○\x1b[0m") {
+		t.Errorf("nothing running not grey ○: %q", got)
+	}
+	if got := RenderLine(ptrSnap(lineSnap()), LineEnv{Width: 120}); strings.Contains(got, "\x1b") {
+		t.Errorf("colour off has an escape: %q", got)
+	}
+}
+
+// TestRenderLineBarColour pins the percent colour at the edges: grey below
+// 25, cyan from 25 to 89, green from 90. Wide bar: 10 cells.
+func TestRenderLineBarColour(t *testing.T) {
+	for _, c := range []struct {
+		pct    int
+		code   string
+		filled int
+	}{
+		{24, "\x1b[90m", 2},
+		{25, "\x1b[36m", 3},
+		{89, "\x1b[36m", 9},
+		{90, "\x1b[32m", 9},
+	} {
+		s := &Snapshot{Active: true, Percent: c.pct, Running: []string{"task-1/implement"}}
+		got := RenderLine(s, LineEnv{Width: 120, Color: true})
+		wantBar := c.code + strings.Repeat("▰", c.filled) + "\x1b[0m" + "\x1b[90m" + strings.Repeat("▱", 10-c.filled) + "\x1b[0m"
+		wantPct := c.code + fmt.Sprintf("%d%%", c.pct) + "\x1b[0m"
+		if !strings.Contains(got, wantBar) || !strings.Contains(got, wantPct) {
+			t.Errorf("%d%%: %q lacks %q or %q", c.pct, got, wantBar, wantPct)
+		}
+	}
+}
+
+// TestRenderLineRunningGlyphs covers 0, 5 and 6 agents with 0 and 1 jobs at
+// each tier. Narrow always counts; the other tiers repeat up to five. A count
+// on either kind joins the kinds with one space.
+func TestRenderLineRunningGlyphs(t *testing.T) {
+	cases := []struct {
+		agents, jobs int
+		wide, narrow string
+	}{
+		{0, 0, "○", "○"},
+		{5, 0, "●●●●●", "●5"},
+		{6, 0, "●6", "●6"},
+		{0, 1, "■", "■1"},
+		{5, 1, "●●●●●■", "●5 ■1"},
+		{6, 1, "●6 ■", "●6 ■1"},
+		{2, 7, "●● ■7", "●2 ■7"},
+	}
+	for _, c := range cases {
+		s := &Snapshot{Active: true, Percent: 50}
+		for i := range c.agents {
+			s.Running = append(s.Running, fmt.Sprintf("task-%d/implement", i+1))
+		}
+		for i := range c.jobs {
+			id := fmt.Sprintf("task-%d/code-check", 90+i)
+			s.Running = append(s.Running, id)
+			s.Jobs = append(s.Jobs, id)
+		}
+		for _, tier := range []struct {
+			width int
+			want  string
+			sep   string
+		}{{140, c.wide, " · "}, {100, c.wide, " · "}, {40, c.narrow, " "}} {
+			got := stripANSI(RenderLine(s, LineEnv{Width: tier.width, Color: true}))
+			if !strings.HasSuffix(got, tier.sep+tier.want) {
+				t.Errorf("%d agents %d jobs width %d: %q lacks suffix %q", c.agents, c.jobs, tier.width, got, tier.sep+tier.want)
+			}
+			if plain := RenderLine(s, LineEnv{Width: tier.width}); strings.Contains(plain, "\x1b") {
+				t.Errorf("colour off has an escape: %q", plain)
+			}
+		}
+	}
+}
+
+// TestRenderLineDropOrder: with colour on, a long next step keeps the line
+// under each width; percent and running always stay, and the cost goes
+// before the next step.
+func TestRenderLineDropOrder(t *testing.T) {
+	s := lineSnap()
+	s.Next = []string{"task-11/" + strings.Repeat("review-", 8) + "round"}
+	for w := 60; w <= 140; w++ {
+		got := stripANSI(RenderLine(&s, LineEnv{Width: w, Color: true}))
+		if !strings.Contains(got, "63%") || !strings.Contains(got, "●") {
+			t.Errorf("width %d: %q lost percent or running", w, got)
+		}
+		if strings.Contains(got, "$") && !strings.Contains(got, "→") {
+			t.Errorf("width %d: %q keeps cost but drops next", w, got)
+		}
+		if strings.Contains(got, "→") && !strings.Contains(got, "◆") && w >= 80 {
+			t.Errorf("width %d: %q keeps next but drops batch", w, got)
+		}
+		if n := termwidth.Width(got); n > w {
+			t.Errorf("width %d: %d cells %q", w, n, got)
+		}
+	}
+}
+
+func stripANSI(s string) string {
+	return regexp.MustCompile(`\x1b\[[0-9;]*m`).ReplaceAllString(s, "")
 }
 
 func ptrSnap(s Snapshot) *Snapshot { return &s }
 
 func TestLineEnvFor(t *testing.T) {
+	saved := clock
+	clock = func() time.Time { return time.Unix(6, 0) } // 6 mod 4 = frame 2
+	t.Cleanup(func() { clock = saved })
+
 	env := func(kv map[string]string) func(string) (string, bool) {
 		return func(k string) (string, bool) { v, ok := kv[k]; return v, ok }
 	}
@@ -500,17 +632,17 @@ func TestLineEnvFor(t *testing.T) {
 		tty  bool
 		want LineEnv
 	}{
-		{"unset", nil, false, LineEnv{}},
-		{"columns", map[string]string{"COLUMNS": " 132 "}, false, LineEnv{Width: 132}},
-		{"columns junk", map[string]string{"COLUMNS": "wide"}, false, LineEnv{}},
-		{"columns zero", map[string]string{"COLUMNS": "0"}, false, LineEnv{}},
-		{"ascii flag", map[string]string{"SPINDLE_ASCII": "1"}, false, LineEnv{ASCII: true}},
-		{"ascii linux term", map[string]string{"TERM": "linux"}, false, LineEnv{ASCII: true}},
-		{"ascii dumb term", map[string]string{"TERM": "dumb"}, false, LineEnv{ASCII: true}},
-		{"term xterm not ascii", map[string]string{"TERM": "xterm-256color"}, true, LineEnv{Color: true}},
-		{"colour on tty", map[string]string{}, true, LineEnv{Color: true}},
-		{"no colour without tty", map[string]string{}, false, LineEnv{}},
-		{"NO_COLOR set", map[string]string{"NO_COLOR": ""}, true, LineEnv{}},
+		{"unset", nil, false, LineEnv{Frame: 2}},
+		{"columns", map[string]string{"COLUMNS": " 132 "}, false, LineEnv{Width: 132, Frame: 2}},
+		{"columns junk", map[string]string{"COLUMNS": "wide"}, false, LineEnv{Frame: 2}},
+		{"columns zero", map[string]string{"COLUMNS": "0"}, false, LineEnv{Frame: 2}},
+		{"ascii flag", map[string]string{"SPINDLE_ASCII": "1"}, false, LineEnv{ASCII: true, Frame: 2}},
+		{"ascii linux term", map[string]string{"TERM": "linux"}, false, LineEnv{ASCII: true, Frame: 2}},
+		{"ascii dumb term", map[string]string{"TERM": "dumb"}, false, LineEnv{ASCII: true, Frame: 2}},
+		{"term xterm not ascii", map[string]string{"TERM": "xterm-256color"}, true, LineEnv{Color: true, Frame: 2}},
+		{"colour on tty", map[string]string{}, true, LineEnv{Color: true, Frame: 2}},
+		{"no colour without tty", map[string]string{}, false, LineEnv{Frame: 2}},
+		{"NO_COLOR set", map[string]string{"NO_COLOR": ""}, true, LineEnv{Frame: 2}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

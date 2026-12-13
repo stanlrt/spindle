@@ -62,7 +62,7 @@ func TestArchivedRecordsAreNotRunning(t *testing.T) {
 		"task-1/implement@r1": {Kind: model.StepKindAgent, State: state.StepRunning},
 		"human/x@r1":          {Kind: model.StepKindHuman, State: state.StepRunning},
 	}}
-	if got := runningOf(rs, nil); len(got) != 0 {
+	if got, _ := runningOf(rs, nil); len(got) != 0 {
 		t.Errorf("running = %v", got)
 	}
 	if a := humanAlert(rs); a != nil {
