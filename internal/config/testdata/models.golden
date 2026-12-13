@@ -8,3 +8,10 @@ ui_text            haiku            -        haiku                              
 ui_vision          opus             -        opus                                     built-in defaults
 plan_consultant    opus             -        opus                                     built-in defaults
 controller         -                -        -                                        -
+start concurrency: sonnet (default)
+start process-control: sonnet (default)
+start security: sonnet (default)
+start parsing-semantics: sonnet (default)
+start cross-module-invariant: sonnet (default)
+start platform-specific: sonnet (default)
+start data-migration: sonnet (default)

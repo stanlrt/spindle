@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -124,11 +123,25 @@ func writeText(w io.Writer, rows []modelRow) {
 	}
 }
 
-// writeStarts prints one line per configured start rung, sorted by tag, and
-// the layer that set it.
+// writeStarts prints one line per risk tag, in model.RiskTags order: the
+// effective start rung on the implementer ladder and the layer that set it.
+// It mirrors graph.StartTier: a tag with no entry, or whose rung is not on the
+// ladder, starts at rung 1, clamped to the ladder.
 func writeStarts(w io.Writer, cfg *Config) {
-	for _, tag := range slices.Sorted(maps.Keys(cfg.Escalation.Start)) {
-		fmt.Fprintf(w, "start %s: %s (%s)\n", tag, cfg.Escalation.Start[tag], cfg.Escalation.layers[tag])
+	ladder := cfg.Ladder(model.RoleImplementer, nil)
+	for _, tag := range model.RiskTags() {
+		idx, layer := 1, "default"
+		if name, ok := cfg.Escalation.Start[tag]; ok {
+			layer = cfg.Escalation.layers[tag]
+			if i := slices.Index(ladder, name); i >= 0 {
+				idx = i
+			}
+		}
+		rung := "-"
+		if len(ladder) > 0 {
+			rung = ladder[min(idx, len(ladder)-1)]
+		}
+		fmt.Fprintf(w, "start %s: %s (%s)\n", tag, rung, layer)
 	}
 }
 

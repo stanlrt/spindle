@@ -57,6 +57,9 @@ agent_minutes = 30
 job_minutes = 20
 queue_minutes = 30
 
+[machine]
+systemd_scope = false
+
 # [escalation.start] maps a risk tag to the rung a writer starts at. It is empty
 # by default: a tag with no entry starts one rung above the base.
 

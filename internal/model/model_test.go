@@ -163,7 +163,7 @@ func TestStepWorkersJSON(t *testing.T) {
 
 func TestRiskTagValid(t *testing.T) {
 	for _, tag := range []RiskTag{"concurrency", "process-control", "security",
-		"parsing-semantics", "cross-module-invariant", "data-migration"} {
+		"parsing-semantics", "cross-module-invariant", "platform-specific", "data-migration"} {
 		if !tag.Valid() {
 			t.Errorf("RiskTag(%q).Valid() = false, want true", tag)
 		}
@@ -177,7 +177,7 @@ func TestRiskTagValid(t *testing.T) {
 
 func TestRiskTagsOrder(t *testing.T) {
 	want := []RiskTag{"concurrency", "process-control", "security",
-		"parsing-semantics", "cross-module-invariant", "data-migration"}
+		"parsing-semantics", "cross-module-invariant", "platform-specific", "data-migration"}
 	got := RiskTags()
 	if len(got) != len(want) {
 		t.Fatalf("RiskTags() = %v, want %v", got, want)

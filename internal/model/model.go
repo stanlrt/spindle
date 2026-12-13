@@ -186,13 +186,14 @@ const (
 	RiskSecurity             RiskTag = "security"
 	RiskParsingSemantics     RiskTag = "parsing-semantics"
 	RiskCrossModuleInvariant RiskTag = "cross-module-invariant"
+	RiskPlatformSpecific     RiskTag = "platform-specific"
 	RiskDataMigration        RiskTag = "data-migration"
 )
 
 // RiskTags returns every risk tag, in the order used in error messages.
 func RiskTags() []RiskTag {
 	return []RiskTag{RiskConcurrency, RiskProcessControl, RiskSecurity,
-		RiskParsingSemantics, RiskCrossModuleInvariant, RiskDataMigration}
+		RiskParsingSemantics, RiskCrossModuleInvariant, RiskPlatformSpecific, RiskDataMigration}
 }
 
 // Valid reports whether t is a known risk tag.

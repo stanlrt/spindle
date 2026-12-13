@@ -322,7 +322,7 @@ func TestValidation(t *testing.T) {
 		{"empty class glob", "[classes]\nbackend = [\"src/**\", \"\"]\n", "classes.backend: empty pattern"},
 		{"empty override path", "[[models.override]]\npaths = [\"\"]\nimplementer = \"opus\"\n", "paths: empty pattern"},
 		{"empty marker", "[modules]\nmarkers = [\"go.mod\", \"\"]\n", "modules.markers: empty pattern"},
-		{"unknown risk tag", "[escalation.start]\nsecrity = \"opus\"\n", `escalation.start: unknown risk tag "secrity"`},
+		{"unknown risk tag", "[escalation.start]\nsecrity = \"opus\"\n", `escalation.start: unknown risk tag "secrity" (allowed: concurrency, process-control, security, parsing-semantics, cross-module-invariant, platform-specific, data-migration)`},
 		{"rung not in implementer ladder", "[escalation.start]\nsecurity = \"gpt-6.2-sol\"\n",
 			`escalation.start.security: rung "gpt-6.2-sol" is not in the implementer ladder (haiku>advisor>sonnet>opus)`},
 	}
@@ -399,9 +399,41 @@ func TestEscalationStartLines(t *testing.T) {
 	var buf bytes.Buffer
 	writeStarts(&buf, cfg)
 	layer := filepath.Join(root, "spindle.toml")
-	want := "start concurrency: sonnet (" + layer + ")\nstart security: opus (" + layer + ")\n"
+	want := "start concurrency: sonnet (" + layer + ")\n" +
+		"start process-control: sonnet (default)\n" +
+		"start security: opus (" + layer + ")\n" +
+		"start parsing-semantics: sonnet (default)\n" +
+		"start cross-module-invariant: sonnet (default)\n" +
+		"start platform-specific: sonnet (default)\n" +
+		"start data-migration: sonnet (default)\n"
 	if buf.String() != want {
 		t.Errorf("start lines = %q, want %q", buf.String(), want)
+	}
+}
+
+func TestEscalationStartLinesAdvisorRung(t *testing.T) {
+	setUser(t, "[capabilities]\nadvisor = true\n")
+	cfg, _ := mustLoad(t, repoWith(t, ""))
+	var buf bytes.Buffer
+	writeStarts(&buf, cfg)
+	if want := "start concurrency: advisor (default)\n"; !strings.HasPrefix(buf.String(), want) {
+		t.Errorf("start lines = %q, want prefix %q", buf.String(), want)
+	}
+}
+
+func TestMachineSystemdScopeDefaultFalse(t *testing.T) {
+	setUser(t, "")
+	cfg, _ := mustLoad(t, repoWith(t, ""))
+	if cfg.Machine.SystemdScope {
+		t.Errorf("SystemdScope = true, want false by default")
+	}
+}
+
+func TestMachineSystemdScopeUserLayer(t *testing.T) {
+	setUser(t, "[machine]\nsystemd_scope = true\n")
+	cfg, _ := mustLoad(t, repoWith(t, ""))
+	if !cfg.Machine.SystemdScope {
+		t.Errorf("SystemdScope = false, want true from user layer")
 	}
 }
 
@@ -430,6 +462,7 @@ func TestModelsGolden(t *testing.T) {
 	cfg, sources := mustLoad(t, repoWith(t, ""))
 	var buf bytes.Buffer
 	writeText(&buf, modelRows(cfg, sources))
+	writeStarts(&buf, cfg)
 
 	golden := filepath.Join("testdata", "models.golden")
 	if *update {

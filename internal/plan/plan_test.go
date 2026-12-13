@@ -149,7 +149,7 @@ func TestParseErrors(t *testing.T) {
 		{"err-file-escape.md", 10, `task 1: file "a/../../x.go" escapes the repo root`},
 		{"err-file-dot.md", 10, `task 1: file "." names the repo root, not a file`},
 		{"err-file-backslash.md", 10, `task 1: file "internal\\x.go" uses a backslash; use forward slashes`},
-		{"err-risk-unknown.md", 14, `risk: unknown tag "perf" (allowed: concurrency, process-control, security, parsing-semantics, cross-module-invariant, data-migration)`},
+		{"err-risk-unknown.md", 14, `risk: unknown tag "perf" (allowed: concurrency, process-control, security, parsing-semantics, cross-module-invariant, platform-specific, data-migration)`},
 		{"err-risk-dup.md", 14, `risk: duplicate tag "security"`},
 	}
 	for _, tt := range tests {

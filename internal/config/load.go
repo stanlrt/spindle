@@ -212,6 +212,7 @@ func (c *Config) apply(name string, l *layer, md *toml.MetaData, chosen map[srcK
 
 	pick(md, &c.Machine.MinFreeMB, l.Machine.MinFreeMB, "machine", "min_free_mb")
 	pick(md, &c.Machine.MaxCPUPressure, l.Machine.MaxCPUPressure, "machine", "max_cpu_pressure")
+	pick(md, &c.Machine.SystemdScope, l.Machine.SystemdScope, "machine", "systemd_scope")
 
 	for _, tag := range slices.Sorted(maps.Keys(l.Escalation.Start)) {
 		if !model.RiskTag(tag).Valid() {
