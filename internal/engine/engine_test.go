@@ -41,9 +41,7 @@ var update = flag.Bool("update", false, "update golden files")
 func TestMain(m *testing.M) {
 	// No child may inherit a descriptor the test binary got from its parent
 	// (a lock fd of the machine's go-heavy lock, for one).
-	for fd := 3; fd < 256; fd++ {
-		syscall.CloseOnExec(fd)
-	}
+	markTestFdsCloseOnExec()
 	if os.Getenv("SPINDLE_TEST_SUPERVISE") == "1" {
 		n := len(os.Args)
 		os.Unsetenv("SPINDLE_TEST_SUPERVISE")
@@ -122,7 +120,7 @@ func survivors() []string {
 	kill := func(pid int, start, what string) {
 		if pid > 0 && jobs.PIDAlive(pid, start) {
 			left = append(left, fmt.Sprintf("%s pid %d", what, pid))
-			syscall.Kill(pid, syscall.SIGKILL)
+			killPID(pid)
 		}
 	}
 	for _, p := range tracked.procs {
@@ -1551,7 +1549,7 @@ func (e *env) leaky(step string, alive bool) jobs.Job {
 	e.t.Cleanup(func() {
 		for _, p := range sleepers(st.JobsDir(), sel) {
 			if jobs.PIDAlive(p.PID, p.Start) {
-				syscall.Kill(p.PID, syscall.SIGKILL)
+				killPID(p.PID)
 			}
 		}
 	})
@@ -2319,7 +2317,7 @@ func TestStartSweepsScratchJobs(t *testing.T) {
 			_ = jobs.Stop(dir, j.ID)
 			for _, p := range sleepersOf(dir, sel) {
 				if jobs.PIDAlive(p.PID, p.Start) {
-					syscall.Kill(p.PID, syscall.SIGKILL)
+					killPID(p.PID)
 				}
 			}
 		})
@@ -2422,5 +2420,13 @@ func TestCheckAskOutsideRepoAndAskMissingFile(t *testing.T) {
 	t.Chdir(e.root)
 	if code := AskCommand().Run(context.Background(), []string{filepath.Join(e.root, "missing.toml")}, &out, &errb); code != 1 {
 		t.Errorf("missing file exit %d: %s", code, errb.String())
+	}
+}
+
+// killPID kills the process pid; the caller has checked it by pid and start
+// token.
+func killPID(pid int) {
+	if p, err := os.FindProcess(pid); err == nil {
+		p.Kill()
 	}
 }

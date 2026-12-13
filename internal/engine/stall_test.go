@@ -467,8 +467,14 @@ func TestStallAskDoesNotBlock(t *testing.T) {
 		if code != 0 || errs != "spindle check-ask: check exceeded 200ms; allowing\n" {
 			t.Errorf("check-ask: %d %q", code, errs)
 		}
+		began := time.Now()
 		if _, err := CheckAsk(context.Background(), e.root, stallOpts()); !errors.Is(err, errCheckAskTimeout) {
 			t.Errorf("timeout error: %v", err)
+		}
+		// Invariant 7: the whole hook, unwind included, stays near 200 ms. The
+		// ceiling is generous for a loaded machine.
+		if d := time.Since(began); d > 2*time.Second {
+			t.Errorf("check-ask took %s, want about %s", d, checkAskBudget)
 		}
 	})
 	t.Run("no run and finished run", func(t *testing.T) {

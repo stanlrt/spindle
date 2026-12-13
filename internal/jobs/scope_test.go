@@ -23,7 +23,7 @@ func init() {
 		unit := os.Getenv("SPINDLE_TEST_KILL_SCOPE")
 		path, _ := cgroupPathOf(os.Getpid())
 		res := "ok " + path
-		rec := Job{ID: os.Getenv("SPINDLE_TEST_KILL_SCOPE_ID"), Scope: unit}
+		rec := Job{ID: os.Getenv("SPINDLE_TEST_KILL_SCOPE_ID"), Run: os.Getenv("SPINDLE_TEST_KILL_SCOPE_RUN"), Scope: unit}
 		if err := killScopePath(os.Getenv("SPINDLE_TEST_KILL_SCOPE_DIR"), rec, path); err != nil {
 			res = "error " + err.Error()
 		}
@@ -208,7 +208,7 @@ func killFile(t *testing.T, fs, path string) string {
 
 func TestKillScopeWritesOnlyOwnUnit(t *testing.T) {
 	jobsDir := newJobsDir(t)
-	unit := "spindle-aabbccdd-j9"
+	unit := scopeUnit("run-x", "j9")
 	own := "/user.slice/user-1.slice/user@1.service/app.slice/" + unit + ".scope"
 	foreign := []string{
 		"/user.slice/user-1.slice/user@1.service/app.slice/herdr.service",
@@ -226,7 +226,7 @@ func TestKillScopeWritesOnlyOwnUnit(t *testing.T) {
 			f = killFile(t, fs, path)
 		}
 		fakeBin(t, "systemctl", "echo called >> "+filepath.Join(fs, "systemctl.log"))
-		if err := killScope(jobsDir, Job{ID: "j9", Scope: unit}, 77); err != nil {
+		if err := killScope(jobsDir, Job{ID: "j9", Run: "run-x", Scope: unit}, 77); err != nil {
 			t.Errorf("path %q: %v", path, err)
 		}
 		if f != "" {
@@ -241,7 +241,7 @@ func TestKillScopeWritesOnlyOwnUnit(t *testing.T) {
 
 	fs := fakeCgroups(t, 77, "0::"+own)
 	f := killFile(t, fs, own)
-	if err := killScope(jobsDir, Job{ID: "j9", Scope: unit}, 77); err != nil {
+	if err := killScope(jobsDir, Job{ID: "j9", Run: "run-x", Scope: unit}, 77); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(f); string(b) != "1" {
@@ -260,7 +260,7 @@ func TestKillScopeWritesOnlyOwnUnit(t *testing.T) {
 // while it is frozen.
 func TestKillScopeFallsBackToSystemctl(t *testing.T) {
 	jobsDir := newJobsDir(t)
-	unit := "spindle-aabbccdd-j9"
+	unit := scopeUnit("run-x", "j9")
 	own := "/user.slice/app.slice/" + unit + ".scope"
 	fs := fakeCgroups(t, 78, "0::"+own)
 	if err := os.MkdirAll(filepath.Join(fs, own), 0o755); err != nil { // no cgroup.kill
@@ -273,7 +273,7 @@ func TestKillScopeFallsBackToSystemctl(t *testing.T) {
 	}
 	log := filepath.Join(t.TempDir(), "args")
 	fakeBin(t, "systemctl", `echo "$@" frozen=$(cat `+filepath.Join(fs, own, "cgroup.freeze")+`) > `+log)
-	if err := killScope(jobsDir, Job{ID: "j9", Scope: unit}, 78); err != nil {
+	if err := killScope(jobsDir, Job{ID: "j9", Run: "run-x", Scope: unit}, 78); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(log)
@@ -342,7 +342,7 @@ func TestKillScopeFailedFreezeKillsEach(t *testing.T) {
 }
 
 func TestScopeStatsPeakIgnoresPageCache(t *testing.T) {
-	unit := "spindle-aabbccdd-j9"
+	unit := scopeUnit("run-x", "j9")
 	path := "/app.slice/" + unit + ".scope"
 	fs := fakeCgroups(t, 79, "0::"+path)
 	dir := filepath.Join(fs, path)
@@ -603,7 +603,7 @@ func TestKillScopeProcsVanishAfterListing(t *testing.T) {
 }
 
 func TestOwnScopePathRejectsUncleanPaths(t *testing.T) {
-	unit := "spindle-aabbccdd-j9"
+	unit := scopeUnit("run-x", "j9")
 	for path, want := range map[string]bool{
 		"/a/" + unit + ".scope":      true,
 		"/a/../" + unit + ".scope":   false,
@@ -751,16 +751,43 @@ func TestKillScopeNeverFreezesStopper(t *testing.T) {
 	}
 }
 
+// A record naming another unit than the job's own writes nothing and kills
+// nothing, even when the path matches the forged name.
+func TestKillScopeForeignUnitIsRefused(t *testing.T) {
+	f := newScopeFixture(t, 95)
+	foreign := scopeUnit(f.run, "jother")
+	path := "/user.slice/app.slice/" + foreign + ".scope"
+	killFile(t, cgroupRoot, path)
+	victim := spawn(t, tags(f.run, "s", "jother", ""), "sleep", uniqueSleep())
+	dir := filepath.Join(cgroupRoot, path)
+	if err := os.WriteFile(filepath.Join(dir, "cgroup.procs"), []byte(strconv.Itoa(victim.pid)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.rec.Scope = foreign // the record's own unit is scopeUnit(run, "jsc1")
+	if err := killScopePath(f.jobsDir, f.rec, path); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"cgroup.freeze", "cgroup.kill"} {
+		if b, _ := os.ReadFile(filepath.Join(dir, name)); len(b) != 0 {
+			t.Errorf("%s written (%q) for a foreign unit", name, b)
+		}
+	}
+	if gone(victim) {
+		t.Error("a process of the foreign scope was killed")
+	}
+}
+
 // A stopper running inside a real scope kills it without freezing itself:
 // it returns, and the scope's other process dies.
 func TestKillScopeStopperInsideRealScope(t *testing.T) {
 	jobsDir := newJobsDir(t)
 	id := "jks" + strconv.FormatInt(time.Now().UnixNano()%1e9, 36)
-	unit := scopeUnit(uniqueRun(t), id)
+	run := uniqueRun(t)
+	unit := scopeUnit(run, id)
 	userManager(t, unit)
 	tmp := t.TempDir()
 	pidFile, out := filepath.Join(tmp, "pid"), filepath.Join(tmp, "out")
-	stopper := spawn(t, []string{"SPINDLE_TEST_KILL_SCOPE=" + unit, "SPINDLE_TEST_KILL_SCOPE_ID=" + id,
+	stopper := spawn(t, []string{"SPINDLE_TEST_KILL_SCOPE=" + unit, "SPINDLE_TEST_KILL_SCOPE_ID=" + id, "SPINDLE_TEST_KILL_SCOPE_RUN=" + run,
 		"SPINDLE_TEST_KILL_SCOPE_DIR=" + jobsDir, "SPINDLE_TEST_KILL_SCOPE_OUT=" + out},
 		"systemd-run", "--user", "--scope", "--quiet", "--unit", unit, "--",
 		"sh", "-c", `sleep `+uniqueSleep()+` & echo $! > `+pidFile+`; exec "$0" -test.run=^$`, os.Args[0])
@@ -1019,7 +1046,7 @@ func TestStopGoneChildKillsScopeViaSystemd(t *testing.T) {
 }
 
 func TestScopePathViaSystemdRejectsForeign(t *testing.T) {
-	unit := "spindle-aabbccdd-j9"
+	unit := scopeUnit("run-x", "j9")
 	fakeBin(t, "systemctl", `echo /user.slice/herdr.service`)
 	if got := scopePathViaSystemd(unit); got != "" {
 		t.Errorf("foreign path accepted: %q", got)

@@ -1094,6 +1094,42 @@ func TestSumTreeRSSSubtractsNestedJobs(t *testing.T) {
 	}
 }
 
+func TestSumTreeRSSBothKeepsNestedInTotal(t *testing.T) {
+	procs := []TagProc{
+		{PID: 101, PPID: 100},
+		{PID: 102, PPID: 101, Job: "jn"},
+	}
+	own, total, err := sumTreeRSSBoth(procs, 100, "jx", func(pid int) (int64, error) {
+		if pid == 101 {
+			return 1400, nil // includes the nested 400
+		}
+		return 400, nil
+	})
+	if err != nil || own != 1000 || total != 1400 {
+		t.Errorf("own %d total %d err %v; want 1000, 1400", own, total, err)
+	}
+}
+
+// A nested job's supervisor whose CLI exited is adopted by the outer
+// supervisor: a direct child of self with another job's tag. It counts toward
+// the total, never toward own.
+func TestSumTreeRSSBothCountsAdoptedNestedSupervisor(t *testing.T) {
+	procs := []TagProc{
+		{PID: 101, PPID: 100},
+		{PID: 200, PPID: 100, Job: "jn"},
+		{PID: 201, PPID: 200, Job: "jn"},
+	}
+	own, total, err := sumTreeRSSBoth(procs, 100, "jx", func(pid int) (int64, error) {
+		if pid == 200 {
+			return 500, nil // the adopted subtree
+		}
+		return 1000, nil
+	})
+	if err != nil || own != 1000 || total != 1500 {
+		t.Errorf("own %d total %d err %v; want 1000, 1500", own, total, err)
+	}
+}
+
 func TestListBelowReturnsOnlyDescendants(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("linux listing")
@@ -1206,7 +1242,9 @@ func TestInfraExit(t *testing.T) {
 	}{
 		{"clean exit", Job{Ended: &now, ExitCode: code(0)}, false},
 		{"failing exit", Job{Ended: &now, ExitCode: code(1)}, false},
-		{"not found 127", Job{Ended: &now, ExitCode: code(127)}, false},
+		{"not found 127", Job{Ended: &now, ExitCode: code(127)}, true},
+		{"abort 134", Job{Ended: &now, ExitCode: code(134)}, false},
+		{"segfault 139", Job{Ended: &now, ExitCode: code(139)}, false},
 		{"admission denied", Job{Ended: &now, ExitCode: code(125)}, true},
 		{"killed", Job{Ended: &now, ExitCode: code(137)}, true},
 		{"terminated", Job{Ended: &now, ExitCode: code(143)}, true},

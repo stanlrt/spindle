@@ -183,7 +183,7 @@ func killScope(jobsDir string, rec Job, pid int) error {
 // working freezer the processes are killed one by one.
 func killScopePath(jobsDir string, rec Job, path string) error {
 	unit := rec.Scope
-	if path == "" || !ownScopePath(path, unit) {
+	if unit == "" || unit != scopeUnit(rec.Run, rec.ID) || path == "" || !ownScopePath(path, unit) {
 		return nil
 	}
 	dir := filepath.Join(cgroupRoot, path)

@@ -32,7 +32,7 @@ func MarkCloseOnExec() {
 	}
 	limit := fdScanLimit
 	var rl syscall.Rlimit
-	if syscall.Getrlimit(syscall.RLIMIT_NOFILE, &rl) == nil && rl.Cur < uint64(limit) {
+	if syscall.Getrlimit(syscall.RLIMIT_NOFILE, &rl) == nil && uint64(rl.Cur) < uint64(limit) {
 		limit = int(rl.Cur)
 	}
 	for fd := 3; fd < limit; fd++ {

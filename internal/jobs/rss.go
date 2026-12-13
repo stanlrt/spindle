@@ -74,17 +74,28 @@ func startSampler(pid, pgid int) (stop func() int64) {
 // is the subreaper of the job's descendants. With a scope (sc not nil) every
 // sample also reads the scope's memory files, and the peak is the larger of
 // the tree's RSS and the scope's anon + shmem. sc is read only after stop.
-func startSupervisorSampler(self int, jobID string, sc *scopeStats) (stop func() int64) {
-	return startSamplerFunc(func() (int64, error) {
-		kb, err := supervisorTreeRSSKB(self, jobID)
+// stop returns two peaks: the job's own (nested jobs' trees left out) and the
+// total (nested jobs' trees counted), which is what the job's reservation
+// must cover.
+func startSupervisorSampler(self int, jobID string, sc *scopeStats) (stop func() (own, total int64)) {
+	var totalPeak int64
+	inner := startSamplerFunc(func() (int64, error) {
+		kb, all, err := supervisorTreeRSSKB(self, jobID)
 		if sc != nil {
 			sc.sample()
 			if sc.peakKB > kb {
-				return sc.peakKB, nil
+				all += sc.peakKB - kb
+				kb = sc.peakKB
 			}
 		}
+		// Only the sampler goroutine writes it, and stop joins it first.
+		totalPeak = max(totalPeak, all)
 		return kb, err
 	})
+	return func() (int64, int64) {
+		own := inner()
+		return own, max(own, totalPeak)
+	}
 }
 
 // startSamplerFunc calls measure at start and every rssSampleEvery, and
@@ -162,33 +173,52 @@ func splitTree(procs []TagProc, self int, jobID string) (include, nested []int) 
 
 // supervisorTreeRSSKB sums the resident sizes of everything below the
 // supervisor self: its child and the descendants that reparented to it. The
-// supervisor's own RSS and the trees of nested jobs are left out.
-func supervisorTreeRSSKB(self int, jobID string) (int64, error) {
+// supervisor's own RSS is left out. own leaves the trees of nested jobs out
+// too; total counts them.
+func supervisorTreeRSSKB(self int, jobID string) (own, total int64, err error) {
 	procs, err := listBelow(self)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	return sumTreeRSS(procs, self, jobID, func(pid int) (int64, error) { return treeRSSKB(pid, 0) })
+	return sumTreeRSSBoth(procs, self, jobID, func(pid int) (int64, error) { return treeRSSKB(pid, 0) })
 }
 
 // sumTreeRSS adds rss(subtree) of every counted direct child of self and
 // subtracts the nested jobs' subtrees inside them.
 func sumTreeRSS(procs []TagProc, self int, jobID string, rss func(pid int) (int64, error)) (int64, error) {
+	own, _, err := sumTreeRSSBoth(procs, self, jobID, rss)
+	return own, err
+}
+
+// sumTreeRSSBoth is sumTreeRSS that also returns the total with the nested
+// jobs' subtrees counted.
+func sumTreeRSSBoth(procs []TagProc, self int, jobID string, rss func(pid int) (int64, error)) (own, total int64, err error) {
 	include, nested := splitTree(procs, self, jobID)
-	var sum int64
 	for _, pid := range include {
 		kb, err := rss(pid)
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
-		sum += kb
+		total += kb
+	}
+	own = total
+	// A nested job's supervisor whose CLI exited is adopted by self: a direct
+	// child of another job. Its tree is in the total only.
+	for _, p := range procs {
+		if p.PPID == self && p.Job != "" && p.Job != jobID {
+			kb, err := rss(p.PID)
+			if err != nil {
+				return 0, 0, err
+			}
+			total += kb
+		}
 	}
 	for _, pid := range nested {
 		kb, err := rss(pid)
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
-		sum -= kb
+		own -= kb
 	}
-	return max(sum, 0), nil
+	return max(own, 0), total, nil
 }

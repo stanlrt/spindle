@@ -176,6 +176,30 @@ func TestRecordOOM(t *testing.T) {
 			}
 		}
 	})
+	t.Run("the command's own crash is not killed", func(t *testing.T) {
+		for _, c := range []int{134, 139} {
+			dir := t.TempDir()
+			j := finished("go test ./a", 3*gb, 2, 3)
+			j.ExitCode = code(c)
+			if err := Record(dir, j); err != nil {
+				t.Fatal(err)
+			}
+			if l := read(dir); l.Killed {
+				t.Fatalf("exit %d marked killed: %+v", c, l)
+			}
+		}
+	})
+	t.Run("the family learns from the peak with nested jobs", func(t *testing.T) {
+		dir := t.TempDir()
+		j := finished("go test ./a", 1*gb, 2, 3)
+		j.PeakTotalRSSKB = 3 * gb
+		if err := Record(dir, j); err != nil {
+			t.Fatal(err)
+		}
+		if l := read(dir); l.PeakRSSKB != 3*gb {
+			t.Fatalf("line = %+v, want the total peak", l)
+		}
+	})
 	t.Run("stopped signal exit is skipped", func(t *testing.T) {
 		dir := t.TempDir()
 		j := finished("go test ./a", 3*gb, 2, 3)
@@ -303,7 +327,7 @@ func TestAdmitJobUnknownHostMemoryNoCap(t *testing.T) {
 	}
 }
 
-func TestAdmitJobBrokenLayerLeavesFieldsZero(t *testing.T) {
+func TestAdmitJobBrokenLayerKeepsScopeWithFloorCap(t *testing.T) {
 	repo, _, jd := admitFixture(t, "systemd_scope = true\n")
 	runningDirFn = func() (string, error) { return "", os.ErrPermission }
 	j := newJob(t, jd, "j1", "go test ./a", false)
@@ -311,8 +335,8 @@ func TestAdmitJobBrokenLayerLeavesFieldsZero(t *testing.T) {
 	if err := admitJob(context.Background(), j); err != nil {
 		t.Fatal(err)
 	}
-	if j.MemoryMaxKB != 0 || j.ScopeMode != "" {
-		t.Fatalf("cap=%d mode=%q", j.MemoryMaxKB, j.ScopeMode)
+	if j.ScopeMode != "on" || j.MemoryMaxKB <= 0 {
+		t.Fatalf("cap=%d mode=%q: a failing admission layer dropped the scope", j.MemoryMaxKB, j.ScopeMode)
 	}
 	// An unusable lock file is also a broken layer.
 	runDir := t.TempDir()
@@ -322,7 +346,7 @@ func TestAdmitJobBrokenLayerLeavesFieldsZero(t *testing.T) {
 	if err := admitJob(context.Background(), j2); err != nil {
 		t.Fatal(err)
 	}
-	if j2.MemoryMaxKB != 0 || j2.ScopeMode != "" {
+	if j2.ScopeMode != "on" || j2.MemoryMaxKB <= 0 {
 		t.Fatalf("cap=%d mode=%q", j2.MemoryMaxKB, j2.ScopeMode)
 	}
 }

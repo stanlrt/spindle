@@ -101,10 +101,15 @@ type Job struct {
 	Ended           *time.Time    `json:"ended,omitempty"`
 	ExitCode        *int          `json:"exit_code,omitempty"`
 	PeakRSSKB       int64         `json:"peak_rss_kb"`
-	CPUSeconds      float64       `json:"cpu_seconds"`
-	Stopped         bool          `json:"stopped"`
-	Error           string        `json:"error,omitempty"`
-	Log             string        `json:"log"`
+	// PeakTotalRSSKB is the peak with the nested jobs' trees counted
+	// (PeakRSSKB leaves them out, each nested job records its own). The
+	// admission history learns from it, so a parent's reservation covers the
+	// jobs it starts.
+	PeakTotalRSSKB int64   `json:"peak_total_rss_kb,omitempty"`
+	CPUSeconds     float64 `json:"cpu_seconds"`
+	Stopped        bool    `json:"stopped"`
+	Error          string  `json:"error,omitempty"`
+	Log            string  `json:"log"`
 	// Leftovers are the processes the supervisor recorded when the child
 	// exited: the sweep and KillTagged match them by pid and start token.
 	Leftovers []ProcRef `json:"leftovers,omitempty"`
@@ -335,7 +340,7 @@ func supervise(ctx context.Context, jobsDir, id string) (int, error) {
 		reapRest()
 		leftovers = listLeftovers(job, cmd.Process.Pid)
 	}
-	sampled := stopSampler()
+	sampled, sampledTotal := stopSampler()
 	code = exitStatus(cmd.ProcessState)
 	if waitErr != nil && cmd.ProcessState == nil {
 		fmt.Fprintf(log, "spindle: wait: %v\n", waitErr)
@@ -347,6 +352,11 @@ func supervise(ctx context.Context, jobsDir, id string) (int, error) {
 			if err := update(jobsDir, id, func(j *Job) { j.OOMKilled = true }); err != nil {
 				return code, err
 			}
+		}
+	}
+	if sampledTotal > peak {
+		if err := update(jobsDir, id, func(j *Job) { j.PeakTotalRSSKB = sampledTotal }); err != nil {
+			return code, err
 		}
 	}
 	return code, endJob(jobsDir, id, code, peak, cpu, leftovers...)

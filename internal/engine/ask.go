@@ -203,10 +203,12 @@ func askMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 var (
 	// checkAskPass is the full check behind the fast path. Tests replace it.
 	checkAskPass = func(ctx context.Context, root string, o Options) (graph.Decision, error) { return Check(ctx, root, o) }
-	// checkAskBudget bounds that check.
+	// checkAskBudget bounds the whole of CheckAsk, the fast path included
+	// (spec invariant 7).
 	checkAskBudget = 200 * time.Millisecond
-	// checkAskUnwind bounds the wait for a cancelled check to clean up; with the
-	// budget it keeps the hook within spec invariant 7.
+	// checkAskUnwind is the part of the budget kept for a cancelled check to
+	// clean up; the check itself gets the rest. It is at most a quarter of
+	// the budget.
 	checkAskUnwind = 50 * time.Millisecond
 )
 
@@ -223,6 +225,7 @@ func (e timeoutError) Error() string { return fmt.Sprintf("check exceeded %s", e
 // CheckAsk returns the ids that let the run progress without the human. It
 // takes no lock and writes nothing.
 func CheckAsk(ctx context.Context, repoRoot string, o Options) ([]string, error) {
+	start := time.Now()
 	repoRoot, err := cwdRootOf(repoRoot)
 	if err != nil {
 		return nil, nil // not in a repository: no run, allow silently
@@ -264,7 +267,8 @@ func CheckAsk(ctx context.Context, repoRoot string, o Options) ([]string, error)
 		return ids, nil
 	}
 
-	cctx, cancel := context.WithTimeout(ctx, checkAskBudget)
+	unwind := min(checkAskUnwind, checkAskBudget/4)
+	cctx, cancel := context.WithDeadline(ctx, start.Add(checkAskBudget-unwind))
 	defer cancel()
 	type result struct {
 		d   graph.Decision
@@ -281,7 +285,7 @@ func CheckAsk(ctx context.Context, repoRoot string, o Options) ([]string, error)
 		// as the snapshot's temporary index) before the process exits.
 		select {
 		case <-ch:
-		case <-time.After(checkAskUnwind):
+		case <-time.After(unwind):
 		}
 		return nil, timeoutError{checkAskBudget}
 	case r := <-ch:

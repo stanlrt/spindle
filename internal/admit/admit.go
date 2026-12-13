@@ -312,8 +312,8 @@ type costLine struct {
 	CPUSeconds  float64   `json:"cpu_seconds"`
 	WallSeconds float64   `json:"wall_seconds"`
 	Time        time.Time `json:"time"`
-	// Killed marks a run the system killed (out-of-memory kill or a signal
-	// exit that was not a stop): PeakRSSKB is then a lower bound (at least the
+	// Killed marks a run the system killed (out-of-memory kill or an external
+	// SIGKILL or SIGTERM): PeakRSSKB is then a lower bound (at least the
 	// cap for a scope kill), so the family learns it needs more. Its CPU and
 	// wall seconds are truncated and stay out of the medians.
 	Killed bool `json:"killed,omitempty"`
@@ -328,8 +328,10 @@ func Record(histDir string, j *jobs.Job) error {
 	// A killed run is the best evidence of a cost: the job needed at least
 	// what it used, and at least its cap after a scope kill.
 	code := *j.ExitCode
-	killed := j.OOMKilled || code > 128
-	peak := j.PeakRSSKB
+	killed := j.OOMKilled || jobs.ExternalKill(code)
+	// The total counts the nested jobs the job started: they run in its
+	// reservation.
+	peak := max(j.PeakRSSKB, j.PeakTotalRSSKB)
 	if j.OOMKilled {
 		peak = max(peak, j.MemoryMaxKB)
 	} else if code == jobs.ExitAdmitDenied || code == jobs.ExitNotFound {
@@ -665,11 +667,6 @@ func admitJob(ctx context.Context, j *jobs.Job) error {
 		logLine(j, "history: %v; treating the cost as unknown", err)
 		histDir = ""
 	}
-	runDir, err := runningDirFn()
-	if err != nil {
-		logLine(j, "%v; starting without admission", err)
-		return nil
-	}
 	var machine config.Machine
 	if repo, err := gitx.Open(j.Dir); err != nil {
 		logLine(j, "config: %v; using defaults", err)
@@ -680,6 +677,16 @@ func admitJob(ctx context.Context, j *jobs.Job) error {
 	}
 	s, _ := hostFn()
 	l := LimitsFor(s, machine)
+	// The scope never depends on admission succeeding: when the admission
+	// layer fails open, the job still runs in its scope, capped by the host
+	// floor alone.
+	j.ScopeMode = scopeMode(machine.SystemdScope)
+	j.MemoryMaxKB = memoryCapKB(s, nil, l)
+	runDir, err := runningDirFn()
+	if err != nil {
+		logLine(j, "%v; starting without admission", err)
+		return nil
+	}
 	var g Grant
 	if insideAliveJob(j) {
 		g = Grant{Cost: lookupCost(histDir, j), Sample: s, Limits: l, Granted: true}
@@ -688,7 +695,6 @@ func admitJob(ctx context.Context, j *jobs.Job) error {
 	}
 	if g.Granted {
 		j.MemoryMaxKB = memoryCapKB(g.Sample, g.Cost, g.Limits)
-		j.ScopeMode = scopeMode(machine.SystemdScope)
 	}
 	return nil
 }

@@ -195,6 +195,12 @@ func TestStoppedJobsAreNotInfraExits(t *testing.T) {
 	if !jobInfraExit(killed, now) || jobResult(killed, now) {
 		t.Error("an external SIGTERM exit is not infrastructure")
 	}
+	for _, c := range []int{134, 139} {
+		crash := c
+		if jobInfraExit(jobs.Job{Ended: &now, ExitCode: &crash}, now) || !jobResult(jobs.Job{Ended: &now, ExitCode: &crash}, now) {
+			t.Errorf("exit %d (the command's own crash) is not a result", crash)
+		}
+	}
 	denied := 125
 	if !jobInfraExit(jobs.Job{Ended: &now, ExitCode: &denied}, now) {
 		t.Error("an admission denial is not infrastructure")
@@ -335,11 +341,11 @@ func TestCheckAskTimeoutLetsTheCheckUnwind(t *testing.T) {
 	e.next()
 	savedPass, savedBudget := checkAskPass, checkAskBudget
 	t.Cleanup(func() { checkAskPass, checkAskBudget = savedPass, savedBudget })
-	checkAskBudget = 20 * time.Millisecond
+	checkAskBudget = 100 * time.Millisecond
 	unwound := make(chan struct{})
 	checkAskPass = func(ctx context.Context, root string, o Options) (graph.Decision, error) {
 		<-ctx.Done()
-		time.Sleep(10 * time.Millisecond) // cleanup that outlasts the budget
+		time.Sleep(10 * time.Millisecond) // cleanup that outlasts the check's share of the budget
 		close(unwound)
 		return graph.Decision{}, ctx.Err()
 	}
