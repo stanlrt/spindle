@@ -3376,6 +3376,14 @@ fix round applies them to the implementation under review:
   line. Test: a running leaf that shares a file with a parent's `Scope`
   holds back that parent's fix step.
 
+**F18 fix round 2 (applied in code):** a leaf that has writer work (a live
+or archived `implement`/`fix-*` record, or a `BaseTree`) skips the producer
+gate. A task dropped from the plan holds no files. When Ready is empty and
+nothing is in flight (no live running non-command record, no alive job),
+Decide emits `human/stuck` with "blocked by: <waiting lines>" naming each
+file hold and awaited producer; a pending question or an alive job is in
+flight and does not trigger it.
+
 ### F19. `AnswerPath` takes the attempt (from Task 10 / F15) — committed c1874d8
 
 **Files:** Modify `internal/state/state.go`, `internal/state/state_test.go`.
