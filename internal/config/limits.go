@@ -1,6 +1,19 @@
 package config
 
-import "github.com/stanlrt/spindle/internal/plan"
+import (
+	"slices"
+
+	"github.com/stanlrt/spindle/internal/plan"
+)
+
+// PlanLimits returns the task-tree bounds the thresholds set and the allowed
+// change types from [commit] types. Every plan validation goes through it.
+// The vocabulary is a copy, so callers cannot change Commit.Types.
+func (c *Config) PlanLimits() plan.Limits {
+	l := c.Thresholds.PlanLimits()
+	l.Vocab = &plan.Vocabulary{Types: slices.Clone(c.Commit.Types)}
+	return l
+}
 
 // PlanLimits returns the task-tree bounds the thresholds set. It is the one
 // place that maps threshold keys to plan.Limits fields.
