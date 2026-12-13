@@ -25,23 +25,39 @@ const builtinLayer = "built-in defaults"
 
 // layer is one decoded config file. Every section is decoded as its real type
 // so unset keys stay zero; apply uses md.IsDefined to tell unset from zero.
+// Roles, Harnesses, Classes and Models stay Primitive maps: each entry has
+// more than one accepted form.
 type layer struct {
-	Harness      string                    `toml:"harness"`
-	Capabilities Capabilities              `toml:"capabilities"`
+	Harness    string                    `toml:"harness"`
+	Roles      map[string]toml.Primitive `toml:"roles"`
+	Harnesses  map[string]toml.Primitive `toml:"harnesses"`
+	Thresholds Thresholds                `toml:"thresholds"`
+	Deadlines  Deadlines                 `toml:"deadlines"`
+	Machine    layerMachine              `toml:"machine"`
+	Escalation layerEscalation           `toml:"escalation"`
+	Modules    Modules                   `toml:"modules"`
+	Classes    map[string]toml.Primitive `toml:"classes"`
+	Gates      map[string][]Gate         `toml:"gates"`
+	Review     Review                    `toml:"review"`
+	Commit     Commit                    `toml:"commit"`
+	Branch     Branch                    `toml:"branch"`
+	Commands   Commands                  `toml:"commands"`
+	Prices     map[string]model.Price    `toml:"prices"`
+	Artifacts  workspace.Artifacts       `toml:"artifacts"`
+	Processes  Processes                 `toml:"processes"`
+	Statusline layerStatusline           `toml:"statusline"`
+
+	// Legacy keys: translated to the keys above in finalize.
 	Models       map[string]toml.Primitive `toml:"models"`
-	Thresholds   Thresholds                `toml:"thresholds"`
-	Deadlines    Deadlines                 `toml:"deadlines"`
-	Machine      Machine                   `toml:"machine"`
-	Escalation   layerEscalation           `toml:"escalation"`
-	Modules      Modules                   `toml:"modules"`
-	Classes      map[string][]string       `toml:"classes"`
-	Gates        map[string][]Gate         `toml:"gates"`
-	Review       Review                    `toml:"review"`
-	Commit       Commit                    `toml:"commit"`
-	Prices       map[string]model.Price    `toml:"prices"`
-	Artifacts    workspace.Artifacts       `toml:"artifacts"`
-	Processes    Processes                 `toml:"processes"`
-	Statusline   layerStatusline           `toml:"statusline"`
+	Capabilities CapOverrides              `toml:"capabilities"`
+}
+
+// layerMachine decodes [machine], with the legacy systemd_scope key.
+type layerMachine struct {
+	MinFreeMB      *int     `toml:"min_free_mb"`
+	MaxCPUPressure *float64 `toml:"max_cpu_pressure"`
+	Contain        string   `toml:"contain"`
+	SystemdScope   *bool    `toml:"systemd_scope"`
 }
 
 // layerStatusline decodes [[statusline.wrapped]].
@@ -55,32 +71,93 @@ type layerEscalation struct {
 	Start map[string]string `toml:"start"`
 }
 
-type srcKey struct {
-	harness string
-	role    string
+// legacyLayer holds the legacy keys one layer used, until finalize can
+// translate them for the final active harness.
+type legacyLayer struct {
+	idx  int
+	file string
+	// models maps harness, then role, to the old choice.
+	models    map[string]map[string]legacyChoice
+	overrides []rawOverride[legacyChoice]
+	// caps is the old global [capabilities] table; nil when unused.
+	caps *CapOverrides
+	// scope is the old machine.systemd_scope; used says it was set.
+	scope     *bool
+	scopeUsed bool
+}
+
+// loader accumulates the layers into one Config. setBy records which layers
+// set each new key, so finalize can tell whether a legacy key is shadowed.
+type loader struct {
+	c           *Config
+	chosen      map[string]string
+	setBy       map[string][]int
+	overrideIdx []int
+	harnessFile string
+	legacy      []legacyLayer
+}
+
+func newLoader() *loader {
+	return &loader{
+		c: &Config{
+			Harnesses: map[string]HarnessEntry{},
+			Roles:     map[string]RoleChoice{},
+			Classes:   map[string][]string{},
+			Traits:    map[string][]string{},
+			Gates:     map[string][]Gate{},
+			Prices:    map[string]model.Price{},
+			Escalation: Escalation{
+				Start:  map[model.RiskTag]string{},
+				layers: map[model.RiskTag]string{},
+			},
+		},
+		chosen: map[string]string{},
+		setBy:  map[string][]int{},
+	}
+}
+
+// mark records that layer idx set key.
+func (ld *loader) mark(key string, idx int) {
+	ld.setBy[key] = append(ld.setBy[key], idx)
+}
+
+// last returns the highest layer index that set key, or -1.
+func (ld *loader) last(key string) int {
+	if s := ld.setBy[key]; len(s) > 0 {
+		return s[len(s)-1]
+	}
+	return -1
+}
+
+// setIn reports whether layer idx set key.
+func (ld *loader) setIn(key string, idx int) bool {
+	return slices.Contains(ld.setBy[key], idx)
+}
+
+// Defaults returns the built-in layer alone. It panics only if defaults.toml
+// is invalid.
+func Defaults() *Config {
+	ld := newLoader()
+	if err := ld.applyData(0, builtinLayer, defaultsTOML); err != nil {
+		panic(fmt.Sprintf("config: built-in defaults: %v", err))
+	}
+	if err := ld.finalize(); err != nil {
+		panic(fmt.Sprintf("config: built-in defaults: %v", err))
+	}
+	return ld.c
 }
 
 // Load reads the layers, last wins: the embedded defaults, then the user file
 // ($XDG_CONFIG_HOME/spindle/config.toml, falling back to
 // ~/.config/spindle/config.toml), then <repoRoot>/spindle.toml, then
-// <repoRoot>/<workspace.Dir>/spindle.toml. Missing files are skipped. It also returns
-// the layer that last set each models.<harness>.<role>. Maps and
-// [[models.override]] tables merge across layers; later layers' overrides
-// come after earlier ones and so win on a clash.
+// <repoRoot>/<workspace.Dir>/spindle.toml. Missing files are skipped. It also
+// returns the layer that last set each roles.<role>. Maps and
+// [[roles.override]] tables merge across layers; later layers' overrides come
+// after earlier ones and so win on a clash. Legacy keys are translated after
+// the last layer; Config.Warnings holds one warning per legacy key use.
 func Load(repoRoot string) (*Config, []Source, error) {
-	c := &Config{
-		Models:  map[string]map[string]ModelChoice{},
-		Classes: map[string][]string{},
-		Gates:   map[string][]Gate{},
-		Prices:  map[string]model.Price{},
-		Escalation: Escalation{
-			Start:  map[model.RiskTag]string{},
-			layers: map[model.RiskTag]string{},
-		},
-	}
-	chosen := map[srcKey]string{}
-
-	if err := c.applyData(builtinLayer, defaultsTOML, chosen, false); err != nil {
+	ld := newLoader()
+	if err := ld.applyData(0, builtinLayer, defaultsTOML); err != nil {
 		return nil, nil, err
 	}
 
@@ -101,11 +178,14 @@ func Load(repoRoot string) (*Config, []Source, error) {
 		if err != nil {
 			return nil, nil, fmt.Errorf("config: read %s: %w", path, err)
 		}
-		if err := c.applyData(path, data, chosen, i == 0); err != nil {
+		if err := ld.applyData(i+1, path, data); err != nil {
 			return nil, nil, err
 		}
 	}
-	return c, sources(chosen), nil
+	if err := ld.finalize(); err != nil {
+		return nil, nil, err
+	}
+	return ld.c, ld.sources(), nil
 }
 
 // UserFile returns the path of the user config file:
@@ -179,34 +259,32 @@ func checkWrapped(entries []WrappedStatusline) error {
 	return nil
 }
 
-func sources(chosen map[srcKey]string) []Source {
-	out := make([]Source, 0, len(chosen))
-	for k, layer := range chosen {
-		out = append(out, Source{Role: model.Role(k.role), Harness: k.harness, Layer: layer})
+func (ld *loader) sources() []Source {
+	out := make([]Source, 0, len(ld.chosen))
+	for role, layer := range ld.chosen {
+		out = append(out, Source{Role: model.Role(role), Layer: layer})
 	}
-	slices.SortFunc(out, func(a, b Source) int {
-		return cmp.Or(cmp.Compare(a.Harness, b.Harness), cmp.Compare(a.Role, b.Role))
-	})
+	slices.SortFunc(out, func(a, b Source) int { return cmp.Compare(a.Role, b.Role) })
 	return out
 }
 
-// applyData decodes one layer, merges it into c, rejects keys nothing
-// consumed, and validates the merged result. user is true only for the user
-// file layer, the one layer allowed to set [processes], machine.systemd_scope
-// and [statusline].
-func (c *Config) applyData(name string, data []byte, chosen map[srcKey]string, user bool) error {
+// applyData decodes one layer, merges it into the loader, and rejects keys
+// nothing consumed, then validates the merged result. idx is the layer index:
+// 0 built-in, 1 user, 2 repo, 3 workspace. Only layers 0 and 1 may set the
+// user-only keys.
+func (ld *loader) applyData(idx int, name string, data []byte) error {
 	var l layer
 	md, err := toml.Decode(string(data), &l)
 	if err != nil {
 		return fmt.Errorf("%s: %w", name, err)
 	}
-	if err := c.apply(name, &l, &md, chosen, user); err != nil {
+	if err := ld.apply(idx, name, &l, &md); err != nil {
 		return fmt.Errorf("%s: %w", name, err)
 	}
 	if undecoded := md.Undecoded(); len(undecoded) > 0 {
 		return fmt.Errorf("%s: unknown key %s", name, undecoded[0].String())
 	}
-	if err := c.validate(); err != nil {
+	if err := ld.c.validate(); err != nil {
 		return fmt.Errorf("%s: %w", name, err)
 	}
 	return nil
@@ -219,60 +297,45 @@ func pick[T any](md *toml.MetaData, dst *T, src T, key ...string) {
 	}
 }
 
-func (c *Config) apply(name string, l *layer, md *toml.MetaData, chosen map[srcKey]string, user bool) error {
-	if !user && md.IsDefined("processes") {
-		return errors.New("processes: user config only")
-	}
-	if !user && md.IsDefined("machine", "systemd_scope") {
-		return errors.New("machine.systemd_scope: user config only")
-	}
-	if !user && md.IsDefined("statusline") {
-		return errors.New("statusline: user config only")
+// capKeys names the capability keys and reaches each field of a CapOverrides.
+var capKeys = []struct {
+	key   string
+	field func(*CapOverrides) **bool
+}{
+	{"advisor", func(o *CapOverrides) **bool { return &o.Advisor }},
+	{"resume", func(o *CapOverrides) **bool { return &o.Resume }},
+	{"nested_search", func(o *CapOverrides) **bool { return &o.NestedSearch }},
+}
+
+func capKey(harness, key string) string {
+	return "harnesses." + harness + ".capabilities." + key
+}
+
+func (ld *loader) apply(idx int, name string, l *layer, md *toml.MetaData) error {
+	c := ld.c
+	if idx > 1 {
+		for _, key := range [][]string{{"processes"}, {"machine", "systemd_scope"}, {"machine", "contain"}, {"statusline"}, {"harness"}} {
+			if md.IsDefined(key...) {
+				return fmt.Errorf("%s: user config only", strings.Join(key, "."))
+			}
+		}
 	}
 	if err := checkWrapped(l.Statusline.Wrapped); err != nil {
 		return err
 	}
-	pick(md, &c.Harness, l.Harness, "harness")
+	if md.IsDefined("harness") {
+		c.Harness = l.Harness
+		ld.harnessFile = name
+	}
 
-	pick(md, &c.Capabilities.Advisor, l.Capabilities.Advisor, "capabilities", "advisor")
-	pick(md, &c.Capabilities.Resume, l.Capabilities.Resume, "capabilities", "resume")
-	pick(md, &c.Capabilities.NestedSearch, l.Capabilities.NestedSearch, "capabilities", "nested_search")
-
-	for _, harness := range slices.Sorted(maps.Keys(l.Models)) {
-		prim := l.Models[harness]
-		if harness == "override" {
-			overrides, err := decodeOverrides(md, prim)
-			if err != nil {
-				return fmt.Errorf("models.override: %w", err)
-			}
-			c.Overrides = append(c.Overrides, overrides...)
-			continue
-		}
-		// The built-in defaults define the harness tables spindle accepts.
-		if _, known := c.Models[harness]; !known && name != builtinLayer {
-			return fmt.Errorf("unknown harness %q in models", harness)
-		}
-		var roles map[string]toml.Primitive
-		if err := md.PrimitiveDecode(prim, &roles); err != nil {
-			return fmt.Errorf("models.%s: %w", harness, err)
-		}
-		if c.Models[harness] == nil {
-			c.Models[harness] = map[string]ModelChoice{}
-		}
-		for _, role := range slices.Sorted(maps.Keys(roles)) {
-			if !model.Role(role).Valid() {
-				return fmt.Errorf("unknown role %q in models.%s", role, harness)
-			}
-			choice, err := decodeChoice(md, roles[role])
-			if err != nil {
-				return fmt.Errorf("models.%s.%s: %w", harness, role, err)
-			}
-			if err := checkEscalation(role, choice); err != nil {
-				return fmt.Errorf("models.%s: %w", harness, err)
-			}
-			c.Models[harness][role] = choice
-			chosen[srcKey{harness: harness, role: role}] = name
-		}
+	if err := ld.applyRoles(idx, name, l, md); err != nil {
+		return err
+	}
+	if err := ld.applyHarnesses(idx, l, md); err != nil {
+		return err
+	}
+	if err := ld.collectLegacy(idx, name, l, md); err != nil {
+		return err
 	}
 
 	pick(md, &c.Thresholds.MaxFiles, l.Thresholds.MaxFiles, "thresholds", "max_files")
@@ -293,7 +356,15 @@ func (c *Config) apply(name string, l *layer, md *toml.MetaData, chosen map[srcK
 
 	pick(md, &c.Machine.MinFreeMB, l.Machine.MinFreeMB, "machine", "min_free_mb")
 	pick(md, &c.Machine.MaxCPUPressure, l.Machine.MaxCPUPressure, "machine", "max_cpu_pressure")
-	pick(md, &c.Machine.SystemdScope, l.Machine.SystemdScope, "machine", "systemd_scope")
+	if md.IsDefined("machine", "contain") {
+		switch l.Machine.Contain {
+		case "auto", "on", "off":
+		default:
+			return fmt.Errorf("machine.contain must be auto, on or off, got %q", l.Machine.Contain)
+		}
+		c.Machine.Contain = l.Machine.Contain
+		ld.mark("machine.contain", idx)
+	}
 
 	for _, tag := range slices.Sorted(maps.Keys(l.Escalation.Start)) {
 		if !model.RiskTag(tag).Valid() {
@@ -308,17 +379,43 @@ func (c *Config) apply(name string, l *layer, md *toml.MetaData, chosen map[srcK
 	}
 	pick(md, &c.Modules.Markers, l.Modules.Markers, "modules", "markers")
 
-	for _, class := range slices.Sorted(maps.Keys(l.Classes)) {
-		if slices.Contains(l.Classes[class], "") {
-			return fmt.Errorf("classes.%s: empty pattern", class)
-		}
-		c.Classes[class] = l.Classes[class]
+	if err := ld.applyClasses(l, md); err != nil {
+		return err
 	}
 	for class, gates := range l.Gates {
 		c.Gates[class] = gates
 	}
+
 	pick(md, &c.Review.ContextCap, l.Review.ContextCap, "review", "context_cap")
+	for _, f := range l.Review.InstructionFiles {
+		if err := CheckInstructionFile(f); err != nil {
+			return err
+		}
+	}
+	pick(md, &c.Review.InstructionFiles, l.Review.InstructionFiles, "review", "instruction_files")
+
 	pick(md, &c.Commit.Trailers, l.Commit.Trailers, "commit", "trailers")
+	if md.IsDefined("commit", "subject") {
+		if err := CheckTemplate("commit.subject", l.Commit.Subject, []string{"type", "slug", "title"}, []string{"title"}); err != nil {
+			return err
+		}
+		c.Commit.Subject = l.Commit.Subject
+	}
+	pick(md, &c.Commit.Types, l.Commit.Types, "commit", "types")
+
+	if md.IsDefined("branch", "name") {
+		if err := CheckTemplate("branch.name", l.Branch.Name, []string{"type", "slug"}, []string{"slug"}); err != nil {
+			return err
+		}
+		c.Branch.Name = l.Branch.Name
+	}
+	pick(md, &c.Branch.Protected, l.Branch.Protected, "branch", "protected")
+
+	if slices.Contains(l.Commands.Shell, "") {
+		return errors.New("commands.shell: empty word")
+	}
+	pick(md, &c.Commands.Shell, l.Commands.Shell, "commands", "shell")
+
 	for key, price := range l.Prices {
 		c.Prices[key] = price
 	}
@@ -331,43 +428,241 @@ func (c *Config) apply(name string, l *layer, md *toml.MetaData, chosen map[srcK
 		}
 	}
 	pick(md, &c.Processes.Spare, l.Processes.Spare, "processes", "spare")
+	for i, h := range l.Processes.Shared {
+		if err := CheckSharedHelper(i, h); err != nil {
+			return err
+		}
+	}
+	pick(md, &c.Processes.Shared, l.Processes.Shared, "processes", "shared")
 	return nil
 }
 
-// decodeChoice reads a model choice given either as a bare model name or as an
-// inline table with model, effort and escalate_to.
-func decodeChoice(md *toml.MetaData, prim toml.Primitive) (ModelChoice, error) {
+// applyRoles merges [roles] and [[roles.override]].
+func (ld *loader) applyRoles(idx int, name string, l *layer, md *toml.MetaData) error {
+	for _, role := range slices.Sorted(maps.Keys(l.Roles)) {
+		prim := l.Roles[role]
+		if role == "override" {
+			tables, err := decodeOverrideTables(md, prim, decodeChoice)
+			if err != nil {
+				return fmt.Errorf("roles.override: %w", err)
+			}
+			for i, t := range tables {
+				for _, r := range slices.Sorted(maps.Keys(t.Roles)) {
+					if err := CheckRoleChoice(r, t.Roles[r], true); err != nil {
+						return fmt.Errorf("roles.override: override %d: %w", i+1, err)
+					}
+				}
+				ld.c.RoleOverrides = append(ld.c.RoleOverrides, RoleOverride{Paths: t.Paths, Roles: t.Roles})
+				ld.overrideIdx = append(ld.overrideIdx, idx)
+			}
+			if len(tables) > 0 {
+				ld.mark("roles.override", idx)
+			}
+			continue
+		}
+		rc, err := decodeChoice(md, prim)
+		if err != nil {
+			return fmt.Errorf("roles.%s: %w", role, err)
+		}
+		if err := CheckRoleChoice(role, rc, false); err != nil {
+			return err
+		}
+		ld.c.Roles[role] = rc
+		ld.chosen[role] = name
+		ld.mark("roles."+role, idx)
+	}
+	return nil
+}
+
+// applyHarnesses merges [harnesses.<h>]: tiers key by key, capabilities per
+// key a layer set.
+func (ld *loader) applyHarnesses(idx int, l *layer, md *toml.MetaData) error {
+	for _, h := range slices.Sorted(maps.Keys(l.Harnesses)) {
+		if !model.ValidTagName(h) {
+			return fmt.Errorf("harnesses: %q is not a valid harness name", h)
+		}
+		var raw struct {
+			Tiers        map[string]toml.Primitive `toml:"tiers"`
+			Capabilities CapOverrides              `toml:"capabilities"`
+		}
+		if err := md.PrimitiveDecode(l.Harnesses[h], &raw); err != nil {
+			return fmt.Errorf("harnesses.%s: %w", h, err)
+		}
+		tiers := map[string]TierModel{}
+		for _, tier := range slices.Sorted(maps.Keys(raw.Tiers)) {
+			tm, err := decodeTier(md, raw.Tiers[tier])
+			if err != nil {
+				return fmt.Errorf("harnesses.%s.tiers.%s: %w", h, tier, err)
+			}
+			tiers[tier] = tm
+		}
+		if md.IsDefined("harnesses", h, "tiers") {
+			if err := CheckTiers(h, tiers); err != nil {
+				return err
+			}
+		}
+		entry := ld.c.Harnesses[h]
+		if entry.Tiers == nil {
+			entry.Tiers = map[string]TierModel{}
+		}
+		maps.Copy(entry.Tiers, tiers)
+		for _, ck := range capKeys {
+			if v := *ck.field(&raw.Capabilities); v != nil {
+				*ck.field(&entry.Capabilities) = v
+				ld.mark(capKey(h, ck.key), idx)
+			}
+		}
+		ld.c.Harnesses[h] = entry
+	}
+	return nil
+}
+
+// applyClasses merges [classes]: a class is a glob list or a table with globs
+// and traits. A list drops the class's traits entry.
+func (ld *loader) applyClasses(l *layer, md *toml.MetaData) error {
+	for _, class := range slices.Sorted(maps.Keys(l.Classes)) {
+		prim := l.Classes[class]
+		var globs []string
+		if err := md.PrimitiveDecode(prim, &globs); err == nil {
+			if slices.Contains(globs, "") {
+				return fmt.Errorf("classes.%s: empty pattern", class)
+			}
+			ld.c.Classes[class] = globs
+			delete(ld.c.Traits, class)
+			continue
+		}
+		var tbl struct {
+			Globs  []string `toml:"globs"`
+			Traits []string `toml:"traits"`
+		}
+		if err := md.PrimitiveDecode(prim, &tbl); err != nil {
+			return fmt.Errorf("classes.%s: want a glob list or { globs, traits } table: %w", class, err)
+		}
+		if slices.Contains(tbl.Globs, "") {
+			return fmt.Errorf("classes.%s: empty pattern", class)
+		}
+		ld.c.Classes[class] = tbl.Globs
+		if !md.IsDefined("classes", class, "traits") {
+			delete(ld.c.Traits, class)
+			continue
+		}
+		if err := CheckTraits(class, tbl.Traits); err != nil {
+			return err
+		}
+		if tbl.Traits == nil {
+			tbl.Traits = []string{}
+		}
+		ld.c.Traits[class] = tbl.Traits
+	}
+	return nil
+}
+
+// collectLegacy decodes the legacy keys of one layer and queues them for
+// finalize. It checks only what needs no tier table.
+func (ld *loader) collectLegacy(idx int, name string, l *layer, md *toml.MetaData) error {
+	lg := legacyLayer{idx: idx, file: name, models: map[string]map[string]legacyChoice{}}
+	used := false
+	for _, h := range slices.Sorted(maps.Keys(l.Models)) {
+		used = true
+		prim := l.Models[h]
+		if h == "override" {
+			tables, err := decodeOverrideTables(md, prim, decodeLegacyChoice)
+			if err != nil {
+				return fmt.Errorf("models.override: %w", err)
+			}
+			lg.overrides = tables
+			continue
+		}
+		var roles map[string]toml.Primitive
+		if err := md.PrimitiveDecode(prim, &roles); err != nil {
+			return fmt.Errorf("models.%s: %w", h, err)
+		}
+		lg.models[h] = map[string]legacyChoice{}
+		for _, role := range slices.Sorted(maps.Keys(roles)) {
+			if !model.Role(role).Valid() {
+				return fmt.Errorf("unknown role %q in models.%s", role, h)
+			}
+			choice, err := decodeLegacyChoice(md, roles[role])
+			if err != nil {
+				return fmt.Errorf("models.%s.%s: %w", h, role, err)
+			}
+			lg.models[h][role] = choice
+		}
+	}
+	if md.IsDefined("capabilities") {
+		used = true
+		lg.caps = &l.Capabilities
+	}
+	if md.IsDefined("machine", "systemd_scope") {
+		used = true
+		lg.scope, lg.scopeUsed = l.Machine.SystemdScope, true
+	}
+	if used {
+		ld.legacy = append(ld.legacy, lg)
+	}
+	return nil
+}
+
+// decodeChoice reads a role choice given either as a bare tier name or as an
+// inline table with tier, effort and escalate_to.
+func decodeChoice(md *toml.MetaData, prim toml.Primitive) (RoleChoice, error) {
 	var name string
 	if err := md.PrimitiveDecode(prim, &name); err == nil {
-		return ModelChoice{Model: name}, nil
+		return RoleChoice{Tier: name}, nil
 	}
-	var choice ModelChoice
+	var choice RoleChoice
 	if err := md.PrimitiveDecode(prim, &choice); err != nil {
-		return ModelChoice{}, fmt.Errorf("want a model name or { model, effort, escalate_to } table: %w", err)
+		return RoleChoice{}, fmt.Errorf("want a tier name or { tier, effort, escalate_to } table: %w", err)
 	}
 	return choice, nil
 }
 
-// checkEscalation rejects escalate_to on any role but the writers: reviewers
-// and the other roles never escalate (spec 4.5).
-func checkEscalation(role string, choice ModelChoice) error {
-	if len(choice.EscalateTo) == 0 || role == string(model.RoleImplementer) || role == string(model.RoleFixer) {
-		return nil
+// decodeLegacyChoice reads an old model choice given either as a bare model
+// name or as an inline table with model, effort and escalate_to.
+func decodeLegacyChoice(md *toml.MetaData, prim toml.Primitive) (legacyChoice, error) {
+	var name string
+	if err := md.PrimitiveDecode(prim, &name); err == nil {
+		return legacyChoice{Model: name}, nil
 	}
-	return fmt.Errorf("%s cannot escalate: escalate_to is only for implementer and fixer", role)
+	var choice legacyChoice
+	if err := md.PrimitiveDecode(prim, &choice); err != nil {
+		return legacyChoice{}, fmt.Errorf("want a model name or { model, effort, escalate_to } table: %w", err)
+	}
+	return choice, nil
 }
 
-// decodeOverrides reads [[models.override]]: each table holds paths and one
-// choice per role.
-func decodeOverrides(md *toml.MetaData, prim toml.Primitive) ([]Override, error) {
+// decodeTier reads a tier mapping given either as a bare model name or as an
+// inline table with model and effort.
+func decodeTier(md *toml.MetaData, prim toml.Primitive) (TierModel, error) {
+	var name string
+	if err := md.PrimitiveDecode(prim, &name); err == nil {
+		return TierModel{Model: name}, nil
+	}
+	var tm TierModel
+	if err := md.PrimitiveDecode(prim, &tm); err != nil {
+		return TierModel{}, fmt.Errorf("want a model name or { model, effort } table: %w", err)
+	}
+	return tm, nil
+}
+
+// rawOverride is one override table: paths and one choice per role.
+type rawOverride[T any] struct {
+	Paths []string
+	Roles map[string]T
+}
+
+// decodeOverrideTables reads [[roles.override]] or [[models.override]]: each
+// table holds paths and one choice per role.
+func decodeOverrideTables[T any](md *toml.MetaData, prim toml.Primitive,
+	decode func(*toml.MetaData, toml.Primitive) (T, error)) ([]rawOverride[T], error) {
 	var tables []map[string]toml.Primitive
 	if err := md.PrimitiveDecode(prim, &tables); err != nil {
 		return nil, err
 	}
-	out := make([]Override, 0, len(tables))
+	out := make([]rawOverride[T], 0, len(tables))
 	for i, table := range tables {
 		at := func(err error) error { return fmt.Errorf("override %d: %w", i+1, err) }
-		o := Override{Roles: map[string]ModelChoice{}}
+		o := rawOverride[T]{Roles: map[string]T{}}
 		for _, key := range slices.Sorted(maps.Keys(table)) {
 			if key == "paths" {
 				if err := md.PrimitiveDecode(table[key], &o.Paths); err != nil {
@@ -378,12 +673,9 @@ func decodeOverrides(md *toml.MetaData, prim toml.Primitive) ([]Override, error)
 			if !model.Role(key).Valid() {
 				return nil, at(fmt.Errorf("unknown role %q", key))
 			}
-			choice, err := decodeChoice(md, table[key])
+			choice, err := decode(md, table[key])
 			if err != nil {
 				return nil, at(fmt.Errorf("%s: %w", key, err))
-			}
-			if err := checkEscalation(key, choice); err != nil {
-				return nil, at(err)
 			}
 			o.Roles[key] = choice
 		}
@@ -398,13 +690,173 @@ func decodeOverrides(md *toml.MetaData, prim toml.Primitive) ([]Override, error)
 	return out, nil
 }
 
+// warn records a deprecation warning. same adds the note that the new key set
+// in the same file wins.
+func (ld *loader) warn(file, old, use string, same bool) {
+	msg := fmt.Sprintf("%s: %s is deprecated; use %s", file, old, use)
+	if same {
+		msg += fmt.Sprintf(" (%s in the same file wins)", use)
+	}
+	ld.c.Warnings = append(ld.c.Warnings, msg)
+}
+
+// fillHarness names the active harness in a legacyTier error.
+func fillHarness(err error, harness string) error {
+	return errors.New(strings.ReplaceAll(err.Error(), "<h>", harness))
+}
+
+// finalize runs after the last layer. It checks the active harness, translates
+// the legacy keys for it, checks escalation.start and sets Capabilities.
+// Errors name the file that set the key.
+func (ld *loader) finalize() error {
+	c := ld.c
+	h := c.Harness
+	tiers := c.Harnesses[h].Tiers
+	if len(tiers) == 0 {
+		return fmt.Errorf("%s: harness %q has no tiers table; add [harnesses.%s.tiers]", ld.harnessFile, h, h)
+	}
+
+	var legacyOverrides []RoleOverride
+	var legacyOverrideIdx []int
+	for _, lg := range ld.legacy {
+		overrides, err := ld.applyLegacy(lg, h, tiers)
+		if err != nil {
+			return fmt.Errorf("%s: %w", lg.file, err)
+		}
+		for _, o := range overrides {
+			legacyOverrides = append(legacyOverrides, o)
+			legacyOverrideIdx = append(legacyOverrideIdx, lg.idx)
+		}
+	}
+	ld.spliceOverrides(legacyOverrides, legacyOverrideIdx)
+
+	for _, tag := range slices.Sorted(maps.Keys(c.Escalation.Start)) {
+		value := c.Escalation.Start[tag]
+		if value == AdvisorRung || TierRank(value) >= 0 {
+			continue
+		}
+		file := c.Escalation.layers[tag]
+		tier, err := migrateRung(tiers, value)
+		if err != nil {
+			return fmt.Errorf("%s: escalation.start.%s: %q is not a tier or advisor", file, tag, value)
+		}
+		c.Escalation.Start[tag] = tier
+		ld.warn(file, "escalation.start."+string(tag)+" model name", "a tier", false)
+	}
+
+	c.Capabilities = c.HarnessCaps(h)
+	return nil
+}
+
+// applyLegacy translates one layer's legacy keys for harness h. It returns the
+// translated overrides; finalize splices them in.
+func (ld *loader) applyLegacy(lg legacyLayer, h string, tiers map[string]TierModel) ([]RoleOverride, error) {
+	c := ld.c
+	for _, other := range slices.Sorted(maps.Keys(lg.models)) {
+		if other != h {
+			ld.warn(lg.file, "models."+other, fmt.Sprintf("roles (ignored: %s is not the active harness)", other), false)
+			continue
+		}
+		same := false
+		roles := lg.models[other]
+		for _, role := range slices.Sorted(maps.Keys(roles)) {
+			key := "roles." + role
+			same = same || ld.setIn(key, lg.idx)
+			if ld.last(key) >= lg.idx {
+				continue
+			}
+			rc, err := migrateChoice(tiers, roles[role])
+			if err != nil {
+				return nil, fmt.Errorf("models.%s.%s: %w", other, role, fillHarness(err, h))
+			}
+			if err := CheckRoleChoice(role, rc, false); err != nil {
+				return nil, fmt.Errorf("models.%s.%s: %w", other, role, err)
+			}
+			c.Roles[role] = rc
+			ld.chosen[role] = lg.file
+			ld.mark(key, lg.idx)
+		}
+		ld.warn(lg.file, "models."+other, "roles", same)
+	}
+
+	var overrides []RoleOverride
+	for i, t := range lg.overrides {
+		o := RoleOverride{Paths: t.Paths, Roles: map[string]RoleChoice{}}
+		for _, role := range slices.Sorted(maps.Keys(t.Roles)) {
+			rc, err := migrateChoice(tiers, t.Roles[role])
+			if err != nil {
+				return nil, fmt.Errorf("models.override: override %d: %s: %w", i+1, role, fillHarness(err, h))
+			}
+			if err := CheckRoleChoice(role, rc, true); err != nil {
+				return nil, fmt.Errorf("models.override: override %d: %w", i+1, err)
+			}
+			o.Roles[role] = rc
+		}
+		overrides = append(overrides, o)
+	}
+	if len(lg.overrides) > 0 {
+		ld.warn(lg.file, "models.override", "roles.override", ld.setIn("roles.override", lg.idx))
+	}
+
+	if lg.caps != nil {
+		same := false
+		for _, ck := range capKeys {
+			v := *ck.field(lg.caps)
+			if v == nil {
+				continue
+			}
+			key := capKey(h, ck.key)
+			same = same || ld.setIn(key, lg.idx)
+			if ld.last(key) >= lg.idx {
+				continue
+			}
+			entry := c.Harnesses[h]
+			*ck.field(&entry.Capabilities) = v
+			c.Harnesses[h] = entry
+			ld.mark(key, lg.idx)
+		}
+		ld.warn(lg.file, "capabilities", "harnesses."+h+".capabilities", same)
+	}
+
+	if lg.scopeUsed {
+		same := ld.setIn("machine.contain", lg.idx)
+		if ld.last("machine.contain") < lg.idx {
+			c.Machine.Contain = legacyContain(lg.scope)
+			ld.mark("machine.contain", lg.idx)
+		}
+		ld.warn(lg.file, "machine.systemd_scope", "machine.contain", same)
+	}
+	return overrides, nil
+}
+
+// spliceOverrides merges the translated legacy overrides into RoleOverrides at
+// their layers' positions. In one layer a legacy override comes before the new
+// ones, so the new key wins.
+func (ld *loader) spliceOverrides(legacy []RoleOverride, legacyIdx []int) {
+	if len(legacy) == 0 {
+		return
+	}
+	c := ld.c
+	merged := make([]RoleOverride, 0, len(c.RoleOverrides)+len(legacy))
+	mergedIdx := make([]int, 0, cap(merged))
+	i, j := 0, 0
+	for i < len(c.RoleOverrides) || j < len(legacy) {
+		if j < len(legacy) && (i >= len(c.RoleOverrides) || legacyIdx[j] <= ld.overrideIdx[i]) {
+			merged = append(merged, legacy[j])
+			mergedIdx = append(mergedIdx, legacyIdx[j])
+			j++
+			continue
+		}
+		merged = append(merged, c.RoleOverrides[i])
+		mergedIdx = append(mergedIdx, ld.overrideIdx[i])
+		i++
+	}
+	c.RoleOverrides, ld.overrideIdx = merged, mergedIdx
+}
+
 // validate checks the merged config. It runs after every layer, so an error
 // names the file that broke the rule.
 func (c *Config) validate() error {
-	if _, ok := c.Models[c.Harness]; !ok {
-		return fmt.Errorf("harness %q has no models table", c.Harness)
-	}
-
 	thresholds := []struct {
 		key   string
 		value int
@@ -437,21 +889,6 @@ func (c *Config) validate() error {
 	}
 	if v := c.Machine.MaxCPUPressure; v != nil && (*v <= 0 || *v > 100) {
 		return fmt.Errorf("machine.max_cpu_pressure must be in (0, 100], got %v", *v)
-	}
-
-	implementer := c.Models[c.Harness][string(model.RoleImplementer)]
-	var ladder []string
-	if implementer.Model != "" {
-		ladder = append(ladder, implementer.Model)
-	}
-	ladder = append(ladder, implementer.EscalateTo...)
-	for _, tag := range slices.Sorted(maps.Keys(c.Escalation.Start)) {
-		rung := c.Escalation.Start[tag]
-		if rung == advisorRung || slices.Contains(ladder, rung) {
-			continue
-		}
-		return fmt.Errorf("escalation.start.%s: rung %q is not in the implementer ladder (%s)",
-			tag, rung, strings.Join(ladder, ">"))
 	}
 
 	if mode := c.Artifacts.Mode; mode != "commit" && mode != "local" {

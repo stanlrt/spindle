@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"slices"
 	"strings"
 
 	"github.com/stanlrt/spindle/internal/cli"
@@ -31,6 +30,7 @@ var allRoles = []model.Role{
 // modelRow is one role as spindle models shows it.
 type modelRow struct {
 	Role   string   `json:"role"`
+	Tier   string   `json:"tier"`
 	Model  string   `json:"model"`
 	Effort string   `json:"effort"`
 	Ladder []string `json:"ladder"`
@@ -86,6 +86,9 @@ func modelsMain(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		fmt.Fprintf(stderr, "spindle models: %v\n", err)
 		return 1
 	}
+	for _, w := range cfg.Warnings {
+		fmt.Fprintf(stderr, "spindle models: warning: %s\n", w)
+	}
 
 	rows := modelRows(cfg, sources)
 	if asJSON {
@@ -103,57 +106,64 @@ func modelsMain(ctx context.Context, args []string, stdout, stderr io.Writer) in
 }
 
 // modelRows builds one row per role for the effective harness. A role with no
-// configured model shows "-" in each empty column.
+// configured tier shows "-" in each empty column.
 func modelRows(cfg *Config, sources []Source) []modelRow {
 	layers := map[model.Role]string{}
 	for _, s := range sources {
-		if s.Harness == cfg.Harness {
-			layers[s.Role] = s.Layer
-		}
+		layers[s.Role] = s.Layer
 	}
 	rows := make([]modelRow, 0, len(allRoles))
 	for _, role := range allRoles {
-		choice := cfg.ModelFor(role, nil)
-		ladder := cfg.Ladder(role, nil)
-		if ladder == nil {
-			ladder = []string{}
-		}
+		base := cfg.Resolve(role, nil, 0)
 		rows = append(rows, modelRow{
 			Role:   string(role),
-			Model:  choice.Model,
-			Effort: choice.Effort,
-			Ladder: ladder,
+			Tier:   base.Tier,
+			Model:  base.Model,
+			Effort: base.Effort,
+			Ladder: ladderModels(cfg, role),
 			Source: layers[role],
 		})
 	}
 	return rows
 }
 
+// ladderModels lists the model of each rung on the role's ladder; the advisor
+// rung shows as "advisor". It is never nil.
+func ladderModels(cfg *Config, role model.Role) []string {
+	ladder := cfg.Ladder(role, nil)
+	out := make([]string, len(ladder))
+	for i, rung := range ladder {
+		if rung == AdvisorRung {
+			out[i] = rung
+			continue
+		}
+		out[i] = cfg.Resolve(role, nil, i).Model
+	}
+	return out
+}
+
 func writeText(w io.Writer, rows []modelRow) {
 	for _, r := range rows {
-		fmt.Fprintf(w, "%-18s %-16s %-8s %-40s %s\n",
-			r.Role, dash(r.Model), dash(r.Effort), dash(strings.Join(r.Ladder, ">")), dash(r.Source))
+		fmt.Fprintf(w, "%-18s %-7s %-16s %-8s %-30s %s\n",
+			r.Role, dash(r.Tier), dash(r.Model), dash(r.Effort), dash(strings.Join(r.Ladder, ">")), dash(r.Source))
 	}
 }
 
 // startRows lists one row per risk tag, in model.RiskTags order: the
-// effective start rung on the implementer ladder and the layer that set it.
-// It mirrors graph.StartTier: a tag with no entry, or whose rung is not on the
-// ladder, starts at rung 1, clamped to the ladder.
+// effective start rung on the implementer ladder, as its model name or
+// "advisor", and the layer that set it.
 func startRows(cfg *Config) []startRow {
 	ladder := cfg.Ladder(model.RoleImplementer, nil)
+	models := ladderModels(cfg, model.RoleImplementer)
 	var rows []startRow
 	for _, tag := range model.RiskTags() {
-		idx, layer := 1, "default"
-		if name, ok := cfg.Escalation.Start[tag]; ok {
+		layer := "default"
+		if _, ok := cfg.Escalation.Start[tag]; ok {
 			layer = cfg.Escalation.layers[tag]
-			if i := slices.Index(ladder, name); i >= 0 {
-				idx = i
-			}
 		}
 		rung := "-"
 		if len(ladder) > 0 {
-			rung = ladder[min(idx, len(ladder)-1)]
+			rung = models[cfg.StartTier([]model.RiskTag{tag}, nil)]
 		}
 		rows = append(rows, startRow{Tag: string(tag), Rung: rung, Source: layer})
 	}
