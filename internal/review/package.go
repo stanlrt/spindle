@@ -36,6 +36,14 @@ type PackageOptions struct {
 	Cap int
 	// InstructionFiles are the file names checked in each directory.
 	InstructionFiles []string
+	// FirstParent limits the package to the first-parent commits of
+	// Base..Head (F44, D19): each non-merge commit shows its own diff and
+	// each merge commit its --remerge-diff, the conflict resolution only, so
+	// trunk commits a merge brought in are not shown. The changed-file list
+	// is their union. When Head is a tree and not a commit, the commits are
+	// those of Base..HEAD and the diff HEAD..Head (the uncommitted
+	// working-tree edits) follows them. Unset: one tree diff Base..Head.
+	FirstParent bool
 }
 
 // gitDiffArgs pins the output format of every diff call: no colour, no
@@ -71,18 +79,26 @@ func buildPackage(ctx context.Context, r *gitx.Repo, o PackageOptions) (builtPac
 	if o.Base == "" || o.Head == "" {
 		return builtPackage{}, errors.New("review: package needs a base and a head")
 	}
-	rng := []string{o.Base, o.Head}
-	if len(o.Paths) > 0 {
-		rng = append(append(rng, "--"), o.Paths...)
+	segs := []segment{{cmd: func(opts []string) []string { return gitDiff(opts, withPaths([]string{o.Base, o.Head}, o.Paths)) }}}
+	if o.FirstParent {
+		var err error
+		if segs, err = firstParentSegments(ctx, r, o); err != nil {
+			return builtPackage{}, err
+		}
 	}
 
-	raw, err := r.Run(ctx, nil, gitDiff([]string{"--name-status", "-z"}, rng)...)
-	if err != nil {
-		return builtPackage{}, fmt.Errorf("review: list changed files: %w", err)
-	}
-	changed, shown, err := parseNameStatus(raw)
-	if err != nil {
-		return builtPackage{}, err
+	var changed []string
+	seen := map[string]bool{}
+	for i := range segs {
+		if err := segs[i].build(ctx, r, o.Cap); err != nil {
+			return builtPackage{}, err
+		}
+		for _, f := range segs[i].changed {
+			if !seen[f] {
+				seen[f] = true
+				changed = append(changed, f)
+			}
+		}
 	}
 
 	files, err := InstructionFiles(ctx, r, o.Head, changed, o.InstructionFiles)
@@ -91,21 +107,9 @@ func buildPackage(ctx context.Context, r *gitx.Repo, o PackageOptions) (builtPac
 	}
 	instr := RenderInstructions(files)
 
-	wideOpts := []string{"--src-prefix=a/", "--dst-prefix=b/", "--function-context", fmt.Sprintf("-U%d", packageContext)}
-	wide, err := r.Run(ctx, nil, gitDiff(wideOpts, rng)...)
-	if err != nil {
-		return builtPackage{}, fmt.Errorf("review: function-context diff: %w", err)
-	}
-	plainOpts := []string{"--src-prefix=a/", "--dst-prefix=b/", fmt.Sprintf("-U%d", packageContext)}
-	plain, err := r.Run(ctx, nil, gitDiff(plainOpts, rng)...)
-	if err != nil {
-		return builtPackage{}, fmt.Errorf("review: plain diff: %w", err)
-	}
-	body, capped := pickChunks(wide, plain, shown, o.Cap)
-
-	stat, err := r.Run(ctx, nil, gitDiff([]string{"--stat"}, rng)...)
-	if err != nil {
-		return builtPackage{}, fmt.Errorf("review: stat: %w", err)
+	var capped []string
+	for _, sg := range segs {
+		capped = append(capped, sg.capped...)
 	}
 
 	var b strings.Builder
@@ -113,25 +117,183 @@ func buildPackage(ctx context.Context, r *gitx.Repo, o PackageOptions) (builtPac
 	if len(o.Paths) > 0 {
 		fmt.Fprintf(&b, "# Scoped to: %s\n", strings.Join(o.Paths, " "))
 	}
-	b.WriteString("# (no-commit model: changes are uncommitted in the working tree)\n")
+	if o.FirstParent {
+		b.WriteString("# First-parent commits only: each merge commit shows its --remerge-diff (the conflict resolution only)\n")
+	} else {
+		b.WriteString("# (no-commit model: changes are uncommitted in the working tree)\n")
+	}
 	fmt.Fprintf(&b, "# Context: each hunk shows its whole enclosing function (cap: %d lines per file)\n", o.Cap)
 	if len(capped) > 0 {
 		fmt.Fprintf(&b, "# Context capped (-U%d shown): %s\n", packageContext, strings.Join(capped, " "))
 	}
 	b.WriteString("\n## Files changed\n")
-	b.Write(stat)
+	for _, sg := range segs {
+		sg.writeLabel(&b)
+		b.Write(sg.stat)
+	}
 	b.WriteString("\n")
 	if instr != "" {
 		b.WriteString(instr)
 		b.WriteString("\n")
 	}
 	b.WriteString("## Diff\n")
-	b.WriteString(body)
-
-	if len(wide) > 0 && body == "" {
-		return builtPackage{}, errors.New("review: the diff is non-empty but no file chunk could be read from it")
+	for _, sg := range segs {
+		sg.writeLabel(&b)
+		b.WriteString(sg.body)
 	}
 	return builtPackage{text: b.String(), files: len(changed)}, nil
+}
+
+// withPaths appends the pathspecs, after "--", to a revision range.
+func withPaths(rng, paths []string) []string {
+	if len(paths) == 0 {
+		return rng
+	}
+	return append(append(rng, "--"), paths...)
+}
+
+// segment is one diff of a package: the whole range by default, or one
+// commit or the working tree in a first-parent package.
+type segment struct {
+	// label heads the segment's stat and diff; empty for the default package.
+	label string
+	// cmd returns the git arguments of the segment's diff with opts.
+	cmd func(opts []string) []string
+	// changed, stat, body and capped are set by build.
+	changed []string
+	stat    []byte
+	body    string
+	capped  []string
+}
+
+// build runs the segment's name-status, function-context, plain and stat
+// diffs and picks each file's chunk.
+func (sg *segment) build(ctx context.Context, r *gitx.Repo, capLines int) error {
+	raw, err := r.Run(ctx, nil, sg.cmd([]string{"--name-status", "-z"})...)
+	if err != nil {
+		return fmt.Errorf("review: list changed files: %w", err)
+	}
+	changed, shown, err := parseNameStatus(raw)
+	if err != nil {
+		return err
+	}
+	wideOpts := []string{"--src-prefix=a/", "--dst-prefix=b/", "--function-context", fmt.Sprintf("-U%d", packageContext)}
+	wide, err := r.Run(ctx, nil, sg.cmd(wideOpts)...)
+	if err != nil {
+		return fmt.Errorf("review: function-context diff: %w", err)
+	}
+	plainOpts := []string{"--src-prefix=a/", "--dst-prefix=b/", fmt.Sprintf("-U%d", packageContext)}
+	plain, err := r.Run(ctx, nil, sg.cmd(plainOpts)...)
+	if err != nil {
+		return fmt.Errorf("review: plain diff: %w", err)
+	}
+	body, capped := pickChunks(wide, plain, shown, capLines)
+	if len(wide) > 0 && body == "" {
+		return errors.New("review: the diff is non-empty but no file chunk could be read from it")
+	}
+	stat, err := r.Run(ctx, nil, sg.cmd([]string{"--stat"})...)
+	if err != nil {
+		return fmt.Errorf("review: stat: %w", err)
+	}
+	sg.changed, sg.stat, sg.body, sg.capped = changed, stat, body, capped
+	return nil
+}
+
+// writeLabel writes the segment's "### " heading, if it has a label.
+func (sg *segment) writeLabel(b *strings.Builder) {
+	if sg.label != "" {
+		fmt.Fprintf(b, "### %s\n", sg.label)
+	}
+}
+
+// gitShowArgs pins the output format of `git show` as gitDiffArgs does for
+// diff, and drops the commit header.
+var gitShowArgs = []string{"-c", "diff.relative=false", "show", "--no-color", "--no-ext-diff", "--submodule=short", "--format="}
+
+// remergeMinMajor and remergeMinMinor are the first git version with
+// `git show --remerge-diff` (2.36).
+const remergeMinMajor, remergeMinMinor = 2, 36
+
+// firstParentSegments lists one segment per first-parent commit of
+// Base..Head, oldest first, then the working-tree segment when Head is a
+// tree that differs from HEAD's.
+func firstParentSegments(ctx context.Context, r *gitx.Repo, o PackageOptions) ([]segment, error) {
+	tip, err := r.Git(ctx, "rev-parse", "--verify", "--quiet", o.Head+"^{commit}")
+	worktree := err != nil
+	if worktree {
+		// A tree has no history: it is a snapshot of the working tree on
+		// top of HEAD, so the commits end at HEAD.
+		if tip, err = r.Git(ctx, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); err != nil {
+			return nil, fmt.Errorf("review: %s is not a commit and HEAD has no commit: %w", o.Head, err)
+		}
+	}
+	out, err := r.Git(ctx, "rev-list", "--first-parent", "--reverse", "--parents", o.Base+".."+tip)
+	if err != nil {
+		return nil, fmt.Errorf("review: list first-parent commits: %w", err)
+	}
+	var segs []segment
+	checked := false
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if len(f) == 0 {
+			continue
+		}
+		sha := f[0]
+		short := sha[:min(len(sha), 7)]
+		args := append([]string{}, gitShowArgs...)
+		label := "commit " + short
+		if len(f) > 2 {
+			if !checked {
+				if err := checkRemergeDiff(ctx, r); err != nil {
+					return nil, err
+				}
+				checked = true
+			}
+			args = append(args, "--remerge-diff")
+			label = "merge " + short + " (remerge diff: conflict resolution only)"
+		}
+		segs = append(segs, segment{label: label, cmd: func(opts []string) []string {
+			return append(append(append([]string{}, args...), opts...), withPaths([]string{sha}, o.Paths)...)
+		}})
+	}
+	if worktree {
+		segs = append(segs, segment{label: "working tree (uncommitted)", cmd: func(opts []string) []string {
+			return gitDiff(opts, withPaths([]string{tip, o.Head}, o.Paths))
+		}})
+	}
+	return segs, nil
+}
+
+// checkRemergeDiff fails with the found version when git is older than 2.36.
+func checkRemergeDiff(ctx context.Context, r *gitx.Repo) error {
+	out, err := r.Git(ctx, "version")
+	if err != nil {
+		return fmt.Errorf("review: git version: %w", err)
+	}
+	if !remergeSupported(out) {
+		return fmt.Errorf("review: a merge commit needs git show --remerge-diff, which needs git %d.%d or later; found %q",
+			remergeMinMajor, remergeMinMinor, out)
+	}
+	return nil
+}
+
+// remergeSupported reports whether `git version` output v names git 2.36 or
+// later. An unparsable version counts as unsupported.
+func remergeSupported(v string) bool {
+	f := strings.Fields(v)
+	if len(f) < 3 {
+		return false
+	}
+	parts := strings.SplitN(f[2], ".", 3)
+	if len(parts) < 2 {
+		return false
+	}
+	major, err1 := strconv.Atoi(parts[0])
+	minor, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return major > remergeMinMajor || major == remergeMinMajor && minor >= remergeMinMinor
 }
 
 // parseNameStatus reads `git diff --name-status -z` output. changed holds the
