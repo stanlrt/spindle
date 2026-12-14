@@ -184,6 +184,7 @@ type Step struct {
 	Statuses []Status  `json:"statuses,omitempty"`
 	Reason   string    `json:"reason,omitempty"`
 	Workers  int       `json:"workers,omitempty"`
+	Actions  []string  `json:"actions,omitempty"`
 }
 
 // RiskTag names a review-risk category a task can declare.

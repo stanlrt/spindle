@@ -67,7 +67,7 @@ artefacts and harness events, and chart transitions fire on them:
 | agent id, tokens | the subagent-stop hook payload and the agent transcript's usage records, written by the hook to a per-step fact file; hookless: optional `done --tokens` | typed agent ids and token counts |
 | a plan review's or plan fixer's fix | `plan.proposed.md` in the step dir with its base hash | hand-sequenced `done ... fixed` |
 | which step a shell command belongs to | the subagent-start hook maps the agent id to the step id from the dispatch prompt's first line (a per-run map file); `check-shell` reads it (UNVERIFIED: whether Claude Code's subagent-start payload carries the transcript path; fallback: the exact run line in the brief) | typed `--step` ids |
-| an agent was dispatched | the first fact above, or the subagent-start hook | (no command) |
+| an agent was dispatched | the pre-tool hook on the harness's agent tool, where the adapter declares `pre-tool-agent-call` (S17.8, D20) | (no command) |
 
 `spindle done` remains for judgments and for harnesses without the hooks:
 controller steps, human answers, chase decisions, and an explicit record
@@ -101,8 +101,9 @@ Main spec: §3.1, §3.3, §4.2. Closes follow-up (6).
   and runs `spindle plan check` on it until it prints `ok`, or until it
   finds a problem it cannot fix without a design choice. It reports `fixed`
   or `needs-human` with the choice as a question draft. The engine adopts
-  the proposed plan on `done fixed` after its own `plan check`; nobody
-  edits the live plan by hand.
+  the proposed plan after `done fixed` and its own `plan check`, on the
+  next pass (S17.4); nobody edits the live plan by hand. (`plan/fix` is
+  chart-2; for plan reviews, S17.4 and D10 also accept a live edit.)
 - A proposed plan that still fails emits `plan/fix-<n+1>`. After
   `[planning] plan_fix_rounds` (default 3) rounds, or on `needs-human`, the
   engine emits `human/plan-fix` with the remaining problems. Its answer
@@ -209,7 +210,9 @@ Main spec: §3.1, §3.3. Closes follow-ups (8), (8b), (20), (21); gaps 1, 13,
 
 `spindle check` prints only the ready step ids and one line: `run spindle
 next`. It prints no brief, report or `done` line, so a controller that
-reads only the hook text cannot dispatch from it.
+reads only the hook text cannot dispatch from it. The one addition is
+S17.8's line per issued agent step with no dispatch fact: `dispatch <id>:
+issued, no agent started (spindle next <id> reprints it)`.
 
 ## S3. Repository enforcement
 
@@ -301,18 +304,19 @@ hook features it wires. `spindle doctor` lists each guarantee as
 | `subagent-stop-block` with the agent's transcript path | S6.3: an agent cannot hand back with a missing report or live step jobs | `done` refusal, then the `report/<step>` step (S10) |
 | `context-inject` (session start, prompt submit) | session check (S3), return digest (§3.9) | `spindle status` on request |
 | `async-wake` (a hook can wake an idle session) | S6.5 wake path without a background task | the controller runs `spindle wait` as one bounded background task |
+| `pre-tool-agent-call` (a pre-tool hook on the agent tool sees the dispatch prompt) | S17.8 dispatch facts: `check` blocks a turn end while an issued agent step has no agent (F47) | none: no dispatch block; the agent deadline chase |
 
 Known facts (2026-12-13). UNVERIFIED items settle in each adapter's smoke
 test; until then `doctor` reports the guarantee as `degraded`.
 
-| Harness | stop-block | pre-tool-deny | agent-id | subagent-stop-block | context-inject | async-wake |
-|---|---|---|---|---|---|---|
-| Claude Code | yes | yes (`Bash` matcher also covers Monitor) | yes (`agent_id`) | yes, with `agent_transcript_path`; for background subagents UNVERIFIED | yes | `asyncRewake` UNVERIFIED in detail; background task completion notifies (observed) |
-| Codex | yes (continue with reason) | yes (no `ask`) | UNVERIFIED in pre-tool | yes (transcript path verified; background subagents UNVERIFIED) | yes | UNVERIFIED |
-| agy | yes (`continue`) | yes | yes (`rootConversationId`) | no event | session start only | UNVERIFIED |
-| Cursor (Grok Build docs) | no (follow-up message only) | yes | no | no | session start, post-tool | UNVERIFIED |
-| Copilot CLI | yes (`agentStop`) | yes | yes (`agentId`) | yes (transcript path UNVERIFIED) | session start, subagent start | UNVERIFIED |
-| OpenCode | UNVERIFIED | yes (throw) | UNVERIFIED | UNVERIFIED | yes (V2 synthetic message) | UNVERIFIED |
+| Harness | stop-block | pre-tool-deny | agent-id | subagent-stop-block | context-inject | async-wake | agent-call |
+|---|---|---|---|---|---|---|---|
+| Claude Code | yes | yes (`Bash` matcher also covers Monitor) | yes (`agent_id`) | yes, with `agent_transcript_path`; for background subagents UNVERIFIED | yes | `asyncRewake` UNVERIFIED in detail; background task completion notifies (observed) | yes (`Agent` matcher; `tool_input.prompt`) |
+| Codex | yes (continue with reason) | yes (no `ask`) | UNVERIFIED in pre-tool | yes (transcript path verified; background subagents UNVERIFIED) | yes | UNVERIFIED | UNVERIFIED |
+| agy | yes (`continue`) | yes | yes (`rootConversationId`) | no event | session start only | UNVERIFIED | UNVERIFIED |
+| Cursor (Grok Build docs) | no (follow-up message only) | yes | no | no | session start, post-tool | UNVERIFIED | UNVERIFIED |
+| Copilot CLI | yes (`agentStop`) | yes | yes (`agentId`) | yes (transcript path UNVERIFIED) | session start, subagent start | UNVERIFIED | UNVERIFIED |
+| OpenCode | UNVERIFIED | yes (throw) | UNVERIFIED | UNVERIFIED | yes (V2 synthetic message) | UNVERIFIED | UNVERIFIED |
 
 Core names no harness: each adapter registers its payload decoder and
 output encoder for every hook feature it declares (the seams harness
@@ -607,10 +611,12 @@ one pass.
 - The engine adopts a changed plan only when the new text passes `plan
   check`. An invalid edit keeps the last valid plan in force; `next`
   prints `plan: edit not adopted: <first problem> (<n> more)`.
-- While a plan-editing step runs (`task-<id>/replan`, `plan/fix-<n>`, a
-  plan review between its report and its `done`), plan edits are not
-  adopted at all: drift is not logged and no plan review starts until that
-  step's `done`, which adopts once.
+- While a plan-editing step runs (`task-<id>/replan`, `plan/fix-<n>`), or
+  a plan review runs (S17.4 holds edits for the whole `plan.reviewing`
+  state, a wider window than "between its report and its `done`"), plan
+  edits are not adopted at all: drift is not logged and no plan review
+  starts until that step ends, which adopts once (S17.4; the held edit
+  fires again on the first pass after the hold, D31).
 - An invalid edit with no plan-editing step running: when nothing else is
   ready or running, the engine emits `plan/fix-<n>` at once (S1.1); while
   other work runs, the last valid plan stays in force and `next` keeps the
@@ -669,10 +675,12 @@ Main spec: §3.2, §4.1, §4.3, §4.7. Closes follow-ups (10)-(12); gaps 3-5,
 ### S11.1 Plan-review rounds
 
 - A plan reviewer that returns `fixed` writes the full proposed plan to
-  `<step dir>/plan.proposed.md` and runs `spindle plan check` on it first;
-  the template says so. The engine adopts it on `done fixed` after its own
-  `plan check`. The controller never edits the plan for a review, so a
-  `fixed` with no change cannot happen (gaps 3, 31).
+  `<step dir>/plan.proposed.md` (the step dir is
+  `<run dir>/steps/<FileName(step, attempt)>/`, S17.4) and runs `spindle
+  plan check` on it first; the template says so. The engine adopts it
+  after `done fixed` and its own `plan check`, on the next pass (S17.4).
+  A live edit is still accepted (D10), and `done fixed` with no change is
+  refused (gaps 3, 31).
 - When the round cap (§3.2: one re-review after `fixed`) is reached, the
   engine still runs `plan check` on the last fix, and `next`, the ledger
   and the PR body record `plan review cap reached: fix of round <n> not
@@ -773,6 +781,14 @@ Main spec: §4.5, §5.2, §10.1. Closes gaps 35, 37, 53.
 
 ## S14. Statechart rows
 
+Superseded for chart-1 by S17 (D3, D4, D23, D25, D32): the `plan` region
+sits at run level beside `main`, `planfile`, `plancommit` and `liveness`;
+started items keep running during a plan review instead of a
+`waiting-plan` state; the item rows `held`, `waiting-plan` and `granting`,
+the `report/<step>` row and the run events `trunk-moved`, `sync` and
+`resolved` are chart-2; S17 has no `chase` event (the D1 chase rule stays
+in the `run` activity). The tables below remain the target for chart-2.
+
 Run-level states (roadmap §6.2 stage 4) with the substates this addendum
 adds:
 
@@ -833,6 +849,8 @@ behaviour), job admission fairness (S7.2), templates and skills.
 | `quick_max_files` | `[thresholds]` | repo or user | 3 | from `max_files` (warning) |
 | `quick_max_brief_lines` | `[thresholds]` | repo or user | 150 | new (copies the `max_brief_lines` default) |
 | `env` | `[commands]` | repo or user | `{}` | new |
+| `fix_wave_ceiling` | `[thresholds]` | repo or user | 5 | `max_fix_waves` is ignored with a warning naming `fix_wave_ceiling` (meaning changed; value does not carry) (S17.11) |
+| `scoped` | `[[gates.<class>]]` | layers like `[gates]` | unset | new (S17.11) |
 | `max_writers` | `[machine]` | user only | unset | new |
 | `cpu_wait_minutes` | `[machine]` | layers like `max_cpu_pressure` | 10 | new |
 | `min_version`, `allow_human_commits` | `[spindle]` | repo | unset, false | new |
@@ -870,3 +888,981 @@ collapses command output).
 
 `[planning]` and `[spindle]` join the seams list of sections that layer
 like every other key.
+
+## S17. Statechart PR decisions (chart-1)
+
+Status: draft 2, 2026-12-14, after the Opus review
+(`spec-review-s17.md`: 8 critical, 27 important, 16 minor, 9 user
+decisions). Written for the statechart PR
+(`docs/spindle/2026-12-14-feat-statechart/plan.md`). It turns S14 into the
+states, events, guards and actions that PR builds, maps each dogfood gap
+to a row, and lists every trade-off (S17.12). Decisions marked "pending
+user review" were taken on the reviewer's recommended option while the
+user was away; the user reviews them before the plan starts.
+
+Gap ids in this section carry a prefix, because the two gap lists reuse
+numbers: **F**n is item n of `.spindle/notes/fix-pr-dogfood-gaps.md`, **G**n
+is item n of `.spindle/notes/seams-dogfood-gaps.md` (the "gap n" of the
+rest of this addendum). Fuzz ids are those of
+`internal/engine/testdata/known-failing.txt` and
+`.spindle/notes/triage-fuzz-finds.md`.
+
+Staging (roadmap §6.2, `.spindle/notes/bug-classes.md` §3.4; the split is
+D25, pending user review):
+
+- **chart-1, this PR:** roadmap stages 1-6 (contract freeze, kernel,
+  run-level chart with the item table and the parent table nested, engine
+  integration with crash replay, differential fuzz, deletion of the old
+  rules), the orthogonal regions of S17.2, and every row below. This
+  supersedes the bug-classes §3.4 acceptance for W1-a and W1-N1, which
+  move to chart-2 with the attribution design.
+- **chart-2, the next PR:** the S11.2 scoped re-review (affected tasks
+  only), `held` writer admission as a state (S7.1; the B0+ `HoldWriters`
+  filter stays until then), grants and write attribution (S11.4, S11.5,
+  `human/orphan-files`), `report/<step>` (S10), `plan/fix` (S1.1), `syncing`
+  and `sync` (S1.2), and the S8.1 promotion triggers.
+- **After chart-2, already sequenced:** forges PR (G67, G73-G75, F28),
+  B1 rest (status display, S8.1-S8.6 format and limits, S16 queue,
+  capabilities and doctor), bench.
+
+### S17.1 Kernel
+
+Package `internal/chart`, pure, no I/O, generic over a context type.
+
+- A chart is a tree of states. Each state is `atomic`, `compound` (one
+  active child; an `initial` child), `parallel` (every child region
+  active) or `final` (atomic; it ends its parent compound). A state has
+  entry actions, exit actions and at most one activity (the steps it
+  wants while active; S17.8).
+- A transition has a source, an event (or none: a completion transition),
+  a named guard, one target and named actions. Conditional targets are
+  written as separate guarded rows. `In(<state>)` is a guard helper over
+  the whole configuration, so one region can read another.
+- Targets: a target equal to the source exits and re-enters the source
+  only (a self-transition). A target that is a descendant of the source
+  exits the source's active children and enters down to the target; the
+  source itself is neither exited nor entered. A target that is an
+  ancestor of the source exits up to and re-enters that ancestor, running
+  its exit and entry actions. An `internal` row runs its actions with no
+  exit or entry.
+- Selection: for an event, each active atomic state looks for an enabled
+  transition from itself up to the root; the first found wins (inner
+  first; document order inside one state). In a parallel state each
+  region selects. Every guard of one microstep is evaluated against the
+  configuration and context at the start of that microstep. The selected
+  transitions then fire in the document order of their source states; of
+  two selected transitions whose exit sets overlap, the one whose source
+  is a descendant of the other's source wins (inner wins, D2); between
+  unrelated sources the earlier in document order wins.
+- Initial: entering the root at a fresh run runs the entry actions of
+  every state entered (`Initial(ctx)`), as any other entry does.
+- Firing: exit the states below the least common compound ancestor of
+  source and target (deepest first, running exit actions), run the
+  transition actions, enter down to the target and its initial children
+  (running entry actions).
+- A macrostep processes one external event, then completion transitions
+  and raised internal events until none is enabled. Raised events are
+  processed in raise order before the macrostep ends. More than 64
+  microsteps is an error, which the engine turns into `human/stuck` with
+  the event trace. No event queue is persisted (roadmap §6.1).
+- Every chart pass settles (runs completion transitions only) once before
+  its first fact event and once after its last, even when no fact event
+  fired. So completion rows whose guards read per-pass conditions fire on
+  every pass where their condition holds.
+- The configuration is the sorted list of active atomic states. It is the
+  only kernel state stored.
+- Every entry and exit action must be idempotent: a crash after an action
+  and before the atomic save re-runs it (S17.8).
+- A chart's spec lists every ignored (state, event) pair. Validation (a
+  test helper and a check at package init in each chart): every state is
+  reachable; every non-final atomic state has an outgoing transition in itself
+  or an ancestor; no two transitions from one state on one event are both
+  unguarded; every guard and action has a name; every event of the event
+  enum has a row or an ignored entry for each state that can be active
+  when it arrives (an entry on an ancestor covers its descendants). S17.4
+  to S17.7 show the ignored pairs in an `Ignored:` line under each table;
+  in addition, `emitted` is ignored by every state without a row for it,
+  and `plan-adopted` by every state outside `main`.
+- `D2(chart)` renders the chart, as `ItemLifecycleD2` does today.
+
+### S17.2 Run chart: states
+
+`run` is a parallel state with five regions: `main` ‖ `plan` ‖ `planfile`
+‖ `plancommit` ‖ `liveness`. Quick mode uses the same chart; its
+`main.final.reviewing` emits no `final/review` (the task review covers the
+diff), as today.
+
+| State | Kind | Entry / exit | Activity (steps it wants) |
+|---|---|---|---|
+| `run` | parallel | – | control steps (job stop and chase, agent chase) and pending-question waits, every pass, unchanged. Recorded exception: these stay an activity in chart-1 because the job lifecycle (A2) is its own human-reviewed PR (roadmap §6.1); the D1 chase rule already ignores a chase whose target is not running |
+| `main.planning` | compound: `checking` (initial), `reviewing`, `scheduling` | entry and exit log the phase | – |
+| `main.planning.checking` | atomic | – | `size-check` auto until done; then `task-<id>/replan` for each leaf that fails its size check (unchanged) |
+| `main.planning.reviewing` | atomic | – | none: waits for `In(plan.approved)` |
+| `main.planning.scheduling` | atomic | – | `batches` auto |
+| `main.executing` | atomic; owns one item-chart instance per leaf and one parent-chart instance per parent (S17.7) | entry and exit log the phase | `size-check` and `batches` autos when their records are missing (archived by an adoption); scheduling of uncommitted leaves (§3.3); each item's and parent's activity; `task-<id>/replan` for each unstarted leaf whose size check fails (as `planning.checking` does) |
+| `main.final` | compound: `reviewing` (initial), `fixing`, `committing`, `escalated` | entry and exit log the phase | – |
+| `main.final.reviewing` | atomic | – | every final review that is not current; inputs: the reports with an open minor; re-review briefs list the open finding ids |
+| `main.final.fixing` | atomic | – | `final/fix-<FixWaves+1>` with every open finding report and red gate log, or a wait while it runs |
+| `main.final.committing` | atomic | – | `final/commit-<n>` auto, named after the latest pending wave |
+| `main.final.escalated` | atomic | entry: write the engine question of `human/fix-waves` for this attempt (S17.5) | `human/fix-waves` with `Actions`: `wave`, `stop` when the cause is review findings; `wave`, `abandon` when a red gate is among the causes |
+| `main.gates` | atomic | entry and exit log the phase | every gate that is not current |
+| `main.finishing` | compound: `ready` (initial), `dirty`, `abandon` | entry: `Chart.GatesHead = Input.Head`; entry and exit log the phase | – |
+| `main.finishing.ready` | atomic | – | `finish` with statuses `merged`, `abandoned` |
+| `main.finishing.dirty` | atomic | exit: archive the running `human/stuck` record, ledger `stuck cleared` | `human/stuck` with today's text (`every check is green but the tree has uncommitted paths: ...`) |
+| `main.finishing.abandon` | atomic | – | `finish` with the status `abandoned` only |
+| `main.finished` | final | entry logs the phase | – |
+| `plan.unreviewed` | atomic, initial | – | – |
+| `plan.reviewing` | compound: `agent` (initial), `human` | entry, only when entered from outside `plan.reviewing`: when `Review.Interrupted` is set, clear it and keep the episode and its round (a replan interrupted it); else start a review episode (`Review.Episode + 1`, `Round = 0`). A new episode removes a finished `plan-review` record of the previous episode from `Steps`, as today's drift does, after renaming the brief and report files of every attempt 1..n of that step, and the step's `plan.proposed.md`, that carry no suffix to `<name>__e<episode>` (files an interruption already renamed to `__e<episode>i<k>` stay); a rename never replaces an existing file, so the new episode's attempt 1 uses the plain paths without overwriting any report (F15, D33) | – |
+| `plan.reviewing.agent` | atomic | – | `plan-review` (role plan_reviewer, statuses pass, fixed, needs-human), only while no `plan-review` record of this episode is running, `main.planning.checking` is not active, and every leaf passes its size check (S1.1) |
+| `plan.reviewing.human` | atomic | – | `human/plan-review` as today |
+| `plan.approved` | atomic | – | – |
+| `plan.editing` | atomic | – | none (a `task-<id>/replan` step runs) |
+| `plan.done`, `planfile.done`, `plancommit.done`, `liveness.done` | final | – | – |
+| `planfile.valid` | atomic, initial | – | – |
+| `planfile.invalid` | atomic | exit: clear the `plan:` note | `Decision.PlanNote` = `plan: edit not adopted: <first problem> (<n> more)`; `human/plan-errors` only when no other region emitted a step and no work other than `human/*` steps is in flight |
+| `plancommit.ok` | atomic, initial | – | – |
+| `plancommit.failed` | atomic | – | `human/auto-plan-commit` with today's reason; while it is active the `main` and `plan` activities emit nothing (today's behaviour) |
+| `liveness.ok` | atomic, initial | – | – |
+| `liveness.stuck` | atomic | exit: archive the running `human/stuck` record, ledger `stuck cleared` | `human/stuck` with the reason `result()` builds today |
+
+### S17.3 Events and conditions
+
+Conditions are level guards, evaluated on every pass: staleness, a live
+plan that differs from the adopted plan, dirty paths, problems in the live
+plan, a recorded plan-commit failure, size-check verdicts. Events are only
+for occurrences: a record finished, an edit step started or ended. The
+one exception is `plan-edited`, a fact event that is level-triggered: it
+fires on every pass while its condition holds, so a held edit is never
+lost (S8.7).
+
+| Event | Source | Payload |
+|---|---|---|
+| `edit-step-started` | fact: a `task-<id>/replan` record that is running, or done and not in `Seen.Done`, and is not in `Seen.ReplanSteps` | the step |
+| `plan-edited` | fact, level: on every pass while the live plan is known (an empty live hash or no parsed live plan, as in graph tests and the fuzz World, fires nothing), parses and validates, its hash (checkbox marks normalized) differs from the adopted hash (`RunState.PlanHash`), and `plan.Classify(adopted, live)` is not `none` | kind: `bookkeeping`, `files-added` or `structural`; for `files-added`, whether every added file is grantable (D12) |
+| `edit-step-done` | fact: a step of `Seen.ReplanSteps` (including one that `edit-step-started` added earlier in this pass) whose record is no longer running | the step; whether the live plan differs from the adopted plan; whether the live plan is valid |
+| `step-done` | fact: a done, non-archived record not in `Seen.Done` (or with a later end time), whoever wrote it (`done`, job collection, a test) | step id, status, answer action, `Accept` |
+| `plan-adopted` | internal, raised by every adopt action of the `plan` region | kind |
+| `emitted` | internal, raised after the activities ran | ready, waiting and in-flight sets |
+
+A replan that finished without any pass seeing it running (the usual
+`next`, edit, `done ... replanned` path) fires `edit-step-started`, then
+`plan-edited` (held by `editing`), then `edit-step-done` in one pass, so
+its edit is adopted by the replan row with the replan's actions. The
+first pass that sees a replan running still fires `edit-step-started`
+before `plan-edited` (the G24 hold).
+
+Order within one pass: settle; `edit-step-started` (by step id);
+`plan-edited`; `edit-step-done` (by step id); `step-done` (by end time,
+then step id); settle; activities; `emitted`. Each fact event is one
+macrostep, and the internal events it raises are processed in that
+macrostep, before the next fact event. A plan change classified `none`
+(checkbox marks, whitespace) fires nothing (G56).
+
+Item and parent instances (S17.7) receive condition events from `Decide`
+on every pass while their condition holds (`dispatch`, `check-stale`,
+`review-stale`, `context-cap`, `cap-again`, `answered`, `step-lost`,
+`children-done`, `children-pending`); a state with no row for one
+ignores it.
+
+### S17.4 Rows: `plan`, `planfile` and `plancommit` regions
+
+`plan` region. "Adopt" is the `adopt` effect (S17.8) with the change kind;
+every adopt action raises `plan-adopted`. "Grantable" follows the S11.4
+grant cases: a `tests`-trait file, or a file in a directory that holds one
+of the task's declared files; in both cases no other unfinished leaf
+declares it, and it has no `schema` trait (D12).
+
+| From | Event | Guard | To | Actions |
+|---|---|---|---|---|
+| `unreviewed` | – | `In(main.planning.reviewing)` | `reviewing.agent` | – |
+| `unreviewed` | `edit-step-started` | – | `editing` | – |
+| `unreviewed` | `plan-edited` | – | `unreviewed` (internal) | adopt; ruling for `bookkeeping` and `files-added`, worded as adopted before the first plan review, which covers the edit (no episode: the first review has not started) |
+| `reviewing.agent` | `step-done(plan-review, pass)` | – | `approved` | – |
+| `reviewing.agent` | `step-done(plan-review, fixed)` | change is `bookkeeping` | `approved` | adopt; ruling `bookkeeping-only plan fix adopted without re-review` (F50) |
+| `reviewing.agent` | `step-done(plan-review, fixed)` | change valid and not `none` (an empty fix is no fix); `Round + 1 < 2` | `reviewing.agent` (self-transition; `reviewing`'s entry does not run) | adopt; `Round + 1` |
+| `reviewing.agent` | `step-done(plan-review, fixed)` | change valid and not `none`; `Round + 1 >= 2` | `approved` | adopt; `Round + 1`; ledger, `next` note and PR-body line `plan review cap reached: fix of round <n> not re-reviewed by an agent` (G4, S11.1) |
+| `reviewing.agent` | `step-done(plan-review, needs-human)` | – | `reviewing.human` | `Round + 1` |
+| `reviewing.human` | `step-done(human/plan-review, answered)` | – | `approved` | – |
+| `reviewing` | `plan-edited` | – | `reviewing` (internal) | hold: adopt nothing, change no `Seen` field (the edit fires again after the hold) |
+| `reviewing` | `edit-step-started` | – | `editing` | archive the running `plan-review` record (D2: set `StalePlanReview`, end its moot chase, rename the brief and report files of every attempt of this episode, and the step's `plan.proposed.md`, that carry no suffix to `<name>__e<episode>i<k>`, k counting this episode's interruptions from 1; a rename never replaces an existing file); mark the episode interrupted |
+| `approved` | `plan-edited(bookkeeping)` | – | `approved` (internal) | adopt; ruling (F50) |
+| `approved` | `plan-edited(files-added)` | every added file grantable | `approved` (internal) | adopt; ruling naming task and files; running and finished steps of those tasks stay (F48) |
+| `approved` | `plan-edited(files-added)` | a file not grantable | `reviewing` | adopt |
+| `approved` | `plan-edited(structural)` | – | `reviewing` | adopt |
+| `approved` | `edit-step-started` | – | `editing` | – |
+| `editing` | `plan-edited` | – | `editing` (internal) | hold (G24, G51) |
+| `editing` | `edit-step-done` | plan unchanged and valid; episode interrupted | `reviewing.agent` | ledger `replan kept the plan; done steps stay`; the interrupted episode resumes with its round (a new `plan-review` record) |
+| `editing` | `edit-step-done` | plan unchanged and valid; not interrupted; `Review.Episode == 0` | `unreviewed` | ledger `replan kept the plan; done steps stay` (G56) |
+| `editing` | `edit-step-done` | plan unchanged and valid; not interrupted; `Review.Episode > 0` | `approved` | the same ledger line |
+| `editing` | `edit-step-done` | plan changed and valid; `Review.Episode == 0` | `unreviewed` | adopt once; archive the replanned task's records; ledger `replanned task <id>`; `PlanReviews = 0`; recompute the start tier of a kept leaf that has not started writing; set mode `plan` when the adopted plan has more than one leaf (all as today) |
+| `editing` | `edit-step-done` | plan changed and valid; episode interrupted | `reviewing` | the same actions |
+| `editing` | `edit-step-done` | plan changed and valid; `Review.Episode > 0`; change `bookkeeping`, or `files-added` with every file grantable | `approved` | the same actions |
+| `editing` | `edit-step-done` | plan changed and valid; `Review.Episode > 0`; any other change | `reviewing` | the same actions |
+| `editing` | `edit-step-done` | live plan invalid; episode interrupted | `reviewing.agent` | adopt nothing (`planfile.invalid` shows the note) |
+| `editing` | `edit-step-done` | live plan invalid; not interrupted; `Review.Episode == 0` | `unreviewed` | adopt nothing |
+| `editing` | `edit-step-done` | live plan invalid; not interrupted; `Review.Episode > 0` | `approved` | adopt nothing |
+| `unreviewed`, `reviewing`, `approved`, `editing` | – | `In(main.finished)` | `done` | – |
+
+Ignored: `unreviewed` ignores `step-done` and `edit-step-done`;
+`reviewing.agent` ignores `edit-step-done` and every `step-done` except
+`plan-review`; `reviewing.human` ignores `edit-step-done` and every
+`step-done` except `human/plan-review`; `approved` ignores `step-done` and
+`edit-step-done`; `editing` ignores `step-done` and `edit-step-started`;
+`done` ignores every event.
+
+`planfile` region:
+
+| From | Event | Guard | To | Actions |
+|---|---|---|---|---|
+| `valid` | – | the live plan is known and does not parse or fails `plan check` (an unknown live plan counts as valid) | `invalid` | keep the last valid plan in force |
+| `invalid` | – | the live plan parses and passes `plan check` (including a revert to the adopted text) | `valid` | – |
+| `valid`, `invalid` | – | `In(main.finished)` | `done` | – |
+
+Ignored: every event in every `planfile` state.
+
+`plancommit` region:
+
+| From | Event | Guard | To | Actions |
+|---|---|---|---|---|
+| `ok` | – | `AutoFailures["plan-commit"]` is set | `failed` | – |
+| `failed` | `step-done(human/auto-plan-commit, answered)` | – | `ok` | retry the plan-folder commit (effect) |
+| `ok`, `failed` | – | `In(main.finished)` | `done` | – |
+
+Ignored: `ok` ignores every event; `failed` ignores every `step-done`
+except `human/auto-plan-commit`, and `edit-step-*` and `plan-edited`.
+
+The proposed plan (S11.1) lives in the step dir
+`<run dir>/steps/<FileName(step, attempt)>/plan.proposed.md`. `done
+plan-review fixed` is refused, before anything is written, when the change
+is empty: no proposed plan that differs from the adopted plan and no live
+plan edit since the review started. The message is `plan review reported
+fixed but the plan did not change: write <proposed path>, then run done
+again` (F45, G3, G31). A proposed or edited plan that fails `plan check` is
+refused with every problem. A proposed plan wins over a live edit (D10);
+when both exist and differ, the adopt effect saves the overwritten live
+text as `plans/plan-<n>.dropped.md`, logs the ruling `live edit replaced by
+the proposed plan of <step>`, and `next` prints the `plan:` line once.
+`done task-<id>/replan replanned` keeps today's early return for an
+unchanged plan (no record is archived; G56), but the early return writes
+no ledger line: the `edit-step-done` "plan unchanged" rows write the one
+`replan-kept` line. The `replanned task <id>` line of the "plan changed"
+rows is written by the adopt effect alone (S17.8); the row's action list
+names it for reference.
+
+### S17.5 Rows: `main` region
+
+Open findings are the critical and important findings of failed final
+reviews and the open minors of the finding ledger (S17.8); red gates are
+listed separately. "All final reviews current" means every final review
+the run needs (`final/review` outside quick mode, `final/refactor` when
+code changed) is done and not stale.
+
+| From | Event | Guard | To | Actions |
+|---|---|---|---|---|
+| `planning.checking` | – | `size-check` done; every leaf passes | `planning.reviewing` | – |
+| `planning.reviewing` | – | `In(plan.approved)` | `planning.scheduling` | – |
+| `planning.scheduling` | – | `batches` done | `executing` | – |
+| `planning` | `plan-adopted` | – | `planning.checking` | archive `size-check` and `batches` (today's drift deletes them) |
+| `executing` | `plan-adopted` | – | `executing` (internal) | archive `size-check` and `batches` (the activity runs them again) |
+| `executing` | – | every top-level task done; `In(plan.approved)` | `final.reviewing` | – |
+| `final`, `gates`, `finishing` | `plan-adopted` | an uncommitted leaf exists | `executing` | – |
+| `final`, `gates`, `finishing` | `plan-adopted` | no uncommitted leaf | (internal) | – (reviews and gates go stale by their stamps) |
+| `final.reviewing` | – | all final reviews current; open findings; the last wave ended not done (blocked, needs-context) | `final.escalated` | reason `final/fix-<n> ended <status>` (today's rule) |
+| `final.reviewing` | – | all final reviews current; open findings; the last wave did not stall; waves below the ceiling | `final.fixing` | record the wave's input finding ids |
+| `final.reviewing` | – | all final reviews current; open findings; the last wave stalled | `final.escalated` | reason names the surviving ids (F40) |
+| `final.reviewing` | – | all final reviews current; open findings; waves at the ceiling | `final.escalated` | reason `wave ceiling <n> reached; every wave converged` |
+| `final.reviewing` | – | all final reviews current; no open finding; waves not committed | `final.committing` | – |
+| `final.reviewing` | – | all final reviews current; no open finding; nothing to commit | `gates` | – |
+| `final.fixing` | `step-done(final/fix-<n>, done or done-with-concerns)` | – | `final.reviewing` | fill the wave's `After` ids (`Apply` already counted `FixWaves`); the input minors become `fixed` unless a re-review reports their id again |
+| `final.fixing` | `step-done(final/fix-<n>, any other status)` | – | `final.reviewing` | the wave is recorded as ended not done; the re-reviews and the commit of its partial edits run as today, and the next wave asks the human first (I9) |
+| `final.fixing` | – | a `final/fix-<FixWaves+1>` record started after the last `human/fix-waves` answer and none runs (`waveStartedAndGone`); a final review is not current (a chase stopped the wave after it edited) | `final.reviewing` | – (after the re-reviews the wave runs again and replaces wave `n` in place; it keeps its `BaseTree`) |
+| `final.committing` | `step-done(final/commit-<n>)` | – | `gates` | – |
+| `final.escalated` | `step-done(human/fix-waves, answered)` | action `wave` | `final.fixing` | – |
+| `final.escalated` | `step-done(human/fix-waves, answered)` | action `stop`; waves not committed | `final.committing` | every open finding and open minor becomes `accepted` (ledger `accepted`, PR body); `rec.Accept` is set, so `Apply` keeps today's accept path |
+| `final.escalated` | `step-done(human/fix-waves, answered)` | action `stop`; nothing to commit | `gates` | the same actions |
+| `final.escalated` | `step-done(human/fix-waves, answered)` | action `abandon` | `finishing.abandon` | ledger `abandon chosen at human/fix-waves` |
+| `gates` | – | a final review is not current | `final.reviewing` | – |
+| `gates` | – | every gate current and passed | `finishing` | – |
+| `gates` | – | a current gate failed; the last wave ended not done | `final.escalated` | reason `final/fix-<n> ended <status>` |
+| `gates` | – | a current gate failed; the last wave did not stall; waves below the ceiling | `final.fixing` | wave inputs: gate logs and their scope trees |
+| `gates` | – | a current gate failed; the last wave stalled | `final.escalated` | reason names the gate |
+| `gates` | – | a current gate failed; waves at the ceiling | `final.escalated` | reason `wave ceiling <n> reached` |
+| `finishing` | – | not `In(finishing.abandon)`; a final review is not current | `final.reviewing` | the re-review's package covers the branch's first-parent commits since `GatesHead`, with each merge commit shown as its `--remerge-diff` (F44, D19) |
+| `finishing` | – | not `In(finishing.abandon)`; a gate is not current | `gates` | – |
+| `finishing.ready` | – | `DirtyPaths` non-empty | `finishing.dirty` | – |
+| `finishing.dirty` | – | `DirtyPaths` empty | `finishing.ready` | – (the exit archives `human/stuck`; G66, G69) |
+| `finishing` | `step-done(finish, merged or abandoned)` | – | `finished` | finish the run as today (`done` has already refused `merged` with an open minor) |
+
+Ignored: `planning.*` and `executing` ignore `step-done`,
+`edit-step-started`, `edit-step-done` and `plan-edited` (the `plan` region
+owns them); `final.reviewing` and `gates` ignore `step-done` (their
+guards read records); `final.fixing` ignores every `step-done` except
+`final/fix-<n>`; `final.committing` every `step-done` except
+`final/commit-<n>`; `final.escalated` every `step-done` except
+`human/fix-waves`; `finishing.*` every `step-done` except `finish`; every
+`main` state ignores `edit-step-*` and `plan-edited`; `finished` ignores
+every event.
+
+Convergence (F40). A wave **stalls** when, after it:
+
+- a critical or important finding id that was its input is reported
+  again as critical or important; or
+- the number of open critical and important findings is higher than
+  before it; or
+- a red gate that was its input fails again on a scope tree (the tree of
+  the gate's stamp scope) unchanged since the failure the wave got: the
+  wave changed nothing the gate reads; or
+- a red gate with no log or report that was its input fails again.
+
+A red gate with a log is a clear cause and is granted whenever its scope
+tree changed. Minor findings never make a wave stall; a wave with only
+minors as input is always granted. Escalation happens on the first
+stalled wave, or at the ceiling `[thresholds] fix_wave_ceiling` (default
+5; S17.11), which bounds every path into `final.fixing`, gates included.
+Records without reports (no ids) count as converged.
+
+Finding identity: the finding's `id` when the reviewer echoes one; else
+`<step id>__a<attempt>#<n>` (the raw step id with its `/` kept, then
+`__a<attempt>`, not the report's file name; n counts from 1 in report order), assigned by `Apply` when it records the report. Re-review
+briefs list open findings with their ids, so a reviewer can echo them. A
+re-review that does not echo an id gets a new one, which only grants a
+wave (bounded by the ceiling).
+
+Engine questions (F39, G66). On entering `final.escalated` the engine
+writes the question of `human/fix-waves` for the current attempt: option
+1 `wave` (run one more fix wave), option 2 `stop` (accept the open
+findings and minors and finish) when the cause is review findings, or
+option 2 `abandon` (abandon the run) when a red gate is among the causes;
+a red gate is never accepted (D17). Each option carries `action =
+"<name>"`. A controller may replace the question with `spindle ask --step
+human/fix-waves`; `ask` refuses a question for a step with actions unless
+every option has an action from the step's list and each appears once.
+`done` reads the chosen option's action into `rec.Action`; `stop` also
+sets `rec.Accept`. An answer with `accept = true` and no action counts as
+`stop` (today's accept path). An answer with neither, on a step with
+actions, is read as `wave` only for records written before schema 2;
+`done` refuses it for new records. Questions and answers bind to one step
+attempt: a question recorded for an earlier attempt of the same step id is
+never reused. A human step with no actions and no question accepts an
+answer with only a `note` (G66). `spindle ask` accepts `--file
+<question>` as well as the positional file, as `done` does (F39).
+
+### S17.6 Rows: `liveness` region
+
+"In flight" is today's `anyInFlight` (rules.go) minus the `human/stuck`
+record itself; "waiting" likewise skips `human/stuck`'s own wait line.
+Neither ever counts `human/stuck`, so the region does not flap (I5).
+
+| From | Event | Guard | To | Actions |
+|---|---|---|---|---|
+| `ok` | `emitted` | not `In(main.finishing.dirty)` (that state owns its `human/stuck`); nothing ready, and nothing waiting or nothing in flight ("in flight" is today's `anyInFlight` minus the `human/stuck` record, as the S17.6 prose says) | `stuck` | – (the activity emits `human/stuck` with today's reason text) |
+| `stuck` | `emitted` | a step other than `human/stuck` is ready, or something is waiting while something is in flight (the exact negation of the `ok` → `stuck` guard, so the two never hold together) | `ok` | – (the exit archives `human/stuck`; ledger `stuck cleared`; G66, G69) |
+| `stuck` | `step-done(human/stuck, answered)` | – | `ok` | the note goes to the ledger |
+| `ok`, `stuck` | – | `In(main.finished)` | `done` | – |
+
+Ignored: `ok` ignores every event but `emitted`; `stuck` ignores every
+`step-done` except `human/stuck`, and `edit-step-*` and `plan-edited`;
+`done` ignores every event.
+
+A running `finish` step counts as in flight for `check-ask`
+(check-ask-finish).
+
+### S17.7 Item and parent charts (nested in `main.executing`)
+
+`main.executing` owns one item-chart instance per leaf and one
+parent-chart instance per parent task. An instance's configuration is
+`ItemState.Phase` of its task id; leaving and re-entering `executing`
+keeps every instance's phase.
+
+**Item chart.** The item lifecycle table of `internal/graph/apply.go`
+moves onto the kernel unchanged; `committed` is its `final` state.
+`PhaseOf` and `phaseAfter` remain only inside recovery (S17.8). The
+decider moves of the diagram become rows, and the implicit `current()`
+reads of `checks()` become condition rows:
+
+| From | Event | Guard | To | Actions |
+|---|---|---|---|---|
+| `pending` | `dispatch` | producers committed, no file held, not `In(plan.reviewing)`, this leaf passes its size check | `implementing` | set `BaseTree` as today |
+| `implementing` | `context-cap` | context rounds over the cap | `needs-human` | `human/context-<id>` |
+| `fixing` | `cap-again` | cap hit again after guidance | `needs-human` | `human/consultant-<id>` |
+| `needs-human` | `answered` | the human answered `human/consultant-<id>` or `human/context-<id>` after the cap hit, so the activity emits a fresh writer (today's `leaf()`) | `implementing` | – |
+| `reviewing`, `committing` | `check-stale` | – | `checking` | – |
+| `committing` | `review-stale` | – | `reviewing` | – |
+| `implementing`, `fixing`, `checking`, `reviewing`, `consulting` | `step-lost` (a chase stopped the step and archived it) | – | same state (self-transition) | the activity emits the step again |
+
+Ignored: every state ignores the condition events it has no row for;
+`committed` ignores every event.
+
+Human task steps carry no task, so `Apply` never routes their records and
+the lifecycle row `needs-human` to `pending` on `human-answered` does not
+fire; `answered` moves the stored phase with the writer the activity emits
+(decision 2026-12-14, task 5.7 consult: recommended option, taken under the
+standing rule; the PR body lists it).
+
+Decision (5.7-a2): the writer that `answered` re-emits takes its inputs from
+the blocked writer's findings alone (its own report, its inputs, the failed
+review and check logs, `findings()`). The `human/context-<id>` answer report
+is not an input of that writer, and the item chart does not read it.
+`TestWriterActivityAnswered` pins that the inputs are empty when the blocked
+writer has no findings.
+
+`dispatch` fires per item in scheduling order (critical path, then plan
+order), and each guard sees the file holds of items dispatched earlier in
+the same pass. It fires in `next` and in `check` alike; `check` saves
+nothing. Started items keep running while `In(plan.reviewing)`: their
+checks, reviews, fixes and commits continue; unstarted items wait (D23).
+Each phase's activity reproduces today's emission from `leaf()`,
+`checks()`, `fixRound()` and `capHit()`; the graph tests (through
+recovery, D29), the region tests and the goldens pin it. The code check
+of a leaf runs the scoped commands of the gates of its files' classes
+after the test (F52, S17.11).
+
+**Parent chart** (the parent lifecycle of today's `parentDone()`, now
+rows; D35). `Rounds` of the parent's `ItemState` counts its fix rounds.
+
+| From | Event | Guard | To | Actions |
+|---|---|---|---|---|
+| `waiting` | `children-done` | the parent has an integration test | `checking` | – |
+| `waiting` | `children-done` | no integration test | `committed` | – |
+| `checking` | `step-done(parent-<id>/check, pass)` | no fix round ran, or a `parent-<id>/commit` is already done (today's `parentDone()`) | `committed` | – |
+| `checking` | `step-done(parent-<id>/check, pass)` | a fix round ran and no `parent-<id>/commit` is done | `committing` | – |
+| `checking` | `step-done(parent-<id>/check, fail)` | `Rounds + 1 <= max_fix_rounds` | `fixing` | `Rounds + 1` |
+| `checking` | `step-done(parent-<id>/check, fail)` | the cap is spent | `needs-human` | – |
+| `checking` | `check-stale` | – | `checking` (self-transition) | the activity emits the check again |
+| `fixing` | `step-done(parent-<id>/fix-<n>)` | – | `checking` | – |
+| `committing` | `step-done(parent-<id>/commit)` | – | `committed` | – |
+| `needs-human` | `step-done(human/parent-<id>, answered)` | `Accept` | `committed` | – (`applyRunLevel` keeps today's note `accepted the failing integration check of parent-<id>`) |
+| `needs-human` | `step-done(human/parent-<id>, answered)` | not `Accept` | `fixing` | one more round |
+| `committed` | `check-stale` | the final stage has not started | `checking` | – |
+| `fixing`, `committing` | `check-stale` | – | `checking` | – (today re-runs the stale check before the fix or commit) |
+| `checking`, `fixing`, `committing`, `committed` | `children-pending` | a leaf of the subtree is not committed (a replan or an edit added one) | `waiting` | archive a running `parent-<id>/check` |
+
+Ignored: `waiting` ignores every `step-done`; each other state ignores
+the `step-done` events of steps it does not name; `committed` ignores
+`check-stale` once the final stage started (the final reviews and gates
+own the files, as today).
+
+Activities: `checking` emits `parent-<id>/check` with the scoped commands
+(F52) while it is not current; `fixing` emits `parent-<id>/fix-<n>` (scope:
+the parent's leaf files; inputs: the failed check log), or waits on a
+shared file as today; `committing` emits `parent-<id>/commit`;
+`needs-human` emits `human/parent-<id>` with today's reason.
+
+### S17.8 Facts, effects, persistence, recovery
+
+- `RunState.Schema` becomes 2. The new binary writes `RunState.Writer`
+  (its version). A schema-1 state loads; before its first schema-2 save
+  the engine copies `state.json` to `state.schema1.json`, so a rollback
+  can restore it (D6). A newer schema is refused with `run <id> was last
+  written by spindle <version> (schema <n>); use that version or later`.
+  An older binary's own refusal text cannot change. Operational rule:
+  install the chart binary only when no other run is active (bug-classes
+  §3.4), because older-binary sessions refuse a schema-2 run and their
+  hooks then fail open. Binaries built before 64fbddc (2026-12-13) have no
+  schema check: they would load a schema-2 file, drop the new fields and
+  save it; the same rule covers them, and the next new-binary pass reads
+  the missing schema as 1 and recovers (an answer action recorded in
+  between is lost, and the S17.5 schema-1 reading of an empty action then
+  applies).
+- `RunState.Chart` holds chart data only: `Config` (sorted active
+  states), `Seen` (`Done`: id and end time of every applied done record;
+  `ReplanSteps`: the running replan steps), `Review` (episode, round,
+  interrupted), `GatesHead`, `Entered` (entry time of each active `main`
+  state) and `Pass` (the ledger-key epoch; it moves on as described in S17.8's effect rules).
+- Report-derived facts live outside `Chart`, so no recovery and no test
+  helper loses them: `RunState.Findings` (one entry per finding: id,
+  severity, report, path, summary, state `open`, `fixed` or `accepted`)
+  and `RunState.Waves` (per wave: input ids with gate scope trees, ids
+  reported after it). `Apply` writes both. `RunState.MinorFindings` keeps
+  its meaning: the reports that hold an open minor.
+- `ItemState.Phase` stores each item's and parent's state.
+  `StepRecord.Dispatched` holds the dispatch time; `StepRecord.Actions` the
+  answer actions of a human step; `StepRecord.Action` the chosen one.
+- Recovery (`graph.Recover`) runs right after `Load`, before job
+  collection, and only when `Chart` is nil: item phases from the old
+  `PhaseOf`, except that a leaf whose last result spent its ladder or fix
+  rounds (a writer blocked for reasoning with no rung left, a failed code
+  check or review with no fix round left) recovers to `consulting`, as the
+  cap rows send it; parent phases from the old `parentDone` rules; the `main`
+  state from the old rule chain (size check, plan review, batches, tasks,
+  final stage); `plan` from the plan-review record; `planfile`,
+  `plancommit` and `liveness` by their guards; `Seen.Done` = every done
+  record, `Seen.ReplanSteps` = the running replan steps (so no old record
+  fires `step-done`), except a replan running while the plan review has
+  not passed: recovery leaves it out of `Seen.ReplanSteps` and recovers
+  `plan` to its review state, so the first pass fires `edit-step-started`
+  and the interrupt row archives the running plan review; `Review.Round = RunState.PlanReviews` (a run-wide
+  count, which equals today's per-run cap because today's cap is per run).
+  When `Findings` is empty and `MinorFindings` is not, recovery creates one
+  `open` minor entry per path (id `<report path>#legacy`); `Waves` stays as
+  stored (empty for schema-1 runs). Then the chart settles. Recovery is
+  the only code that still derives state from records.
+- `done` on a run whose `Chart` is nil runs recovery before it writes the
+  record. After it records the result, `done` runs one chart pass (fact
+  events, macrosteps, effects, save; it runs no activity, marks nothing
+  running and prints nothing), so a replan's or a plan-review fix's
+  adoption, archiving and ledger lines land within `done`, as today. That
+  pass builds the same `Input` as `next` (plan facts, `Head`,
+  `ScopeTrees`, staleness, jobs, size-check verdicts, dirty paths) and
+  increments `Chart.Pass` on its save like any locked pass. The fuzz World
+  skips it; its next `Decide` reaches the same chart state.
+- `Input.PlanErrors` now holds only the problems of the adopted plan copy
+  (it cannot be loaded or validated). `Decide` keeps today's immediate
+  `human/plan-errors` with phase `planning` for it, before the chart
+  pass, like a missing plan. Live-plan problems are `PlanFacts.LiveErrs`
+  (`planfile`, D24).
+- Activities return `graph.Action`s as today. Actions that need I/O return
+  `graph.RunEffect`s that the engine runs after the macrosteps and before
+  the atomic save: adopt plan (copy a proposed plan over the live file,
+  then copy, hash, release orphans, commit folder; set mode `plan` for a
+  multi-leaf plan), archive step (optionally renaming its brief and report
+  files, removing a finished record instead of archiving it, or marking a
+  stale plan review as D2 does), write engine question, retry plan commit, ledger. Each effect is
+  idempotent (a rename whose source is gone and whose target exists counts
+  as done; a rename never replaces an existing file, and a target that
+  exists while the source also exists is an engine error that becomes
+  `human/stuck`, never an overwrite): adopting the current hash, archiving an archived step or
+  writing the same question changes nothing; a commit that finds nothing to
+  commit succeeds. Every ledger effect carries a key `<Pass>/<n>`; a line
+  that helper code writes during an effect gets `<effect key>.<j>`. n
+  counts the ledger effects since `Pass` last moved on. `Pass` moves on
+  at the pass's last save, and at any earlier save of the pass that
+  follows keyed effects (the auto loop's mid-pass saves); the save before
+  `Decide` leaves it alone. The ledger writer skips a key it already
+  holds. A replay after a crash starts from the last saved `Pass` and runs
+  the same effects in the same order, so it gets the same keys.
+  Limit: a rename collision that turns into `human/stuck` keeps `Pass` where
+  it was, so a replay after the person answers can reuse keys of the lines
+  that collided. The ledger writer then skips a line whose key it already
+  holds, so a reused key with different text is dropped silently. Only a
+  collision with a changed effect list after the answer reaches this.
+- A rename collision inside `done`'s chart pass loses no result: `done`
+  saves the record first, with a save that does not move `Pass`, then runs
+  the pass. On the collision it saves nothing more: every in-memory change of the pass (chart, records, archives) is dropped; it prints a warning and returns success. The next `next` replays the pass
+  (the crash-replay path) and turns the collision into `human/stuck`.
+- When a pass's effects include an adoption, the engine reloads the
+  adopted plan and runs `Decide` again before it marks any step running;
+  only the second decision is printed (I26).
+- The engine saves `Config`, `Seen`, `Pass` and the records in one atomic
+  write under `engine.lock`. A crash between effects and the save replays
+  the comparison and the effects on the next pass, with the same `Pass`
+  and so the same ledger keys; a crash-replay test proves the second pass
+  ends in the same state and ledger.
+- `graph.Decide(in)` keeps its signature. It returns `Done` without
+  running the chart when `Run.Finished` is set or `main.finished` is
+  active. Otherwise it runs the chart pass (S17.3 order). It writes the
+  chart into `in.Run` in memory; `check` never saves it. The fuzz
+  `Machine` seam does not change.
+- Each finished record is applied once per chart. `graph.Apply` (called by
+  `done` and job collection, as today) fires the item and parent rows on
+  `step-done` and records what needs the parsed report: counters,
+  `FixWaves`, finding and wave entries with ids. `Decide` fires the
+  run-level `step-done` rows for every done record not yet in `Seen.Done`,
+  then adds it there, and fires the condition events of S17.3 on item and
+  parent instances. Run-level actions never repeat an `Apply` counter.
+- `graph.Input.Plan` is the adopted plan (the latest plan copy; when no
+  copy exists, the text among the live file, HEAD and `BaseCommit` whose
+  hash is `PlanHash`), so a held or invalid edit never schedules. When no such text exists, the adopted text is unknown: PlanFacts.AdoptedUnknown is set, Input.Plan is the live file, and plan-edited fires as structural while the live hash differs from PlanHash (today's drift behaviour). Outside a hold this adopts in the same pass, before any step is marked running (I26). While plan.reviewing or plan.editing holds the edit, or while the live file is invalid, Input.Plan is that live text: the one exception to the rule above. The adoption writes the copy, so this happens at most once.
+  `graph.Input` gains the plan facts (the live plan parsed, its hash and
+  problems; the proposed plan of the latest plan-review attempt, parsed,
+  hash, problems), `Input.Head` (HEAD's commit) and `Input.ScopeTrees`
+  (the tree of each stamped step's scope).
+- Phase entry and exit go to the ledger (`phase` events), and the run
+  summary prints the time spent per phase (G62, ledger part).
+- Dispatch facts (F47, D20). The active harness is `cfg.Harness` (as
+  `next` uses for the agent type). Where the active harness's adapter declares
+  the `pre-tool-agent-call` hook feature (S5), its pre-tool hook on the
+  agent tool writes a dispatch fact for the step on the prompt's first
+  line, with the harness name. `spindle check` blocks a turn end while an
+  issued agent step has no dispatch fact, only when the active adapter
+  declares that feature and a fact of this run was written by that
+  harness; never for controller-role steps (`task-<id>/replan`) or resumed
+  steps (`Resume` set: the harness resumes them without its agent tool).
+  `spindle wait`'s read-only evaluation never increments the counter.
+  `cfg.Harness` is configuration, not the session's harness: a Codex
+  session in a repo configured for Claude Code can still be blocked, at
+  most twice per step. It blocks at most twice per step, counted in
+  `<run dir>/dispatch/<file>.blocks` (the only file `check` writes, as
+  S6.3's counter, and only for a step it blocks), then a ledger note at the next pass. A pre-tool hook
+  fires before the harness's permission decision, so a denied agent call
+  can leave a fact; the agent deadline chase covers that step.
+
+### S17.9 Gap map
+
+| Gap | Row or leaf | PR |
+|---|---|---|
+| F39 answer choice ignored; stale question reused; ask/done file flags | S17.5 engine questions | chart-1 |
+| F40 escalation by count | S17.5 convergence, ceiling on every wave path | chart-1 |
+| F41 `tests` as a list | report parser (S17.11) | chart-1 |
+| F42 open minors | `RunState.Findings`, `finish merged` refusal | chart-1 |
+| F43 `alive_job` flake | fixed in PR #9 | done |
+| F44 post-gate re-review scope | S17.5 `finishing` rows, first-parent and remerge diff | chart-1 |
+| F45 `fixed` without a change | S17.4 refusal, proposed plan | chart-1 |
+| F46 agents end the turn with a queued job | `spindle wait` and writer cap (B0+, PR #9); one implementer template line | chart-1 (template line) |
+| F47 undispatched running step | S17.8 dispatch facts, D20 | chart-1 |
+| F48 additive files drop results | S17.4 `files-added` (grantable files) | chart-1 |
+| F49 verified fixes listed as findings | reviewer templates | chart-1 |
+| F50 bookkeeping fixes re-reviewed | S17.4 `bookkeeping` rows | chart-1 |
+| F51 per-file leaves break the package | writing-plans skill, plan-reviewer template | chart-1 |
+| F52 linters only at the gate | scoped gate commands (S17.7, S17.11); closed for this repo once the controller adds `scoped` to the `check` gate after chart-1 lands (the current binary rejects the key) | chart-1 |
+| F53 YAML front matter | report error with a TOML skeleton | chart-1 |
+| F15 plan-review report overwritten | S17.2 `plan.reviewing` entry, D33 | chart-1 |
+| F21 result dropped for a grown file list | S17.4 `files-added` | chart-1 |
+| G3, G31 | S17.4 refusal | chart-1 |
+| G4 | S17.4 cap row | chart-1 |
+| G22, G48 | S17.4 episodes; adoption once at `edit-step-done` | chart-1 (G22 fully with chart-2 split-without-review) |
+| G24, G51 | S17.4 `editing`, `planfile`; S17.3 event order | chart-1 |
+| G56 | no change, no event; kept replan | chart-1 |
+| G62 | phase ledger and summary; status display | chart-1 (ledger), B1 rest (status) |
+| G66, G69 | S17.6, `main.finishing.dirty` | chart-1 |
+| G27, G33 (parent checks re-issued) | S17.7 parent chart | chart-1 |
+| check-ask-finish | S17.6 | chart-1 |
+| G44 (scoped re-review) | S11.2 | chart-2 |
+| G11 (held writers) | S7.1 `held` | chart-2 |
+| G23, G59, G60, G61, G65, G71, W1-a, W1-N1, W1-N3 promotion | S11.4, S11.5 attribution and grants | chart-2 |
+| G21, G49, F4 (size promotion) | S8.1 promotion triggers | chart-2 |
+| P6, S1.1 `plan/fix`, S1.2 `sync` | S1 | chart-2 |
+| G64 (progress) | status | B1 rest |
+| G67, G73-G75, F28 | finishing steps, conflict check | forges |
+
+### S17.10 Pinned outputs
+
+- The `next` goldens (`internal/engine/testdata/golden`) and the stall
+  expectation files do not change, `plan-drift/expected.txt` included
+  (D33). No fixture is edited; schema-1 fixtures load through recovery.
+- Engine tests that change because the spec asks for it:
+  `internal/engine/multiwave_test.go` `TestRetriedBlockedWaveCommitsAgain`
+  gives its `human/fix-waves` question options `action = "wave"` and
+  `action = "abandon"` (a red gate is among the causes there); its flow is
+  unchanged (the blocked wave's re-reviews and commit run, the gate fails,
+  then the question), and its `choice = 1` is `wave`, so the retried
+  `final/fix-1` follows as today; `internal/engine/d2_test.go`
+  `TestReplanArchivesRunningPlanReview/running` sets up the D2 case with a
+  plan review that runs when the replan starts (an edit during the replan
+  is now held and starts no review, S8.7), and the review after the
+  replan is a new record at attempt 1 whose archived predecessor's files
+  were renamed (D33); the subtest also asserts that the edit made during
+  the replan emits no `plan-review` and logs no `plan-drift` before the
+  replan's `done`; `internal/engine/pass_gaps_test.go`
+  `TestPassGapsParentCheckCollectedWithBrokenPlan` expects the `plan:`
+  note for the broken live plan, and `human/plan-errors` only when no
+  other step is ready (D24), and keeps its gap-57 scope and re-issue
+  assertions; the engine fuzz backend
+  (`internal/engine/fuzz_backend_test.go`) asks a step that has actions
+  with options that carry them; `internal/engine/schema_start_test.go` and
+  `internal/state/schema_test.go` use schema 3 as the unknown schema;
+  `internal/config/config_test.go` expects `fix_wave_ceiling = 5`.
+- The graph tests and the fuzz World pass no live plan facts, so they
+  never fire `plan-edited`; the region tests of the `plan` regions and the
+  engine tests carry that coverage. The graph tests that set
+  `Input.PlanErrors` ("plan errors stop everything", `TestDecidePhase`
+  "plan errors") keep their meaning (S17.8).
+- The graph tests keep calling `Decide` and run against the chart from the
+  switch on. Their config sets `MaxFixWaves` (the Go field keeps its name)
+  to 3, so the ceiling keeps their expected ids. Any other changed
+  expectation is a defect unless a decision here names it.
+- `known-failing.txt` loses `check-ask-finish` in the leaf that fixes it.
+  W1-a, W1-N1 and W1-N2 stay (chart-2, and W1-N2 needs a replay).
+- `docs/diagrams/item-lifecycle.d2` changes (the new item rows; it is the
+  diagram golden of `TestItemLifecycleD2Golden`), and
+  `docs/diagrams/run-chart.d2` and `docs/diagrams/parent-lifecycle.d2` are
+  new.
+- The graph test helpers that edit records by hand (`put`, `setItem` in
+  `internal/graph/helpers_test.go`) clear `in.Run.Chart`, so the next
+  `Decide` recovers (D29). `Findings` and `Waves` live outside `Chart`, so
+  the minor tests keep their data.
+- Test changes ruled after the switch (task 5.2 triage, 2026-12-14):
+  `internal/graph/w1_test.go` `TestFixWaveCapIsMaxFixWaves` clears
+  `in.Run.Chart` after it sets `FixWaves` by hand (D29);
+  `internal/fuzz/oracle` `finalBlockers` accepts a current failed final
+  review once a `human/fix-waves` `stop` answer (or `accept` with no
+  action) ended after it and no critical or important finding is open
+  (S17.5); a red gate is never accepted; `internal/engine/chart_test.go`
+  `TestRunEffects*` keep the stored chart and its `Pass` and expect keys
+  relative to it, since `Decide` now writes keyed phase lines (S17.8); the
+  replay test calls `next` once to settle before it reads the base `Pass`,
+  since the planning-exit pass moves `Pass` twice;
+  `internal/engine/engine_test.go`
+  `TestReplanArchivesConsultantAndContextRecords` reaches its second
+  replan through the consultant's `replan` result, not by setting
+  `Items.Replan` by hand (S17.7); `internal/engine/record_minors_test.go`
+  `TestStalePlanReviewClearedByNewReview` sets up the D2 case as
+  d2_test's `running` subtest does (S8.7) and keeps its `StalePlanReview`
+  and stray-result assertions; `internal/engine/w1b_test.go`
+  `TestW1bKeptFileLeavesKeptWhenAnotherLeafDeclaresIt` and
+  `TestW1bClaimantAlreadyWrites` finish the plan review that their first
+  edit starts before they make the second edit (S17.4 holds it);
+  `internal/engine/fuzz_test.go` `engineSeeds` is re-measured (the fewest
+  seeds that hit drop, narrow and undeclared on the chart).
+- The differential fuzz (5.7) treats the S17.5 `stop` path as an intended
+  divergence: legacy blocks gates after a failed final review that a
+  `stop` answer accepted; the chart runs them.
+
+### S17.11 Config and formats
+
+| Key or format | Change |
+|---|---|
+| `[thresholds] fix_wave_ceiling` | new, default 5: a ceiling on fix waves when every wave converges; a stalled wave escalates earlier. `max_fix_waves` is ignored with a warning naming `fix_wave_ceiling` (its meaning changed; the value does not carry), as `max_diff_lines` → `review_diff_lines` (D13) |
+| `[[gates.<class>]] scoped` | new, optional: a command template with `{dirs}` (the shell-quoted `./`-prefixed directories of the leaf's files, or of the parent's leaves). The code check runs `<test> && <scoped>` for each gate of the files' classes that has one; the parent check likewise. `{dirs}` is the directories of all the leaf's files for every scoped gate, whatever class the gate is in, so a per-class template must accept the directories of other classes. Unset: commands unchanged, so goldens hold. A value without `{dirs}` is a config error |
+| question option `action` | new, optional string (lower-case letters and `-`); required for steps with actions (S17.5) |
+| report `tests` | a string or a list of strings (joined with `; `) |
+| report front matter errors | a missing or unparsable front matter prints a TOML skeleton for the role: `+++`, the keys the role must give, the allowed statuses, `+++` (F53). YAML front matter is named: `front matter is YAML; use TOML between +++ lines` |
+
+### S17.12 Decisions
+
+D1. Decision: a hand-rolled kernel in `internal/chart` (recommended).
+Alternatives: `qmuntal/stateless`; `looplab/fsm`. Reason: the run chart
+needs orthogonal regions, a persisted multi-state configuration and a pure
+step function. `stateless` stores one current state through its storage
+callbacks and has substates but no orthogonal regions; `looplab/fsm` is
+flat. Roadmap §6.2 already sized a hand-rolled kernel at 300-400 lines.
+
+D2. Decision: SCXML-style selection, inner transitions first, guards read
+the configuration at the start of each microstep (recommended).
+Alternatives: outer first (STATEMATE priority); a flat event-to-row map.
+Reason: a substate overrides its parent's row (`editing` holds
+`plan-edited` without a guard on every parent row); UML 2 also gives
+substates priority.
+
+D3. Decision: orthogonal regions in chart-1: `run` = `main` ‖ `plan` ‖
+`planfile` ‖ `plancommit` ‖ `liveness` (recommended). Alternatives:
+kernel support only, regions in chart-2 (bug-classes §3.4); the S14 layout
+with `plan` inside `executing`. Reason: regions are part of the user's
+binding requirement, which supersedes roadmap §7.3 ("regions only if
+evidence") and stage 7's optional status; the adoption hold (G24, G51),
+the invalid-edit note, the plan-commit failure and `human/stuck` with an
+exit (G66, G69) each need their own region.
+
+D4. Decision: the `plan` region sits at run level, not inside `executing`
+as S14 drew it (recommended). Alternatives: S14's layout plus a separate
+`planning.reviewing` and a rule for edits during `final`. Reason: plan edits
+and adoption holds happen in every phase; one region gives one rule. S14's
+`planning.reviewing` becomes a wait on `In(plan.approved)`.
+
+D5. Decision: `ItemState.Phase` is stored; `PhaseOf` survives only in
+recovery. The fuzz property test checks the stored phase against the phase
+`Recover` stores on a copy of the run with no chart (`PhaseOf` plus the
+cap-spent rows, S17.8) after each `Apply`, for items that no `Decide`-fired
+row (`dispatch`, `check-stale`, `review-stale`, `step-lost`, `context-cap`,
+`cap-again`, `answered`) moved since their last `Apply`; an item whose step a
+chase stopped is exempt until its next `Apply` (the archive lands between
+passes; `step-lost` fires at the next `Decide`); the check stays in `TestGraphProperty`
+after the differential test is deleted (recommended). Alternative: keep
+deriving the phase. Reason: derivation is the K1 root cause.
+
+D6. Decision (recommended, pending user review; U1): state schema 2;
+schema-1 states are upgraded in place on their first save, after a
+`state.schema1.json` backup; the new binary writes its version in
+`RunState.Writer` and names it when it refuses a newer schema; install the
+chart binary only when no other run is active. Alternatives: upgrade with
+no backup (a rollback bricks the run); runs keep their schema (recovery
+becomes a permanent derived-state engine, against S0.1). Reason: older
+binaries must refuse, fixtures must load, and a rollback stays possible.
+
+D7. Decision: pure chart actions plus engine-run idempotent effects, with
+keyed ledger effects and commits that accept "nothing to commit"
+(recommended). Alternative: actions that do I/O. Reason: the graph package
+stays pure, the fuzz World runs the same chart, and crash replay is
+testable.
+
+D8. Decision (recommended, pending user review; U8): the PR #9 step-id
+constructors and parsers are A1; no named `StepID` type. This changes
+roadmap §6.2 stage 2. Alternative: a `StepID` type through state maps and
+records. Reason: large churn, no bug class removed, and the printed ids
+must not change.
+
+D9. Decision (recommended, pending user review; U8): A4 is met by the new
+chart enums (states, run events, effect kinds, change kinds); run mode,
+outcome and the auto routine stay plain strings. This changes roadmap
+§6.2 stage 2. Alternative: named types for them. Reason: retyping
+`RunState.Mode`, `Outcome` and `Action.Auto` breaks callers in `metrics`,
+`status`, `engine` and `fuzz` that pass them as strings, for no bug class.
+
+D10. Decision: `fixed` is accepted with a proposed plan or a live edit;
+the proposed plan wins, and an overwritten live edit is saved and logged
+(recommended). Alternatives: proposed plan only (S11.1 as first written;
+breaks `TestStallPlanReviewFixedBounded` and today's controllers); print an
+apply step. Reason: the refusal on no change closes F45, G3 and G31 either
+way; the template moves reviewers to the proposed plan.
+
+D11. Decision: `bookkeeping` means the plans differ only in task
+`produces` and `consumes` lists and the shared-symbols table rows; it is
+adopted without review for reviewer fixes and controller edits alike
+(recommended). Alternative: prose changes count too. Reason: F50 asks for
+exactly this; a prose fix changes what implementers build and keeps its
+re-review.
+
+D12. Decision (recommended, pending user review; U4): a `files-added`
+change is adopted without review only when every added file meets the
+S11.4 grant cases (a `tests`-trait file, or a file in a directory of the
+task's declared files; no other unfinished leaf declares it; no `schema`
+trait); any other added file is treated as structural. A step's result is
+dropped only when the task's files no longer cover its scope.
+Alternative: every files-added change without review. Reason: it matches
+the 2026-12-13 user decision on grants; F48 and F21 added files in the
+task's own package, so both stay fixed.
+
+D13. Decision (recommended, pending user review; U3): escalate on the
+first stalled wave; minors-only waves never stall; a new key
+`fix_wave_ceiling`, default 5, bounds every path into a wave (reviews and
+gates); `max_fix_waves` is ignored with a warning. Alternatives: keep
+`max_fix_waves` with default 10; keep it with default 5. Reason: each wave
+costs a strong-tier final review; the old key's meaning changes, so it
+gets a new name as `max_diff_lines` did; 5 is a first guess to revise from
+the wave counts the phase ledger records. The reviewer recommended the rename and left the
+number to the user; 5 is this draft's pick, within the reviewer's "5 or 6"
+first guess.
+
+D14. Decision: a red gate with a log is granted whenever its scope tree
+changed since its last failure; it stalls on an unchanged scope tree; a
+red gate with no log stalls on its second failure (recommended).
+Alternatives: identity `gate/<name>` (this repo has one gate, `check`, so
+any second red run with a new cause would escalate: the F38 incident
+again); a fingerprint of the failing log lines (log text varies). Reason:
+a log is a clear cause (F40); an unchanged scope tree proves the wave did
+nothing for the gate.
+
+D15. Decision: finding ids are the reviewer's echoed `id`, else
+`<step id>__a<attempt>#<n>`; re-review briefs list open ids (recommended).
+Alternative: `<step id>#<n>` (collides across attempts and stalls every
+re-review); a hash of path and summary (summaries are reworded). Reason: a
+missed echo counts as a new finding, which only grants a wave under the
+ceiling.
+
+D16. Decision: answer actions on question options, an engine-written
+question for `human/fix-waves`, and an `ask` lint; `stop` maps onto the
+existing `accept` path (recommended). Alternatives: map the choice number
+(the F39 bug); engine-only questions with no controller override. Reason:
+the meaning of an answer must not depend on option order written by the
+controller, and today's accept path stays the one way minors are
+accepted.
+
+D17. Decision (recommended, pending user review; U2): `stop` accepts the
+open findings and minors only; when a red gate is among the causes, the
+question offers `wave` or `abandon`, never acceptance. Alternatives:
+accept red gates too (contradicts core §3.4, S3 `verify` and the fuzz
+invariant "the run never finishes with a red gate"); a per-gate accept
+recorded in the PR body and evidence. Reason: core §3.4 holds by
+construction.
+
+D18. Decision: a per-finding ledger in `RunState.Findings` (outside the
+chart); `done finish merged` refuses open minors; `abandoned` is always
+accepted (recommended). Alternatives: keep the report-path list; keep the
+ledger in `Chart` (lost on every recovery). Reason: the user rule (every
+minor fixed in the PR) needs a check, waves need ids, and abandoning must
+never need fixes.
+
+D19. Decision: a re-review after the gates passed covers the branch's
+first-parent commits since `GatesHead`, with merge commits shown as their
+`--remerge-diff`; before that, whole-branch scope (recommended).
+Alternatives: a plain `GatesHead..HEAD` diff (reviews the whole trunk delta
+of a merge); S1.2's patch-id staleness rule. Reason: S1.2 is chart-2; this
+covers F44's hand merge now and reviews only what the branch did.
+
+D20. Decision (recommended, pending user review; U9): dispatch facts come
+from the pre-tool hook on the harness's agent tool (Claude Code: an
+`Agent` matcher running the existing `check-shell`, which writes the fact
+and never denies). `spindle check` blocks a turn end at once while an
+issued agent step has no fact, only on a harness whose adapter declares
+`pre-tool-agent-call` and after that harness wrote a fact for this run;
+never for controller-role or resumed steps; at most twice per step.
+Alternatives: the `SubagentStart` hook (whether its Claude Code payload
+carries the prompt is UNVERIFIED); a timer with a new `dispatch_minutes`
+key. Reason: the `Agent` matcher and its `prompt` input are researched
+(harness-facts 2026-12-13); the harness scope keeps a run that moves to
+Codex or agy unaffected once its config names that harness (until then
+the cap bounds the cost: at most two blocks per step); the cap removes the
+lock-in risk; no new command
+and no timer.
+
+D21. Decision: optional `scoped` gate commands with `{dirs}` (recommended).
+Alternatives: run the full gate in every code check (slow on a shared
+host); hard-code a linter. Reason: core stays stack-agnostic; the repo
+opts in.
+
+D22. Decision: report errors print a TOML skeleton; `tests` takes a list
+(recommended). Alternative: parse YAML front matter too. Reason: one
+grammar; the skeleton fixes the mistake on the agent's next try.
+
+D23. Decision: during a whole-plan review, started items continue and
+unstarted ones wait (recommended). Alternatives: block every item (today);
+the S11.2 affected-task scope now. Reason: core §3.3 already says a
+started leaf runs through review and commit; chart-2 narrows the wait to
+affected tasks in the same region.
+
+D24. Decision: an invalid edit is not adopted (`planfile.invalid`);
+`human/plan-errors` appears only when nothing else can run (recommended).
+Alternative: today's immediate `human/plan-errors`. Reason: S8.7; chart-2
+swaps the human step for `plan/fix`.
+
+D25. Decision (recommended, pending user review; U6): the chart-1 /
+chart-2 split of the staging list above; orphan files, the S8.1 promotion
+triggers, `held`, grants, `report/<step>`, `plan/fix`, `sync` and scoped
+review go to chart-2, and W1-a and W1-N1 leave chart-1's acceptance.
+Alternatives: all of S14 in one PR; pull `held` (G11) into chart-1.
+Reason: the `human/orphan-files` answer needs the K2 attribution design,
+which does not exist yet, and chart-1 stays within the 40-leaf limit.
+
+D26. Decision: phase times go to the ledger and the run summary; the
+status display waits for B1 rest (recommended). Alternative: a status line
+now. Reason: status goldens are pinned.
+
+D27. Decision: `graph.Decide` stays the entry point and becomes the chart
+pass; the old implementation is renamed `DecideLegacy` for the
+differential fuzz and then deleted (recommended). Alternative: a new entry
+point and rewritten graph tests. Reason: the graph tests keep calling one
+name.
+
+D28. Decision: chart-1 is 35 leaves; no cut (recommended). Alternative:
+split the run chart into two PRs. Reason: within the 40-leaf limit.
+
+D29. Decision: graph tests that edit records between `Decide` calls get a
+recovered chart each time (the helpers clear `Chart`) (recommended).
+Alternatives: rewrite the graph tests as event scripts; let `Decide`
+re-apply hand-put records (it would repeat `Apply` counters the tests
+already set). Reason: those tests then pin recovery plus the activities,
+which is the emission oracle; the transitions are pinned by the chart and
+region tests, the engine tests, the goldens and the differential fuzz.
+
+D30. Decision: run-level rows fire in `Decide` from the done-record diff;
+item and parent rows fire in `Apply` on `step-done` and in `Decide` on
+condition events; report-derived data stays in `Apply` (recommended).
+Alternative: `done` fires every chart event. Reason: the fuzz `Machine`
+seam and the World keep their two calls, a record put by any path is seen
+exactly once, and `Decide` needs no report parsing.
+
+D31. Decision: conditions are level guards and only occurrences are
+events; `plan-edited` is the one level-triggered fact event (recommended).
+Alternative: edge events against `Seen` for every fact. Reason: an
+edge-triggered held edit is lost when the hold ends (review C2), and a
+result already stale at recovery never fires (C7).
+
+D32. Decision: plan-commit failure, the invalid-edit note and the plan
+review each get their own region (`plancommit`, `planfile`, `plan`)
+(recommended). Alternatives: one `plan` region with a `commit-failed`
+state and shallow history; `invalid` as a `plan` state. Reason: a commit
+failure or an invalid edit must not drop the review state (review I1, C1),
+and separate regions need no history states.
+
+D33. Decision (recommended, pending user review; U7): a new plan-review
+episode removes the previous episode's finished record (as today's drift
+does) after renaming the brief and report files of every attempt of that
+episode to `<name>__e<episode>`; a running one interrupted by a replan
+is archived with its files renamed to `<name>__e<episode>i<k>` (k counts
+the episode's interruptions), so a resumed episode's later rename never
+targets them; a rename never replaces an existing file (D2). Attempt 1 of the new episode
+reuses the plain paths and no report is overwritten. Alternative: continue attempts across episodes
+and change `plan-drift/expected.txt`. Reason: it closes F15 and keeps the
+pinned stall expectation unchanged.
+
+D34. Decision: after an adoption the engine reloads the plan and decides
+again before it marks any step running (recommended). Alternative:
+schedule on the old plan for one pass. Reason: `next` must never issue a
+step for a task the new plan removed or reshaped.
+
+D35. Decision (recommended, pending user review; U5): parent tasks get a
+parent chart in chart-1 (states, rows, activities); control steps stay a
+`run` activity as a recorded exception until the job-lifecycle PR (A2).
+Alternative: keep `parentDone()` as an activity until chart-2. Reason:
+the user's requirement that every engine behaviour be chart rows; parent
+checks caused the G27 and G33 stalls.

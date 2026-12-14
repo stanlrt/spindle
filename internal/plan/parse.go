@@ -339,7 +339,7 @@ func fenceOpen(trimmed string) (string, string) {
 // isClosing reports whether trimmed closes a fence opened with marker: the
 // same character, at least as many of them, and nothing else.
 func isClosing(trimmed, marker string) bool {
-	t := strings.TrimRight(trimmed, " \t")
+	t := strings.TrimRight(trimmed, " \t\r")
 	return len(t) >= len(marker) && strings.Trim(t, marker[:1]) == ""
 }
 

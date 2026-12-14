@@ -211,3 +211,26 @@ func TestRiskTagsOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestStepActionsOmitEmpty(t *testing.T) {
+	plain, err := json.Marshal(Step{ID: "task-1/implement"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(plain), `"actions"`) {
+		t.Errorf("step without actions marshals an actions key: %s", plain)
+	}
+
+	set := Step{ID: "human/fix-waves", Actions: []string{"wave", "stop", "abandon"}}
+	b, err := json.Marshal(set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Step
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(back.Actions, ",") != "wave,stop,abandon" {
+		t.Errorf("actions round-trip = %v, want [wave stop abandon]", back.Actions)
+	}
+}

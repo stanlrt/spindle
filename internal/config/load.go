@@ -304,14 +304,21 @@ func (ld *loader) applyData(idx int, name string, data []byte) error {
 	if err := ld.apply(idx, name, &l, &md); err != nil {
 		return fmt.Errorf("%s: %w", name, err)
 	}
-	if undecoded := md.Undecoded(); len(undecoded) > 0 {
-		return fmt.Errorf("%s: unknown key %s", name, undecoded[0].String())
+	for _, k := range md.Undecoded() {
+		if _, ok := ignoredKeys[k.String()]; !ok {
+			return fmt.Errorf("%s: unknown key %s", name, k.String())
+		}
 	}
 	if err := ld.c.validate(); err != nil {
 		return fmt.Errorf("%s: %w", name, err)
 	}
 	return nil
 }
+
+// ignoredKeys maps each retired key whose meaning changed to the key that
+// replaces it: a layer that sets one loads, the value does not carry, and
+// apply warns once per layer, naming the replacement.
+var ignoredKeys = map[string]string{"thresholds.max_fix_waves": "thresholds.fix_wave_ceiling"}
 
 // pick copies src into dst when the layer set the key path.
 func pick[T any](md *toml.MetaData, dst *T, src T, key ...string) {
@@ -361,6 +368,11 @@ func (ld *loader) apply(idx int, name string, l *layer, md *toml.MetaData) error
 		return err
 	}
 
+	for _, key := range slices.Sorted(maps.Keys(ignoredKeys)) {
+		if md.IsDefined(strings.Split(key, ".")...) {
+			c.Warnings = append(c.Warnings, fmt.Sprintf("%s: %s is ignored; use %s (its meaning changed; the value does not carry)", name, key, ignoredKeys[key]))
+		}
+	}
 	pick(md, &c.Thresholds.MaxFiles, l.Thresholds.MaxFiles, "thresholds", "max_files")
 	pick(md, &c.Thresholds.MaxModules, l.Thresholds.MaxModules, "thresholds", "max_modules")
 	pick(md, &c.Thresholds.MaxBriefLines, l.Thresholds.MaxBriefLines, "thresholds", "max_brief_lines")
@@ -369,7 +381,7 @@ func (ld *loader) apply(idx int, name string, l *layer, md *toml.MetaData) error
 	pick(md, &c.Thresholds.MaxChildren, l.Thresholds.MaxChildren, "thresholds", "max_children")
 	pick(md, &c.Thresholds.MaxLeaves, l.Thresholds.MaxLeaves, "thresholds", "max_leaves")
 	pick(md, &c.Thresholds.MaxFixRounds, l.Thresholds.MaxFixRounds, "thresholds", "max_fix_rounds")
-	pick(md, &c.Thresholds.MaxFixWaves, l.Thresholds.MaxFixWaves, "thresholds", "max_fix_waves")
+	pick(md, &c.Thresholds.MaxFixWaves, l.Thresholds.MaxFixWaves, "thresholds", "fix_wave_ceiling")
 	pick(md, &c.Thresholds.MaxContextRounds, l.Thresholds.MaxContextRounds, "thresholds", "max_context_rounds")
 
 	pick(md, &c.Deadlines.AgentMinutes, l.Deadlines.AgentMinutes, "deadlines", "agent_minutes")
@@ -890,7 +902,7 @@ func (c *Config) validate() error {
 		{"max_children", c.Thresholds.MaxChildren},
 		{"max_leaves", c.Thresholds.MaxLeaves},
 		{"max_fix_rounds", c.Thresholds.MaxFixRounds},
-		{"max_fix_waves", c.Thresholds.MaxFixWaves},
+		{"fix_wave_ceiling", c.Thresholds.MaxFixWaves},
 		{"max_context_rounds", c.Thresholds.MaxContextRounds},
 	}
 	for _, t := range thresholds {
@@ -939,6 +951,9 @@ func (c *Config) validate() error {
 			}
 			if g.Cmd == "" {
 				return fmt.Errorf("gates.%s: gate %q needs a cmd", class, g.Name)
+			}
+			if g.Scoped != "" && !strings.Contains(g.Scoped, "{dirs}") {
+				return fmt.Errorf("gates.%s: gate %q: scoped must contain {dirs}", class, g.Name)
 			}
 			if seen[g.Name] {
 				return fmt.Errorf("gate name %q is not unique", g.Name)

@@ -126,12 +126,6 @@ var pinned = map[string]pin{
 		e.agentDone(d, "plan-review", reviewPass)
 		return autopilot(e, faults{fuzz.FeatDrop: {"a.txt"}, fuzz.FeatGitFault: nil})
 	}},
-	// The benign two-leaf run (task-9-report.md): CheckAsk returns no ids
-	// while finish runs. It repeats TestEngineBackendBenignRun's episode;
-	// the duplicate run is cheap.
-	"check-ask-finish": {run: func(t *testing.T) fuzz.Result {
-		return fuzz.Run(newEngineBackend(t, benignTwoLeaf), fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign), enginePasses)
-	}},
 }
 
 // matchKey is what Match compares of an entry. Entries with one key cannot
@@ -224,7 +218,7 @@ func noRunningChase(t *testing.T, e *env) {
 
 // mustEndClean runs e to its end and fails t unless it ends done with no
 // stuck, finish-clean or pass-error violation: the D1 shapes. The stall
-// fixture's other violations (check-ask-finish, terminal-phase) are not D1.
+// fixture's other violation (terminal-phase) is not D1.
 func mustEndClean(t *testing.T, e *env) {
 	t.Helper()
 	r := autopilot(e, nil)

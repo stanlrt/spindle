@@ -22,7 +22,10 @@ var ErrNoRun = errors.New("state: no active run")
 
 const (
 	stateFile = "state.json"
-	runsDir   = "runs"
+	// schema1File is the copy of a schema-1 state.json kept before its first
+	// schema-2 save, so a rollback to an older binary can restore it (S17.8).
+	schema1File = "state.schema1.json"
+	runsDir     = "runs"
 )
 
 // StepState is the lifecycle state of a step record.
@@ -45,22 +48,36 @@ const ArchiveMarker = "@r"
 // Archived reports a Steps key that holds an archived record.
 func Archived(key string) bool { return strings.Contains(key, ArchiveMarker) }
 
-// Schema is the run-state format this binary reads and writes.
-const Schema = 1
+// Schema is the run-state format this binary writes. Load also reads
+// schema 1 (and a missing schema, read as 1).
+const Schema = 2
 
-// SchemaError reports a run whose state.json uses another schema.
+// SchemaError reports a run whose state.json uses a schema this binary does
+// not read. Writer is the version of the binary that last saved it, when the
+// file names one.
 type SchemaError struct {
 	Run       string
 	Got, Want int
+	Writer    string
 }
 
 func (e *SchemaError) Error() string {
+	if e.Got > e.Want {
+		by := "a newer spindle"
+		if e.Writer != "" {
+			by = "spindle " + e.Writer
+		}
+		return fmt.Sprintf("run %s was last written by %s (schema %d); use that version or later", e.Run, by, e.Got)
+	}
 	return fmt.Sprintf("run %s uses state schema %d; this spindle reads schema %d: finish or abandon the run with the spindle binary that started it", e.Run, e.Got, e.Want)
 }
 
 // RunState is the content of state.json.
 type RunState struct {
-	Schema        int                         `json:"schema"`
+	Schema int `json:"schema"`
+	// Writer is the version of the binary that last saved the state. The
+	// engine sets it; SchemaError names it.
+	Writer        string                      `json:"writer,omitempty"`
 	ID            string                      `json:"id"`
 	PlanPath      string                      `json:"plan_path"`
 	Mode          string                      `json:"mode"`
@@ -97,6 +114,13 @@ type RunState struct {
 	// Version counts successful Update calls. The engine compares it to
 	// detect changes made while it worked unlocked.
 	Version int64 `json:"version"`
+	// Chart is the stored statechart configuration. A schema-1 state loads
+	// with Chart nil, and recovery derives it (S17.8).
+	Chart *ChartState `json:"chart,omitempty"`
+	// Findings and Waves are report-derived facts, kept outside Chart so no
+	// recovery loses them (S17.8).
+	Findings []Finding `json:"findings,omitempty"`
+	Waves    []Wave    `json:"waves,omitempty"`
 }
 
 // StepRecord is one step's record. A finished record with Tree and Scope is
@@ -143,6 +167,15 @@ type StepRecord struct {
 	Effort  string `json:"effort,omitempty"`
 	Advisor bool   `json:"advisor,omitempty"`
 	Resume  string `json:"resume,omitempty"`
+	// Dispatched is when the harness dispatched the step's agent (S17.8).
+	Dispatched *time.Time `json:"dispatched,omitempty"`
+	// PlanAtStart is the live plan's hash when a plan review started. A live
+	// edit is a fix of that review only when the hash moved since (S17.4).
+	PlanAtStart string `json:"plan_at_start,omitempty"`
+	// Actions are the answer actions a human step offers; Action is the
+	// one its answer chose.
+	Actions []string `json:"actions,omitempty"`
+	Action  string   `json:"action,omitempty"`
 }
 
 // ItemState tracks one plan task through tiers, rounds and commit.
@@ -165,6 +198,8 @@ type ItemState struct {
 	// Kept lists files a plan edit removed from this writing leaf while they
 	// hold its pending changes.
 	Kept []string `json:"kept,omitempty"`
+	// Phase is the item's or parent's chart state (S17.8).
+	Phase string `json:"phase,omitempty"`
 }
 
 // Store addresses one run. Root is the repository root; Dir is the run
@@ -248,17 +283,29 @@ func (s *Store) Load() (*RunState, error) {
 	if err != nil {
 		return nil, fmt.Errorf("state: load: %w", err)
 	}
+	// The header first: a newer schema may change field types, so its
+	// message must not depend on parsing the whole state.
+	var head struct {
+		ID     string `json:"id"`
+		Schema int    `json:"schema"`
+		Writer string `json:"writer"`
+	}
+	if err := json.Unmarshal(b, &head); err != nil {
+		return nil, fmt.Errorf("state: parse %s: %w", stateFile, err)
+	}
+	schema := head.Schema
+	if schema == 0 {
+		// A state written before the field existed is schema 1.
+		schema = 1
+	}
+	if schema != 1 && schema != Schema {
+		return nil, &SchemaError{Run: head.ID, Got: schema, Want: Schema, Writer: head.Writer}
+	}
 	var rs RunState
 	if err := json.Unmarshal(b, &rs); err != nil {
 		return nil, fmt.Errorf("state: parse %s: %w", stateFile, err)
 	}
-	if rs.Schema == 0 {
-		// A state written before the field existed is schema 1.
-		rs.Schema = 1
-	}
-	if rs.Schema != Schema {
-		return nil, &SchemaError{Run: rs.ID, Got: rs.Schema, Want: Schema}
-	}
+	rs.Schema = schema
 	initMaps(&rs)
 	return &rs, nil
 }
@@ -283,12 +330,89 @@ func (s *Store) Update(fn func(*RunState) error) error {
 }
 
 func (s *Store) save(rs *RunState) error {
+	// Only a run loaded from schema 1 (or one with no schema) can have a
+	// schema-1 file to back up; a schema-2 run skips the read.
+	if rs.Schema != Schema {
+		if err := s.backupSchema1(); err != nil {
+			return err
+		}
+	}
 	rs.Schema = Schema
 	b, err := json.MarshalIndent(rs, "", "  ")
 	if err != nil {
 		return fmt.Errorf("state: encode: %w", err)
 	}
 	return WriteFileAtomic(s.Dir, stateFile, append(b, '\n'))
+}
+
+// backupSchema1 copies a schema-1 state.json (or one with no schema) to
+// state.schema1.json before it is overwritten. An existing backup is never
+// replaced: the copy is linked into place, which fails when the target
+// exists, so the first schema-1 bytes stay.
+func (s *Store) backupSchema1() error {
+	b, err := os.ReadFile(s.File())
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("state: read for backup: %w", err)
+	}
+	var head struct {
+		Schema int `json:"schema"`
+	}
+	if json.Unmarshal(b, &head) != nil || (head.Schema != 0 && head.Schema != 1) {
+		return nil
+	}
+	target := filepath.Join(s.Dir, schema1File)
+	if _, err := os.Lstat(target); err == nil {
+		return nil
+	}
+	tmp, err := os.CreateTemp(s.Dir, schema1File+TempMark+"*")
+	if err != nil {
+		return fmt.Errorf("state: backup %s: %w", schema1File, err)
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	_, werr := tmp.Write(b)
+	if werr == nil {
+		werr = tmp.Sync()
+	}
+	if cerr := tmp.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		return fmt.Errorf("state: backup %s: %w", schema1File, werr)
+	}
+	if err := os.Link(tmpName, target); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return nil
+		}
+		// A filesystem without hard links: create the target exclusively.
+		if err := createOnce(target, b); err != nil {
+			return fmt.Errorf("state: backup %s: %w", schema1File, err)
+		}
+	}
+	return nil
+}
+
+// createOnce writes b to a new file at target. An existing target is kept and
+// no error is returned, so the first bytes written under that name stay.
+func createOnce(target string, b []byte) error {
+	f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if errors.Is(err, fs.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(b)
+	if werr == nil {
+		werr = f.Sync()
+	}
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	return werr
 }
 
 // FileName maps a step id to a file name stem: "/" becomes "__", and
@@ -328,6 +452,18 @@ func (s *Store) ReportPath(step string, attempt int) string {
 // PackagePath is packages/<step>.md for the given attempt.
 func (s *Store) PackagePath(step string, attempt int) string {
 	return filepath.Join(s.Dir, "packages", FileName(step, attempt)+".md")
+}
+
+// DispatchPath is dispatch/<step> for the given attempt, named as FileName
+// does. It creates nothing.
+func (s *Store) DispatchPath(step string, attempt int) string {
+	return filepath.Join(s.Dir, "dispatch", FileName(step, attempt))
+}
+
+// ProposedPlanPath is steps/<step>/plan.proposed.md for the given attempt:
+// the plan a step proposes, in its S11.1 step directory. It creates nothing.
+func (s *Store) ProposedPlanPath(step string, attempt int) string {
+	return filepath.Join(s.Dir, "steps", FileName(step, attempt), "plan.proposed.md")
 }
 
 // PlanCopyPath is plans/plan-<n>.md.

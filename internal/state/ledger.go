@@ -36,15 +36,26 @@ const (
 	KindQuestion   = "question"
 	KindAnswer     = "answer"
 	KindFriction   = "friction"
+	// KindPhase is a chart state change of the run, an item or a parent.
+	KindPhase = "phase"
+	// KindRuling is an engine ruling, such as a question it answered itself.
+	KindRuling = "ruling"
+	// KindAccepted is a finding accepted without a fix.
+	KindAccepted = "accepted"
 )
 
 var ledgerKinds = []string{
 	KindEscalation, KindPromotion, KindConsultant, KindMinor,
 	KindReplan, KindReplanKept, KindPlanDrift, KindCommit, KindNote,
-	KindQuestion, KindAnswer, KindFriction,
+	KindQuestion, KindAnswer, KindFriction, KindPhase, KindRuling, KindAccepted,
 }
 
-const ledgerFile = "ledger.jsonl"
+const (
+	ledgerFile = "ledger.jsonl"
+	// ledgerLock serializes keyed appends, so the key check and the write
+	// are one step even without the engine lock.
+	ledgerLock = "ledger.lock"
+)
 
 // LedgerEvent is one line of ledger.jsonl.
 type LedgerEvent struct {
@@ -53,10 +64,34 @@ type LedgerEvent struct {
 	Step string       `json:"step"`
 	Task model.TaskID `json:"task"`
 	Text string       `json:"text"`
+	// Key identifies an engine effect (<pass>/<n>); a replayed pass gives
+	// the same key, and AppendLedger skips it (S17.8).
+	Key string `json:"key,omitempty"`
 }
 
 // AppendLedger appends ev as one JSON line. A zero Time is set to now (UTC).
+// An event with a non-empty Key the ledger already holds is skipped; keyed
+// appends hold the ledger lock across the check and the write. A keyed append
+// reads and decodes the whole ledger, so a run's keyed lines cost O(n) per
+// append and O(n^2) over the run. That cost is accepted: a run writes a few
+// hundred lines; a per-run key index would replace the scan if ledgers grew.
 func (s *Store) AppendLedger(ev LedgerEvent) error {
+	if ev.Key != "" {
+		unlock, err := acquireLock(filepath.Join(s.Dir, ledgerLock))
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		evs, err := s.ReadLedger()
+		if err != nil {
+			return err
+		}
+		for _, old := range evs {
+			if old.Key == ev.Key {
+				return nil
+			}
+		}
+	}
 	if ev.Time.IsZero() {
 		ev.Time = time.Now().UTC()
 	}

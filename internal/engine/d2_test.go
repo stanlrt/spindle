@@ -2,6 +2,7 @@ package engine
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/stanlrt/spindle/internal/fuzz"
 	"github.com/stanlrt/spindle/internal/fuzz/oracle"
+	"github.com/stanlrt/spindle/internal/graph"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/state"
 )
@@ -45,45 +47,67 @@ func editPlan(t *testing.T, e *env) {
 
 func TestReplanArchivesRunningPlanReview(t *testing.T) {
 	t.Run("running", func(t *testing.T) {
+		// An edit made while the replan runs is held (S8.7): it starts no
+		// plan review and is not adopted before the replan's done.
 		e := replanReady(t)
-		// The controller edits the plan in place, and a Next runs before
-		// the replan reports: drift adopts the plan and starts a plan
-		// review (D2, gap 56 review F-1).
 		editPlan(t, e)
-		e.step(e.next(), "plan-review")
-		_, rs := e.rs()
-		if r := rs.Steps["plan-review"]; r == nil || r.State != state.StepRunning {
-			t.Fatalf("plan-review not running after the drift: %+v", r)
+		if ids := e.ids(e.next()); slices.Contains(ids, "plan-review") {
+			t.Fatalf("an edit during the replan emitted plan-review: ready %v", ids)
 		}
-		attempt := rs.Steps["plan-review"].Attempt
+		if e.hasLedger(state.KindPlanDrift, "") {
+			t.Fatal("an edit during the replan logged plan-drift before the replan's done")
+		}
 		e.mustDone("task-1/replan", model.StatusReplanned, DoneOpts{})
-		// The drifted plan is a changed plan: the task records are archived.
-		if !e.hasLedger("replan", "replanned task 1") || e.hasLedger("replan", replanKept) {
-			t.Error("a plan drifted while the replan ran counted as kept")
+		if n := countLedger(e, state.KindReplan, "replanned task 1"); n != 1 || e.hasLedger(state.KindPlanDrift, "") {
+			t.Errorf("after the replan: %d replan lines, drift %v", n, e.hasLedger(state.KindPlanDrift, ""))
 		}
-		_, rs = e.rs()
-		if rs.Steps["task-1/implement"] != nil || rs.Steps["task-1/implement@r1"] == nil || rs.PlanReviews != 0 {
-			t.Errorf("after the replan: keys %v reviews %d", sortedKeys(rs.Steps), rs.PlanReviews)
-		}
+
+		// D2: a plan review runs when the replan starts. A structural edit
+		// before the replan is emitted starts a review episode in the same
+		// pass; the next pass sees the replan running and interrupts it.
+		e = newEnv(t)
+		e.write("spindle.toml", "[thresholds]\nmax_diff_lines = 2\n")
+		e.startPlan(three("")...)
+		s1 := e.step(e.next(), "task-1/implement")
+		e.write("a.txt", "1\n2\n3\n4\n")
+		e.reportFor(s1, writerDone)
+		e.mustDone("task-1/implement", "", DoneOpts{})
+		editPlan(t, e)
+		d := e.next()
+		e.step(d, "task-1/replan")
+		pr := e.step(d, "plan-review")
+		e.reportFor(pr, reviewPass)
+		e.next()
+		st, rs := e.rs()
 		if rs.Steps["plan-review"] != nil {
-			t.Fatal("the running plan-review is still live")
+			t.Fatal("the running plan-review is still live after the replan started")
 		}
 		e.assertArchivedNotRunning(rs, "plan-review@r1")
-		if a := rs.Steps["plan-review@r1"]; a.State != state.StepStale || a.Attempt != attempt {
-			t.Errorf("archived plan-review %+v", a)
-		}
+		ep := rs.Chart.Review.Episode
 		// Its late result is refused as dropped, not as an unknown step.
-		err := e.done("plan-review", model.StatusPass, DoneOpts{})
-		if !errors.Is(err, ErrResultDropped) {
+		if err := e.done("plan-review", model.StatusPass, DoneOpts{}); !errors.Is(err, ErrResultDropped) {
 			t.Fatalf("late plan-review result: %v", err)
 		}
 		if !e.hasLedger("note", "result of plan-review dropped") {
 			t.Error("no drop note")
 		}
-		// The plan review is emitted again, as a new attempt.
+		appendTo(t, filepath.Join(e.root, "plan.md"), "\nMore.\n")
+		e.mustDone("task-1/replan", model.StatusReplanned, DoneOpts{})
+		if !e.hasLedger(state.KindReplan, "replanned task 1") {
+			t.Error("the changed plan was not adopted by the replan")
+		}
+		// After the replan the review is a new record at attempt 1; the
+		// archived record's files carry the episode names (D33).
 		e.step(e.next(), "plan-review")
-		if _, rs := e.rs(); rs.Steps["plan-review"].Attempt != attempt+1 {
-			t.Errorf("re-emitted plan-review %+v", rs.Steps["plan-review"])
+		_, rs = e.rs()
+		if r := rs.Steps["plan-review"]; r.Attempt != 1 {
+			t.Errorf("plan-review after the replan: attempt %d, want 1", r.Attempt)
+		}
+		suffix := fmt.Sprintf("__e%di1.md", ep)
+		for _, path := range []string{st.BriefPath("plan-review", 1), st.ReportPath("plan-review", 1)} {
+			if _, err := os.Stat(strings.TrimSuffix(path, ".md") + suffix); err != nil {
+				t.Errorf("archived plan-review file not renamed: %v", err)
+			}
 		}
 	})
 	t.Run("finished", func(t *testing.T) {
@@ -123,7 +147,7 @@ func TestReplanSamePlanKeepsDone(t *testing.T) {
 	// The controller keeps the plan: no edit, no --plan.
 	e.mustDone("task-1/replan", model.StatusReplanned, DoneOpts{})
 	_, rs := e.rs()
-	if !e.hasLedger(state.KindReplanKept, replanKept) {
+	if !e.hasLedger(state.KindReplanKept, graph.ReplanKeptText) {
 		t.Error("no keep event")
 	}
 	if e.hasLedger("replan", "replanned task 1") {
@@ -189,10 +213,8 @@ func TestFixUndeclaredWritePromotes(t *testing.T) {
 		d := fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign)
 		faults{fuzz.FeatUndeclared: {"c.txt"}, fuzz.FeatUndeclaredFix: {"c.txt"}}.note(d)
 		r := fuzz.Run(b, d, enginePasses)
-		for _, v := range r.Violations {
-			if !slices.Contains(knownIDs(t, v, r), "check-ask-finish") {
-				t.Errorf("end %s, violation %v", r.End, v)
-			}
+		if len(r.Violations) > 0 {
+			t.Errorf("end %s, violations %v", r.End, r.Violations)
 		}
 	})
 	t.Run("blocked", func(t *testing.T) {
@@ -202,4 +224,55 @@ func TestFixUndeclaredWritePromotes(t *testing.T) {
 			t.Errorf("a blocked fix promoted: replan reason %q", r)
 		}
 	})
+}
+
+// countLedger counts the ledger events of kind whose text holds substr.
+func countLedger(e *env, kind, substr string) int {
+	n := 0
+	for _, ev := range e.ledger() {
+		if ev.Kind == kind && strings.Contains(ev.Text, substr) {
+			n++
+		}
+	}
+	return n
+}
+
+// A rename collision in done's chart pass keeps the recorded result, drops
+// the pass's other changes and lines, and returns success; the next pass
+// replays the chart pass and asks human/stuck (S17.8).
+func TestDoneRenameCollisionKeepsRecord(t *testing.T) {
+	e := newEnv(t)
+	e.startPlan(three("")...)
+	d := e.next()
+	s1 := e.step(d, "task-1/implement")
+	e.write("a.txt", "one\n")
+	e.reportFor(s1, writerDone)
+	st, before := e.rs()
+	// A structural edit starts a new review episode in done's chart pass,
+	// which renames the finished review's brief; its target exists.
+	editPlan(t, e)
+	brief := st.BriefPath("plan-review", 1)
+	target := strings.TrimSuffix(brief, ".md") + fmt.Sprintf("__e%d.md", before.Chart.Review.Episode)
+	if err := os.WriteFile(target, []byte("in the way\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lines := len(e.ledger())
+	e.mustDone("task-1/implement", "", DoneOpts{})
+	_, rs := e.rs()
+	if r := rs.Steps["task-1/implement"]; r == nil || r.State != state.StepDone {
+		t.Fatalf("the result was not recorded: %+v", r)
+	}
+	if rs.PlanVersion != before.PlanVersion || rs.Chart.Pass != before.Chart.Pass ||
+		!slices.Equal(rs.Chart.Config, before.Chart.Config) {
+		t.Errorf("the chart pass's changes were saved: v%d pass %d config %v, want v%d pass %d config %v",
+			rs.PlanVersion, rs.Chart.Pass, rs.Chart.Config, before.PlanVersion, before.Chart.Pass, before.Chart.Config)
+	}
+	for _, ev := range e.ledger()[lines:] {
+		if ev.Key != "" {
+			t.Errorf("a keyed line of the stopped chart pass was written: %+v", ev)
+		}
+	}
+	if ids := e.ids(e.next()); !slices.Contains(ids, "human/stuck") {
+		t.Errorf("next after the collision: ready %v, want human/stuck", ids)
+	}
 }

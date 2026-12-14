@@ -88,7 +88,7 @@ func TestDefaultsLoad(t *testing.T) {
 		t.Errorf("implementer = %+v, want %+v", got, wantImpl)
 	}
 	wantThresholds := Thresholds{MaxFiles: 3, MaxModules: 1, MaxBriefLines: 150, MaxDiffLines: 300,
-		MaxDepth: 3, MaxChildren: 7, MaxLeaves: 40, MaxFixRounds: 5, MaxFixWaves: 3, MaxContextRounds: 2}
+		MaxDepth: 3, MaxChildren: 7, MaxLeaves: 40, MaxFixRounds: 5, MaxFixWaves: 5, MaxContextRounds: 2}
 	if cfg.Thresholds != wantThresholds {
 		t.Errorf("Thresholds = %+v, want %+v", cfg.Thresholds, wantThresholds)
 	}
@@ -498,6 +498,64 @@ func TestArtifactsRepoOverridesUser(t *testing.T) {
 	}
 }
 
+func TestGateScopedLoads(t *testing.T) {
+	setUser(t, "[[gates.ui]]\nname = \"lint\"\ncmd = \"make lint\"\nscoped = \"golint {dirs}\"\n")
+	cfg, _ := mustLoad(t, repoWith(t, ""))
+	want := []Gate{{Name: "lint", Cmd: "make lint", Scoped: "golint {dirs}"}}
+	if got := cfg.Gates["ui"]; !reflect.DeepEqual(got, want) {
+		t.Errorf("user gates.ui = %+v, want %+v", got, want)
+	}
+
+	// A repo layer replaces the user's gate list for the class and keeps the
+	// scoped template of the gate it names.
+	setUser(t, "[[gates.ui]]\nname = \"lint\"\ncmd = \"make lint\"\n")
+	cfg, _ = mustLoad(t, repoWith(t, "[[gates.ui]]\nname = \"lint\"\ncmd = \"make lint --fast\"\nscoped = \"golint {dirs}\"\n"))
+	want = []Gate{{Name: "lint", Cmd: "make lint --fast", Scoped: "golint {dirs}"}}
+	if got := cfg.Gates["ui"]; !reflect.DeepEqual(got, want) {
+		t.Errorf("repo over user gates.ui = %+v, want %+v", got, want)
+	}
+
+	// The reverse layering: a repo gate without scoped replaces the user's
+	// scoped gate, so the gate is unscoped (1.5).
+	setUser(t, "[[gates.ui]]\nname = \"lint\"\ncmd = \"make lint\"\nscoped = \"golint {dirs}\"\n")
+	cfg, _ = mustLoad(t, repoWith(t, "[[gates.ui]]\nname = \"lint\"\ncmd = \"make lint --fast\"\n"))
+	if got := cfg.Gates["ui"]; !reflect.DeepEqual(got, []Gate{{Name: "lint", Cmd: "make lint --fast"}}) {
+		t.Errorf("repo over user gates.ui without scoped = %+v, want unscoped", got)
+	}
+
+	// An empty scoped is no template: the gate stays unscoped.
+	setUser(t, "")
+	cfg, _ = mustLoad(t, repoWith(t, "[[gates.ui]]\nname = \"lint\"\ncmd = \"make lint\"\nscoped = \"\"\n"))
+	if got := cfg.Gates["ui"]; !reflect.DeepEqual(got, []Gate{{Name: "lint", Cmd: "make lint"}}) {
+		t.Errorf("empty scoped gates.ui = %+v, want unscoped gate", got)
+	}
+}
+
+func TestGateScopedNeedsDirs(t *testing.T) {
+	cases := []struct {
+		name, repo, wantErr string
+	}{
+		{"scoped without dirs", "[[gates.ui]]\nname = \"lint\"\ncmd = \"make lint\"\nscoped = \"golint ./...\"\n",
+			`gates.ui: gate "lint": scoped must contain {dirs}`},
+		{"scoped with dirs passes", "[[gates.ui]]\nname = \"lint\"\ncmd = \"make lint\"\nscoped = \"golint {dirs}\"\n", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setUser(t, "")
+			_, _, err := Load(repoWith(t, tc.repo))
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Errorf("Load: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("error = %v, want it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestPricesAndGates(t *testing.T) {
 	setUser(t, "")
 	cfg, _ := mustLoad(t, repoWith(t, "[prices]\n\"gpt-6.1-terra\" = { input = 1.25, output = 10.0 }\n"+
@@ -658,6 +716,52 @@ func writeUser(t *testing.T, body string) string {
 		t.Fatal(err)
 	}
 	return user
+}
+
+// TestFixWaveCeilingDefault: the built-in fix_wave_ceiling is 5, Defaults()
+// prints it, and a layer sets it through the new key (S17.11, D13).
+func TestFixWaveCeilingDefault(t *testing.T) {
+	if got := Defaults().Thresholds.MaxFixWaves; got != 5 {
+		t.Fatalf("Defaults() MaxFixWaves = %d, want 5", got)
+	}
+	setUser(t, "")
+	cfg, _ := mustLoad(t, repoWith(t, "[thresholds]\nfix_wave_ceiling = 2\n"))
+	if cfg.Thresholds.MaxFixWaves != 2 {
+		t.Fatalf("fix_wave_ceiling = 2: MaxFixWaves = %d", cfg.Thresholds.MaxFixWaves)
+	}
+	if len(cfg.Warnings) != 0 {
+		t.Fatalf("Warnings = %v, want none", cfg.Warnings)
+	}
+	if _, _, err := Load(repoWith(t, "[thresholds]\nfix_wave_ceiling = 0\n")); err == nil || !strings.Contains(err.Error(), "thresholds.fix_wave_ceiling must be positive") {
+		t.Fatalf("fix_wave_ceiling = 0: err = %v", err)
+	}
+}
+
+// TestMaxFixWavesIgnoredWithWarning: max_fix_waves in a layer loads, its
+// value does not carry, and one warning per layer names fix_wave_ceiling.
+func TestMaxFixWavesIgnoredWithWarning(t *testing.T) {
+	setUser(t, "[thresholds]\nmax_fix_waves = 9\n")
+	repo := repoWith(t, "[thresholds]\nmax_fix_waves = 7\n")
+	cfg, _ := mustLoad(t, repo)
+	if cfg.Thresholds.MaxFixWaves != 5 {
+		t.Fatalf("MaxFixWaves = %d, want the default 5", cfg.Thresholds.MaxFixWaves)
+	}
+	if len(cfg.Warnings) != 2 {
+		t.Fatalf("Warnings = %v, want one per layer", cfg.Warnings)
+	}
+	for i, file := range []string{"config.toml", filepath.Join(repo, "spindle.toml")} {
+		w := cfg.Warnings[i]
+		if !strings.Contains(w, file+": thresholds.max_fix_waves is ignored") || !strings.Contains(w, "fix_wave_ceiling") {
+			t.Errorf("warning %d = %q, want it to name %s and fix_wave_ceiling", i, w, file)
+		}
+	}
+
+	// The new key in the same file wins; the old one still warns.
+	setUser(t, "")
+	cfg, _ = mustLoad(t, repoWith(t, "[thresholds]\nmax_fix_waves = 7\nfix_wave_ceiling = 4\n"))
+	if cfg.Thresholds.MaxFixWaves != 4 || len(cfg.Warnings) != 1 {
+		t.Fatalf("MaxFixWaves = %d, Warnings = %v", cfg.Thresholds.MaxFixWaves, cfg.Warnings)
+	}
 }
 
 func TestIdleMinutesDefault(t *testing.T) {

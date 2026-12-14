@@ -334,3 +334,92 @@ func TestParseAnswerErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestOptionActionParsed(t *testing.T) {
+	src := `id = "fix-waves"
+question = "Which path?"
+context = "Three paths exist."
+
+[[option]]
+label = "Fix"
+summary = "Run another fix wave."
+pros = ["Quick"]
+cons = ["Costs time"]
+recommended = true
+why = "It is quick."
+action = "wave"
+
+[option.consequences]
+cost = "Low."
+
+[[option]]
+label = "Retry"
+summary = "Run the same wave again."
+pros = ["Simple"]
+cons = ["Repeats work"]
+action = "wave"
+
+[option.consequences]
+cost = "Low."
+
+[[option]]
+label = "Stop"
+summary = "Stop the run."
+pros = ["Safe"]
+cons = ["Unfinished"]
+
+[option.consequences]
+reversibility = "Easy to resume."
+`
+	q, err := Parse([]byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q.Options[0].Action != "wave" {
+		t.Fatalf("action not decoded: %+v", q.Options[0])
+	}
+	want := []string{"wave", "wave", ""}
+	got := q.Actions()
+	if len(got) != len(want) {
+		t.Fatalf("Actions() = %q, want %q", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("Actions() = %q, want %q", got, want)
+		}
+	}
+	checkErrs(t, Validate(q), nil)
+	if Render(q, 80) == "" {
+		t.Fatal("render is empty")
+	}
+	// The action is for the machine: the human render of the question is the
+	// render of the same question without its action lines (1.6).
+	plain, err := Parse([]byte(strings.ReplaceAll(src, "action = \"wave\"\n", "")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := Render(q, 80), Render(plain, 80); got != want {
+		t.Errorf("render with actions:\n%s\nwithout:\n%s", got, want)
+	}
+}
+
+func TestOptionActionInvalid(t *testing.T) {
+	cases := []struct {
+		name   string
+		action string
+		want   string
+	}{
+		{"upper case", "Wave", `option 2: invalid action "Wave" (use lower-case letters and -)`},
+		{"underscore", "fix_wave", `option 2: invalid action "fix_wave" (use lower-case letters and -)`},
+		{"digit", "wave2", `option 2: invalid action "wave2" (use lower-case letters and -)`},
+		{"space", "fix wave", `option 2: invalid action "fix wave" (use lower-case letters and -)`},
+		{"leading space", " wave", `option 2: invalid action " wave" (use lower-case letters and -)`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			q := goodQ()
+			q.Options[1].Action = c.action
+			checkErrs(t, Validate(q), []string{c.want})
+		})
+	}
+}

@@ -28,16 +28,19 @@ func TestStartRefusesUnreadableRun(t *testing.T) {
 			if err != nil {
 				e.t.Fatal(err)
 			}
-			s := strings.Replace(string(b), `"schema": 1`, `"schema": 2`, 1)
+			s := strings.Replace(string(b), `"schema": 2`, `"schema": 3`, 1)
 			if s == string(b) {
-				e.t.Fatalf("state.json lacks schema 1:\n%s", b)
+				e.t.Fatalf("state.json lacks schema 2:\n%s", b)
 			}
 			e.write(strings.TrimPrefix(path, e.root+"/"), s)
 			return path, path
 		}, func(t *testing.T, err error) {
 			var se *state.SchemaError
-			if !errors.As(err, &se) || se.Got != 2 {
-				t.Fatalf("err = %v, want SchemaError{Got: 2}", err)
+			if !errors.As(err, &se) || se.Got != 3 {
+				t.Fatalf("err = %v, want SchemaError{Got: 3}", err)
+			}
+			if !strings.Contains(err.Error(), "was last written by") || !strings.Contains(err.Error(), "(schema 3); use that version or later") {
+				t.Fatalf("err = %v, want the newer-schema message", err)
 			}
 		}},
 		{"garbage state", func(e *env, st *state.Store) (string, string) {

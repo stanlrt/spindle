@@ -12,16 +12,20 @@ import (
 )
 
 func TestApplyGuidanceResets(t *testing.T) {
-	for _, r := range []*state.StepRecord{
-		rec("task-1/consultant", model.StatusGuidance, 1),
-		rec("human/consultant-1", model.StatusAnswered, 1),
+	for _, tc := range []struct {
+		r     *state.StepRecord
+		phase ItemPhase
+	}{
+		{rec("task-1/consultant", model.StatusGuidance, 1), PhaseImplementing},
+		{rec("human/consultant-1", model.StatusAnswered, 1), PhasePending},
 	} {
+		r := tc.r
 		t.Run(r.ID, func(t *testing.T) {
 			run := newRun(state.ItemState{Tier: 3, Rounds: 6, FailedAtTier: 1, ContextRounds: 1})
 			r.Task = "1"
 			run.Steps[r.ID] = r
 			Apply(run, r, nil, testCfg(), nil)
-			want := state.ItemState{Tier: 2, ContextRounds: 1}
+			want := state.ItemState{Tier: 2, ContextRounds: 1, Phase: string(tc.phase)}
 			if got := *run.Items["1"]; !reflect.DeepEqual(got, want) {
 				t.Errorf("item = %+v, want %+v", got, want)
 			}

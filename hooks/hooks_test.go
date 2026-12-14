@@ -220,6 +220,7 @@ func TestHooksJSON(t *testing.T) {
 	wantPre := []struct{ matcher, mode string }{
 		{"AskUserQuestion", "check-ask"},
 		{"Bash", "check-shell"},
+		{"Agent", "check-shell"},
 	}
 	pre := doc.Hooks["PreToolUse"]
 	if len(pre) != len(wantPre) {

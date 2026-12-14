@@ -126,6 +126,9 @@ const (
 	// FeatTaskReplan is noted when a task-<id>/replan step finishes
 	// replanned.
 	FeatTaskReplan = "task-replan"
+	// FeatFixWavesStop is noted when a human/fix-waves answer accepts and the
+	// question offers stop: the S17.10 stop path.
+	FeatFixWavesStop = "fix-waves-stop"
 	// FeatStoppedWrite is noted when a stopped chase leaves partial edits
 	// of its running writer target.
 	FeatStoppedWrite = "stopped-write"
@@ -376,7 +379,7 @@ func (e *episode) finishInflight(snap Snapshot) (finished bool, end End, over bo
 				delete(e.d.started, "chase/"+s.ID)
 			}
 		}
-		if _, ok := TaskReplanID(s.ID); err == nil && ok && o.Status == model.StatusReplanned {
+		if _, ok := graph.TaskReplanID(s.ID); err == nil && ok && o.Status == model.StatusReplanned {
 			e.d.Note(FeatTaskReplan)
 		}
 		delete(e.d.started, s.ID)
@@ -442,19 +445,6 @@ func implementLeaf(id string) (model.TaskID, bool) {
 		return "", false
 	}
 	return model.TaskID(leaf), true
-}
-
-// TaskReplanID parses a "task-<id>/replan" step id into its task id.
-func TaskReplanID(id string) (model.TaskID, bool) {
-	rest, ok := strings.CutPrefix(id, "task-")
-	if !ok {
-		return "", false
-	}
-	task, ok := strings.CutSuffix(rest, "/replan")
-	if !ok || task == "" {
-		return "", false
-	}
-	return model.TaskID(task), true
 }
 
 func sortedCopy(s []string) []string {

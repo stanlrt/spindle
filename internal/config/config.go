@@ -105,6 +105,9 @@ type Processes struct {
 }
 
 // Thresholds are the size limits that send work to plan mode or promote it.
+// MaxFixWaves keeps its Go name; its key is fix_wave_ceiling: the ceiling on
+// final fix waves while every wave converges; a stalled wave escalates
+// earlier (S17.11).
 type Thresholds struct {
 	MaxFiles         int `toml:"max_files"`
 	MaxModules       int `toml:"max_modules"`
@@ -114,7 +117,7 @@ type Thresholds struct {
 	MaxChildren      int `toml:"max_children"`
 	MaxLeaves        int `toml:"max_leaves"`
 	MaxFixRounds     int `toml:"max_fix_rounds"`
-	MaxFixWaves      int `toml:"max_fix_waves"`
+	MaxFixWaves      int `toml:"fix_wave_ceiling"`
 	MaxContextRounds int `toml:"max_context_rounds"`
 }
 
@@ -201,6 +204,12 @@ func (c Commit) Render(typ, slug, title string) string {
 type Gate struct {
 	Name string `toml:"name"`
 	Cmd  string `toml:"cmd"`
+	// Scoped is an optional command template for a leaf's changed directories.
+	// {dirs} expands to the shell-quoted, ./-prefixed directories of the
+	// leaf's files, for every scoped gate whatever its class: a per-class
+	// template must accept the directories of other classes. Empty means the
+	// gate is not scoped. A non-empty template must contain {dirs}.
+	Scoped string `toml:"scoped"`
 }
 
 // Source records the config layer that last set roles.<role>.

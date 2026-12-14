@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -142,8 +143,18 @@ func TestPassGapsParentCheckCollectedWithBrokenPlan(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.write("plan.md", "not a plan\n")
-	if got := e.ids(e.next()); !slices.Contains(got, "human/plan-errors") {
-		t.Fatalf("broken plan: ready %v", got)
+	// A broken live plan is not adopted: next prints the plan: note, and asks
+	// human/plan-errors only when no other step is ready and no other work
+	// is in flight (D24; task-2/implement runs here).
+	d := e.next()
+	if !strings.HasPrefix(d.PlanNote, "plan: edit not adopted: ") {
+		t.Errorf("broken plan: plan note %q", d.PlanNote)
+	}
+	got := e.ids(d)
+	others := slices.DeleteFunc(slices.Clone(got), func(id string) bool { return id == "human/plan-errors" })
+	asked := len(others) < len(got)
+	if want := len(others) == 0 && len(d.Waiting) == 0; asked != want {
+		t.Fatalf("broken plan: human/plan-errors asked %v, want %v (ready %v, waiting %v)", asked, want, got, d.Waiting)
 	}
 	e.write("plan.md", string(good))
 	e.next()

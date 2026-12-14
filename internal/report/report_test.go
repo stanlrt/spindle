@@ -3,6 +3,7 @@ package report
 import (
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/stanlrt/spindle/internal/model"
@@ -10,13 +11,14 @@ import (
 
 func TestParseFileErrors(t *testing.T) {
 	tests := []struct {
-		file string
-		want string
+		file     string
+		want     string
+		skeleton bool // a front matter error prints the writer skeleton (F53)
 	}{
-		{"missing-front-matter.md", "testdata/missing-front-matter.md:1: missing front matter (first line must be +++)"},
-		{"unterminated.md", "testdata/unterminated.md:1: unterminated front matter (no closing +++)"},
-		{"unknown-key.md", "testdata/unknown-key.md:3: unknown key bogus"},
-		{"missing-status.md", "testdata/missing-status.md:1: missing status"},
+		{"missing-front-matter.md", "testdata/missing-front-matter.md:1: missing front matter (first line must be +++)", true},
+		{"unterminated.md", "testdata/unterminated.md:1: unterminated front matter (no closing +++)", true},
+		{"unknown-key.md", "testdata/unknown-key.md:3: unknown key bogus", false},
+		{"missing-status.md", "testdata/missing-status.md:1: missing status", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.file, func(t *testing.T) {
@@ -24,8 +26,15 @@ func TestParseFileErrors(t *testing.T) {
 			if err == nil {
 				t.Fatalf("ParseFile(%s) = nil error, want %q", tt.file, tt.want)
 			}
-			if err.Error() != tt.want {
-				t.Errorf("error = %q, want %q", err.Error(), tt.want)
+			got := err.Error()
+			if !tt.skeleton {
+				if got != tt.want {
+					t.Errorf("error = %q, want exactly %q", got, tt.want)
+				}
+				return
+			}
+			if !strings.HasPrefix(got, tt.want+"\nexpected front matter:\n") {
+				t.Errorf("error = %q, want %q followed by the skeleton", got, tt.want)
 			}
 		})
 	}
@@ -34,8 +43,8 @@ func TestParseFileErrors(t *testing.T) {
 func TestParseFrontMatterDecodeError(t *testing.T) {
 	_, err := ParseFile("testdata/bad-toml.md")
 	want := `testdata/bad-toml.md:3: front matter: expected value but found "go" instead`
-	if err == nil || err.Error() != want {
-		t.Errorf("error = %v, want %q", err, want)
+	if err == nil || !strings.HasPrefix(err.Error(), want+"\nexpected front matter:\n") {
+		t.Errorf("error = %v, want %q (+ skeleton)", err, want)
 	}
 }
 
@@ -282,8 +291,9 @@ func TestValidateErrors(t *testing.T) {
 			if err == nil {
 				t.Fatalf("Validate = nil, want %q", tt.want)
 			}
-			if err.Error() != tt.want {
-				t.Errorf("error = %q, want %q", err.Error(), tt.want)
+			// Validate adds no skeleton: the error is exact.
+			if got := err.Error(); got != tt.want {
+				t.Errorf("error = %q, want %q", got, tt.want)
 			}
 		})
 	}
@@ -322,8 +332,8 @@ func TestParseCRLFAndTables(t *testing.T) {
 func TestParseTypeMismatch(t *testing.T) {
 	_, err := ParseFile("testdata/type-mismatch.md")
 	want := "testdata/type-mismatch.md:3: front matter: incompatible types: TOML value has type string; destination has type slice"
-	if err == nil || err.Error() != want {
-		t.Errorf("type-mismatch.md error = %v, want %q", err, want)
+	if err == nil || !strings.HasPrefix(err.Error(), want+"\nexpected front matter:\n") {
+		t.Errorf("type-mismatch.md error = %v, want %q (+ skeleton)", err, want)
 	}
 }
 
@@ -393,5 +403,130 @@ func TestFrontMatterErrorFallbackHasOneTomlPrefix(t *testing.T) {
 	got := frontMatterError("r.md", errors.New("toml: something odd"))
 	if want := "r.md:1: front matter: something odd"; got.Error() != want {
 		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestSkeletonWriter(t *testing.T) {
+	writerStatuses := []model.Status{model.StatusDone, model.StatusDoneWithConcerns, model.StatusBlockedContext}
+	want := "+++\n" +
+		"status = \"done | done-with-concerns | blocked-context\"\n" +
+		"files_changed = [\"\"]\n" +
+		"tests = \"\"\n" +
+		"concerns = []\n" +
+		"+++"
+	if got := Skeleton(model.RoleImplementer, writerStatuses); got != want {
+		t.Errorf("Skeleton(implementer) =\n%s\nwant\n%s", got, want)
+	}
+	if got := Skeleton(model.RoleFixer, writerStatuses); got != want {
+		t.Errorf("Skeleton(fixer) differs from implementer:\n%s", got)
+	}
+}
+
+func TestSkeletonReviewer(t *testing.T) {
+	st := []model.Status{model.StatusPass, model.StatusPassMinor, model.StatusFail}
+	want := "+++\n" +
+		"status = \"pass | pass-minor | fail\"\n" +
+		"[[finding]]\n" +
+		"severity = \"critical | important | minor\"\n" +
+		"path = \"\"\n" +
+		"line = 1\n" +
+		"summary = \"\"\n" +
+		"id = \"\"\n" +
+		"+++"
+	if got := Skeleton(model.RoleTaskReviewer, st); got != want {
+		t.Errorf("Skeleton(task reviewer) =\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestSkeletonStatusEdges(t *testing.T) {
+	if got := Skeleton(model.RoleImplementer, nil); !strings.Contains(got, "status = \"\"\n") {
+		t.Errorf("empty statuses: %q", got)
+	}
+	one := Skeleton(model.RoleImplementer, []model.Status{model.StatusDone})
+	if !strings.Contains(one, "status = \"done\"\n") {
+		t.Errorf("one status: %q", one)
+	}
+}
+
+func TestParseErrorsEndWithSkeleton(t *testing.T) {
+	writerStatuses := []model.Status{model.StatusDone, model.StatusDoneWithConcerns}
+	sk := Skeleton(model.RoleImplementer, writerStatuses)
+	for name, src := range map[string]string{
+		"missing":      "no front matter\n",
+		"unterminated": "+++\nstatus = \"done\"\n",
+		"decode":       "+++\nstatus = done\n+++\n",
+	} {
+		_, err := ParseFor("x.md", []byte(src), model.RoleImplementer, writerStatuses)
+		if err == nil || !strings.HasSuffix(err.Error(), "\nexpected front matter:\n"+sk) {
+			t.Errorf("%s: error = %v, want skeleton suffix", name, err)
+		}
+	}
+	// Parse prints the writer skeleton.
+	_, err := Parse("x.md", []byte("nothing\n"))
+	if err == nil || !strings.Contains(err.Error(), "\nexpected front matter:\n+++\nstatus = ") ||
+		!strings.Contains(err.Error(), "files_changed") {
+		t.Errorf("Parse error = %v", err)
+	}
+	// Non-front-matter errors carry no skeleton.
+	_, err = Parse("x.md", []byte("+++\nbogus = 1\nstatus = \"done\"\n+++\n"))
+	if err == nil || strings.Contains(err.Error(), "expected front matter") {
+		t.Errorf("unknown key error = %v", err)
+	}
+}
+
+func TestParseFileForReviewerSkeleton(t *testing.T) {
+	_, err := ParseFileFor("testdata/missing-front-matter.md", model.RoleTaskReviewer,
+		[]model.Status{model.StatusPass, model.StatusFail})
+	if err == nil || !strings.Contains(err.Error(), "[[finding]]") {
+		t.Errorf("error = %v, want reviewer skeleton", err)
+	}
+}
+
+func TestYAMLFrontMatterNamed(t *testing.T) {
+	for _, src := range []string{"---\nstatus: done\n---\nbody\n", "---\r\nstatus: done\r\n---\r\n"} {
+		_, err := Parse("r.md", []byte(src))
+		want := "r.md:1: front matter is YAML; use TOML between +++ lines\nexpected front matter:\n"
+		if err == nil || !strings.HasPrefix(err.Error(), want) {
+			t.Errorf("error = %v, want prefix %q", err, want)
+		}
+	}
+}
+
+func TestTestsListJoined(t *testing.T) {
+	r, err := Parse("r.md", []byte("+++\nstatus = \"done\"\ntests = [\"go test ./a\", \"go test ./b\"]\n+++\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Tests != "go test ./a; go test ./b" {
+		t.Errorf("Tests = %q", r.Tests)
+	}
+	r, err = Parse("r.md", []byte("+++\r\nstatus = \"done\"\r\ntests = \"one\"\r\n+++\r\n"))
+	if err != nil || r.Tests != "one" {
+		t.Errorf("string tests (CRLF): %q, %v", r.Tests, err)
+	}
+	r, err = Parse("r.md", []byte("+++\nstatus = \"done\"\ntests = []\n+++\n"))
+	if err != nil || r.Tests != "" {
+		t.Errorf("empty list: %q, %v", r.Tests, err)
+	}
+}
+
+func TestTestsWrongType(t *testing.T) {
+	for name, src := range map[string]string{
+		"int":       "+++\nstatus = \"done\"\ntests = 3\n+++\n",
+		"mixedlist": "+++\nstatus = \"done\"\ntests = [\"a\", 2]\n+++\n",
+		"crlf":      "+++\r\nstatus = \"done\"\r\ntests = 3\r\n+++\r\n",
+	} {
+		_, err := Parse("r.md", []byte(src))
+		want := "r.md:3: tests must be a string or a list of strings"
+		if err == nil || err.Error() != want {
+			t.Errorf("%s: error = %v, want %q", name, err, want)
+		}
+	}
+}
+
+func TestParseDecodeErrorLineWithSkeleton(t *testing.T) {
+	_, err := Parse("r.md", []byte("+++\nstatus = \"done\"\nfiles_changed = go\n+++\n"))
+	if err == nil || !strings.HasPrefix(err.Error(), "r.md:3: front matter: ") {
+		t.Errorf("error = %v", err)
 	}
 }

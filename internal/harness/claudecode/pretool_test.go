@@ -24,6 +24,7 @@ func TestShellCall(t *testing.T) {
 			shellcheck.Call{Command: "tail -f log", Watcher: true, Subagent: true, AgentKnown: true}, true},
 		{"monitor ws subagent", `{"tool_name":"Monitor","agent_id":"a1","tool_input":{"ws":{"url":"wss://x"}}}`,
 			shellcheck.Call{Watcher: true, Subagent: true, AgentKnown: true}, true},
+		{"agent call is no shell call", `{"tool_name":"Agent","tool_input":{"prompt":"task-5.5/implement"}}`, shellcheck.Call{}, false},
 		{"other tool", `{"tool_name":"Read","tool_input":{"command":"ls"}}`, shellcheck.Call{}, false},
 		{"no command", `{"tool_name":"Bash","tool_input":{}}`, shellcheck.Call{}, false},
 		{"not json", `not json`, shellcheck.Call{}, false},
@@ -32,6 +33,29 @@ func TestShellCall(t *testing.T) {
 		got, ok := ShellCall([]byte(tc.payload))
 		if got != tc.want || ok != tc.ok {
 			t.Errorf("%s: got %+v %v, want %+v %v", tc.name, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+func TestAgentCall(t *testing.T) {
+	tests := []struct {
+		name, payload, step string
+		ok                  bool
+	}{
+		{"agent", `{"tool_name":"Agent","tool_input":{"prompt":"task-5.5/implement\nbrief: /x"}}`,
+			"task-5.5/implement", true},
+		{"bash", `{"tool_name":"Bash","tool_input":{"command":"ls"}}`, "", false},
+		{"empty prompt", `{"tool_name":"Agent","tool_input":{"prompt":""}}`, "", false},
+		{"no prompt", `{"tool_name":"Agent","tool_input":{}}`, "", false},
+		{"blank first line", `{"tool_name":"Agent","tool_input":{"prompt":"\ntask-5.5/implement"}}`, "", false},
+		{"leading spaces", `{"tool_name":"Agent","tool_input":{"prompt":"   task-5.5/implement  \nbrief: /x"}}`,
+			"task-5.5/implement", true},
+		{"not json", `not json`, "", false},
+	}
+	for _, tc := range tests {
+		step, ok := AgentCall([]byte(tc.payload))
+		if step != tc.step || ok != tc.ok {
+			t.Errorf("%s: got %q %v, want %q %v", tc.name, step, ok, tc.step, tc.ok)
 		}
 	}
 }

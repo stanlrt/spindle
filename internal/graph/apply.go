@@ -6,14 +6,16 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/stanlrt/spindle/internal/chart"
 	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/report"
 	"github.com/stanlrt/spindle/internal/state"
 )
 
-// ItemPhase is where a plan task stands in its lifecycle. ItemState has no
-// phase field, so PhaseOf derives it from the run's step records.
+// ItemPhase is where a plan task stands in its lifecycle. The item chart
+// stores the phase it lands in (ItemState.Phase, S17.8); PhaseOf derives one
+// from the run's step records, for recovery and for a promote.
 type ItemPhase string
 
 const (
@@ -80,6 +82,11 @@ type applyCtx struct {
 	// files are the leaf's files; they select its path-scoped ladders.
 	files  []string
 	events []state.LedgerEvent
+	// facts are the conditions the run chart passes in for the item
+	// chart's condition rows (S17.7).
+	facts itemFacts
+	// hooked is set once recordFindingsHook ran for the record.
+	hooked bool
 }
 
 func (c *applyCtx) log(kind, text string) {
@@ -231,9 +238,23 @@ func (c *applyCtx) escalate(why string) {
 	c.log(state.KindEscalation, fmt.Sprintf("tier %d -> %d: %s", from, c.it.Tier, why))
 }
 
+// recordFindingsHook, when set, records the findings of a task or final
+// review record. Apply calls it once per such record: at the end of
+// recordMinor, or after the record's other changes when recordMinor did not
+// run. It is nil by default.
+var recordFindingsHook func(run *state.RunState, rec *state.StepRecord, rep *report.Report)
+
+func (c *applyCtx) findingsHook() {
+	if recordFindingsHook != nil && !c.hooked {
+		c.hooked = true
+		recordFindingsHook(c.run, c.rec, c.rep)
+	}
+}
+
 // recordMinor adds the report path to MinorFindings when the report has a
-// minor finding.
+// minor finding, then calls recordFindingsHook.
 func (c *applyCtx) recordMinor() {
+	defer c.findingsHook()
 	if c.rep == nil || !c.rep.Has(report.SeverityMinor) {
 		return
 	}
@@ -247,8 +268,8 @@ func (c *applyCtx) recordMinor() {
 	c.log(state.KindMinor, path)
 }
 
-// lifecycle is the item lifecycle table. Decide stays a function over state;
-// only these transitions of ItemState are declared here.
+// lifecycle is the item lifecycle table. ItemChart is built from these rows
+// in this order; Decide stays a function over state.
 var lifecycle = buildLifecycle()
 
 func buildLifecycle() []Transition {
@@ -280,6 +301,11 @@ func buildLifecycle() []Transition {
 		add(p, EventPromote, none, PhaseReplanning, effPromote)
 	}
 	add(PhaseReplanning, EventReplanned, none, PhasePending, effClearReplan)
+	// This row, effHumanAnswered and stepPart's human-consultant and
+	// human-context branch never fire: human task steps carry no Task, so
+	// Apply never routes their records here. They stay because S17.7 pins
+	// the table and PhaseOf keeps partPhase for recovery. The S17.7
+	// answered row of the item chart moves the item instead.
 	add(PhaseNeedsHuman, EventHumanAnswered, none, PhasePending, effHumanAnswered)
 	return t
 }
@@ -298,63 +324,15 @@ var (
 		PhaseCommitting, PhaseFixing, PhaseReplanning, PhaseNeedsHuman, PhaseCommitted}
 )
 
-// rejected lists every (phase, event) pair the table does not define. Apply
-// derives the phase from the finished step's own kind, so only Promote can
-// reach a rejected pair; it logs a note and changes nothing.
-var rejected = map[Event][]ItemPhase{
-	EventWriterDone:             notWriterPhases,
-	EventWriterBlockedContext:   notWriterPhases,
-	EventWriterBlockedReasoning: notWriterPhases,
-	EventWriterBlockedDesign:    notWriterPhases,
-	EventCheckPass:              notCheckPhases,
-	EventCheckFail:              notCheckPhases,
-	EventReviewPass:             notReviewPhases,
-	EventReviewPassMinor:        notReviewPhases,
-	EventReviewFail:             notReviewPhases,
-	EventConsultReplan:          notConsultPhases,
-	EventConsultGuidance:        notConsultPhases,
-	EventConsultNeedsHuman:      notConsultPhases,
-	EventCommit: {PhasePending, PhaseImplementing, PhaseChecking, PhaseReviewing,
-		PhaseFixing, PhaseConsulting, PhaseReplanning, PhaseNeedsHuman, PhaseCommitted},
-	EventPromote: {PhaseReplanning, PhaseCommitted},
-	EventReplanned: {PhasePending, PhaseImplementing, PhaseChecking, PhaseReviewing,
-		PhaseCommitting, PhaseFixing, PhaseConsulting, PhaseNeedsHuman, PhaseCommitted},
-	EventHumanAnswered: {PhasePending, PhaseImplementing, PhaseChecking, PhaseReviewing,
-		PhaseCommitting, PhaseFixing, PhaseConsulting, PhaseReplanning, PhaseCommitted},
-}
-
-// RejectedError returns the error for a pair the table lists as rejected, and
-// nil for any other pair.
+// RejectedError returns the error for a pair ItemChart ignores, and nil for
+// any other pair. Apply derives the phase from the finished step's own kind,
+// so only Promote can reach a rejected lifecycle pair; it logs a note and
+// changes nothing.
 func RejectedError(from ItemPhase, ev Event) error {
-	if slices.Contains(rejected[ev], from) {
+	if ignoredByItem(from, string(ev)) {
 		return fmt.Errorf("graph: event %s is not allowed in phase %s", ev, from)
 	}
 	return nil
-}
-
-// lookup returns the first row for (from, ev) whose guard holds.
-func lookup(from ItemPhase, ev Event, c *applyCtx) (*Transition, error) {
-	if err := RejectedError(from, ev); err != nil {
-		return nil, err
-	}
-	for i := range lifecycle {
-		tr := &lifecycle[i]
-		if tr.From == from && tr.Event == ev && (tr.Guard.Fn == nil || tr.Guard.Fn(c)) {
-			return tr, nil
-		}
-	}
-	return nil, fmt.Errorf("graph: no transition for event %s in phase %s", ev, from)
-}
-
-func (c *applyCtx) fire(ev Event) {
-	tr, err := lookup(c.from, ev, c)
-	if err != nil {
-		c.log(state.KindNote, err.Error())
-		return
-	}
-	for _, e := range tr.Actions {
-		e.Fn(c)
-	}
 }
 
 // Step parts of a task step id, and the maps from a reported status to the
@@ -511,10 +489,12 @@ func phaseAfter(part string, status model.Status) ItemPhase {
 	return PhasePending
 }
 
+// sortedIDs returns the sorted ids of the live step records: archived records
+// and nil records never fire.
 func sortedIDs(steps map[string]*state.StepRecord) []string {
 	ids := make([]string, 0, len(steps))
-	for id := range steps {
-		if !state.Archived(id) {
+	for id, r := range steps {
+		if r != nil && !state.Archived(id) {
 			ids = append(ids, id)
 		}
 	}
@@ -541,8 +521,11 @@ func itemOf(run *state.RunState, task model.TaskID) *state.ItemState {
 // finished record.
 func Apply(run *state.RunState, rec *state.StepRecord, rep *report.Report, cfg *config.Config, files []string) []state.LedgerEvent {
 	c := &applyCtx{run: run, rec: rec, rep: rep, cfg: cfg, files: files}
-	applyRunLevel(c)
 	task, part, ok := stepPart(rec)
+	if IsFinalReview(rec.ID) || (ok && part == "review") {
+		defer c.findingsHook()
+	}
+	applyRunLevel(c)
 	if !ok {
 		return c.events
 	}
@@ -552,7 +535,7 @@ func Apply(run *state.RunState, rec *state.StepRecord, rep *report.Report, cfg *
 		c.log(state.KindNote, fmt.Sprintf("graph: status %q is not valid for %s", rec.Status, rec.ID))
 		return c.events
 	}
-	c.fire(ev)
+	c.step(string(ev))
 	return c.events
 }
 
@@ -578,10 +561,18 @@ func applyRunLevel(c *applyCtx) {
 			c.run.MinorFindings = slices.DeleteFunc(slices.Clone(c.run.MinorFindings), func(p string) bool {
 				return slices.Contains(c.rec.Inputs, p)
 			})
+			// A legacy minor (recovery, S17.8) has no wave entry, so
+			// recordFindings never closes it: it closes with its report.
+			for i := range c.run.Findings {
+				f := &c.run.Findings[i]
+				if f.State == state.FindingOpen && f.ID == f.Report+"#legacy" && slices.Contains(c.rec.Inputs, f.Report) {
+					f.State = state.FindingFixed
+				}
+			}
 		}
 	case IsFinalReview(id):
 		// pass is included so Apply stays total: report.Validate refuses
-		// pass with findings, so done never delivers that case today.
+		// pass with findings, so done never delivers that case.
 		switch c.rec.Status {
 		case model.StatusPass, model.StatusPassMinor, model.StatusFail:
 			c.recordMinor()
@@ -603,47 +594,11 @@ func applyRunLevel(c *applyCtx) {
 func Promote(run *state.RunState, task model.TaskID, reason string) []state.LedgerEvent {
 	c := &applyCtx{run: run, task: task, it: itemOf(run, task), reason: reason}
 	c.from = PhaseOf(run, task)
-	c.fire(EventPromote)
+	c.step(string(EventPromote))
 	return c.events
 }
 
-// deciderMoves are phase changes that Decide makes by emitting a step, with
-// no finished step to apply. The diagram draws them dashed; they are not
-// table rows.
-var deciderMoves = []struct {
-	From, To ItemPhase
-	Label    string
-}{
-	{PhasePending, PhaseImplementing, "dispatch: Decide emits the implement step"},
-	{PhaseImplementing, PhaseNeedsHuman, "context rounds over the cap: Decide emits human/context"},
-	{PhaseFixing, PhaseNeedsHuman, "cap hit again after guidance: Decide emits human/consultant"},
-}
-
-// ItemLifecycleD2 renders the lifecycle table as a D2 diagram.
+// ItemLifecycleD2 renders ItemChart as a D2 diagram, its phases unnested.
 func ItemLifecycleD2() string {
-	var b strings.Builder
-	b.WriteString("vars: {d2-config: {layout-engine: tala; pad: 10}}\n\ndirection: right\n\n")
-	for _, p := range ItemPhases() {
-		fmt.Fprintf(&b, "%q\n", string(p))
-	}
-	b.WriteString("\n")
-	for _, m := range deciderMoves {
-		fmt.Fprintf(&b, "%q -> %q: \"%s\" {style: {stroke-dash: 4}}\n", string(m.From), string(m.To), m.Label)
-	}
-	b.WriteString("\n")
-	for _, tr := range lifecycle {
-		label := string(tr.Event)
-		if tr.Guard.Name != "" {
-			label += "\\n[" + tr.Guard.Name + "]"
-		}
-		if len(tr.Actions) > 0 {
-			names := make([]string, len(tr.Actions))
-			for i, a := range tr.Actions {
-				names[i] = a.Name
-			}
-			label += "\\n/ " + strings.Join(names, ", ")
-		}
-		fmt.Fprintf(&b, "%q -> %q: \"%s\"\n", string(tr.From), string(tr.To), label)
-	}
-	return b.String()
+	return chart.D2(flatItemChart())
 }

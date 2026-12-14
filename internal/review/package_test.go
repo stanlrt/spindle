@@ -577,3 +577,157 @@ func TestReviewPackageCommand(t *testing.T) {
 		})
 	}
 }
+
+// firstParentPackage builds a FirstParent package of base..head in repo.
+func firstParentPackage(t *testing.T, repo, base, head string) string {
+	t.Helper()
+	got, err := BuildPackage(context.Background(), openRepo(t, repo), PackageOptions{
+		Base: base, Head: head, Cap: 400, InstructionFiles: testNames, FirstParent: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildPackage: %v", err)
+	}
+	return got
+}
+
+func TestPackageFirstParentSkipsTrunk(t *testing.T) {
+	repo := newTestRepo(t)
+	fileIn(t, repo, "f.txt", "a\nb\nc\n")
+	commitAll(t, repo, "A")
+	testutil.RunGit(t, repo, "checkout", "-q", "-b", "feat")
+	fileIn(t, repo, "f.txt", "a\nFEAT\nc\n")
+	commitAll(t, repo, "B")
+	gates := testutil.RunGit(t, repo, "rev-parse", "HEAD")
+	testutil.RunGit(t, repo, "checkout", "-q", "main")
+	fileIn(t, repo, "f.txt", "a\nTRUNK\nc\n")
+	fileIn(t, repo, "trunk_only.txt", "TRUNK_ONLY_LINE\n")
+	commitAll(t, repo, "T")
+	testutil.RunGit(t, repo, "checkout", "-q", "feat")
+	cmd := exec.Command("git", "merge", "-q", "main", "-m", "M")
+	cmd.Dir = repo
+	if err := cmd.Run(); err == nil {
+		t.Fatal("merge: want a conflict")
+	}
+	fileIn(t, repo, "f.txt", "a\nRESOLVED\nc\n")
+	commitAll(t, repo, "M")
+
+	pkg := firstParentPackage(t, repo, gates, "HEAD")
+	mustHave(t, pkg, "# First-parent commits only")
+	mustHave(t, pkg, "### merge ")
+	mustLine(t, pkg, "+RESOLVED")
+	mustLine(t, pkg, "diff --git a/f.txt b/f.txt")
+	mustLack(t, pkg, "trunk_only.txt")
+	mustLack(t, pkg, "TRUNK_ONLY_LINE")
+
+	// The plain tree diff of the same range shows the trunk commit.
+	plain, err := BuildPackage(context.Background(), openRepo(t, repo), PackageOptions{
+		Base: gates, Head: "HEAD", Cap: 400, InstructionFiles: testNames,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustHave(t, plain, "trunk_only.txt")
+}
+
+func TestPackageFirstParentLinear(t *testing.T) {
+	repo := newTestRepo(t)
+	fileIn(t, repo, "AGENTS.md", "# Root rules\nROOT_RULE: keep functions small.\n")
+	fileIn(t, repo, "one.txt", "one\n")
+	fileIn(t, repo, "two.txt", "two\n")
+	commitAll(t, repo, "A")
+	base := testutil.RunGit(t, repo, "rev-parse", "HEAD")
+	fileIn(t, repo, "one.txt", "ONE_EDIT\n")
+	commitAll(t, repo, "B")
+	fileIn(t, repo, "two.txt", "TWO_EDIT\n")
+	commitAll(t, repo, "C")
+
+	pkg := firstParentPackage(t, repo, base, "HEAD")
+	b := lineNo(pkg, "+ONE_EDIT")
+	c := lineNo(pkg, "+TWO_EDIT")
+	if b == 0 || c == 0 || b > c {
+		t.Fatalf("want both commits, oldest first (lines %d, %d):\n%s", b, c, pkg)
+	}
+	if n := strings.Count(pkg, "### commit "); n != 4 {
+		t.Errorf("want 2 commit headings in each of stat and diff, got %d:\n%s", n, pkg)
+	}
+	mustHave(t, pkg, "ROOT_RULE")
+	mustLack(t, pkg, "### working tree")
+
+	// A tree equal to HEAD's tree holds no uncommitted edit: no segment.
+	headTree := testutil.RunGit(t, repo, "rev-parse", "HEAD^{tree}")
+	mustLack(t, firstParentPackage(t, repo, base, headTree), "### working tree")
+
+	// A tree head adds the uncommitted working-tree edits after the commits.
+	fileIn(t, repo, "one.txt", "WORKTREE_EDIT\n")
+	testutil.RunGit(t, repo, "add", "-A")
+	tree := testutil.RunGit(t, repo, "write-tree")
+	pkg = firstParentPackage(t, repo, base, tree)
+	w := lineNo(pkg, "+WORKTREE_EDIT")
+	if w == 0 || w < lineNo(pkg, "+TWO_EDIT") {
+		t.Fatalf("want the working-tree edit after the commits (line %d):\n%s", w, pkg)
+	}
+	mustHave(t, pkg, "### working tree (uncommitted)")
+
+	// Nothing since base: no segments, no error.
+	pkg = firstParentPackage(t, repo, "HEAD", "HEAD")
+	mustLack(t, pkg, "### commit")
+}
+
+func TestPackageRemergeVersion(t *testing.T) {
+	for v, want := range map[string]bool{
+		"git version 2.36.0":                 true,
+		"git version 2.43.0":                 true,
+		"git version 3.0.1":                  true,
+		"git version 2.39.3 (Apple Git-146)": true,
+		"git version 2.35.8":                 false,
+		"git version 1.9.0":                  false,
+		"git version x":                      false,
+		"":                                   false,
+	} {
+		if got := remergeSupported(v); got != want {
+			t.Errorf("remergeSupported(%q) = %v, want %v", v, got, want)
+		}
+	}
+}
+
+// A first-parent range mixing a merge with plain commits shows the merge's
+// conflict resolution and each plain commit, and no trunk line.
+func TestPackageFirstParentMixesMergeAndCommits(t *testing.T) {
+	repo := newTestRepo(t)
+	fileIn(t, repo, "f.txt", "a\nb\nc\n")
+	commitAll(t, repo, "A")
+	testutil.RunGit(t, repo, "checkout", "-q", "-b", "feat")
+	fileIn(t, repo, "f.txt", "a\nFEAT\nc\n")
+	commitAll(t, repo, "B")
+	gates := testutil.RunGit(t, repo, "rev-parse", "HEAD")
+	testutil.RunGit(t, repo, "checkout", "-q", "main")
+	fileIn(t, repo, "f.txt", "a\nTRUNK\nc\n")
+	fileIn(t, repo, "trunk_only.txt", "TRUNK_ONLY_LINE\n")
+	commitAll(t, repo, "T")
+	testutil.RunGit(t, repo, "checkout", "-q", "feat")
+	cmd := exec.Command("git", "merge", "-q", "main", "-m", "M")
+	cmd.Dir = repo
+	if err := cmd.Run(); err == nil {
+		t.Fatal("merge: want a conflict")
+	}
+	fileIn(t, repo, "f.txt", "a\nRESOLVED\nc\n")
+	commitAll(t, repo, "M")
+	fileIn(t, repo, "plain.txt", "PLAIN_COMMIT\n")
+	commitAll(t, repo, "P")
+
+	pkg := firstParentPackage(t, repo, gates, "HEAD")
+	mustHave(t, pkg, "### merge ")
+	mustLine(t, pkg, "+RESOLVED")
+	mustLine(t, pkg, "+PLAIN_COMMIT")
+	mustLack(t, pkg, "TRUNK_ONLY_LINE")
+}
+
+// The version error of a merge range names the needed git and the one found.
+func TestPackageRemergeVersionError(t *testing.T) {
+	if err := remergeVersionErr("git version 2.35.8"); err == nil || !strings.Contains(err.Error(), `found "git version 2.35.8"`) {
+		t.Errorf("error = %v, want the found version named", err)
+	}
+	if err := remergeVersionErr("git version 2.36.0"); err != nil {
+		t.Errorf("supported version: %v", err)
+	}
+}

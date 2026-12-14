@@ -52,6 +52,16 @@ var ErrNoRun = state.ErrNoRun
 type Options struct {
 	Now  func() time.Time
 	Warn io.Writer
+	// crashAfterEffects is a test hook: a pass returns an error right after
+	// it ran a Decide call's effects, before anything saves them.
+	crashAfterEffects bool
+	// testEffects is a test hook: its effects are appended to those of the
+	// i-th Decide call of a locked pass, after the chart's own effects.
+	testEffects func(i int) []graph.RunEffect
+	// dispatchBlock makes a read-only pass count the dispatch block of each
+	// issued step no agent started (F47): only spindle check sets it, so
+	// wait, reprint and check-ask never write a block counter.
+	dispatchBlock bool
 }
 
 func (o Options) now() time.Time {
@@ -88,6 +98,39 @@ type pass struct {
 	pendMetrics []*state.StepRecord
 	workers     int
 	workersN    bool
+
+	// keyN counts the ledger keys taken under the current Chart.Pass;
+	// keyUsed is set when one was taken since the last save. passCounted is
+	// set once a save of this pass moved Chart.Pass on; finalSave marks the
+	// pass's last save (markRunning's). adopted is set when an effect
+	// adopted a new plan version.
+	keyN        int
+	keyUsed     bool
+	passCounted bool
+	finalSave   bool
+	adopted     bool
+	// slotBase is the key an effect reserved for the lines of the helpers
+	// it calls; slotJ counts those lines (<slotBase>.<j>).
+	slotBase string
+	slotJ    int
+	// questions maps a human step to the engine question an effect wrote
+	// for an attempt whose record does not run yet; save binds it.
+	questions map[string]questionBind
+	// scopeTrees caches scopeTree results; emptyTree is git's empty tree.
+	scopeTrees map[string]string
+	emptyTree  string
+	// adoptedCache caches adoptedPlan for one plan state (version, path, hash
+	// and mode), so a pass reads the adopted text, and runs its git
+	// lookups, once.
+	adoptedCache *adoptedText
+}
+
+// adoptedText is a cached adoptedPlan result and the plan state it holds for.
+type adoptedText struct {
+	key  string
+	name string
+	src  []byte
+	err  error
 }
 
 // openPass opens the active run. With mark it takes the engine lock before
@@ -138,11 +181,17 @@ func (p *pass) load() error {
 	return nil
 }
 
-// loadPlan parses and validates the live plan file. Problems go to p.errs and
-// the plan stays nil on a parse error.
+// loadPlan parses and validates the adopted plan (adoptedPlan; S17.8). Its
+// problems go to p.errs and the plan stays nil on a parse error. The live
+// file's own problems are PlanFacts.LiveErrs (planFacts).
 func (p *pass) loadPlan() {
 	p.plan, p.errs = nil, nil
-	pl, err := plan.ParseFile(p.rs.PlanPath)
+	name, src, err := p.adoptedPlan()
+	if err != nil {
+		p.errs = []error{fmt.Errorf("read plan: %w", err)}
+		return
+	}
+	pl, err := plan.Parse(name, src)
 	if err != nil {
 		p.errs = []error{err}
 		return
@@ -152,6 +201,44 @@ func (p *pass) loadPlan() {
 	}
 	derive(pl, p.cfg)
 	p.plan = pl
+}
+
+// adoptedPlan returns the name and text of the adopted plan: the copy of the
+// current plan version, or, when that copy is missing (a hand-made run), the
+// first of the live file, the plan file at HEAD and at BaseCommit whose hash
+// is the adopted hash, else the live file (planFacts then sets
+// PlanFacts.AdoptedUnknown, S17.8). So a live edit made before the first pass
+// of such a run is still an edit, not the adopted plan. The result is cached
+// for the plan state it was found for.
+func (p *pass) adoptedPlan() (string, []byte, error) {
+	key := fmt.Sprintf("%d\x00%s\x00%s\x00%s", p.rs.PlanVersion, p.rs.PlanPath, p.rs.PlanHash, p.rs.Mode)
+	if a := p.adoptedCache; a != nil && a.key == key {
+		return a.name, a.src, a.err
+	}
+	name, src, err := p.findAdopted()
+	p.adoptedCache = &adoptedText{key: key, name: name, src: src, err: err}
+	return name, src, err
+}
+
+// findAdopted searches the adopted text for adoptedPlan.
+func (p *pass) findAdopted() (string, []byte, error) {
+	cp := p.planCopyBefore(p.rs.PlanVersion)
+	if b, err := os.ReadFile(cp); err == nil {
+		return cp, b, nil
+	}
+	live, err := os.ReadFile(p.rs.PlanPath)
+	if err != nil || hashText(live) == p.rs.PlanHash {
+		return p.rs.PlanPath, live, err
+	}
+	if rel, err := filepath.Rel(p.root, p.rs.PlanPath); err == nil && !pathclass.Escapes(rel) {
+		for _, rev := range []string{"HEAD", p.rs.BaseCommit} {
+			b, err := p.repo.Run(p.ctx, nil, "show", rev+":"+filepath.ToSlash(rel))
+			if err == nil && hashText(b) == p.rs.PlanHash {
+				return p.rs.PlanPath, b, nil
+			}
+		}
+	}
+	return p.rs.PlanPath, live, nil
 }
 
 // derive adds the data-migration risk tag to a leaf that declares a schema
@@ -179,10 +266,28 @@ func (p *pass) stamp() time.Time {
 	return t
 }
 
+// warn prints a warning to Options.Warn; a nil Warn discards it (Options).
+func (p *pass) warn(format string, args ...any) {
+	if p.o.Warn == nil {
+		return
+	}
+	fmt.Fprintf(p.o.Warn, "spindle: warning: "+format+"\n", args...)
+}
+
 func (p *pass) save() error {
 	if !p.mark {
 		return nil
 	}
+	// Chart.Pass moves on once per pass, at its last save, and also at an
+	// earlier save that follows keyed effects, so no key is used under two
+	// meanings. A save before any effect (the one before Decide) keeps it,
+	// so a pass replayed after a crash reuses the same keys (S17.8).
+	if c := p.rs.Chart; c != nil && (p.keyUsed || (p.finalSave && !p.passCounted)) {
+		c.Pass++
+		p.keyN, p.keyUsed, p.passCounted = 0, false, true
+	}
+	p.bindQuestions()
+	p.rs.Writer = binaryVersion()
 	return p.store.Update(func(cur *state.RunState) error {
 		v := cur.Version
 		*cur = *p.rs
@@ -192,6 +297,13 @@ func (p *pass) save() error {
 }
 
 func (p *pass) ledger(ev state.LedgerEvent) {
+	// A helper an effect calls (orphan notes, commit, chase end) writes its
+	// lines under the key the effect reserved for them, so a replay skips
+	// them.
+	if ev.Key == "" && p.slotBase != "" {
+		p.slotJ++
+		ev.Key = fmt.Sprintf("%s.%d", p.slotBase, p.slotJ)
+	}
 	if ev.Time.IsZero() {
 		ev.Time = p.stamp()
 	}
@@ -238,16 +350,18 @@ func lit(paths []string) []string {
 }
 
 // planHash is the hex sha256 of the plan with every checked box unchecked.
-var checkboxRE = regexp.MustCompile(`(?m)^(\s*[-*+] )\[[xX]\]`)
-
 func planHash(path string) (string, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
 	}
-	b = checkboxRE.ReplaceAll(b, []byte("${1}[ ]"))
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:]), nil
+	return hashText(b), nil
+}
+
+// hashText is the plan hash of a plan text.
+func hashText(b []byte) string {
+	sum := sha256.Sum256([]byte(plan.UncheckBoxes(string(b))))
+	return hex.EncodeToString(sum[:])
 }
 
 // leaf returns the plan task of a task id, or nil.
@@ -545,6 +659,11 @@ func (p *pass) collect(all []jobs.Job) error {
 // records its metrics.
 func (p *pass) finishRecord(rec *state.StepRecord, rep *report.Report) {
 	p.rs.Steps[rec.ID] = rec
+	// A new done record fires step-done whatever its end time: a frozen clock
+	// can give a re-run the end time of the record it replaces.
+	if c := p.rs.Chart; c != nil {
+		delete(c.Seen.Done, rec.ID)
+	}
 	var files []string
 	if graph.IsTaskStep(rec.ID) {
 		if t := p.leaf(rec.Task); t != nil {
@@ -552,6 +671,7 @@ func (p *pass) finishRecord(rec *state.StepRecord, rep *report.Report) {
 		}
 	}
 	p.ledgers(graph.Apply(p.rs, rec, rep, p.cfg, files))
+	p.ledgers(graph.ApplyParent(p.rs, rec, p.cfg))
 	p.metric(rec)
 }
 
@@ -672,17 +792,29 @@ func (p *pass) facts() (graph.Input, error) {
 	}
 	in := graph.Input{Run: p.rs, Plan: p.plan, Cfg: p.cfg, Now: p.now, PlanErrors: p.errs,
 		Stale: map[string]bool{}, JobAlive: map[string]bool{}, JobStale: map[string]bool{},
-		JobState: map[string]string{}, InfraExits: map[string]int{}}
+		JobState: map[string]string{}, InfraExits: map[string]int{}, ScopeTrees: map[string]string{},
+		PlanFacts: p.planFacts()}
 	for id, r := range p.rs.Steps {
 		if r.State != state.StepDone || r.Tree == "" || state.Archived(id) || !stampedStep(id) {
 			continue
 		}
-		s, err := stamp.Stale(p.ctx, p.repo, stamp.Stamp{Tree: r.Tree, Scope: p.stampScope(r.Scope)}, tree)
+		scope := p.stampScope(r.Scope)
+		s, err := stamp.Stale(p.ctx, p.repo, stamp.Stamp{Tree: r.Tree, Scope: scope}, tree)
 		if err != nil {
 			return in, err
 		}
 		in.Stale[id] = s
+		st, err := p.scopeTree(r.Tree, scope)
+		if err != nil {
+			return in, err
+		}
+		in.ScopeTrees[id] = st
 	}
+	headCommit, err := p.repo.Git(p.ctx, "rev-parse", "HEAD")
+	if err != nil {
+		return in, err
+	}
+	in.Head = headCommit
 	names, err := p.repo.DiffNames(p.ctx, p.rs.BaseCommit, tree)
 	if err != nil {
 		return in, err
@@ -772,25 +904,37 @@ func (p *pass) isPlanFile(rel string) bool {
 	return err == nil && h == p.rs.PlanHash
 }
 
-// drift detects a plan changed outside the engine.
-func (p *pass) drift() error {
-	h, err := planHash(p.rs.PlanPath)
-	if err != nil || h == p.rs.PlanHash {
+// recoverChart rebuilds the chart of a run that has none (S17.8): it runs
+// right after the load, before job collection, so a result this pass
+// collects or records is not in the recovered Seen and fires step-done.
+// Without an adopted plan Recover has nothing to read; Decide's prelude
+// answers then.
+func (p *pass) recoverChart() error {
+	if p.rs.Chart != nil || p.plan == nil {
 		return nil
 	}
-	if err := p.adoptPlan(h); err != nil {
+	in, err := p.facts()
+	if err != nil {
 		return err
 	}
-	delete(p.rs.Steps, "size-check")
-	// A running plan review stays: the controller edits the plan before it
-	// reports "fixed".
-	if r := p.rs.Steps[graph.PlanReviewStep]; r == nil || r.State != state.StepRunning {
-		delete(p.rs.Steps, graph.PlanReviewStep)
+	p.rs.Chart = graph.Recover(in)
+	return nil
+}
+
+// chartPass runs one chart pass without activities (graph.ChartPass) on the
+// same Input as next, runs its effects and saves, moving Chart.Pass on.
+// done calls it after it recorded a result, so a replan's or a plan-review
+// fix's adoption, archiving and ledger lines land within done (S17.8).
+func (p *pass) chartPass() error {
+	in, err := p.facts()
+	if err != nil {
+		return err
 	}
-	delete(p.rs.Steps, "batches")
-	p.rs.Batches = nil
-	p.ledger(state.LedgerEvent{Kind: state.KindPlanDrift, Text: fmt.Sprintf("plan changed; now version %d", p.rs.PlanVersion)})
-	p.loadPlan()
+	d := graph.ChartPass(in)
+	if err := p.runEffects(d.Effects); err != nil {
+		return err
+	}
+	p.finalSave = true
 	return p.save()
 }
 
@@ -850,7 +994,10 @@ func runPass(ctx context.Context, root string, o Options, mark bool) (graph.Deci
 	if p.rs.Finished != nil {
 		return graph.Decision{Done: true, Phase: graph.RunFinished}, nil
 	}
-	if err := p.drift(); err != nil {
+	// Dispatch facts land before the first facts() call; a locked pass
+	// persists them at the save after collect.
+	p.readDispatch()
+	if err := p.recoverChart(); err != nil {
 		return graph.Decision{}, err
 	}
 	if p.mark {
@@ -879,6 +1026,33 @@ func runPass(ctx context.Context, root string, o Options, mark bool) (graph.Deci
 		d = graph.Decide(in)
 		if !p.mark {
 			break
+		}
+		// Effects run before any save (S17.8). After an adoption the plan is
+		// reloaded and Decide runs again, so no step is marked running on
+		// the old plan (D34); only the last decision is printed.
+		if p.o.testEffects != nil {
+			d.Effects = append(d.Effects, p.o.testEffects(i)...)
+		}
+		p.adopted = false
+		if err := p.runEffects(d.Effects); err != nil {
+			// A rename that would replace a file needs a person: the run
+			// asks human/stuck instead of failing every next (S17.8).
+			if !errors.Is(err, errRenameCollision) {
+				return graph.Decision{}, err
+			}
+			if d, err = p.stuckOnEffect(d, err); err != nil {
+				return graph.Decision{}, err
+			}
+			break
+		}
+		if p.o.crashAfterEffects && len(d.Effects) > 0 {
+			return graph.Decision{}, errCrashAfterEffects
+		}
+		if p.adopted {
+			if i >= maxAutoLoops {
+				return graph.Decision{}, fmt.Errorf("engine: auto actions did not settle after %d loops", maxAutoLoops)
+			}
+			continue
 		}
 		var autos []graph.Action
 		for _, a := range d.Ready {
@@ -912,10 +1086,14 @@ func runPass(ctx context.Context, root string, o Options, mark bool) (graph.Deci
 	// Writer admission runs in check too, so check sees what next marks.
 	graph.HoldWriters(&d, p.rs, p.cfg.WritersCap())
 	if p.mark {
+		p.finalSave = true
 		if err := p.markRunning(&d); err != nil {
 			return graph.Decision{}, err
 		}
 		p.writeStatus(&d, p.liveSteps(all))
+	}
+	if !mark && o.dispatchBlock {
+		d.Undispatched = p.dispatchBlocks(&d)
 	}
 	return d, nil
 }

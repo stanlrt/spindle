@@ -2,10 +2,10 @@ package graph
 
 import (
 	"fmt"
+	"maps"
 	"runtime"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -23,6 +23,14 @@ const PlanCommitStep = "plan-commit"
 // PlanReviewStep is the plan review step id.
 const PlanReviewStep = "plan-review"
 
+// The ids of the front auto steps and the finish step. The engine spells the
+// same ids (record.go, ask.go, auto.go), so they are exported.
+const (
+	StepSizeCheck = "size-check"
+	StepBatches   = "batches"
+	StepFinish    = "finish"
+)
+
 var (
 	writerStatuses = []model.Status{model.StatusDone, model.StatusDoneWithConcerns, model.StatusBlockedContext,
 		model.StatusBlockedReasoning, model.StatusBlockedDesign, model.StatusNeedsContext}
@@ -35,43 +43,6 @@ var (
 	stoppedOrAnswered = []model.Status{model.StatusStopped, model.StatusAnswered}
 )
 
-// Decide returns the steps that are ready now and, when none is ready, what
-// the run waits for. It never returns an empty decision for an unfinished
-// run: it falls back to a human/stuck step.
-func Decide(in Input) Decision {
-	w := &walker{in: in, seen: map[string]bool{}, phase: RunPlanning, quick: in.Run != nil && in.Run.Mode == "quick"}
-	if in.Run == nil || in.Cfg == nil {
-		w.emit(w.humanAction(HumanStuckStep, "the engine gave Decide no run or config"))
-		return w.result()
-	}
-	if in.Run.Finished != nil || w.isDone("finish") {
-		p := w.progress()
-		p.Done = p.Total
-		return Decision{Done: true, Phase: RunFinished, Progress: p}
-	}
-	w.control()
-	w.questions()
-	if msg, failed := in.Run.AutoFailures[PlanCommitStep]; failed {
-		w.emit(w.humanAction(HumanAutoStep(PlanCommitStep), "committing the plan folder failed: "+msg))
-		return w.result()
-	}
-	if len(in.PlanErrors) > 0 {
-		msgs := make([]string, len(in.PlanErrors))
-		for i, e := range in.PlanErrors {
-			msgs[i] = e.Error()
-		}
-		w.emit(w.humanAction(HumanPlanErrorsStep, "plan errors: "+strings.Join(msgs, "; ")))
-		return w.result()
-	}
-	if in.Plan == nil {
-		w.emit(w.humanAction(HumanStuckStep, "the engine gave Decide no plan"))
-		return w.result()
-	}
-	w.files = allFiles(in.Plan)
-	w.main()
-	return w.result()
-}
-
 // walker accumulates the decision.
 type walker struct {
 	in      Input
@@ -80,11 +51,9 @@ type walker struct {
 	seen    map[string]bool
 	files   []string
 	quick   bool
-	// phase is the stage of the earliest main-path rule not yet met.
-	phase RunPhase
 	// queued lists command steps waiting on a queued job, for the alert.
 	queued []Alert
-	// held maps files to the work holding them, set by scheduleLeaves.
+	// held maps files to the work holding them, set by runCtx.schedule.
 	held map[string][]holder
 	// jobLines holds the facts behind command steps' wait lines.
 	jobLines []JobLine
@@ -100,7 +69,7 @@ func (w *walker) result() Decision {
 		// that nothing in flight can release: never wait forever on holds.
 		w.emit(w.humanAction(HumanStuckStep, "no step is ready and nothing is running; blocked by: "+strings.Join(w.waiting, "; ")))
 	}
-	d := Decision{Ready: w.ready, Waiting: w.waiting, Phase: w.phase, Alert: w.alert(), Progress: w.progress(), JobLines: w.jobLines}
+	d := Decision{Ready: w.ready, Waiting: w.waiting, Phase: RunPlanning, Alert: w.alert(), Progress: w.progress(), JobLines: w.jobLines}
 	if len(d.Ready) > 0 {
 		d.Waiting = nil
 	}
@@ -444,17 +413,22 @@ func RunLine(step string, shell []string, cmd string) string {
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
+// shellWord returns s as one shell word: as is when it is not empty and holds
+// only plain runes, else single-quoted.
+func shellWord(s string) string {
+	if s != "" && strings.IndexFunc(s, func(r rune) bool { return !isPlainShellRune(r) }) < 0 {
+		return s
+	}
+	return shellQuote(s)
+}
+
 // shellLine renders a command step's argv for `spindle run --`: each shell
 // word as is when it holds only [A-Za-z0-9_./=:-], else single-quoted; the
 // command always single-quoted.
 func shellLine(shell []string, cmd string) string {
 	words := make([]string, 0, len(shell)+1)
 	for _, s := range shell {
-		if s != "" && strings.IndexFunc(s, func(r rune) bool { return !isPlainShellRune(r) }) < 0 {
-			words = append(words, s)
-		} else {
-			words = append(words, shellQuote(s))
-		}
+		words = append(words, shellWord(s))
 	}
 	return strings.Join(append(words, shellQuote(cmd)), " ")
 }
@@ -480,7 +454,7 @@ func allFiles(p *plan.Plan) []string {
 	return slices.Compact(out)
 }
 
-// control is rule 1: jobs and agent steps that need a stop or a chase.
+// control lists the jobs and agent steps that need a stop or a chase.
 func (w *walker) control() {
 	in := w.in
 	for _, j := range in.Jobs {
@@ -514,62 +488,6 @@ func (w *walker) control() {
 	}
 }
 
-// main runs rules 3 to 10.
-func (w *walker) main() {
-	if !w.sizeCheck() || !w.planReview() || !w.batchesStep() {
-		return
-	}
-	w.phase = RunTasks
-	if !w.tasks() {
-		return
-	}
-	w.finalStage()
-}
-
-// sizeCheck is rule 3. It reports whether the run may continue.
-func (w *walker) sizeCheck() bool {
-	in := w.in
-	if !w.isDone("size-check") {
-		w.emit(w.auto("size-check", "size-check", ""))
-		return false
-	}
-	replan := func(id model.TaskID, reasons []string) {
-		a := w.agent(TaskStep(id, "replan"), model.RoleController, id, nil, 0, []model.Status{model.StatusReplanned})
-		a.Step.Reason = strings.Join(reasons, "; ")
-		w.emit(a)
-	}
-	if w.quick {
-		if v := in.QuickCheck; v != nil && !v.OK {
-			if leaves := in.Plan.Leaves(); len(leaves) > 0 {
-				replan(leaves[0], v.Reasons)
-				return false
-			}
-		}
-		return true
-	}
-	ok := true
-	for _, id := range in.Plan.Leaves() {
-		if v, has := in.LeafChecks[id]; has && !v.OK {
-			replan(id, v.Reasons)
-			ok = false
-		}
-	}
-	return ok
-}
-
-// planReview is rule 4.
-func (w *walker) planReview() bool {
-	if w.planReviewPassed() {
-		return true
-	}
-	if r := w.rec(PlanReviewStep); r != nil && r.State == state.StepDone && r.Status == model.StatusNeedsHuman {
-		w.emit(w.humanAction(HumanPlanReviewStep, "the plan reviewer needs a human decision"))
-		return false
-	}
-	w.emit(w.agent(PlanReviewStep, model.RolePlanReviewer, "", w.files, 0, planReviewStatus))
-	return false
-}
-
 // planReviewPassed reports that the plan review is finished: it passed, it
 // fixed the plan on its second round, or a human decided after it.
 func (w *walker) planReviewPassed() bool {
@@ -591,37 +509,9 @@ func (w *walker) planReviewPassed() bool {
 
 func (w *walker) humanAction(id, reason string) Action { return Action{Step: w.human(id, reason)} }
 
-// batchesStep is rule 5.
-func (w *walker) batchesStep() bool {
-	if !w.isDone("batches") {
-		w.emit(w.auto("batches", "batches", ""))
-		return false
-	}
-	return true
-}
-
 func (w *walker) committed(id model.TaskID) bool {
 	it := w.in.Run.Items[id]
 	return it != nil && it.Committed
-}
-
-// tasks runs rules 6 and 7. It reports whether every task is done.
-func (w *walker) tasks() bool {
-	w.scheduleLeaves()
-	all := true
-	for _, id := range w.in.Plan.Order {
-		if t := w.in.Plan.Tasks[id]; t.Parent == "" && !w.taskDone(t) {
-			all = false
-		}
-	}
-	return all
-}
-
-func (w *walker) taskDone(t *plan.Task) bool {
-	if len(t.Children) == 0 {
-		return w.committed(t.ID)
-	}
-	return w.parentDone(t)
 }
 
 // leafFiles returns the files of every leaf under t.
@@ -637,85 +527,6 @@ func (w *walker) leafFiles(t *plan.Task) []string {
 	return slices.Compact(out)
 }
 
-// parentDone is rule 7 for one parent. It evaluates every child first so
-// sibling parents progress together.
-func (w *walker) parentDone(p *plan.Task) bool {
-	all := true
-	for _, c := range p.Children {
-		if t := w.in.Plan.Tasks[c]; t == nil || !w.taskDone(t) {
-			all = false
-		}
-	}
-	if !all {
-		return false
-	}
-	if p.IntegrationTest == "" {
-		return true
-	}
-	pre := ParentStepPrefix(p.ID)
-	if w.finalStarted() && w.parentCheckSettled(p) {
-		// The final reviews and gates own the files from here on: a final
-		// wave that edits them must not re-run the parent's check.
-		return true
-	}
-	if h := w.rec(HumanTaskStep("parent", p.ID)); h != nil && h.Accept && h.State == state.StepDone && h.Status == model.StatusAnswered {
-		if r := w.rec(pre + "check"); r != nil && h.Ended.After(r.Ended) {
-			return true // the human accepted the failing check
-		}
-	}
-	nfix := 0
-	for w.rec(fmt.Sprintf("%sfix-%d", pre, nfix+1)) != nil {
-		nfix++
-	}
-	var lastFix *state.StepRecord
-	if nfix > 0 {
-		lastFix = w.rec(fmt.Sprintf("%sfix-%d", pre, nfix))
-	}
-	r := w.rec(pre + "check")
-	fixStep := func(n int) Action {
-		a := w.agent(fmt.Sprintf("%sfix-%d", pre, n), model.RoleFixer, p.ID, w.leafFiles(p), 0, writerStatuses)
-		a.Scope = w.leafFiles(p)
-		if r != nil && r.Status == model.StatusFail {
-			a.Inputs = w.logInputs(r)
-		}
-		return a
-	}
-	if lastFix != nil && lastFix.State == state.StepRunning {
-		w.emit(fixStep(nfix))
-		return false
-	}
-	check := w.command(pre+"check", p.ID, p.IntegrationTest)
-	if r == nil || r.State != state.StepDone || w.in.Stale[r.ID] || (lastFix != nil && lastFix.Ended.After(r.Ended)) {
-		w.emit(check)
-		return false
-	}
-	switch {
-	case r.Status == model.StatusPass:
-		if nfix == 0 || w.isDone(pre+"commit") {
-			return true
-		}
-		w.emit(w.auto(pre+"commit", "commit", p.ID))
-	case r.Status == model.StatusFail:
-		after := time.Time{}
-		if lastFix != nil {
-			after = lastFix.Ended
-		}
-		if nfix+1 > w.in.Cfg.Thresholds.MaxFixRounds && !w.answeredAfter(HumanTaskStep("parent", p.ID), after) {
-			w.emit(w.humanAction(HumanTaskStep("parent", p.ID), fmt.Sprintf("parent %s check still fails after %d fixes", p.ID, nfix)))
-		} else {
-			scope := w.leafFiles(p)
-			if name, path := w.sharedFile(p.ID, scope, w.held); name != "" {
-				w.wait(fmt.Sprintf("parent-%s: waits for %s (shared file %s)", p.ID, name, path))
-			} else {
-				w.emit(fixStep(nfix + 1))
-			}
-		}
-	default:
-		w.emit(check)
-	}
-	return false
-}
-
 // superseded reports a record that a later writer finished after.
 func superseded(r, writer *state.StepRecord) bool { return writer.Ended.After(r.Ended) }
 
@@ -726,71 +537,6 @@ func (w *walker) item(id model.TaskID, t *plan.Task) state.ItemState {
 		return *it
 	}
 	return state.ItemState{Tier: StartTier(w.in.Cfg, t)}
-}
-
-// leaf is rule 6 for one leaf.
-func (w *walker) leaf(id model.TaskID, t *plan.Task) {
-	it := w.item(id, t)
-	if it.Committed {
-		return
-	}
-	pre := TaskStepPrefix(id)
-	if it.Replan != "" {
-		a := w.agent(pre+"replan", model.RoleController, id, nil, 0, []model.Status{model.StatusReplanned})
-		a.Step.Reason = it.Replan
-		w.emit(a)
-		return
-	}
-	inFlight := false
-	for _, sid := range sortedIDs(w.in.Run.Steps) {
-		if r := w.in.Run.Steps[sid]; strings.HasPrefix(sid, pre) && r.State == state.StepRunning && r.Kind != model.StepKindCommand {
-			w.wait(sid + ": running")
-			inFlight = true
-		}
-	}
-	if inFlight {
-		return
-	}
-
-	wr := w.latestWriter(pre)
-	cons := w.rec(pre + "consultant")
-	if cons != nil && cons.State == state.StepDone && (wr == nil || !wr.Ended.After(cons.Ended)) {
-		if w.consultantResult(id, t, it, cons) {
-			return
-		}
-	}
-	if h := w.rec(HumanTaskStep("consultant", id)); wr != nil && h != nil && h.State == state.StepDone && h.Ended.After(wr.Ended) {
-		// A human answer after the cap hit acts as guidance: one more
-		// fresh writer with the answer as input.
-		w.emit(w.writerStep(pre+"implement", id, t, it, "", "", nonEmpty(h.Report)))
-		return
-	}
-	if wr == nil {
-		w.emit(w.writerStep(pre+"implement", id, t, it, "", "", nil))
-		return
-	}
-	failed := wr.Status
-	switch {
-	case failed == model.StatusDone || failed == model.StatusDoneWithConcerns:
-		w.checks(id, t, it, wr)
-	case failed == model.StatusBlockedReasoning:
-		if w.noRung(wr, t, it) {
-			w.capHit(id, t, nil, capHitAgain(id))
-		} else {
-			w.emit(w.writerStep(wr.ID, id, t, it, "", "", w.findings(id, wr)))
-		}
-	case failed == model.StatusBlockedDesign:
-		w.capHit(id, t, nil, "the writer reported a design block again after guidance on task "+string(id))
-	case failed == model.StatusBlockedContext || failed == model.StatusNeedsContext:
-		if it.ContextRounds > w.in.Cfg.Thresholds.MaxContextRounds {
-			h := w.rec(HumanTaskStep("context", id))
-			if h == nil || h.State != state.StepDone || h.Ended.Before(wr.Ended) {
-				w.emit(w.humanAction(HumanTaskStep("context", id), "the brief still lacks context after "+fmt.Sprint(it.ContextRounds)+" rounds"))
-				return
-			}
-		}
-		w.emit(w.writerStep(wr.ID, id, t, it, "", "add context to brief", w.findings(id, wr)))
-	}
 }
 
 // latestWriter returns the finished implement or fix record that ended last.
@@ -806,32 +552,6 @@ func (w *walker) latestWriter(pre string) *state.StepRecord {
 		}
 	}
 	return best
-}
-
-// consultantResult acts on a consultant record newer than the latest writer.
-// It reports whether it decided the leaf's next step.
-func (w *walker) consultantResult(id model.TaskID, t *plan.Task, it state.ItemState, cons *state.StepRecord) bool {
-	pre := TaskStepPrefix(id)
-	switch {
-	case cons.Status == model.StatusGuidance:
-		w.emit(w.writerStep(pre+"implement", id, t, it, "", "", []string{cons.Report}))
-	case cons.Status == model.StatusNeedsHuman:
-		hid := HumanTaskStep("consultant", id)
-		if h := w.rec(hid); h != nil && h.State == state.StepDone && !cons.Ended.After(h.Ended) {
-			w.emit(w.writerStep(pre+"implement", id, t, it, "", "", nonEmpty(cons.Report, h.Report)))
-		} else {
-			w.emit(w.humanAction(hid, "the plan consultant needs a human decision: "+cons.Report))
-		}
-	case cons.Status == model.StatusReplan:
-		// Apply normally set Replan before this; emit the replan step
-		// even when the flag is gone so the leaf never stalls.
-		a := w.agent(pre+"replan", model.RoleController, id, nil, 0, []model.Status{model.StatusReplanned})
-		a.Step.Reason = "consultant"
-		w.emit(a)
-	default:
-		return false
-	}
-	return true
 }
 
 func nonEmpty(paths ...string) []string {
@@ -870,25 +590,6 @@ func capHitAgain(id model.TaskID) string {
 	return "the writer hit its cap again after guidance on task " + string(id)
 }
 
-// capHit handles a spent ladder or round cap. The first hit goes to the
-// consultant; a hit after the consultant gave guidance, or after a human
-// answered, goes to the human, so the loop always needs the human.
-func (w *walker) capHit(id model.TaskID, t *plan.Task, inputs []string, again string) {
-	cons := w.rec(TaskStep(id, "consultant"))
-	h := w.rec(HumanTaskStep("consultant", id))
-	if (cons != nil && cons.State == state.StepDone && cons.Status == model.StatusGuidance) || (h != nil && h.State == state.StepDone) {
-		w.emit(w.humanAction(HumanTaskStep("consultant", id), again))
-		return
-	}
-	w.consultant(id, t, inputs)
-}
-
-func (w *walker) consultant(id model.TaskID, t *plan.Task, inputs []string) {
-	a := w.agent(TaskStep(id, "consultant"), model.RolePlanConsultant, id, t.Files, 0, consultantStatus)
-	a.Inputs = inputs
-	w.emit(a)
-}
-
 // noRung reports that the item has no ladder rung left for the writer.
 func (w *walker) noRung(wr *state.StepRecord, t *plan.Task, it state.ItemState) bool {
 	return it.Tier >= len(w.in.Cfg.Ladder(writerRole(wr.ID), t.Files))
@@ -906,54 +607,6 @@ func (w *walker) writerStep(sid string, id model.TaskID, t *plan.Task, it state.
 	a := w.agent(sid, writerRole(sid), id, t.Files, it.Tier, writerStatuses)
 	a.Step.Resume, a.Step.Reason, a.Inputs = resume, reason, inputs
 	return a
-}
-
-// checks continues a leaf whose latest writer finished: code check, review,
-// fix rounds and commit.
-func (w *walker) checks(id model.TaskID, t *plan.Task, it state.ItemState, wr *state.StepRecord) {
-	pre := TaskStepPrefix(id)
-	cc := w.rec(pre + "code-check")
-	if cc == nil || !w.current(cc.ID) || superseded(cc, wr) {
-		w.emit(w.command(pre+"code-check", id, t.Test))
-		return
-	}
-	if cc.Status == model.StatusFail {
-		w.fixRound(id, t, it, w.logInputs(cc))
-		return
-	}
-	if cc.Status != model.StatusPass {
-		w.emit(w.command(pre+"code-check", id, t.Test))
-		return
-	}
-	rv := w.rec(pre + "review")
-	if rv == nil || !w.current(rv.ID) || superseded(rv, wr) {
-		w.emit(w.agent(pre+"review", model.RoleTaskReviewer, id, t.Files, 0, reviewStatuses))
-		return
-	}
-	switch {
-	case rv.Status == model.StatusFail:
-		w.fixRound(id, t, it, []string{rv.Report})
-	case rv.Status == model.StatusPass || rv.Status == model.StatusPassMinor:
-		w.emit(w.auto(pre+"commit", "commit", id))
-	default:
-		w.emit(w.agent(pre+"review", model.RoleTaskReviewer, id, t.Files, 0, reviewStatuses))
-	}
-}
-
-// fixRound emits the next fix round, or the consultant when the ladder or the
-// round cap is spent.
-func (w *walker) fixRound(id model.TaskID, t *plan.Task, it state.ItemState, inputs []string) {
-	th := w.in.Cfg.Thresholds
-	if it.Tier >= len(w.in.Cfg.Ladder(model.RoleFixer, t.Files)) || it.Rounds > th.MaxFixRounds {
-		w.capHit(id, t, inputs, capHitAgain(id))
-		return
-	}
-	round := max(it.Rounds, 1)
-	resume := ""
-	if w.in.Cfg.Capabilities.Resume && it.LastWriter != "" && it.LastWriterTier == it.Tier && it.Rounds <= 2 {
-		resume = it.LastWriter
-	}
-	w.emit(w.writerStep(TaskFixStep(id, round), id, t, it, resume, "", inputs))
 }
 
 // lastFixEnd is the end time of the latest finished final fix wave.
@@ -1017,10 +670,10 @@ func (w *walker) answeredAfter(id string, t time.Time) bool {
 	return h != nil && h.State == state.StepDone && h.Status == model.StatusAnswered && h.Ended.After(t)
 }
 
-// finalStarted reports that the final stage has begun: a final review, a fix
-// wave or a gate has a live record.
-func (w *walker) finalStarted() bool {
-	for id := range w.in.Run.Steps {
+// runFinalStarted reports that the final stage has begun: a final review, a
+// fix wave or a gate has a live record in the run.
+func runFinalStarted(run *state.RunState) bool {
+	for id := range run.Steps {
 		if !state.Archived(id) && (strings.HasPrefix(id, FinalPrefix) || strings.HasPrefix(id, GatePrefix)) {
 			return true
 		}
@@ -1038,145 +691,14 @@ func (w *walker) finalCurrent(id string, fixEnd time.Time) bool {
 	return !(r.Status == model.StatusFail && fixEnd.After(r.Ended))
 }
 
-// finalStage runs rules 8 to 10.
-func (w *walker) finalStage() {
-	run := w.in.Run
-	w.phase = RunFinal
-	if id := FinalFixStep(strconv.Itoa(run.FixWaves + 1)); w.rec(id) != nil && w.rec(id).State == state.StepRunning {
-		if w.reviewsPassed() {
-			w.phase = RunGates // a gate failure started this wave
-		}
-		w.wait(id + ": running")
-		return
-	}
-	fixEnd := w.lastFixEnd()
-	var reviews []string
-	if !w.quick {
-		reviews = append(reviews, FinalReviewStep)
-	}
-	if pathclass.CodeChanged(w.in.BranchClasses, w.in.Cfg.DocsClasses()) {
-		reviews = append(reviews, FinalRefactorStep)
-	}
-	pending := false
-	var inputs []string
-	for _, id := range reviews {
-		if !w.finalCurrent(id, fixEnd) {
-			role := model.RoleFinalReviewer
-			if id == FinalRefactorStep {
-				role = model.RoleRefactorReviewer
-			}
-			a := w.agent(id, role, "", w.files, 0, reviewStatuses)
-			if len(run.MinorFindings) > 0 {
-				a.Inputs = slices.Clone(run.MinorFindings)
-			}
-			w.emit(a)
-			pending = true
-		} else if r := w.rec(id); r.Status == model.StatusFail {
-			inputs = append(inputs, r.Report)
-		}
-	}
-	if pending {
-		return
-	}
-	if len(inputs) > 0 || len(run.MinorFindings) > 0 {
-		w.wave(append(inputs, run.MinorFindings...), "")
-		return
-	}
-	// One commit holds every wave since the last final commit, done or
-	// blocked, once the re-reviews pass. It is named after the latest wave.
-	if waves := PendingWaves(run); len(waves) > 0 {
-		if w.reviewsPassed() {
-			w.phase = RunGates // the wave a gate failure started
-		}
-		last := waves[len(waves)-1]
-		w.emit(w.auto(FinalCommitStep(strings.TrimPrefix(last, FinalFixPrefix)), "commit", ""))
-		return
-	}
-
-	w.phase = RunGates
-	pending = false
-	var failed, noLog []string
-	failedAny := false
-	for _, g := range w.gates() {
-		id := GateStep(g.Name)
-		r := w.rec(id)
-		switch {
-		case w.finalCurrent(id, fixEnd) && r.Status == model.StatusPass:
-		case w.finalCurrent(id, fixEnd) && r.Status == model.StatusFail:
-			// A red gate always forms a wave, with or without a log.
-			in := w.logInputs(r)
-			if len(in) == 0 {
-				if r.Report != "" {
-					in = []string{r.Report}
-				} else {
-					in = []string{id}
-					noLog = append(noLog, id)
-				}
-			}
-			failed = append(failed, in...)
-			failedAny = true
-		default:
-			w.emit(w.command(id, "", g.Cmd))
-			pending = true
-		}
-	}
-	if pending {
-		return
-	}
-	if failedAny {
-		w.wave(failed, noLogReason(noLog))
-		return
-	}
-	w.phase = RunFinishing
-	if len(w.in.DirtyPaths) > 0 {
-		w.emit(w.humanAction(HumanStuckStep, "every check is green but the tree has uncommitted paths: "+strings.Join(w.in.DirtyPaths, ", ")))
-		return
-	}
-	w.emit(Action{Step: model.Step{ID: "finish", Kind: model.StepKindFinish,
-		Statuses: []model.Status{model.StatusMerged, model.StatusAbandoned}}})
-}
-
-// wave emits the next final fix wave with every open finding as input.
-func (w *walker) wave(inputs []string, reason string) {
-	run := w.in.Run
-	if run.FixWaves >= w.in.Cfg.Thresholds.MaxFixWaves && !w.answeredAfter(HumanFixWavesStep, w.lastFixEnd()) {
-		w.emit(w.humanAction(HumanFixWavesStep, fmt.Sprintf("%d fix waves did not converge", run.FixWaves)))
-		return
-	}
-	id := FinalFixStep(strconv.Itoa(run.FixWaves + 1))
-	if r := w.rec(id); r != nil && r.State == state.StepDone && !fixDone(r) {
-		if h := w.rec(HumanFixWavesStep); h == nil || h.State != state.StepDone || !h.Ended.After(r.Ended) {
-			w.emit(w.humanAction(HumanFixWavesStep, fmt.Sprintf("%s ended %s", id, r.Status)))
-			return
-		}
-	}
-	a := w.agent(id, model.RoleFixer, "", w.files, 0, writerStatuses)
-	a.Inputs = slices.Clone(inputs)
-	a.Step.Reason = reason
-	w.emit(a)
-}
-
 type gate struct{ Name, Cmd string }
 
 // gates lists the gates of the always class and of every class in the branch
 // diff, once per name.
 func (w *walker) gates() []gate {
-	classes := []string{"always"}
-	var branch []string
-	for c := range w.in.BranchClasses {
-		branch = append(branch, c)
-	}
-	sort.Strings(branch)
-	classes = append(classes, branch...)
 	var out []gate
-	seen := map[string]bool{}
-	for _, c := range classes {
-		for _, g := range w.in.Cfg.Gates[c] {
-			if !seen[g.Name] {
-				seen[g.Name] = true
-				out = append(out, gate{g.Name, g.Cmd})
-			}
-		}
+	for _, g := range classGates(w.in.Cfg, slices.Collect(maps.Keys(w.in.BranchClasses))) {
+		out = append(out, gate{g.Name, g.Cmd})
 	}
 	return out
 }
@@ -1209,9 +731,9 @@ func (w *walker) progress() Progress {
 			p.Done++
 		}
 	}
-	unit(w.isDone("size-check"))
+	unit(w.isDone(StepSizeCheck))
 	unit(w.planReviewPassed())
-	unit(w.isDone("batches"))
+	unit(w.isDone(StepBatches))
 	for _, id := range w.in.Plan.Leaves() {
 		pre := TaskStepPrefix(id)
 		committed := w.committed(id)
@@ -1239,7 +761,7 @@ func (w *walker) progress() Progress {
 	for _, g := range w.gates() {
 		unit(w.unitDone(GateStep(g.Name), []model.Status{model.StatusPass}))
 	}
-	unit(w.isDone("finish"))
+	unit(w.isDone(StepFinish))
 	return p
 }
 
@@ -1256,7 +778,7 @@ func (w *walker) parentCheckSettled(p *plan.Task) bool {
 // later fix round has changed under.
 func (w *walker) parentCheckPassed(p *plan.Task) bool {
 	pre := ParentStepPrefix(p.ID)
-	if w.finalStarted() && w.parentCheckSettled(p) {
+	if runFinalStarted(w.in.Run) && w.parentCheckSettled(p) {
 		return true
 	}
 	if !w.unitDone(pre+"check", []model.Status{model.StatusPass}) {
@@ -1292,54 +814,6 @@ func (w *walker) reviewsPassed() bool {
 		return false
 	}
 	return !pathclass.CodeChanged(w.in.BranchClasses, w.in.Cfg.DocsClasses()) || w.unitDone(FinalRefactorStep, passedStatuses)
-}
-
-// scheduleLeaves is rule 6: it visits the uncommitted leaves longest
-// remaining dependency chain first, then in plan order, so Ready keeps that
-// order. There is no batch barrier. A leaf without an implement record
-// starts once every leaf producing a symbol it consumes has committed and no
-// running work, running parent fix or earlier-started leaf holds a file it
-// declares. Once it has writer work (hasWork) it proceeds whatever happens to
-// its producers later.
-func (w *walker) scheduleLeaves() {
-	p := w.in.Plan
-	deps := p.Deps()
-	chain := w.chainLengths(deps)
-	var order []model.TaskID
-	for _, id := range p.Leaves() {
-		if !w.committed(id) {
-			order = append(order, id)
-		}
-	}
-	slices.SortStableFunc(order, func(a, b model.TaskID) int { return chain[b] - chain[a] })
-
-	held := w.runningFiles()
-	w.held = held
-	for _, id := range order {
-		t := p.Tasks[id]
-		if t == nil {
-			continue
-		}
-		if w.item(id, t).Replan != "" || w.hasWork(id) {
-			w.leaf(id, t)
-			continue
-		}
-		if prod, sym := w.missingProducer(id, t, deps); prod != "" {
-			w.wait(fmt.Sprintf("task-%s: waits for task-%s (consumes %s)", id, prod, sym))
-			continue
-		}
-		if name, path := w.sharedFile(id, t.Files, held); name != "" {
-			w.wait(fmt.Sprintf("task-%s: waits for %s (shared file %s)", id, name, path))
-			continue
-		}
-		before := len(w.ready)
-		w.leaf(id, t)
-		if len(w.ready) > before {
-			for _, f := range t.Files {
-				held[f] = append(held[f], holder{TaskLabel(id), id})
-			}
-		}
-	}
 }
 
 // missingProducer returns the first leaf in plan order producing a symbol t

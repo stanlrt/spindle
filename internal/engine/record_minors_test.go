@@ -1,10 +1,13 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stanlrt/spindle/internal/graph"
 	"github.com/stanlrt/spindle/internal/model"
@@ -15,42 +18,38 @@ func TestReplanKeptLoggedByKind(t *testing.T) {
 	e := replanReady(t)
 	// The controller keeps the plan: no edit, no --plan.
 	e.mustDone("task-1/replan", model.StatusReplanned, DoneOpts{})
-	if !e.hasLedger(state.KindReplanKept, replanKept) {
+	if !e.hasLedger(state.KindReplanKept, graph.ReplanKeptText) {
 		t.Errorf("no %s event: %+v", state.KindReplanKept, e.ledger())
 	}
-	if e.hasLedger(state.KindReplan, replanKept) {
+	if e.hasLedger(state.KindReplan, graph.ReplanKeptText) {
 		t.Error("the kept replan is logged as a replan event")
-	}
-	_, rs := e.rs()
-	started := rs.Steps["task-1/replan"].Started
-	p, err := openPass(context.Background(), e.root, e.opts(), true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer p.close()
-	// The kept replan is not an adopted plan.
-	if p.planAdoptedSince(started) {
-		t.Error("planAdoptedSince counts the replan-kept event")
-	}
-	// The kind decides, not the text: a replan event counts whatever it says.
-	p.ledger(state.LedgerEvent{Kind: state.KindReplan, Step: "task-2/replan", Task: "2", Text: replanKept})
-	if !p.planAdoptedSince(started) {
-		t.Error("planAdoptedSince ignores a replan event by its text")
 	}
 }
 
 func TestStalePlanReviewClearedByNewReview(t *testing.T) {
-	e := replanReady(t)
-	// D2: drift starts a plan review while the replan runs; the replan
-	// archives it.
+	// D2: a plan review runs when the replan starts. A structural edit
+	// before the replan is emitted starts a review episode in the same
+	// pass; the next pass sees the replan running and archives the review.
+	// An edit made while the replan runs is held (S8.7).
+	e := newEnv(t)
+	e.write("spindle.toml", "[thresholds]\nmax_diff_lines = 2\n")
+	e.startPlan(three("")...)
+	s1 := e.step(e.next(), "task-1/implement")
+	e.write("a.txt", "1\n2\n3\n4\n")
+	e.reportFor(s1, writerDone)
+	e.mustDone("task-1/implement", "", DoneOpts{})
 	editPlan(t, e)
-	e.step(e.next(), "plan-review")
-	e.mustDone("task-1/replan", model.StatusReplanned, DoneOpts{})
+	d := e.next()
+	e.step(d, "task-1/replan")
+	e.step(d, "plan-review")
+	e.next()
 	if _, rs := e.rs(); !rs.StalePlanReview {
 		t.Fatal("archiving a running plan-review does not set StalePlanReview")
 	}
+	appendTo(t, filepath.Join(e.root, "plan.md"), "\nMore.\n")
+	e.mustDone("task-1/replan", model.StatusReplanned, DoneOpts{})
 	// A new plan review starts and finishes.
-	d := e.next()
+	d = e.next()
 	pr := e.step(d, "plan-review")
 	if _, rs := e.rs(); rs.StalePlanReview {
 		t.Fatal("a new plan-review start does not clear StalePlanReview")
@@ -60,7 +59,7 @@ func TestStalePlanReviewClearedByNewReview(t *testing.T) {
 	// Leaf 1 goes over the diff limit again, and a second replan edits the
 	// plan: the finished plan-review is deleted, not archived.
 	d = e.next()
-	s1 := e.step(d, "task-1/implement")
+	s1 = e.step(d, "task-1/implement")
 	e.write("a.txt", "5\n6\n7\n8\n9\n")
 	e.reportFor(s1, writerDone)
 	e.mustDone("task-1/implement", "", DoneOpts{})
@@ -115,4 +114,36 @@ func TestRecordDispatchFacts(t *testing.T) {
 	if r := rs.Steps["task-1/implement"]; r.Effort != "low" || r.Advisor || r.Resume != "" || r.Attempt != 2 {
 		t.Errorf("attempt 2 record facts: effort %q advisor %v resume %q attempt %d", r.Effort, r.Advisor, r.Resume, r.Attempt)
 	}
+}
+
+// A new done record of a step fires step-done even when its end time equals
+// the one the chart last saw: a frozen clock gives a re-run the same instant.
+func TestFinishRecordUnseesDone(t *testing.T) {
+	e := replanReady(t)
+	p, err := openPass(context.Background(), e.root, e.opts(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.close()
+	at := time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)
+	if p.rs.Chart == nil {
+		p.rs.Chart = &state.ChartState{}
+	}
+	p.rs.Chart.Seen.Done = map[string]time.Time{"size-check": at}
+	p.finishRecord(&state.StepRecord{ID: "size-check", Kind: model.StepKindAuto, State: state.StepDone,
+		Status: model.StatusPass, Started: at, Ended: at}, nil)
+	if _, seen := p.rs.Chart.Seen.Done["size-check"]; seen {
+		t.Error("the new done record is still seen at its end time")
+	}
+}
+
+// pass.warn writes to Options.Warn only; a nil Warn discards the warning
+// (Options).
+func TestPassWarnNilDiscards(t *testing.T) {
+	var buf bytes.Buffer
+	(&pass{o: Options{Warn: &buf}}).warn("step %s", "x")
+	if got, want := buf.String(), "spindle: warning: step x\n"; got != want {
+		t.Errorf("warning = %q, want %q", got, want)
+	}
+	(&pass{}).warn("dropped")
 }

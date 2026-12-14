@@ -1,0 +1,141 @@
+vars: {d2-config: {layout-engine: tala; pad: 10}}
+
+direction: right
+
+"run": {
+  "main": {
+    style.stroke-dash: 2
+    "planning": {
+      "checking"
+      "reviewing"
+      "scheduling"
+    }
+    "executing"
+    "final": {
+      "reviewing"
+      "fixing"
+      "committing"
+      "escalated"
+    }
+    "gates"
+    "finishing": {
+      "ready"
+      "dirty"
+      "abandon"
+    }
+    "finished"
+  }
+  "plan": {
+    style.stroke-dash: 2
+    "unreviewed"
+    "reviewing": {
+      "agent"
+      "human"
+    }
+    "approved"
+    "editing"
+    "done"
+  }
+  "planfile": {
+    style.stroke-dash: 2
+    "valid"
+    "invalid"
+    "done"
+  }
+  "plancommit": {
+    style.stroke-dash: 2
+    "ok"
+    "failed"
+    "done"
+  }
+  "liveness": {
+    style.stroke-dash: 2
+    "ok"
+    "stuck"
+    "done"
+  }
+}
+
+"run"."main"."planning"."checking" -> "run"."main"."planning"."reviewing": "[size-check done; every leaf passes]"
+"run"."main"."planning"."reviewing" -> "run"."main"."planning"."scheduling": "[In(plan.approved)]"
+"run"."main"."planning"."scheduling" -> "run"."main"."executing": "[batches done]"
+"run"."main"."planning" -> "run"."main"."planning"."checking": "plan-adopted\n/ archive size-check and batches"
+"run"."main"."executing" -> "run"."main"."executing": "internal\nplan-adopted\n/ archive size-check and batches"
+"run"."main"."executing" -> "run"."main"."final"."reviewing": "[every top-level task done; In(plan.approved); no plan adopted in this pass]"
+"run"."main"."final"."reviewing" -> "run"."main"."final"."escalated": "[all final reviews current; open findings; the last wave ended not done]"
+"run"."main"."final"."reviewing" -> "run"."main"."final"."fixing": "[all final reviews current; open findings; the last wave did not stall; waves below the ceiling]"
+"run"."main"."final"."reviewing" -> "run"."main"."final"."escalated": "[all final reviews current; open findings; the last wave stalled]"
+"run"."main"."final"."reviewing" -> "run"."main"."final"."escalated": "[all final reviews current; open findings; waves at the ceiling]"
+"run"."main"."final"."reviewing" -> "run"."main"."final"."committing": "[all final reviews current; no open finding; waves not committed]"
+"run"."main"."final"."reviewing" -> "run"."main"."gates": "[all final reviews current; no open finding; nothing to commit]"
+"run"."main"."final"."fixing" -> "run"."main"."final"."reviewing": "step-done\n[step-done(final/fix-<n>, done or done-with-concerns)]"
+"run"."main"."final"."fixing" -> "run"."main"."final"."reviewing": "step-done\n[step-done(final/fix-<n>, any other status)]"
+"run"."main"."final"."committing" -> "run"."main"."gates": "step-done\n[step-done(final/commit-<n>)]"
+"run"."main"."final"."fixing" -> "run"."main"."final"."reviewing": "[final/fix-<FixWaves+1> started and none runs; a final review is not current]"
+"run"."main"."final"."escalated" -> "run"."main"."final"."fixing": "step-done\n[step-done(human/fix-waves, answered); action wave]"
+"run"."main"."final"."escalated" -> "run"."main"."final"."committing": "step-done\n[step-done(human/fix-waves, answered); action stop; waves not committed]\n/ every open finding and open minor becomes accepted"
+"run"."main"."final"."escalated" -> "run"."main"."gates": "step-done\n[step-done(human/fix-waves, answered); action stop; nothing to commit]\n/ every open finding and open minor becomes accepted"
+"run"."main"."final"."escalated" -> "run"."main"."finishing"."abandon": "step-done\n[step-done(human/fix-waves, answered); action abandon]\n/ ledger abandon chosen at human/fix-waves"
+"run"."main"."gates" -> "run"."main"."final"."reviewing": "[a final review is not current]"
+"run"."main"."gates" -> "run"."main"."finishing": "[every gate current and passed]"
+"run"."main"."gates" -> "run"."main"."final"."escalated": "[a current gate failed; the last wave ended not done]"
+"run"."main"."gates" -> "run"."main"."final"."fixing": "[a current gate failed; the last wave did not stall; waves below the ceiling]"
+"run"."main"."gates" -> "run"."main"."final"."escalated": "[a current gate failed; the last wave stalled]"
+"run"."main"."gates" -> "run"."main"."final"."escalated": "[a current gate failed; waves at the ceiling]"
+"run"."main"."finishing"."ready" -> "run"."main"."final"."reviewing": "[not In(finishing.abandon); a final review is not current]"
+"run"."main"."finishing"."ready" -> "run"."main"."gates": "[not In(finishing.abandon); a gate is not current]"
+"run"."main"."finishing"."dirty" -> "run"."main"."final"."reviewing": "[not In(finishing.abandon); a final review is not current]"
+"run"."main"."finishing"."dirty" -> "run"."main"."gates": "[not In(finishing.abandon); a gate is not current]"
+"run"."main"."finishing"."ready" -> "run"."main"."finishing"."dirty": "[DirtyPaths non-empty]"
+"run"."main"."finishing"."dirty" -> "run"."main"."finishing"."ready": "[DirtyPaths empty]"
+"run"."main"."finishing" -> "run"."main"."finished": "step-done\n[step-done(finish, merged or abandoned)]"
+"run"."main"."final" -> "run"."main"."executing": "plan-adopted\n[an uncommitted leaf exists]\n/ clear Chart.GatesHead"
+"run"."main"."final" -> "run"."main"."final": "internal\nplan-adopted\n[no uncommitted leaf]"
+"run"."main"."gates" -> "run"."main"."executing": "plan-adopted\n[an uncommitted leaf exists]\n/ clear Chart.GatesHead"
+"run"."main"."gates" -> "run"."main"."gates": "internal\nplan-adopted\n[no uncommitted leaf]"
+"run"."main"."finishing" -> "run"."main"."executing": "plan-adopted\n[an uncommitted leaf exists]\n/ clear Chart.GatesHead"
+"run"."main"."finishing" -> "run"."main"."finishing": "internal\nplan-adopted\n[no uncommitted leaf]"
+"run"."plan"."unreviewed" -> "run"."plan"."reviewing"."agent": "[In(main.planning.reviewing)]"
+"run"."plan"."unreviewed" -> "run"."plan"."editing": "edit-step-started"
+"run"."plan"."unreviewed" -> "run"."plan"."unreviewed": "internal\nplan-edited\n/ adopt, ruling for bookkeeping and files-added before the first review"
+"run"."plan"."reviewing"."agent" -> "run"."plan"."approved": "step-done\n[plan-review pass]"
+"run"."plan"."reviewing"."agent" -> "run"."plan"."approved": "step-done\n[plan-review fixed; change is bookkeeping]\n/ adopt the review fix, ruling: bookkeeping-only plan fix adopted without re-review"
+"run"."plan"."reviewing"."agent" -> "run"."plan"."reviewing"."agent": "step-done\n[plan-review fixed; change valid; Round + 1 < 2]\n/ adopt the review fix, Round + 1"
+"run"."plan"."reviewing"."agent" -> "run"."plan"."approved": "step-done\n[plan-review fixed; change valid; Round + 1 >= 2]\n/ adopt the review fix, Round + 1, plan review cap note"
+"run"."plan"."reviewing"."agent" -> "run"."plan"."reviewing"."human": "step-done\n[plan-review needs-human]\n/ Round + 1"
+"run"."plan"."reviewing"."human" -> "run"."plan"."approved": "step-done\n[human/plan-review answered]"
+"run"."plan"."reviewing" -> "run"."plan"."reviewing": "internal\nplan-edited"
+"run"."plan"."reviewing" -> "run"."plan"."editing": "edit-step-started\n/ mark the episode interrupted; archive the running plan-review"
+"run"."plan"."approved" -> "run"."plan"."approved": "internal\nplan-edited\n[bookkeeping]\n/ adopt, ruling for bookkeeping and files-added"
+"run"."plan"."approved" -> "run"."plan"."approved": "internal\nplan-edited\n[files-added; every added file grantable]\n/ adopt, ruling for bookkeeping and files-added"
+"run"."plan"."approved" -> "run"."plan"."reviewing": "plan-edited\n[files-added; a file not grantable]\n/ adopt"
+"run"."plan"."approved" -> "run"."plan"."reviewing": "plan-edited\n[structural]\n/ adopt"
+"run"."plan"."approved" -> "run"."plan"."editing": "edit-step-started"
+"run"."plan"."editing" -> "run"."plan"."editing": "internal\nplan-edited"
+"run"."plan"."editing" -> "run"."plan"."reviewing"."agent": "edit-step-done\n[plan unchanged and valid; episode interrupted]\n/ ledger: replan kept the plan; done steps stay"
+"run"."plan"."editing" -> "run"."plan"."unreviewed": "edit-step-done\n[plan unchanged and valid; not interrupted; Review.Episode == 0]\n/ ledger: replan kept the plan; done steps stay"
+"run"."plan"."editing" -> "run"."plan"."approved": "edit-step-done\n[plan unchanged and valid; not interrupted; Review.Episode > 0]\n/ ledger: replan kept the plan; done steps stay"
+"run"."plan"."editing" -> "run"."plan"."unreviewed": "edit-step-done\n[plan changed and valid; Review.Episode == 0]\n/ adopt once; archive the replanned task's records; PlanReviews = 0; recompute the start tier"
+"run"."plan"."editing" -> "run"."plan"."reviewing": "edit-step-done\n[plan changed and valid; episode interrupted]\n/ adopt once; archive the replanned task's records; PlanReviews = 0; recompute the start tier"
+"run"."plan"."editing" -> "run"."plan"."approved": "edit-step-done\n[plan changed and valid; Review.Episode > 0; bookkeeping, or files-added with every file grantable]\n/ adopt once; archive the replanned task's records; PlanReviews = 0; recompute the start tier"
+"run"."plan"."editing" -> "run"."plan"."reviewing": "edit-step-done\n[plan changed and valid; Review.Episode > 0; any other change]\n/ adopt once; archive the replanned task's records; PlanReviews = 0; recompute the start tier"
+"run"."plan"."editing" -> "run"."plan"."reviewing"."agent": "edit-step-done\n[live plan invalid; episode interrupted]"
+"run"."plan"."editing" -> "run"."plan"."unreviewed": "edit-step-done\n[live plan invalid; not interrupted; Review.Episode == 0]"
+"run"."plan"."editing" -> "run"."plan"."approved": "edit-step-done\n[live plan invalid; not interrupted; Review.Episode > 0]"
+"run"."plan"."unreviewed" -> "run"."plan"."done": "[In(main.finished)]"
+"run"."plan"."reviewing" -> "run"."plan"."done": "[In(main.finished)]"
+"run"."plan"."approved" -> "run"."plan"."done": "[In(main.finished)]"
+"run"."plan"."editing" -> "run"."plan"."done": "[In(main.finished)]"
+"run"."planfile"."valid" -> "run"."planfile"."invalid": "[live plan known and invalid]"
+"run"."planfile"."invalid" -> "run"."planfile"."valid": "[live plan valid or unknown]"
+"run"."planfile"."valid" -> "run"."planfile"."done": "[In(main.finished)]"
+"run"."planfile"."invalid" -> "run"."planfile"."done": "[In(main.finished)]"
+"run"."plancommit"."ok" -> "run"."plancommit"."failed": "[AutoFailures[\"plan-commit\"] set]"
+"run"."plancommit"."failed" -> "run"."plancommit"."ok": "step-done\n[human/auto-plan-commit answered]\n/ retry the plan-folder commit"
+"run"."plancommit"."ok" -> "run"."plancommit"."done": "[In(main.finished)]"
+"run"."plancommit"."failed" -> "run"."plancommit"."done": "[In(main.finished)]"
+"run"."liveness"."ok" -> "run"."liveness"."stuck": "emitted\n[not In(main.finishing.dirty); nothing ready, and nothing waiting or nothing in flight]"
+"run"."liveness"."stuck" -> "run"."liveness"."ok": "emitted\n[a step other than human/stuck is ready, or something is waiting while something is in flight]"
+"run"."liveness"."stuck" -> "run"."liveness"."ok": "step-done\n[human/stuck answered]"
+"run"."liveness"."ok" -> "run"."liveness"."done": "[In(main.finished)]"
+"run"."liveness"."stuck" -> "run"."liveness"."done": "[In(main.finished)]"

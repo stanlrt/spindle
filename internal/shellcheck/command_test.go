@@ -3,10 +3,14 @@ package shellcheck
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/state"
 	"github.com/stanlrt/spindle/internal/testutil"
 )
@@ -146,4 +150,156 @@ func TestCheckShellCommand(t *testing.T) {
 			t.Errorf("code %d msg %q", code, msg)
 		}
 	})
+}
+
+// registerAgent registers a decoder that reads "agent:<step>" payloads, for
+// the test's lifetime.
+func registerAgent(t *testing.T) {
+	t.Helper()
+	saved := agentDecoders
+	t.Cleanup(func() { agentDecoders = saved })
+	agentDecoders = nil
+	RegisterAgentDecoder("fake", func(p []byte) (string, bool) {
+		s, ok := strings.CutPrefix(string(p), "agent:")
+		first, _, _ := strings.Cut(s, "\n")
+		return first, ok
+	})
+}
+
+// newStepRepo is a repo whose run has a running agent step and a running
+// command step.
+func newStepRepo(t *testing.T) (string, *state.Store) {
+	t.Helper()
+	testutil.GitEnv(t)
+	dir := t.TempDir()
+	testutil.RunGit(t, dir, "init", "-q")
+	rs := state.RunState{ID: "20261213-000000-t", Steps: map[string]*state.StepRecord{
+		"task-1/implement": {ID: "task-1/implement", Kind: model.StepKindAgent, State: state.StepRunning, Attempt: 2},
+		"task-1/test":      {ID: "task-1/test", Kind: model.StepKindCommand, State: state.StepRunning, Attempt: 1},
+	}}
+	st, err := state.NewRun(dir, &rs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir, st
+}
+
+func readFact(t *testing.T, path string) map[string]string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]string
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func TestDispatchFactWritten(t *testing.T) {
+	registerAgent(t)
+	dir, st := newStepRepo(t)
+	if code, msg := runCheck(t, dir, "agent:task-1/implement\nrest of prompt"); code != 0 || msg != "" {
+		t.Fatalf("code %d msg %q", code, msg)
+	}
+	m := readFact(t, st.DispatchPath("task-1/implement", 2))
+	if m["harness"] != "fake" {
+		t.Errorf("harness = %q", m["harness"])
+	}
+	if _, err := time.Parse(time.RFC3339, m["dispatched"]); err != nil {
+		t.Errorf("dispatched %q: %v", m["dispatched"], err)
+	}
+	if left, _ := filepath.Glob(filepath.Join(st.Dir, "dispatch", ".dispatch-*")); len(left) != 0 {
+		t.Errorf("temp files left: %v", left)
+	}
+}
+
+func TestDispatchFactUnknownStepIgnored(t *testing.T) {
+	registerAgent(t)
+	dir, st := newStepRepo(t)
+	for _, step := range []string{"nope/implement", "task-1/test", "Please do the thing", ""} {
+		if code, _ := runCheck(t, dir, "agent:"+step); code != 0 {
+			t.Errorf("%q: code %d", step, code)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(st.Dir, "dispatch")); !os.IsNotExist(err) {
+		t.Errorf("dispatch dir exists: %v", err)
+	}
+}
+
+func TestDispatchFactNeverDenies(t *testing.T) {
+	registerAgent(t)
+	dir, _ := newStepRepo(t)
+	// An agent call whose text would be refused as a shell call still passes.
+	if code, msg := runCheck(t, dir, "agent:flock /tmp/x true"); code != 0 || msg != "" {
+		t.Errorf("code %d msg %q", code, msg)
+	}
+	// Shell calls are unchanged.
+	if code, msg := runCheck(t, dir, "flock /tmp/x true"); code != 2 || msg != wantMsg {
+		t.Errorf("shell call: code %d msg %q", code, msg)
+	}
+}
+
+func TestDispatchFactKeepsFirst(t *testing.T) {
+	registerAgent(t)
+	dir, st := newStepRepo(t)
+	path := st.DispatchPath("task-1/implement", 2)
+	if code, msg := runCheck(t, dir, "agent:task-1/implement"); code != 0 || msg != "" {
+		t.Fatalf("first dispatch: code %d msg %q", code, msg)
+	}
+	first := readFact(t, path)
+	first["dispatched"] = "2020-01-02T03:04:05Z"
+	raw, _ := json.Marshal(first)
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, msg := runCheck(t, dir, "agent:task-1/implement"); code != 0 || msg != "" {
+		t.Fatalf("second dispatch: code %d msg %q", code, msg)
+	}
+	if got := readFact(t, path)["dispatched"]; got != "2020-01-02T03:04:05Z" {
+		t.Errorf("dispatched = %q, want the first time kept", got)
+	}
+}
+
+func TestDispatchFactNoRun(t *testing.T) {
+	registerAgent(t)
+	testutil.GitEnv(t)
+	dir := t.TempDir()
+	testutil.RunGit(t, dir, "init", "-q")
+	if code, msg := runCheck(t, dir, "agent:task-1/implement"); code != 0 || msg != "" {
+		t.Errorf("code %d msg %q", code, msg)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".spindle")); !os.IsNotExist(err) {
+		t.Errorf(".spindle created: %v", err)
+	}
+}
+
+// A dispatch temp file a cut-short write left behind is swept by the next
+// dispatch write; a fresh one, which may be a write in progress, stays.
+func TestDispatchSweepsStaleTemps(t *testing.T) {
+	registerAgent(t)
+	dir, st := newStepRepo(t)
+	path := st.DispatchPath("task-1/implement", 2)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(filepath.Dir(path), ".dispatch-stale")
+	fresh := filepath.Join(filepath.Dir(path), ".dispatch-fresh")
+	for _, p := range []string{stale, fresh} {
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(stale, old, old); err != nil {
+		t.Fatal(err)
+	}
+	runCheck(t, dir, "agent:task-1/implement")
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Errorf("stale temp kept: %v", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Errorf("fresh temp removed: %v", err)
+	}
 }

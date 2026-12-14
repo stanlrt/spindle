@@ -28,6 +28,7 @@ func TestFixWaveCapIsMaxFixWaves(t *testing.T) {
 		t.Errorf("wave %d: ready = %v", in.Run.FixWaves+1, got)
 	}
 	in.Run.FixWaves = in.Cfg.Thresholds.MaxFixWaves
+	in.Run.Chart = nil // a hand edit outside put and setItem (S17.10, D29)
 	if got := ids(Decide(in).Ready); !slices.Equal(got, []string{"human/fix-waves"}) {
 		t.Errorf("past the cap: ready = %v", got)
 	}
