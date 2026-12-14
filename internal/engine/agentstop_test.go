@@ -423,11 +423,9 @@ func TestStopGuardReapsLockFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	unlock, err := flock.Lock(filepath.Join(dir, "held.lock"), time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer unlock()
+	// A child process holds held.lock, so TryLock is refused by the kernel
+	// lock, not by the in-process gate.
+	startLockHolder(t, filepath.Join(dir, "held.lock"))
 	e.markingPass()
 	got := e.guardFiles(func(n string) bool { return strings.HasSuffix(n, ".lock") })
 	if strings.Join(got, ",") != "counted.lock,held.lock" {
@@ -473,13 +471,11 @@ func TestAgentStopCancelledCtx(t *testing.T) {
 }
 
 func TestDecodeStop(t *testing.T) {
-	old := currentStopDecoder()
-	t.Cleanup(func() { RegisterStopDecoder(old) })
-	RegisterStopDecoder(nil)
+	withStopDecoder(t, nil)
 	if _, _, _, _, ok := DecodeStop([]byte(`{"step":"x"}`)); ok {
 		t.Error("ok with no decoder")
 	}
-	RegisterStopDecoder(testStopDecoder)
+	withStopDecoder(t, testStopDecoder)
 	step, agent, f, bg, ok := DecodeStop([]byte(`{"step":"task-1/implement","agent":"a1","background":["b"]}`))
 	if !ok || step != "task-1/implement" || agent != "a1" || f.InputTokens == nil || *f.InputTokens != 100 || len(bg) != 1 || bg[0] != "b" {
 		t.Fatalf("DecodeStop = %q %q %+v %v %v", step, agent, f, bg, ok)

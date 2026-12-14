@@ -189,12 +189,13 @@ func TestWaitWakePollErrorWakes(t *testing.T) {
 	}
 }
 
-// holdWaitLockEnv names the lock TestHelperHoldWaitLock holds.
+// holdWaitLockEnv names the lock TestHelperHoldWaitLock holds. The helper
+// then writes the file named by holdWaitLockEnv+"_READY".
 const holdWaitLockEnv = "SPINDLE_TEST_HOLD_LOCK"
 
-// TestHelperHoldWaitLock is not a test on its own: TestWaitWakeKilledFreesLock
-// re-runs this test binary with holdWaitLockEnv set to a wait.lock path; the
-// body takes the lock and sleeps until it is killed.
+// TestHelperHoldWaitLock is not a test on its own: startLockHolder re-runs
+// this test binary with holdWaitLockEnv set to a lock path; the body takes the
+// lock, signals readiness and sleeps until it is killed.
 func TestHelperHoldWaitLock(t *testing.T) {
 	path := os.Getenv(holdWaitLockEnv)
 	if path == "" {
@@ -205,8 +206,34 @@ func TestHelperHoldWaitLock(t *testing.T) {
 		fmt.Fprintln(os.Stderr, "helper TryLock:", ok, err)
 		os.Exit(1)
 	}
+	if err := os.WriteFile(os.Getenv(holdWaitLockEnv+"_READY"), nil, 0o644); err != nil {
+		fmt.Fprintln(os.Stderr, "helper ready:", err)
+		os.Exit(1)
+	}
 	time.Sleep(time.Minute)
 	os.Exit(0)
+}
+
+// startLockHolder runs a child process that holds the kernel lock at path, and
+// returns once the child has taken it. The child is killed at cleanup.
+func startLockHolder(t *testing.T, path string) *exec.Cmd {
+	t.Helper()
+	ready := filepath.Join(t.TempDir(), "ready")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperHoldWaitLock$")
+	cmd.Env = append(os.Environ(), holdWaitLockEnv+"="+path, holdWaitLockEnv+"_READY="+ready)
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	waitFor(t, "helper holds "+filepath.Base(path), func() bool {
+		_, err := os.Stat(ready)
+		return err == nil
+	})
+	return cmd
 }
 
 func TestWaitWakeKilledFreesLock(t *testing.T) {
@@ -221,27 +248,8 @@ func TestWaitWakeKilledFreesLock(t *testing.T) {
 	e.next()
 	t.Chdir(e.root)
 	st, _ := e.rs()
-	lock := filepath.Join(st.Dir, "wait.lock")
+	cmd := startLockHolder(t, filepath.Join(st.Dir, "wait.lock"))
 
-	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperHoldWaitLock$")
-	cmd.Env = append(os.Environ(), holdWaitLockEnv+"="+lock)
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-	})
-	waitFor(t, "helper holds wait.lock", func() bool {
-		unlock, ok, err := flock.TryLock(lock)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if ok {
-			unlock() // the helper has not taken it yet
-		}
-		return !ok
-	})
 	if r := runWait("--timeout", "100ms"); r.code != 0 || !strings.HasPrefix(r.out, "already waiting: ") {
 		t.Fatalf("wait while the helper holds the lock = %+v, want already waiting", r)
 	}
@@ -255,8 +263,10 @@ func TestWaitWakeKilledFreesLock(t *testing.T) {
 	}
 }
 
-func TestWaitWakesOnJobEnd(t *testing.T) {
-	fastWake(t)
+// readyForCheck runs a quick plan to the point where task-1/code-check is
+// ready, and moves into the repo.
+func readyForCheck(t *testing.T) *env {
+	t.Helper()
 	e := newEnv(t)
 	if _, err := e.start(e.quickPlan(), true, false); err != nil {
 		t.Fatal(err)
@@ -270,15 +280,39 @@ func TestWaitWakesOnJobEnd(t *testing.T) {
 		t.Fatalf("ready = %v, want [task-1/code-check]", got)
 	}
 	t.Chdir(e.root)
+	return e
+}
 
-	// The job starts before the wait arms, so only its end can wake it.
+// armWait starts a wake wait with the given timeout and returns once it has
+// armed. Its result comes on the returned channel.
+func armWait(t *testing.T, timeout string) <-chan waitResult {
+	t.Helper()
+	armed := make(chan struct{})
+	oldArmed := wakeArmed
+	wakeArmed = func() { close(armed) }
+	t.Cleanup(func() { wakeArmed = oldArmed })
+	res := make(chan waitResult, 1)
+	go func() { res <- runWait("--timeout", timeout) }()
+	select {
+	case <-armed:
+	case r := <-res:
+		t.Fatalf("wait ended before it armed: %+v", r)
+	case <-time.After(15 * time.Second):
+		t.Fatal("wait never armed")
+	}
+	return res
+}
+
+// startCodeCheckJob starts a job with the given step id that runs until
+// release exists, and returns once it is alive.
+func startCodeCheckJob(t *testing.T, e *env, stepID, release string) {
+	t.Helper()
 	st, rs := e.rs()
 	tree, err := gitTree(e.root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	release := filepath.Join(t.TempDir(), "release")
-	j, err := startTracked(st.JobsDir(), jobs.RunToken(e.root, rs.ID), "task-1/code-check",
+	j, err := startTracked(st.JobsDir(), jobs.RunToken(e.root, rs.ID), stepID,
 		[]string{"sh", "-c", "while [ ! -e " + release + " ]; do sleep 0.05; done"}, e.root, tree, time.Minute)
 	if err != nil {
 		t.Fatal(err)
@@ -288,20 +322,31 @@ func TestWaitWakesOnJobEnd(t *testing.T) {
 		got, err := jobs.Get(st.JobsDir(), j.ID)
 		return err == nil && jobs.Alive(got)
 	})
+}
 
-	armed := make(chan struct{})
-	oldArmed := wakeArmed
-	wakeArmed = func() { close(armed) }
-	t.Cleanup(func() { wakeArmed = oldArmed })
-	res := make(chan waitResult, 1)
-	go func() { res <- runWait("--timeout", "30s") }()
+// expectWake waits for res to deliver the wake of a job end.
+func expectWake(t *testing.T, res <-chan waitResult) {
+	t.Helper()
 	select {
-	case <-armed:
 	case r := <-res:
-		t.Fatalf("wait ended before it armed: %+v", r)
+		if r.code != 0 || r.out != "run spindle next\n" || r.stderr != "" {
+			t.Errorf("wake on job end = %+v, want exit 0 and run spindle next", r)
+		}
 	case <-time.After(15 * time.Second):
-		t.Fatal("wait never armed")
+		t.Fatal("wait did not wake on the job end")
 	}
+}
+
+func TestWaitWakesOnJobEnd(t *testing.T) {
+	fastWake(t)
+	e := readyForCheck(t)
+
+	// The job starts before the wait arms, so the ready view already shows it
+	// running. A wait wakes on any change to the ready view; the job's end is
+	// that change, so the wait wakes only when the job ends.
+	release := filepath.Join(t.TempDir(), "release")
+	startCodeCheckJob(t, e, "task-1/code-check", release)
+	res := armWait(t, "30s")
 
 	// The alive job alone does not wake the wait.
 	select {
@@ -313,13 +358,29 @@ func TestWaitWakesOnJobEnd(t *testing.T) {
 	if err := os.WriteFile(release, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	expectWake(t, res)
+}
+
+// TestWaitIgnoresUnrelatedJobStart pins that a job start which leaves the
+// ready view unchanged does not wake a wait that is already armed. The wait
+// has a short timeout and must end by that timeout, not by a wake.
+func TestWaitIgnoresUnrelatedJobStart(t *testing.T) {
+	fastWake(t)
+	e := readyForCheck(t)
+	res := armWait(t, "3s")
+
+	release := filepath.Join(t.TempDir(), "release")
+	startCodeCheckJob(t, e, "task-9/unrelated", release)
+
+	// The wait must end by its timeout: exit 0 with the no-change line and no
+	// stderr. An error exit or a wake fails here.
 	select {
 	case r := <-res:
-		if r.code != 0 || r.out != "run spindle next\n" || r.stderr != "" {
-			t.Errorf("wake on job end = %+v, want exit 0 and run spindle next", r)
+		if r.code != 0 || r.out != "no change; run spindle next\n" || r.stderr != "" {
+			t.Errorf("wait after unrelated job start = %+v, want exit 0 and the no-change line", r)
 		}
-	case <-time.After(15 * time.Second):
-		t.Fatal("wait did not wake on the job end")
+	case <-time.After(30 * time.Second):
+		t.Fatal("wait did not end by its timeout")
 	}
 }
 

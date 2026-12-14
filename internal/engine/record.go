@@ -85,7 +85,7 @@ func (p *pass) markRunning(d *graph.Decision) error {
 			}
 			// A re-emitted fix wave keeps the tree its first attempt started
 			// from, so the wave commit holds every attempt's edits.
-			if strings.HasPrefix(s.ID, graph.FinalPrefix+"fix-") && prev.BaseTree != "" {
+			if graph.IsFinalFix(s.ID) && prev.BaseTree != "" {
 				rec.BaseTree = prev.BaseTree
 			}
 		}
@@ -112,7 +112,7 @@ func (p *pass) markRunning(d *graph.Decision) error {
 					it.BaseTree = base
 				}
 			}
-		} else if strings.HasPrefix(s.ID, graph.FinalPrefix+"fix-") {
+		} else if graph.IsFinalFix(s.ID) {
 			rec.Tier = 0
 		}
 		if s.Kind == model.StepKindAgent {
@@ -359,6 +359,8 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 		endMootChase(p, stepID)
 	}
 
+	chasedTarget, isChase := graph.ChaseTarget(stepID)
+	jobID, _, isJob := graph.JobControl(stepID)
 	switch {
 	case (stepID == graph.TaskStep(rec.Task, "implement") || strings.HasPrefix(stepID, graph.TaskStepPrefix(rec.Task)+"fix-")) &&
 		(status == model.StatusDone || status == model.StatusDoneWithConcerns) && p.plan != nil:
@@ -375,11 +377,10 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 		if err := p.replanned(rec, opts.PlanPath); err != nil {
 			return err
 		}
-	case strings.HasPrefix(stepID, graph.ChasePrefix):
-		p.chased(strings.TrimPrefix(stepID, graph.ChasePrefix), status)
-	case strings.HasPrefix(stepID, graph.JobPrefix) && (strings.HasSuffix(stepID, "/stop") || strings.HasSuffix(stepID, "/chase")) && status == model.StatusStopped:
-		id := strings.TrimSuffix(strings.TrimPrefix(stepID, graph.JobPrefix), "/stop")
-		id = strings.TrimSuffix(id, "/chase")
+	case isChase:
+		p.chased(chasedTarget, status)
+	case isJob && status == model.StatusStopped:
+		id := jobID
 		if j, err := jobs.Get(p.store.JobsDir(), id); err == nil && jobs.Alive(j) {
 			if err := jobs.Stop(p.store.JobsDir(), id); err != nil {
 				return err

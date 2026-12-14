@@ -151,7 +151,7 @@ func TestRunGuardRefuses(t *testing.T) {
 	if gotRoot != repo || gotStep != "bogus" {
 		t.Errorf("guard got (%q, %q), want (%q, %q)", gotRoot, gotStep, repo, "bogus")
 	}
-	dirs, err := jobDirs(repo)
+	dirs, err := JobDirs(repo)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +166,7 @@ func TestRunDedupe(t *testing.T) {
 	withHostDir(t)
 	repo := newRepoHere(t)
 	RegisterStepGuard(nil)
-	dirs, err := jobDirs(repo)
+	dirs, err := JobDirs(repo)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +224,7 @@ func TestRunDedupeConcurrent(t *testing.T) {
 	withHostDir(t)
 	repo := newRepoHere(t)
 	RegisterStepGuard(nil)
-	dirs, err := jobDirs(repo)
+	dirs, err := JobDirs(repo)
 	if err != nil {
 		t.Fatal(err)
 	}

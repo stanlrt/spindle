@@ -568,11 +568,11 @@ func applyRunLevel(c *applyCtx) {
 			c.log(state.KindMinor, "accepted "+p)
 		}
 		c.run.MinorFindings = nil
-	case strings.HasPrefix(id, HumanPrefix+"parent-") && c.rec.Status == model.StatusAnswered && c.rec.Accept:
+	case strings.HasPrefix(id, HumanParentPrefix) && c.rec.Status == model.StatusAnswered && c.rec.Accept:
 		c.log(state.KindNote, "accepted the failing integration check of "+strings.TrimPrefix(id, HumanPrefix))
 	case strings.HasPrefix(id, HumanPrefix+"auto-") && c.rec.Status == model.StatusAnswered:
 		delete(c.run.AutoFailures, strings.TrimPrefix(id, HumanPrefix+"auto-"))
-	case strings.HasPrefix(id, FinalPrefix+"fix-"):
+	case IsFinalFix(id):
 		if c.rec.Status == model.StatusDone || c.rec.Status == model.StatusDoneWithConcerns {
 			c.run.FixWaves++
 			c.run.MinorFindings = slices.DeleteFunc(slices.Clone(c.run.MinorFindings), func(p string) bool {

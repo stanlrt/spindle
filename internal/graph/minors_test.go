@@ -43,7 +43,7 @@ func TestAgentStepsUseTemplateFor(t *testing.T) {
 		want string
 	}{
 		"plan review": {planIn, PlanReviewStep},
-		"final stage": {finalInput(), finalReview},
+		"final stage": {finalInput(), FinalReviewStep},
 	}
 	for name, tc := range cases {
 		d := Decide(tc.in)
@@ -63,7 +63,7 @@ func TestFinalReviewersGetMinorInputs(t *testing.T) {
 	in := finalInput()
 	in.Run.MinorFindings = []string{"r1.md"}
 	d := Decide(in)
-	for _, id := range []string{finalReview, finalRefactor} {
+	for _, id := range []string{FinalReviewStep, FinalRefactorStep} {
 		a := find(t, d, id)
 		if !slices.Equal(a.Inputs, []string{"r1.md"}) {
 			t.Errorf("%s inputs = %v, want [r1.md]", id, a.Inputs)
@@ -76,7 +76,7 @@ func TestFinalReviewersGetMinorInputs(t *testing.T) {
 	}
 
 	clean := finalInput()
-	for _, id := range []string{finalReview, finalRefactor} {
+	for _, id := range []string{FinalReviewStep, FinalRefactorStep} {
 		if a := find(t, Decide(clean), id); a.Inputs != nil {
 			t.Errorf("%s inputs = %v, want nil with no minor findings", id, a.Inputs)
 		}
@@ -87,7 +87,7 @@ func TestFinalReviewersGetMinorInputs(t *testing.T) {
 // finding still records it. report.Validate refuses this today; Apply stays
 // total.
 func TestApplyFinalPassRecordsMinor(t *testing.T) {
-	for _, id := range []string{finalReview, finalRefactor} {
+	for _, id := range []string{FinalReviewStep, FinalRefactorStep} {
 		run := newRun(state.ItemState{})
 		r := rec(id, model.StatusPass, 3)
 		r.Report = "/r/" + id + ".md"
@@ -105,9 +105,9 @@ func TestApplyFinalPassRecordsMinor(t *testing.T) {
 func TestFinalReReviewAfterWaveHasNoFixedMinors(t *testing.T) {
 	in := finalInput()
 	in.Run.MinorFindings = []string{"r1.md"}
-	rv := rec(finalReview, model.StatusFail, 20)
+	rv := rec(FinalReviewStep, model.StatusFail, 20)
 	rv.Report, rv.Inputs = "/r/final-review.md", []string{"r1.md"}
-	put(&in, rv, rec(finalRefactor, model.StatusPass, 20))
+	put(&in, rv, rec(FinalRefactorStep, model.StatusPass, 20))
 
 	wave := find(t, Decide(in), "final/fix-1")
 	fix := rec("final/fix-1", model.StatusDone, 30)
@@ -118,8 +118,8 @@ func TestFinalReReviewAfterWaveHasNoFixedMinors(t *testing.T) {
 		t.Fatalf("minors after wave = %v, want none", in.Run.MinorFindings)
 	}
 
-	a := find(t, Decide(in), finalReview)
+	a := find(t, Decide(in), FinalReviewStep)
 	if a.Inputs != nil {
-		t.Errorf("re-run %s inputs = %v, want nil", finalReview, a.Inputs)
+		t.Errorf("re-run %s inputs = %v, want nil", FinalReviewStep, a.Inputs)
 	}
 }

@@ -27,8 +27,17 @@ func TestStepIDConstructors(t *testing.T) {
 		{"HumanTaskStep parent", HumanTaskStep("parent", model.TaskID("5")), "human/parent-5"},
 		{"HumanAutoStep", HumanAutoStep("plan-commit"), "human/auto-plan-commit"},
 		{"HumanJobStep", HumanJobStep("task-1/implement"), "human/job-task-1/implement"},
-		{"FinalFixStep", FinalFixStep(2), "final/fix-2"},
+		{"FinalFixStep", FinalFixStep("2"), "final/fix-2"},
+		{"FinalFixStep kept as written", FinalFixStep("02"), "final/fix-02"},
 		{"FinalCommitStep", FinalCommitStep("3"), "final/commit-3"},
+		{"FinalFixPrefix", FinalFixPrefix, "final/fix-"},
+		{"FinalCommitPrefix", FinalCommitPrefix, "final/commit-"},
+		{"HumanParentPrefix", HumanParentPrefix, "human/parent-"},
+		{"ParentLabel", ParentLabel(model.TaskID("2.1")), "parent-2.1"},
+		{"ParentStepPrefix", ParentStepPrefix(model.TaskID("2.1")), "parent-2.1/"},
+		{"ParentStep check", ParentStep(model.TaskID("2.1"), "check"), "parent-2.1/check"},
+		{"ParentStep fix", ParentStep(model.TaskID("2"), "fix-1"), "parent-2/fix-1"},
+		{"GateStep", GateStep("lint"), "gate/lint"},
 		{"JobStep", JobStep("j1"), "job-j1"},
 		{"JobStopStep", JobStopStep("j1"), "job-j1/stop"},
 		{"JobChaseStep", JobChaseStep("j1"), "job-j1/chase"},
@@ -51,6 +60,9 @@ func TestStepIDParsers(t *testing.T) {
 	if !IsFinalReview("final/review") || !IsFinalReview("final/refactor") || IsFinalReview("final/fix-1") {
 		t.Error("IsFinalReview")
 	}
+	if !IsFinalFix("final/fix-1") || !IsFinalFix("final/fix-02") || IsFinalFix("final/commit-1") {
+		t.Error("IsFinalFix")
+	}
 
 	if got, ok := ChaseTarget("chase/task-1/implement"); !ok || got != "task-1/implement" {
 		t.Errorf("ChaseTarget(chase/task-1/implement) = %q, %v", got, ok)
@@ -67,9 +79,17 @@ func TestStepIDParsers(t *testing.T) {
 		{"job-j1/chase", "j1", "chase", true},
 		{"job-j1", "", "", false},
 		{"job-a/b/stop", "a/b", "stop", true},
-		{"job-/stop", "", "", false},
 		{"task-1/stop", "", "", false},
 		{"job-j1/kill", "", "", false},
+		{"job-", "", "", false},
+		{"", "", "", false},
+		// Edge ids keep the old engine cuts: "/stop" then "/chase", each once.
+		{"job-/stop", "", "stop", true},
+		{"job-/chase", "", "chase", true},
+		{"job-/stop/chase", "/stop", "chase", true},
+		{"job-a/chase/stop", "a", "stop", true},
+		{"job-a/stop/chase", "a/stop", "chase", true},
+		{"job-stop", "", "", false},
 	}
 	for _, c := range jobCases {
 		job, action, ok := JobControl(c.id)
@@ -88,6 +108,9 @@ func TestStepIDParsers(t *testing.T) {
 		{"final/fix-02", 0, false},
 		{"final/fix-1x", 0, false},
 		{"final/fix-", 0, false},
+		{"final/fix-+2", 0, false},
+		{"final/fix-0", 0, false},
+		{"final/fix--1", 0, false},
 		{"final/review", 0, false},
 	}
 	for _, c := range fixCases {

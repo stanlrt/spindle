@@ -134,7 +134,7 @@ func (p *pass) validBlock(b string) bool {
 	if m := taskStepRE.FindStringSubmatch(b); m != nil {
 		return p.plan != nil && p.plan.Tasks[model.TaskID(m[1])] != nil
 	}
-	if name, ok := strings.CutPrefix(b, "gate/"); ok {
+	if name, ok := strings.CutPrefix(b, graph.GatePrefix); ok {
 		for _, gs := range p.cfg.Gates {
 			if slices.ContainsFunc(gs, func(g config.Gate) bool { return g.Name == name }) {
 				return true

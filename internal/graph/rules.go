@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,13 +22,6 @@ const PlanCommitStep = "plan-commit"
 
 // PlanReviewStep is the plan review step id.
 const PlanReviewStep = "plan-review"
-
-// finalReview and finalRefactor alias FinalReviewStep and FinalRefactorStep
-// for minors_test.go, which this task may not edit.
-const (
-	finalReview   = FinalReviewStep
-	finalRefactor = FinalRefactorStep
-)
 
 var (
 	writerStatuses = []model.Status{model.StatusDone, model.StatusDoneWithConcerns, model.StatusBlockedContext,
@@ -369,12 +363,14 @@ func idleWaitsOn(s *jobs.IdleState) string {
 // alertKind classifies a step that is ready or running; "" means it raises
 // no alert.
 func alertKind(id, reason string) string {
+	_, action, isJob := JobControl(id)
+	_, isChase := ChaseTarget(id)
 	switch {
 	case IsHumanStep(id):
 		return AlertNeedsYou
-	case strings.HasPrefix(id, ChasePrefix):
+	case isChase:
 		return AlertLate
-	case strings.HasPrefix(id, JobPrefix) && strings.HasSuffix(id, "/chase"):
+	case isJob && action == "chase":
 		if strings.HasPrefix(reason, jobs.StateDeadlineMissed) {
 			return AlertLate
 		}
@@ -655,7 +651,7 @@ func (w *walker) parentDone(p *plan.Task) bool {
 	if p.IntegrationTest == "" {
 		return true
 	}
-	pre := "parent-" + string(p.ID) + "/"
+	pre := ParentStepPrefix(p.ID)
 	if w.finalStarted() && w.parentCheckSettled(p) {
 		// The final reviews and gates own the files from here on: a final
 		// wave that edits them must not re-run the parent's check.
@@ -963,7 +959,7 @@ func (w *walker) fixRound(id model.TaskID, t *plan.Task, it state.ItemState, inp
 func (w *walker) lastFixEnd() time.Time {
 	var last time.Time
 	for id, r := range w.in.Run.Steps {
-		if state.Archived(id) || !strings.HasPrefix(id, FinalPrefix+"fix-") || !fixDone(r) {
+		if state.Archived(id) || !IsFinalFix(id) || !fixDone(r) {
 			continue
 		}
 		if r.Ended.After(last) {
@@ -979,7 +975,7 @@ func (w *walker) lastFixEnd() time.Time {
 func PendingWaves(run *state.RunState) []string {
 	var last time.Time
 	for id, r := range run.Steps {
-		if !state.Archived(id) && strings.HasPrefix(id, FinalPrefix+"commit-") && r.State == state.StepDone && r.Ended.After(last) {
+		if !state.Archived(id) && strings.HasPrefix(id, FinalCommitPrefix) && r.State == state.StepDone && r.Ended.After(last) {
 			last = r.Ended
 		}
 	}
@@ -1024,7 +1020,7 @@ func (w *walker) answeredAfter(id string, t time.Time) bool {
 // wave or a gate has a live record.
 func (w *walker) finalStarted() bool {
 	for id := range w.in.Run.Steps {
-		if !state.Archived(id) && (strings.HasPrefix(id, FinalPrefix) || strings.HasPrefix(id, "gate/")) {
+		if !state.Archived(id) && (strings.HasPrefix(id, FinalPrefix) || strings.HasPrefix(id, GatePrefix)) {
 			return true
 		}
 	}
@@ -1045,7 +1041,7 @@ func (w *walker) finalCurrent(id string, fixEnd time.Time) bool {
 func (w *walker) finalStage() {
 	run := w.in.Run
 	w.phase = RunFinal
-	if id := FinalFixStep(run.FixWaves + 1); w.rec(id) != nil && w.rec(id).State == state.StepRunning {
+	if id := FinalFixStep(strconv.Itoa(run.FixWaves + 1)); w.rec(id) != nil && w.rec(id).State == state.StepRunning {
 		if w.reviewsPassed() {
 			w.phase = RunGates // a gate failure started this wave
 		}
@@ -1092,7 +1088,7 @@ func (w *walker) finalStage() {
 			w.phase = RunGates // the wave a gate failure started
 		}
 		last := waves[len(waves)-1]
-		w.emit(w.auto(FinalCommitStep(strings.TrimPrefix(last, FinalPrefix+"fix-")), "commit", ""))
+		w.emit(w.auto(FinalCommitStep(strings.TrimPrefix(last, FinalFixPrefix)), "commit", ""))
 		return
 	}
 
@@ -1101,7 +1097,7 @@ func (w *walker) finalStage() {
 	var failed, noLog []string
 	failedAny := false
 	for _, g := range w.gates() {
-		id := "gate/" + g.Name
+		id := GateStep(g.Name)
 		r := w.rec(id)
 		switch {
 		case w.finalCurrent(id, fixEnd) && r.Status == model.StatusPass:
@@ -1146,7 +1142,7 @@ func (w *walker) wave(inputs []string, reason string) {
 		w.emit(w.humanAction(HumanFixWavesStep, fmt.Sprintf("%d fix waves did not converge", run.FixWaves)))
 		return
 	}
-	id := FinalFixStep(run.FixWaves + 1)
+	id := FinalFixStep(strconv.Itoa(run.FixWaves + 1))
 	if r := w.rec(id); r != nil && r.State == state.StepDone && !fixDone(r) {
 		if h := w.rec(HumanFixWavesStep); h == nil || h.State != state.StepDone || !h.Ended.After(r.Ended) {
 			w.emit(w.humanAction(HumanFixWavesStep, fmt.Sprintf("%s ended %s", id, r.Status)))
@@ -1240,7 +1236,7 @@ func (w *walker) progress() Progress {
 		unit(w.unitDone(FinalRefactorStep, passedStatuses))
 	}
 	for _, g := range w.gates() {
-		unit(w.unitDone("gate/"+g.Name, []model.Status{model.StatusPass}))
+		unit(w.unitDone(GateStep(g.Name), []model.Status{model.StatusPass}))
 	}
 	unit(w.isDone("finish"))
 	return p
@@ -1249,7 +1245,7 @@ func (w *walker) progress() Progress {
 // parentCheckSettled reports a passing integration check whose fixes, if
 // any, are committed.
 func (w *walker) parentCheckSettled(p *plan.Task) bool {
-	pre := "parent-" + string(p.ID) + "/"
+	pre := ParentStepPrefix(p.ID)
 	r := w.rec(pre + "check")
 	return r != nil && r.State == state.StepDone && r.Status == model.StatusPass &&
 		(w.rec(pre+"fix-1") == nil || w.isDone(pre+"commit"))
@@ -1258,7 +1254,7 @@ func (w *walker) parentCheckSettled(p *plan.Task) bool {
 // parentCheckPassed reports a current passing integration check that no
 // later fix round has changed under.
 func (w *walker) parentCheckPassed(p *plan.Task) bool {
-	pre := "parent-" + string(p.ID) + "/"
+	pre := ParentStepPrefix(p.ID)
 	if w.finalStarted() && w.parentCheckSettled(p) {
 		return true
 	}
@@ -1388,9 +1384,8 @@ func (w *walker) hasWork(id model.TaskID) bool {
 	if it := w.in.Run.Items[id]; it != nil && it.BaseTree != "" {
 		return true
 	}
-	pre := TaskStepPrefix(id)
 	for sid := range w.in.Run.Steps {
-		if strings.HasPrefix(sid, pre+"implement") || strings.HasPrefix(sid, pre+"fix-") {
+		if IsTaskWriterStep(sid, id) {
 			return true
 		}
 	}
@@ -1437,10 +1432,10 @@ func (w *walker) runningFiles() map[string][]holder {
 		if t == nil || len(t.Children) == 0 {
 			continue
 		}
-		pre := "parent-" + string(id) + "/fix-"
+		pre := ParentStepPrefix(id) + "fix-"
 		for _, sid := range sortedIDs(w.in.Run.Steps) {
 			if w.in.Run.Steps[sid].State == state.StepRunning && strings.HasPrefix(sid, pre) {
-				hold(w.leafFiles(t), holder{"parent-" + string(id), id})
+				hold(w.leafFiles(t), holder{ParentLabel(id), id})
 				break
 			}
 		}

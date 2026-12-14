@@ -31,6 +31,7 @@ import (
 	"github.com/stanlrt/spindle/internal/stamp"
 	"github.com/stanlrt/spindle/internal/state"
 	"github.com/stanlrt/spindle/internal/status"
+	"github.com/stanlrt/spindle/internal/workspace"
 )
 
 // testdataDir is the absolute testdata directory: tests change directory.
@@ -57,10 +58,17 @@ func TestMain(m *testing.M) {
 		os.Exit(code)
 	}
 	testdataDir, _ = filepath.Abs("testdata")
-	home, err := os.MkdirTemp("", "engine-test-home-")
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+	// The lock helper child re-runs TestMain. It inherits the parent's HOME
+	// and must not create or remove a home of its own.
+	home := os.Getenv("HOME")
+	ownHome := ""
+	if os.Getenv(holdWaitLockEnv) == "" {
+		var err error
+		if home, err = os.MkdirTemp("", "engine-test-home-"); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		ownHome = home
 	}
 	for k, v := range map[string]string{
 		"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
@@ -83,7 +91,9 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "engine tests left processes behind: %s\n", strings.Join(left, ", "))
 		code = 1
 	}
-	os.RemoveAll(home)
+	if ownHome != "" {
+		os.RemoveAll(ownHome)
+	}
 	os.Exit(code)
 }
 
@@ -341,29 +351,35 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
-// stopJobs stops every alive job of the repo, by recorded id only. Then it
-// waits until the supervisor of every listed job, ended or not, has exited:
+// stopJobs stops every alive job of the repo, by recorded id only, in every
+// run's jobs dir and in the scratch jobs dir, current or not. Then it waits
+// until the supervisor of every listed job, ended or not, has exited:
 // jobs.Alive is false as soon as Ended is set, while the supervisor can still
 // write to the jobs dir. newEnv registers this after its t.TempDir, and
 // cleanups run last-in first-out, so the wait ends before the dir removal.
 func (e *env) stopJobs() {
-	st, err := state.Active(e.root)
-	if err != nil {
-		return
+	dirs, _ := filepath.Glob(filepath.Join(e.root, workspace.Dir, "runs", "*", "jobs"))
+	if scratch, err := workspaceScratch(e.root); err == nil {
+		dirs = append(dirs, filepath.Join(scratch, "jobs"))
 	}
-	all, _ := jobs.List(st.JobsDir())
-	for _, j := range all {
-		if jobs.Alive(j) {
-			_ = jobs.Stop(st.JobsDir(), j.ID)
+	var all []jobs.Job
+	for _, dir := range dirs {
+		list, _ := jobs.List(dir)
+		for _, j := range list {
+			if jobs.Alive(j) {
+				_ = jobs.Stop(dir, j.ID)
+			}
+		}
+		for _, j := range list {
+			if got, err := jobs.Get(dir, j.ID); err == nil {
+				j = got
+			}
+			if j.SupervisorPID != 0 {
+				all = append(all, j)
+			}
 		}
 	}
 	for _, j := range all {
-		if got, err := jobs.Get(st.JobsDir(), j.ID); err == nil {
-			j = got
-		}
-		if j.SupervisorPID == 0 {
-			continue
-		}
 		waitFor(e.t, "supervisor of "+j.ID+" to exit", func() bool {
 			return !jobs.PIDAlive(j.SupervisorPID, j.SupervisorStart)
 		})

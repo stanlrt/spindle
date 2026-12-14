@@ -13,12 +13,22 @@ const (
 	TaskPrefix = "task-"
 	// HumanPrefix starts every human step id: "human/".
 	HumanPrefix = "human/"
+	// HumanParentPrefix starts every parent human step id: "human/parent-".
+	HumanParentPrefix = HumanPrefix + "parent-"
 	// FinalPrefix starts every final step id: "final/".
 	FinalPrefix = "final/"
+	// FinalFixPrefix starts every final fix wave id: "final/fix-".
+	FinalFixPrefix = FinalPrefix + "fix-"
+	// FinalCommitPrefix starts every final commit id: "final/commit-".
+	FinalCommitPrefix = FinalPrefix + "commit-"
 	// JobPrefix starts every job step id: "job-".
 	JobPrefix = "job-"
 	// ChasePrefix starts every chase step id: "chase/".
 	ChasePrefix = "chase/"
+	// ParentPrefix starts every parent task step id: "parent-".
+	ParentPrefix = "parent-"
+	// GatePrefix starts every gate step id: "gate/".
+	GatePrefix = "gate/"
 )
 
 // Fixed step ids.
@@ -57,6 +67,27 @@ func TaskLabel(task model.TaskID) string {
 	return TaskPrefix + string(task)
 }
 
+// ParentLabel gives "parent-<task>", the id of a parent task's integration
+// check and fix steps, and the holder name of its shared files.
+func ParentLabel(task model.TaskID) string {
+	return ParentPrefix + string(task)
+}
+
+// ParentStepPrefix gives "parent-<task>/".
+func ParentStepPrefix(task model.TaskID) string {
+	return ParentLabel(task) + "/"
+}
+
+// ParentStep gives "parent-<task>/<kind>", for kind "check" or "fix-<n>".
+func ParentStep(task model.TaskID, kind string) string {
+	return ParentStepPrefix(task) + kind
+}
+
+// GateStep gives "gate/<name>".
+func GateStep(name string) string {
+	return GatePrefix + name
+}
+
 // HumanStep gives "human/<name>".
 func HumanStep(name string) string {
 	return HumanPrefix + name
@@ -78,14 +109,16 @@ func HumanJobStep(step string) string {
 	return HumanPrefix + "job-" + step
 }
 
-// FinalFixStep gives "final/fix-<n>".
-func FinalFixStep(n int) string {
-	return FinalPrefix + "fix-" + strconv.Itoa(n)
+// FinalFixStep gives "final/fix-<n>" for the suffix n, which is the round
+// as written: FinalFixRound is the strict reader of these ids.
+func FinalFixStep(n string) string {
+	return FinalFixPrefix + n
 }
 
-// FinalCommitStep gives "final/commit-<n>".
+// FinalCommitStep gives "final/commit-<n>" for the suffix n, the round of
+// the fix wave the commit closes.
 func FinalCommitStep(n string) string {
-	return FinalPrefix + "commit-" + n
+	return FinalCommitPrefix + n
 }
 
 // JobStep gives "job-<id>".
@@ -118,9 +151,28 @@ func IsHumanStep(id string) bool {
 	return strings.HasPrefix(id, HumanPrefix)
 }
 
+// IsFinalFix reports an id with the "final/fix-" prefix. It is loose: an id
+// such as "final/fix-02" is a fix wave too, and FinalFixRound rejects it.
+func IsFinalFix(id string) bool {
+	return strings.HasPrefix(id, FinalFixPrefix)
+}
+
 // IsFinalReview reports "final/review" or "final/refactor".
 func IsFinalReview(id string) bool {
 	return id == FinalReviewStep || id == FinalRefactorStep
+}
+
+// IsTaskWriterStep reports a writer step of task: "task-<task>/implement", or a
+// "task-<task>/fix-" key. It is a prefix match, so an archived key matches
+// too; callers that skip archived keys filter them first.
+//
+// Two checks stay separate because they match implement exactly, not by
+// prefix: engine/record.go (the record's own id) and graph latestWriter. They
+// differ from this helper only on a key that starts with "implement" and is
+// longer, which no step id takes.
+func IsTaskWriterStep(key string, task model.TaskID) bool {
+	pre := TaskStepPrefix(task)
+	return strings.HasPrefix(key, pre+"implement") || strings.HasPrefix(key, pre+"fix-")
 }
 
 // ChaseTarget gives the <target> of "chase/<target>", and false for any
@@ -129,31 +181,41 @@ func ChaseTarget(id string) (string, bool) {
 	return strings.CutPrefix(id, ChasePrefix)
 }
 
-// JobControl splits "job-<id>/stop" or "job-<id>/chase" into the job id
-// and the action "stop" or "chase". The action is cut from the end, so a
-// job id that holds "/" stays whole. An empty job id gives false.
+// JobControl reads a job's control step, "job-<id>/stop" or
+// "job-<id>/chase". It gives the action, "stop" or "chase", and the job id,
+// and false for any other id.
+//
+// The job id is the id with "job-" removed, then "/stop" cut once, then
+// "/chase" cut once. Those are the cuts the engine always made, so an id that
+// holds "/stop" or "/chase" in the middle gives the same job id as before.
+// An empty job id ("job-/stop") gives ok with an empty job id.
 func JobControl(id string) (jobID, action string, ok bool) {
 	rest, found := strings.CutPrefix(id, JobPrefix)
 	if !found {
 		return "", "", false
 	}
-	for _, a := range []string{"stop", "chase"} {
-		if j, cut := strings.CutSuffix(rest, "/"+a); cut && j != "" {
-			return j, a, true
-		}
+	switch {
+	case strings.HasSuffix(rest, "/stop"):
+		action = "stop"
+	case strings.HasSuffix(rest, "/chase"):
+		action = "chase"
+	default:
+		return "", "", false
 	}
-	return "", "", false
+	jobID = strings.TrimSuffix(strings.TrimSuffix(rest, "/stop"), "/chase")
+	return jobID, action, true
 }
 
-// FinalFixRound gives n for an id equal to FinalFixStep(n) exactly, so
-// "final/fix-02" and "final/fix-+2" give false.
+// FinalFixRound gives n for an id equal to FinalFixStep(strconv.Itoa(n))
+// exactly, with n at least 1. "final/fix-02", "final/fix-+2", "final/fix-0"
+// and "final/fix--1" give false.
 func FinalFixRound(id string) (int, bool) {
-	s, found := strings.CutPrefix(id, FinalPrefix+"fix-")
+	s, found := strings.CutPrefix(id, FinalFixPrefix)
 	if !found {
 		return 0, false
 	}
 	n, err := strconv.Atoi(s)
-	if err != nil || FinalFixStep(n) != id {
+	if err != nil || n < 1 || strconv.Itoa(n) != s {
 		return 0, false
 	}
 	return n, true

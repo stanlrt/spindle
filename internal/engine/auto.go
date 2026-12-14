@@ -269,11 +269,11 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 		p.afterCommit(rec, id, tid, sha, done, subject)
 		rec.Round = it.Rounds
 		p.sha = sha
-	case strings.HasPrefix(id, "parent-"):
+	case strings.HasPrefix(id, graph.ParentPrefix):
 		tid := a.Step.Task
 		t := p.plan.Tasks[tid]
-		chk := p.rs.Steps[fmt.Sprintf("parent-%s/check", tid)]
-		fix := p.rs.Steps[fmt.Sprintf("parent-%s/fix-1", tid)]
+		chk := p.rs.Steps[graph.ParentStep(tid, "check")]
+		fix := p.rs.Steps[graph.ParentStep(tid, "fix-1")]
 		if t == nil || chk == nil || fix == nil {
 			return false, fmt.Errorf("commit %s: missing check or fix", id)
 		}
@@ -297,9 +297,9 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 			return false, err
 		}
 		p.afterCommit(rec, id, tid, sha, done, subject)
-	case strings.HasPrefix(id, graph.FinalCommitStep("")):
-		n := strings.TrimPrefix(id, graph.FinalCommitStep(""))
-		fix := p.rs.Steps[graph.FinalPrefix+"fix-"+n]
+	case strings.HasPrefix(id, graph.FinalCommitPrefix):
+		n := strings.TrimPrefix(id, graph.FinalCommitPrefix)
+		fix := p.rs.Steps[graph.FinalFixStep(n)]
 		if fix == nil {
 			return false, fmt.Errorf("commit %s: missing fix wave", id)
 		}

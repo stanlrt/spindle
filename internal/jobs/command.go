@@ -251,7 +251,7 @@ func jobsMain(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintf(stderr, "spindle jobs: %v\n", err)
 		return 1
 	}
-	dirs, err := jobDirs(repo.Root)
+	dirs, err := JobDirs(repo.Root)
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle jobs: %v\n", err)
 		return 1
@@ -402,7 +402,7 @@ func logsMain(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintf(stderr, "spindle logs: %v\n", err)
 		return 1
 	}
-	dirs, err := jobDirs(repo.Root)
+	dirs, err := JobDirs(repo.Root)
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle logs: %v\n", err)
 		return 1
@@ -518,22 +518,16 @@ func within(root, dir string) bool {
 	return err == nil && !pathclass.Escapes(rel)
 }
 
-// jobDirs lists the job directories of a repository. The first entry is where
+// JobDirs lists the job directories of a repository. The first entry is where
 // new jobs go: <run dir>/jobs when a run is current, else <scratch>/jobs.
 // The scratch directory is always last, so jobs started before a run began
 // stay visible.
-func jobDirs(root string) ([]string, error) {
+func JobDirs(root string) ([]string, error) {
 	dirs, _, err := jobDirsAndToken(root)
 	return dirs, err
 }
 
-// JobDirs returns the job directories of a repository: new jobs go in the
-// first, and the scratch directory is last.
-func JobDirs(root string) ([]string, error) {
-	return jobDirs(root)
-}
-
-// jobDirsAndToken is jobDirs plus the run token, both derived from one read
+// jobDirsAndToken is JobDirs plus the run token, both derived from one read
 // of the current run, so a run that becomes current in between cannot split
 // them.
 func jobDirsAndToken(root string) ([]string, string, error) {

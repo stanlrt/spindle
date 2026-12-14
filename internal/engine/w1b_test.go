@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -241,6 +242,60 @@ func TestW1bQuickModeNarrowedOnFirstEdit(t *testing.T) {
 	got := strings.Fields(b.e.git("show", "--name-only", "--format=", rs.Items["1"].CommitSHA))
 	if !slices.Equal(got, []string{"a.txt", "b.txt"}) {
 		t.Fatalf("task 1 commit holds %v, want [a.txt b.txt]", got)
+	}
+}
+
+// The second quick edit compares plan-2.md, the copy of the version before
+// it, with the live plan-1.md. The first edit adds c.txt to the task; the
+// task then writes c.txt, and the second edit drops it: c.txt is kept. Plan
+// 0, the pristine copy, never declared c.txt, so only plan-2.md can keep it.
+func TestW1bQuickModeNarrowedOnSecondEdit(t *testing.T) {
+	b := newQuickEngineBackend(t, quickW1bPlan("b.txt", "a.txt"))
+	driveTo(t, b, map[string]fuzz.Outcome{
+		"task-1/implement": {Status: model.StatusDone, Writes: []string{"b.txt", "a.txt"}},
+	})
+	if err := b.writeFile(b.planPath, quickW1bPlan("b.txt", "a.txt", "c.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Next(); err != nil {
+		t.Fatal(err)
+	}
+	b.e.write("c.txt", "gamma\n")
+	if err := b.writeFile(b.planPath, quickW1bPlan("b.txt", "a.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Next(); err != nil {
+		t.Fatal(err)
+	}
+	_, rs := b.e.rs()
+	if it := rs.Items["1"]; it == nil || !slices.Equal(it.Kept, []string{"c.txt"}) {
+		t.Fatalf("item 1 = %+v, want c.txt kept after the second quick edit", it)
+	}
+}
+
+// A quick run started without plan-0.md cannot check the narrowing: the edit
+// writes only the not-checked note and keeps no file.
+func TestW1bQuickModeWithoutPlanZeroNotesOnly(t *testing.T) {
+	b := newQuickEngineBackend(t, quickW1bPlan("b.txt", "a.txt"))
+	st, _ := b.e.rs()
+	if err := os.Remove(st.PlanCopyPath(0)); err != nil {
+		t.Fatal(err)
+	}
+	driveTo(t, b, map[string]fuzz.Outcome{
+		"task-1/implement": {Status: model.StatusDone, Writes: []string{"b.txt", "a.txt"}},
+	})
+	if err := b.writeFile(b.planPath, quickW1bPlan("b.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Next(); err != nil {
+		t.Fatal(err)
+	}
+	_, rs := b.e.rs()
+	if it := rs.Items["1"]; it == nil || it.Kept != nil || len(rs.PendingBases) != 0 {
+		t.Fatalf("item 1 = %+v, pending %v, want nothing kept", it, rs.PendingBases)
+	}
+	if !b.e.hasLedger(state.KindNote, "narrowed files not checked") {
+		t.Fatal("ledger lacks the not-checked note")
 	}
 }
 

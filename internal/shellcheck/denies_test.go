@@ -40,7 +40,10 @@ func TestPipesSpindleOutput(t *testing.T) {
 		`( f() { true; }; spindle next; true ) | head`,
 		`head<(spindle next)`,
 		`cat <(spindle next) | head`,
-		`spindle next >(cat | head)`,
+		`spindle next 1> >(head -3)`,
+		`! ( spindle next; true ) | head`,
+		`time ( spindle next; true ) | head`,
+		`! { spindle next; true; } | head`,
 	}
 	for _, c := range yes {
 		if got, err := PipesSpindleOutput(c); err != nil || !got {
@@ -73,6 +76,9 @@ func TestPipesSpindleOutput(t *testing.T) {
 		`cat <(spindle next) | wc -l`,
 		`( case x in a) true;; esac; spindle jobs; true ) | head`,
 		`{ spindle jobs; } 2>&1 | head`,
+		`( spindle next; true ); X=1 | head`,
+		`{ spindle next; true; }; > f | head`,
+		`( spindle next; true ) && head x | cat`,
 		``,
 	}
 	for _, c := range no {

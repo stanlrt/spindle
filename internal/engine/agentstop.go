@@ -311,8 +311,9 @@ func (p *pass) stopGuardNotes() {
 // reapCountLock removes the count lock file name in dir when its count file
 // is gone and no stop holds the lock; a held lock is left alone. Trade-off:
 // a stop that opened the old inode just before the removal locks it while
-// the next stop locks a fresh file, so it can count once against that fresh
-// count file. That costs one extra count, never a lost block.
+// the next stop locks a fresh file, so both can read the same count and write
+// it. At most one uncounted block (the agent gets one extra block), never a
+// lost block.
 func reapCountLock(dir, name string) {
 	if _, err := os.Stat(filepath.Join(dir, strings.TrimSuffix(name, ".lock"))); !errors.Is(err, fs.ErrNotExist) {
 		return

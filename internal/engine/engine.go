@@ -276,7 +276,7 @@ func leafFiles(pl *plan.Plan, t *plan.Task) []string {
 // stepTask returns the plan task id a step id names: task-<id>/..., or
 // parent-<id>/...
 func stepTask(id string) model.TaskID {
-	for _, pre := range []string{graph.TaskPrefix, "parent-"} {
+	for _, pre := range []string{graph.TaskPrefix, graph.ParentPrefix} {
 		if rest, ok := strings.CutPrefix(id, pre); ok {
 			if t, _, found := strings.Cut(rest, "/"); found {
 				return model.TaskID(t)
@@ -289,11 +289,11 @@ func stepTask(id string) model.TaskID {
 // isCommandStep reports ids whose result the engine records from a job.
 func isCommandStep(id string) bool {
 	switch {
-	case strings.HasPrefix(id, "gate/"):
+	case strings.HasPrefix(id, graph.GatePrefix):
 		return true
 	case graph.IsTaskStep(id) && strings.HasSuffix(id, "/code-check"):
 		return true
-	case strings.HasPrefix(id, "parent-") && strings.HasSuffix(id, "/check"):
+	case strings.HasPrefix(id, graph.ParentPrefix) && strings.HasSuffix(id, "/check"):
 		return true
 	}
 	return false
@@ -334,12 +334,12 @@ func (p *pass) scopeOf(rec *state.StepRecord, rep *report.Report) ([]string, err
 			return nil, err
 		}
 		return lit(names), nil
-	case strings.HasPrefix(id, "parent-"):
+	case strings.HasPrefix(id, graph.ParentPrefix):
 		if t := p.leaf(stepTask(id)); t != nil {
 			return lit(leafFiles(p.plan, t)), nil
 		}
-	case strings.HasPrefix(id, "gate/"):
-		return p.gateScope(strings.TrimPrefix(id, "gate/")), nil
+	case strings.HasPrefix(id, graph.GatePrefix):
+		return p.gateScope(strings.TrimPrefix(id, graph.GatePrefix)), nil
 	case graph.IsTaskStep(id):
 		return declared(), nil
 	}
@@ -381,7 +381,7 @@ func (p *pass) stampScope(scope []string) []string {
 		return scope
 	}
 	rel, err := filepath.Rel(p.root, p.rs.PlanPath)
-	if err != nil || strings.HasPrefix(rel, "..") {
+	if err != nil || pathclass.Escapes(rel) {
 		return scope
 	}
 	rel = filepath.ToSlash(rel)
@@ -430,7 +430,7 @@ func (p *pass) refreshTiers() {
 		}
 		started := false
 		for key := range p.rs.Steps {
-			if isWriterStepOf(key, id) {
+			if graph.IsTaskWriterStep(key, id) {
 				started = true
 			}
 		}
@@ -753,10 +753,10 @@ func stampedStep(id string) bool {
 	switch {
 	case graph.IsTaskStep(id):
 		return strings.HasSuffix(id, "/code-check") || strings.HasSuffix(id, "/review")
-	case strings.HasPrefix(id, "parent-"):
+	case strings.HasPrefix(id, graph.ParentPrefix):
 		return strings.HasSuffix(id, "/check")
 	}
-	return graph.IsFinalReview(id) || strings.HasPrefix(id, "gate/")
+	return graph.IsFinalReview(id) || strings.HasPrefix(id, graph.GatePrefix)
 }
 
 // isPlanFile reports the live plan file when only checkbox marks changed.

@@ -22,7 +22,7 @@ func TestRunExclusiveFlagRejectsRelative(t *testing.T) {
 	if errb.String() != want {
 		t.Errorf("stderr = %q, want %q", errb.String(), want)
 	}
-	dirs, err := jobDirs(repo)
+	dirs, err := JobDirs(repo)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +35,7 @@ func TestRunExclusiveFlagRejectsRelative(t *testing.T) {
 
 func TestJobsListsExclusive(t *testing.T) {
 	repo := newRepoHere(t)
-	dirs, err := jobDirs(repo)
+	dirs, err := JobDirs(repo)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestIdleNoteNamesHeldExclusives(t *testing.T) {
 
 func TestJobsJSONCarriesExclusive(t *testing.T) {
 	repo := newRepoHere(t)
-	dirs, err := jobDirs(repo)
+	dirs, err := JobDirs(repo)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +97,7 @@ func TestRunExclusiveFlagRepeats(t *testing.T) {
 	if code := runMain(context.Background(), args, &out, &errb); code != 0 {
 		t.Fatalf("exit %d (stderr %q)", code, errb.String())
 	}
-	dirs, err := jobDirs(repo)
+	dirs, err := JobDirs(repo)
 	if err != nil {
 		t.Fatal(err)
 	}

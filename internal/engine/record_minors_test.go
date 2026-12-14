@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/stanlrt/spindle/internal/graph"
@@ -75,8 +76,8 @@ func TestStalePlanReviewClearedByNewReview(t *testing.T) {
 	}
 	// A stray result reaches the unknown-step error, not the D2 drop.
 	err := e.done("plan-review", model.StatusPass, DoneOpts{})
-	if err == nil || errors.Is(err, ErrResultDropped) {
-		t.Fatalf("stray plan-review result after a later replan: %v", err)
+	if err == nil || errors.Is(err, ErrResultDropped) || !strings.Contains(err.Error(), "unknown step plan-review") {
+		t.Fatalf("stray plan-review result after a later replan: %v, want unknown step plan-review", err)
 	}
 }
 

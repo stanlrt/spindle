@@ -197,16 +197,18 @@ func writeNextStep(w io.Writer, s model.Step, f NextFormat) {
 // controlNext says what a control step's status does next; empty when the
 // step has no such line.
 func controlNext(id string, st model.Status) string {
+	_, action, isJob := graph.JobControl(id)
+	_, isChase := graph.ChaseTarget(id)
 	switch {
-	case strings.HasPrefix(id, graph.JobPrefix) && strings.HasSuffix(id, "/chase"):
+	case isJob && action == "chase":
 		return chaseText(st,
 			"the job stays queued and its queue clock restarts",
 			"the job stops; its step runs again later as an infrastructure exit")
-	case strings.HasPrefix(id, graph.JobPrefix) && strings.HasSuffix(id, "/stop"):
+	case isJob && action == "stop":
 		if st == model.StatusStopped {
 			return "the job stops; the engine records it"
 		}
-	case strings.HasPrefix(id, graph.ChasePrefix):
+	case isChase:
 		return chaseText(st,
 			"the agent keeps its step and gets a new deadline",
 			"the step is archived and emitted again")

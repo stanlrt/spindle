@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
 	"time"
 
 	"github.com/stanlrt/spindle/internal/cli"
@@ -39,8 +40,17 @@ type Call struct {
 // the payload is not its harness's shape.
 type CallDecoder func(payload []byte) (call Call, ok bool)
 
-// RegisterCallDecoder adds a harness adapter's call decoder.
+// RegisterCallDecoder adds a harness adapter's call decoder. A decoder whose
+// function is already registered is not added again, so a harness install
+// that runs twice keeps one decoder. Identity is the function's code, so two
+// closures made from one literal count as one decoder.
 func RegisterCallDecoder(d CallDecoder) {
+	p := reflect.ValueOf(d).Pointer()
+	for _, e := range decoders {
+		if reflect.ValueOf(e).Pointer() == p {
+			return
+		}
+	}
 	decoders = append(decoders, d)
 }
 

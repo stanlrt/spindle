@@ -30,6 +30,19 @@ func TestDecoderOrder(t *testing.T) {
 	}
 }
 
+func sameDecoder([]byte) (Call, bool) { return Call{}, false }
+
+func TestRegisterCallDecoderOnce(t *testing.T) {
+	saved := decoders
+	t.Cleanup(func() { decoders = saved })
+	decoders = nil
+	RegisterCallDecoder(sameDecoder)
+	RegisterCallDecoder(sameDecoder)
+	if len(decoders) != 1 {
+		t.Fatalf("len(decoders) = %d after two registrations, want 1", len(decoders))
+	}
+}
+
 const wantMsg = "spindle: a run is active, so raw flock is refused: a forked child keeps the lock after its parent stops. Use: spindle run --exclusive <name> -- <cmd>\n"
 
 // runCheck runs the command in dir with in on stdin.

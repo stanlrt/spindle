@@ -79,7 +79,7 @@ func TestRunRootSendsJobsAndStepToFoundRoot(t *testing.T) {
 	if guardRoot != bound {
 		t.Errorf("step guard got root %q, want %q", guardRoot, bound)
 	}
-	dirs, err := jobDirs(bound)
+	dirs, err := JobDirs(bound)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +88,7 @@ func TestRunRootSendsJobsAndStepToFoundRoot(t *testing.T) {
 		t.Fatalf("jobs in bound root = %v, %v; want one", js, err)
 	}
 	awaitEnd(t, dirs[0], js[0].ID)
-	hereDirs, err := jobDirs(here)
+	hereDirs, err := JobDirs(here)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestRunRootStartsOutsideJobInRoot(t *testing.T) {
 	if code := runMain(context.Background(), []string{"--", "sh", "-c", "pwd > where.txt"}, &out, &errb); code != 0 {
 		t.Fatalf("run: exit %d (stderr %q)", code, errb.String())
 	}
-	dirs, err := jobDirs(bound)
+	dirs, err := JobDirs(bound)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +230,7 @@ func TestRunRootStopReachesFoundRoot(t *testing.T) {
 	if code := runMain(context.Background(), []string{"--", "sleep", "30"}, &out, &errb); code != 0 {
 		t.Fatalf("run: exit %d (stderr %q)", code, errb.String())
 	}
-	dirs, err := jobDirs(bound)
+	dirs, err := JobDirs(bound)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +264,7 @@ func TestRunRootAcceptsSweepError(t *testing.T) {
 	if code := runMain(context.Background(), []string{"--", "true"}, &out, &errb); code != 0 {
 		t.Fatalf("run: exit %d (stderr %q)", code, errb.String())
 	}
-	dirs, err := jobDirs(bound)
+	dirs, err := JobDirs(bound)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +273,7 @@ func TestRunRootAcceptsSweepError(t *testing.T) {
 		t.Fatalf("jobs in found root = %v, %v; want one", js, err)
 	}
 	awaitEnd(t, dirs[0], js[0].ID)
-	hereDirs, err := jobDirs(here)
+	hereDirs, err := JobDirs(here)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,22 +285,33 @@ func TestRunRootAcceptsSweepError(t *testing.T) {
 func TestJobDirs(t *testing.T) {
 	withHostDir(t)
 	repo := newRepo(t)
-	got, err := JobDirs(repo)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want, err := jobDirs(repo)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Join(got, "\n") != strings.Join(want, "\n") {
-		t.Errorf("JobDirs = %q, want %q", got, want)
-	}
 	scratch, err := workspace.Scratch(repo)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) == 0 || got[len(got)-1] != filepath.Join(scratch, "jobs") {
-		t.Errorf("JobDirs = %q, want scratch jobs dir %q last", got, filepath.Join(scratch, "jobs"))
+	scratchJobs := filepath.Join(scratch, "jobs")
+
+	got, err := JobDirs(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != scratchJobs {
+		t.Errorf("no current run: JobDirs = %q, want [%q]", got, scratchJobs)
+	}
+
+	runDir := filepath.Join(repo, workspace.Dir, "runs", "r9")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, workspace.Dir, workspace.CurrentFile), []byte("r9\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err = JobDirs(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{filepath.Join(runDir, "jobs"), scratchJobs}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("current run r9: JobDirs = %q, want %q", got, want)
 	}
 }

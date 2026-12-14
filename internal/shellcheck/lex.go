@@ -50,7 +50,7 @@ type scope struct {
 }
 
 // controlWords may precede a group opener or closer in a command.
-var controlWords = map[string]bool{"if": true, "then": true, "else": true, "elif": true, "do": true, "while": true, "until": true, "!": true}
+var controlWords = map[string]bool{"if": true, "then": true, "else": true, "elif": true, "do": true, "while": true, "until": true, "!": true, "time": true}
 
 // groupWord returns the first word of a command past control keywords: "{"
 // and "}" there open and close a group.
@@ -63,6 +63,17 @@ func groupWord(words []string) string {
 	return ""
 }
 
+// startsCommand reports whether only control keywords precede, so that a "("
+// here opens a group, as in "! ( a )".
+func startsCommand(words []string) bool {
+	for _, w := range words {
+		if !controlWords[w] {
+			return false
+		}
+	}
+	return true
+}
+
 func hasGroup(ids []int, id int) bool {
 	for _, g := range ids {
 		if g == id {
@@ -72,15 +83,16 @@ func hasGroup(ids []int, id int) bool {
 	return false
 }
 
-// procOpSplit reports whether the word w, which a "(" follows, ends in a
-// "<" or ">" that opens a process substitution. It returns the word before
-// the operator, "" when the word is only the operator and its file descriptor.
-// A "<<(", ">>(", ">&(" or "&>(" is not one.
+// isProcSub reports whether the word w ends in a process substitution operator.
 func isProcSub(w string) bool {
 	_, ok := procOpSplit(w)
 	return ok
 }
 
+// procOpSplit reports whether the word w, which a "(" follows, ends in a
+// "<" or ">" that opens a process substitution. It returns the word before
+// the operator, "" when the word is only the operator and its file descriptor.
+// A "<<(", ">>(", ">&(" or "&>(" is not one.
 func procOpSplit(w string) (before string, ok bool) {
 	if w == "" || (w[len(w)-1] != '<' && w[len(w)-1] != '>') {
 		return "", false
@@ -309,8 +321,13 @@ func lexBody(s string, depth int, gid *int) ([]command, error) {
 			}
 			i = end
 		case c == '\n' || c == ';' || c == '(' || c == ')':
-			atStart := !inWord && len(cur) == 0
+			atStart := !inWord && startsCommand(cur)
 			endCmd()
+			if c == '\n' || c == ';' {
+				// A separator ends the list, so a group closed before it no
+				// longer feeds a pipe that follows.
+				closed = -1
+			}
 			switch {
 			case c == '(' && atStart && !inArith:
 				*gid++
@@ -337,6 +354,7 @@ func lexBody(s string, depth int, gid *int) ([]command, error) {
 				word.WriteByte(c)
 			} else {
 				endCmd()
+				closed = -1
 			}
 		case c == '#' && !inWord:
 			for i < len(s) && s[i] != '\n' {
