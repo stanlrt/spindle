@@ -189,7 +189,7 @@ func (p *pass) runAuto(a graph.Action) error {
 	rec.Attempt++
 	rec.Ended = p.stamp()
 	p.finishRecord(rec, nil)
-	if p.sha != "" && a.Step.Task != "" && strings.HasPrefix(id, "task-") {
+	if p.sha != "" && a.Step.Task != "" && graph.IsTaskStep(id) {
 		if it := p.rs.Items[a.Step.Task]; it != nil {
 			it.CommitSHA = p.sha
 		}
@@ -230,10 +230,10 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 		return false, err
 	}
 	switch {
-	case strings.HasPrefix(id, "task-"):
+	case graph.IsTaskStep(id):
 		tid := a.Step.Task
 		t := p.plan.Tasks[tid]
-		rv := p.rs.Steps[fmt.Sprintf("task-%s/review", tid)]
+		rv := p.rs.Steps[graph.TaskStep(tid, "review")]
 		it := p.rs.Items[tid]
 		if t == nil || rv == nil || it == nil {
 			return false, fmt.Errorf("commit %s: missing review or item", id)
@@ -297,15 +297,15 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 			return false, err
 		}
 		p.afterCommit(rec, id, tid, sha, done, subject)
-	case strings.HasPrefix(id, "final/commit-"):
-		n := strings.TrimPrefix(id, "final/commit-")
-		fix := p.rs.Steps["final/fix-"+n]
+	case strings.HasPrefix(id, graph.FinalCommitStep("")):
+		n := strings.TrimPrefix(id, graph.FinalCommitStep(""))
+		fix := p.rs.Steps[graph.FinalPrefix+"fix-"+n]
 		if fix == nil {
 			return false, fmt.Errorf("commit %s: missing fix wave", id)
 		}
 		reviewTree := cur
 		var reviews []*state.StepRecord
-		for _, rid := range []string{"final/review", "final/refactor"} {
+		for _, rid := range []string{graph.FinalReviewStep, graph.FinalRefactorStep} {
 			if r := p.rs.Steps[rid]; r != nil && r.State == state.StepDone && r.Ended.After(fix.Ended) {
 				reviews = append(reviews, r)
 				reviewTree = r.Tree

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/stanlrt/spindle/internal/graph"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/plan"
 	"github.com/stanlrt/spindle/internal/state"
@@ -231,7 +232,7 @@ func (p *pass) keepNarrowed(pl *plan.Plan, narrowed map[model.TaskID][]string, t
 // isWriterStepOf reports whether the step key is an implement or fix step of
 // task id.
 func isWriterStepOf(key string, id model.TaskID) bool {
-	pre := "task-" + string(id) + "/"
+	pre := graph.TaskStepPrefix(id)
 	return strings.HasPrefix(key, pre+"implement") || strings.HasPrefix(key, pre+"fix-")
 }
 

@@ -276,7 +276,7 @@ func leafFiles(pl *plan.Plan, t *plan.Task) []string {
 // stepTask returns the plan task id a step id names: task-<id>/..., or
 // parent-<id>/...
 func stepTask(id string) model.TaskID {
-	for _, pre := range []string{"task-", "parent-"} {
+	for _, pre := range []string{graph.TaskPrefix, "parent-"} {
 		if rest, ok := strings.CutPrefix(id, pre); ok {
 			if t, _, found := strings.Cut(rest, "/"); found {
 				return model.TaskID(t)
@@ -291,7 +291,7 @@ func isCommandStep(id string) bool {
 	switch {
 	case strings.HasPrefix(id, "gate/"):
 		return true
-	case strings.HasPrefix(id, "task-") && strings.HasSuffix(id, "/code-check"):
+	case graph.IsTaskStep(id) && strings.HasSuffix(id, "/code-check"):
 		return true
 	case strings.HasPrefix(id, "parent-") && strings.HasSuffix(id, "/check"):
 		return true
@@ -310,20 +310,20 @@ func baseKey(key string) string {
 func (p *pass) scopeOf(rec *state.StepRecord, rep *report.Report) ([]string, error) {
 	id := rec.ID
 	declared := func() []string {
-		if t := p.leaf(stepTask(id)); t != nil && strings.HasPrefix(id, "task-") {
+		if t := p.leaf(stepTask(id)); t != nil && graph.IsTaskStep(id) {
 			return lit(t.Files)
 		}
 		return nil
 	}
 	switch {
-	case strings.HasPrefix(id, "task-") && strings.HasSuffix(id, "/review"):
+	case graph.IsTaskStep(id) && strings.HasSuffix(id, "/review"):
 		if rep != nil && len(rep.Findings) > 0 {
 			if sc, ok, err := p.citedScope(rep.CitedPaths(), rec.Tree, p.rs.BaseCommit); err != nil || ok {
 				return sc, err
 			}
 		}
 		return declared(), nil
-	case id == "final/review" || id == "final/refactor":
+	case graph.IsFinalReview(id):
 		if rep != nil && len(rep.Findings) > 0 {
 			if sc, ok, err := p.citedScope(rep.CitedPaths(), rec.Tree, p.rs.BaseCommit); err != nil || ok {
 				return sc, err
@@ -340,7 +340,7 @@ func (p *pass) scopeOf(rec *state.StepRecord, rep *report.Report) ([]string, err
 		}
 	case strings.HasPrefix(id, "gate/"):
 		return p.gateScope(strings.TrimPrefix(id, "gate/")), nil
-	case strings.HasPrefix(id, "task-"):
+	case graph.IsTaskStep(id):
 		return declared(), nil
 	}
 	return nil, nil
@@ -470,7 +470,7 @@ func (p *pass) collectedIdx(js []jobs.Job, step string) int {
 		if r.JobID == "" {
 			continue
 		}
-		if baseKey(key) == step || key == "human/job-"+step {
+		if baseKey(key) == step || key == graph.HumanJobStep(step) {
 			best = max(best, jobIndex(js, r.JobID))
 		}
 	}
@@ -546,7 +546,7 @@ func (p *pass) collect(all []jobs.Job) error {
 func (p *pass) finishRecord(rec *state.StepRecord, rep *report.Report) {
 	p.rs.Steps[rec.ID] = rec
 	var files []string
-	if strings.HasPrefix(rec.ID, "task-") {
+	if graph.IsTaskStep(rec.ID) {
 		if t := p.leaf(rec.Task); t != nil {
 			files = t.Files
 		}
@@ -584,7 +584,7 @@ func (p *pass) metric(rec *state.StepRecord) {
 		Status: rec.Status, InputTokens: rec.InputTokens, OutputTokens: rec.OutputTokens,
 		TotalTokens: rec.Tokens, Started: rec.Started, Ended: rec.Ended,
 	}
-	if t := p.leaf(rec.Task); t != nil && strings.HasPrefix(rec.ID, "task-") {
+	if t := p.leaf(rec.Task); t != nil && graph.IsTaskStep(rec.ID) {
 		for _, r := range t.Risk {
 			e.Risk = append(e.Risk, string(r))
 		}
@@ -751,12 +751,12 @@ func (p *pass) facts() (graph.Input, error) {
 // stampedStep lists the records whose staleness Decide reads.
 func stampedStep(id string) bool {
 	switch {
-	case strings.HasPrefix(id, "task-"):
+	case graph.IsTaskStep(id):
 		return strings.HasSuffix(id, "/code-check") || strings.HasSuffix(id, "/review")
 	case strings.HasPrefix(id, "parent-"):
 		return strings.HasSuffix(id, "/check")
 	}
-	return id == "final/review" || id == "final/refactor" || strings.HasPrefix(id, "gate/")
+	return graph.IsFinalReview(id) || strings.HasPrefix(id, "gate/")
 }
 
 // isPlanFile reports the live plan file when only checkbox marks changed.

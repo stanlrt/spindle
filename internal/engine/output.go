@@ -198,15 +198,15 @@ func writeNextStep(w io.Writer, s model.Step, f NextFormat) {
 // step has no such line.
 func controlNext(id string, st model.Status) string {
 	switch {
-	case strings.HasPrefix(id, "job-") && strings.HasSuffix(id, "/chase"):
+	case strings.HasPrefix(id, graph.JobPrefix) && strings.HasSuffix(id, "/chase"):
 		return chaseText(st,
 			"the job stays queued and its queue clock restarts",
 			"the job stops; its step runs again later as an infrastructure exit")
-	case strings.HasPrefix(id, "job-") && strings.HasSuffix(id, "/stop"):
+	case strings.HasPrefix(id, graph.JobPrefix) && strings.HasSuffix(id, "/stop"):
 		if st == model.StatusStopped {
 			return "the job stops; the engine records it"
 		}
-	case strings.HasPrefix(id, "chase/"):
+	case strings.HasPrefix(id, graph.ChasePrefix):
 		return chaseText(st,
 			"the agent keeps its step and gets a new deadline",
 			"the step is archived and emitted again")
