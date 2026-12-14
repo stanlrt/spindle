@@ -404,7 +404,7 @@ Review Focus: guard order within one (phase, event) group; `Promote` from a phas
 
 ```spindle-task
 id = "3.2"
-files = ["internal/graph/items.go", "internal/graph/apply.go", "internal/graph/items_test.go", "internal/graph/apply_test.go", "docs/diagrams/item-lifecycle.d2"]
+files = ["internal/graph/items.go", "internal/graph/apply.go", "internal/graph/items_test.go", "internal/graph/apply_test.go", "docs/diagrams/item-lifecycle.d2", "internal/graph/fix1_test.go"]
 produces = ["graph.ItemChart", "graph.recordFindingsHook"]
 consumes = ["graph.RunEffect", "chart.Step", "chart.D2", "state.ItemState.Phase"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph ./internal/fuzz/... -run "TestItemChart|TestApply|TestLifecycle|TestItemLifecycleD2Golden|TestRejected|TestGraphProperty" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/graph'
