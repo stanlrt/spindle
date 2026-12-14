@@ -342,8 +342,8 @@ func TestWaitWakesOnJobEnd(t *testing.T) {
 	e := readyForCheck(t)
 
 	// The job starts before the wait arms, so the ready view already shows it
-	// running. A wait wakes on any change to the ready view; the job's end is
-	// that change, so the wait wakes only when the job ends.
+	// running. The wait wakes because a job alive at the start ends, so it
+	// wakes only when the job ends.
 	release := filepath.Join(t.TempDir(), "release")
 	startCodeCheckJob(t, e, "task-1/code-check", release)
 	res := armWait(t, "30s")

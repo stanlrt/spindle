@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -176,10 +177,15 @@ func TestBuildControllerHumanNoAlert(t *testing.T) {
 }
 
 // TestRenderControllerHumanAsNext checks that a ready human/fix-waves shows
-// as the next controller step on the normal line, not as an alert.
+// as the next controller step on the normal line, not as an alert. It drives
+// Build with the ready decision, so the next ids come from the engine path.
 func TestRenderControllerHumanAsNext(t *testing.T) {
-	s := Snapshot{Schema: Schema, Run: "r1", Active: true, Phase: "final", Percent: 90,
-		Running: []string{}, Next: []string{"human/fix-waves"}}
+	rs := &state.RunState{ID: "r1", Steps: map[string]*state.StepRecord{}}
+	d := graph.Decision{Ready: []graph.Action{{Step: model.Step{ID: "human/fix-waves", Kind: model.StepKindHuman}}}}
+	s := Build(nil, rs, &d, nil, Cost{}, t0)
+	if s.Alert != nil || !slices.Contains(s.Next, "human/fix-waves") {
+		t.Fatalf("snapshot next %v alert %+v, want human/fix-waves as next and no alert", s.Next, s.Alert)
+	}
 	out := RenderLine(&s, LineEnv{Width: 120, ASCII: true})
 	if strings.Contains(out, "needs you") || !strings.Contains(out, "human/fix-waves") {
 		t.Errorf("line = %q, want human/fix-waves as next and no alert", out)

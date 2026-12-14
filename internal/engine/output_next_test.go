@@ -126,9 +126,6 @@ func TestWriteNextControlNextLines(t *testing.T) {
 			"next: answered: the job stays queued and its queue clock restarts\n",
 			"next: stopped: the job stops; its step runs again later as an infrastructure exit\n",
 		}},
-		{model.Step{ID: "job-j1/stop", Kind: model.StepKindControl, Statuses: []model.Status{model.StatusStopped}}, []string{
-			"next: stopped: the job stops; the engine records it\n",
-		}},
 		{model.Step{ID: "chase/task-1/implement", Kind: model.StepKindControl, Statuses: both}, []string{
 			"next: answered: the agent keeps its step and gets a new deadline\n",
 			"next: stopped: the step is archived and emitted again\n",

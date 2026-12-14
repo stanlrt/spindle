@@ -39,7 +39,6 @@ func TestStepIDConstructors(t *testing.T) {
 		{"ParentStep fix", ParentStep(model.TaskID("2"), "fix-1"), "parent-2/fix-1"},
 		{"GateStep", GateStep("lint"), "gate/lint"},
 		{"JobStep", JobStep("j1"), "job-j1"},
-		{"JobStopStep", JobStopStep("j1"), "job-j1/stop"},
 		{"JobChaseStep", JobChaseStep("j1"), "job-j1/chase"},
 		{"ChaseStep", ChaseStep("task-1/implement"), "chase/task-1/implement"},
 	}
@@ -75,19 +74,18 @@ func TestStepIDParsers(t *testing.T) {
 		id, job, action string
 		ok              bool
 	}{
-		{"job-j1/stop", "j1", "stop", true},
 		{"job-j1/chase", "j1", "chase", true},
 		{"job-j1", "", "", false},
-		{"job-a/b/stop", "a/b", "stop", true},
-		{"task-1/stop", "", "", false},
+		{"job-a/b/chase", "a/b", "chase", true},
+		{"task-1/chase", "", "", false},
 		{"job-j1/kill", "", "", false},
+		{"job-j1/stop", "", "", false},
 		{"job-", "", "", false},
 		{"", "", "", false},
-		// Edge ids keep the old engine cuts: "/stop" then "/chase", each once.
-		{"job-/stop", "", "stop", true},
+		// Edge ids keep the old engine cut: "/chase", cut once.
 		{"job-/chase", "", "chase", true},
-		{"job-/stop/chase", "/stop", "chase", true},
-		{"job-a/chase/stop", "a", "stop", true},
+		{"job-/chase/chase", "/chase", "chase", true},
+		{"job-a/chase/stop", "", "", false},
 		{"job-a/stop/chase", "a/stop", "chase", true},
 		{"job-stop", "", "", false},
 	}

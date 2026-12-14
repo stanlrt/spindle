@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/stanlrt/spindle/internal/glob"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/plan"
 	"github.com/stanlrt/spindle/internal/state"
@@ -260,21 +261,24 @@ func (c *runCtx) emitParentCheck(p *plan.Task) {
 	if c.parentCheckCurrent(p, r) && (r.Status == model.StatusPass || r.Status == model.StatusFail) {
 		return
 	}
+	files := c.leafFiles(p)
 	if r == nil || r.State != state.StepRunning {
-		if step, path := c.runningWriterOn(c.leafFiles(p)); step != "" {
+		if step, path := c.runningWriterOn(files); step != "" {
 			c.wait(fmt.Sprintf("parent-%s: check waits for %s (shared file %s)", p.ID, step, path))
 			return
 		}
 	}
-	c.emit(c.command(ParentStep(p.ID, "check"), p.ID, ParentCheckCmd(c.in.Cfg, p, c.leafFiles(p))))
+	c.emit(c.command(ParentStep(p.ID, "check"), p.ID, ParentCheckCmd(c.in.Cfg, p, files)))
 }
 
 // runningWriterOn returns the first running writer record, by step id, that
 // has a file of files, and the first such file in sorted order. A writer's
-// files are its record's Scope, else the plan files of its task. Only live
-// running implement and fix records count: a task whose writer has ended
-// holds nothing here, unlike runningFiles.
+// files are its record's Scope, else the plan files of its task; the engine
+// stores both as :(literal) pathspecs, so files are compared in that form.
+// Only live running implement and fix records count: a task whose writer has
+// ended holds nothing here, unlike runningFiles.
 func (c *runCtx) runningWriterOn(files []string) (step, path string) {
+	sorted := slices.Sorted(slices.Values(files))
 	for _, sid := range sortedIDs(c.in.Run.Steps) {
 		r := c.in.Run.Steps[sid]
 		if r == nil || r.State != state.StepRunning || !IsWriter(r.Role) || state.Archived(sid) {
@@ -283,16 +287,27 @@ func (c *runCtx) runningWriterOn(files []string) (step, path string) {
 		mine := r.Scope
 		if len(mine) == 0 {
 			if t := c.in.Plan.Tasks[r.Task]; t != nil {
-				mine = t.Files
+				mine = LiteralPathspecs(t.Files)
 			}
 		}
-		for _, f := range slices.Sorted(slices.Values(files)) {
-			if slices.Contains(mine, f) {
+		for _, f := range sorted {
+			if slices.Contains(mine, glob.LiteralPathspec(f)) {
 				return sid, f
 			}
 		}
 	}
 	return "", ""
+}
+
+// LiteralPathspecs returns each path as the :(literal) pathspec the engine
+// stores in a record's Scope. It is the one owner of that mapping: the
+// engine's lit calls it.
+func LiteralPathspecs(paths []string) []string {
+	out := make([]string, len(paths))
+	for i, f := range paths {
+		out[i] = glob.LiteralPathspec(f)
+	}
+	return out
 }
 
 // parentCheckCurrent reports that r, the parent's check record, is finished,

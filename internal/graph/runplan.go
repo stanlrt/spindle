@@ -61,7 +61,7 @@ const (
 	reviewFixProse      = "prose-only plan fix adopted without re-review"
 	editProse           = "prose-only plan edit adopted without re-review"
 	editProseUnrev      = "prose-only plan edit adopted before the first plan review, which covers it"
-	reviewSkipped       = `plan review skipped: [review] plan = "never"`
+	reviewSkipped       = "plan review skipped: [review] plan = \"" + config.PlanReviewNever + "\""
 	replanProse         = "prose-only replan adopted without re-review"
 	filesAddedTail      = "adopted without re-review; running and finished steps of those tasks stay"
 	filesAddedUnrevTail = "adopted before the first plan review, which covers them; running and finished steps of those tasks stay"
@@ -186,6 +186,12 @@ func (c *runCtx) fixReviewed(f reviewFix) bool {
 		(c.reReviews() || c.review().Episode <= 1)
 }
 
+// adoptsWithoutReview reports that fix f is a real change, valid, and not
+// reviewed again: its adoption needs no plan re-review.
+func (c *runCtx) adoptsWithoutReview(f reviewFix) bool {
+	return f.ok && f.valid && f.change.Kind != plan.ChangeNone && !c.fixReviewed(f)
+}
+
 // sizeOK reports that every leaf passes its size check (a missing verdict
 // counts as OK).
 func (c *runCtx) sizeOK() bool {
@@ -268,14 +274,14 @@ var (
 	plgSkipReview = runGuard{Name: "[review] plan = never; not In(main.planning.checking)", Fn: func(c *runCtx) bool {
 		return c.planReviewMode() == config.PlanReviewNever && !c.active(stateMainPlanningChecking)
 	}}
-	plgInFinished          = runGuard{Name: "In(main.finished)", Fn: func(c *runCtx) bool { return c.active(stateMainFinished) }}
+	plgInFinished = runGuard{Name: "In(main.finished)", Fn: func(c *runCtx) bool { return c.active(stateMainFinished) }}
 
-	plgReviewPass     = runGuard{Name: "plan-review pass", Fn: func(c *runCtx) bool { return c.stepDone(PlanReviewStep, model.StatusPass) }}
+	plgReviewPass = runGuard{Name: "plan-review pass", Fn: func(c *runCtx) bool { return c.stepDone(PlanReviewStep, model.StatusPass) }}
 	// A fixed result is a fix only when it changes the plan (ok and a
 	// change kind that is not none): an empty fix is no fix (done refuses it).
 	plgFixNoReReview = runGuard{Name: "plan-review fixed; change valid; bookkeeping or prose, or [review] plan != always after the run-start episode", Fn: func(c *runCtx) bool {
 		f := c.reviewFix()
-		return c.stepDone(PlanReviewStep, model.StatusFixed) && f.ok && f.valid && f.change.Kind != plan.ChangeNone && !c.fixReviewed(f)
+		return c.stepDone(PlanReviewStep, model.StatusFixed) && c.adoptsWithoutReview(f)
 	}}
 	plgFixReReview = runGuard{Name: "plan-review fixed; change valid; [review] plan = always, or the run-start episode; Round + 1 < 2", Fn: func(c *runCtx) bool {
 		f := c.reviewFix()
@@ -396,7 +402,7 @@ var (
 		}
 	}}
 	plaRulingSkip = runAction{Name: "ruling: " + reviewSkipped, Fn: func(c *runCtx) { c.ruling("", reviewSkipped) }}
-	plaAdoptFix = runAction{Name: "adopt the review fix", Fn: func(c *runCtx) {
+	plaAdoptFix   = runAction{Name: "adopt the review fix", Fn: func(c *runCtx) {
 		f := c.reviewFix()
 		c.adopt(PlanReviewStep, f.hash, f.proposed, f.change.Kind)
 	}}
@@ -410,8 +416,8 @@ var (
 			c.ruling(PlanReviewStep, c.noReviewText("plan fix"))
 		}
 	}}
-	plaRound     = runAction{Name: "Round + 1", Fn: func(c *runCtx) { c.review().Round++ }}
-	plaCapNote   = runAction{Name: "plan review cap note", Fn: func(c *runCtx) {
+	plaRound   = runAction{Name: "Round + 1", Fn: func(c *runCtx) { c.review().Round++ }}
+	plaCapNote = runAction{Name: "plan review cap note", Fn: func(c *runCtx) {
 		text := fmt.Sprintf("plan review cap reached: fix of round %d not re-reviewed by an agent", c.review().Round)
 		c.ruling(PlanReviewStep, text)
 		c.addNote(text)

@@ -310,13 +310,6 @@ func worldStampedStep(id string) bool {
 	return id == "final/review" || id == "final/refactor" || strings.HasPrefix(id, "gate/")
 }
 
-func worldBaseKey(key string) string {
-	if i := strings.Index(key, state.ArchiveMarker); i >= 0 {
-		return key[:i]
-	}
-	return key
-}
-
 func worldLeafFiles(pl *plan.Plan, t *plan.Task) []string {
 	if len(t.Children) == 0 {
 		return slices.Clone(t.Files)
@@ -490,7 +483,7 @@ func (w *World) collectedIdx(js []jobs.Job, step string) int {
 		if r.JobID == "" {
 			continue
 		}
-		if worldBaseKey(key) == step || key == "human/job-"+step {
+		if state.Unarchived(key) == step || key == "human/job-"+step {
 			best = max(best, slices.IndexFunc(js, func(j jobs.Job) bool { return j.ID == r.JobID }))
 		}
 	}
@@ -523,6 +516,10 @@ func (w *World) collect() {
 			Tree: res.Tree, JobID: res.ID, Started: res.Started.UTC(), Ended: w.stamp()}
 		if prev := w.run.Steps[s]; prev != nil {
 			rec.Attempt = prev.Attempt
+		}
+		// Mirrors the engine: an archived stale failure keeps its attempt.
+		if a := w.lastArchived(s); a != nil && a.Attempt > rec.Attempt {
+			rec.Attempt = a.Attempt
 		}
 		rec.Attempt++
 		if *res.ExitCode == 0 {
@@ -578,7 +575,7 @@ func (w *World) stale() map[string]bool {
 func (w *World) facts() graph.Input {
 	cur := w.tree()
 	in := graph.Input{Run: w.run, Plan: w.plan, Cfg: w.cfg, Now: w.now,
-		Stale: w.stale(), JobAlive: map[string]bool{}, JobStale: map[string]bool{},
+		Stale: w.stale(), JobAlive: map[string]bool{},
 		JobState: map[string]string{}, InfraExits: map[string]int{}}
 	in.BranchClasses = pathclass.Classify(w.cfg.Classes, w.diff(w.run.BaseCommit, cur, nil))
 	for _, d := range w.diff(w.headTree(), cur, nil) {

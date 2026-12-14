@@ -12,11 +12,22 @@ import (
 func archivedCount(rs *state.RunState, step string) int {
 	n := 0
 	for k := range rs.Steps {
-		if state.Archived(k) && baseKey(k) == step {
+		if state.Archived(k) && state.Unarchived(k) == step {
 			n++
 		}
 	}
 	return n
+}
+
+// archivedAttempt is the highest attempt of the archived records of step.
+func archivedAttempt(rs *state.RunState, step string) int {
+	best := 0
+	for k, r := range rs.Steps {
+		if state.Archived(k) && state.Unarchived(k) == step {
+			best = max(best, r.Attempt)
+		}
+	}
+	return best
 }
 
 // leafCheckFails drives task 1 of three to a failed task-1/code-check whose
@@ -84,9 +95,14 @@ func TestChurnStaleLeafFailureRechecks(t *testing.T) {
 		t.Errorf("after a second pass: %d archived code-check records, want 1", n)
 	}
 
-	// The re-check on the current tree fails for real: the fix opens.
+	// The re-check on the current tree fails for real: the fix opens. Its
+	// record counts attempts past the archived stale failure, not from 1 again.
 	e.runCmd("task-1/code-check", "exit 1")
 	d = e.next()
+	_, rs = e.rs()
+	if live, a := rs.Steps["task-1/code-check"], archivedAttempt(rs, "task-1/code-check"); live == nil || live.Attempt <= a {
+		t.Errorf("re-check attempt %+v, want above the archived attempt %d", live, a)
+	}
 	e.step(d, "task-1/fix-1")
 	_, rs = e.rs()
 	if rs.Items["1"].Rounds != rounds+1 {

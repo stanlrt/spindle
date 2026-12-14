@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stanlrt/spindle/internal/glob"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/state"
 )
@@ -42,8 +43,20 @@ func TestParentCheckWaitsForWriters(t *testing.T) {
 		}, wait: held},
 		{name: "running fixer's scope beats its task files", phase: ParentChecking, mutate: func(in *Input) {
 			r := writerOn(in, "task-3/fix-1", model.RoleFixer, true, "c.go")
-			r.Scope = []string{"b.go"}
+			r.Scope = []string{glob.LiteralPathspec("b.go")}
 		}, wait: "parent-0: check waits for task-3/fix-1 (shared file b.go)"},
+		{name: "writer scope stored lit-ed, as the engine records it, holds the check", phase: ParentChecking, mutate: func(in *Input) {
+			r := writerOn(in, "task-3/implement", model.RoleImplementer, true, "c.go")
+			r.Scope = []string{glob.LiteralPathspec("a.go")}
+		}, wait: held},
+		{name: "lit-ed scope without the parent's file does not hold", phase: ParentChecking, mutate: func(in *Input) {
+			r := writerOn(in, "task-3/implement", model.RoleImplementer, true, "a.go")
+			r.Scope = []string{glob.LiteralPathspec("c.go")}
+		}, wantCheck: true},
+		{name: "running check holds no wait and is shown as before", phase: ParentChecking, mutate: func(in *Input) {
+			writerOn(in, "task-3/implement", model.RoleImplementer, true, "a.go")
+			put(in, running("parent-0/check", model.StepKindCommand))
+		}, wantCheck: true},
 		{name: "writer ended issues the check", phase: ParentChecking, mutate: func(in *Input) {
 			writerOn(in, "task-3/implement", model.RoleImplementer, false, "a.go")
 		}, wantCheck: true},

@@ -2,7 +2,6 @@ package graph
 
 import (
 	"fmt"
-	"maps"
 	"runtime"
 	"slices"
 	"sort"
@@ -708,7 +707,7 @@ func (w *walker) refactorStands(r *state.StepRecord, fixEnd time.Time) bool {
 		return false
 	}
 	for k, o := range w.in.Run.Steps {
-		id := unarchived(k)
+		id := state.Unarchived(k)
 		if (IsTaskStep(id) || strings.HasPrefix(id, ParentPrefix)) && o.Ended.After(r.Ended) {
 			return false
 		}
@@ -764,20 +763,11 @@ func (w *walker) refactorClean(r *state.StepRecord) bool {
 // ended after t neither done nor done-with-concerns: a lost or blocked wave.
 func (w *walker) notDoneWaveAfter(t time.Time) bool {
 	for k, r := range w.in.Run.Steps {
-		if IsFinalFix(unarchived(k)) && r.State != state.StepRunning && !fixDone(r) && r.Ended.After(t) {
+		if IsFinalFix(state.Unarchived(k)) && r.State != state.StepRunning && !fixDone(r) && r.Ended.After(t) {
 			return true
 		}
 	}
 	return false
-}
-
-// unarchived is the step id of a record key: the key without its archive
-// suffix.
-func unarchived(key string) string {
-	if i := strings.Index(key, state.ArchiveMarker); i >= 0 {
-		return key[:i]
-	}
-	return key
 }
 
 type gate struct{ Name, Cmd string }
@@ -786,7 +776,7 @@ type gate struct{ Name, Cmd string }
 // diff, once per name.
 func (w *walker) gates() []gate {
 	var out []gate
-	for _, g := range classGates(w.in.Cfg, slices.Collect(maps.Keys(w.in.BranchClasses))) {
+	for _, g := range BranchGates(w.in.Cfg, w.in.BranchClasses) {
 		out = append(out, gate{g.Name, g.Cmd})
 	}
 	return out

@@ -43,7 +43,7 @@ func stallInput(t *testing.T, name string) Input {
 		t.Fatal(err)
 	}
 	return Input{Run: &run, Plan: p, Cfg: testCfg(), Now: at(120),
-		Stale: map[string]bool{}, JobAlive: map[string]bool{}, JobStale: map[string]bool{},
+		Stale: map[string]bool{}, JobAlive: map[string]bool{},
 		JobState: map[string]string{}, InfraExits: map[string]int{}}
 }
 
@@ -534,6 +534,64 @@ func TestRecoverPlanRegion(t *testing.T) {
 	in := planScens()[6].in()
 	if cs := Recover(in); !slices.Equal(cs.Seen.ReplanSteps, []string{"task-1/replan"}) {
 		t.Errorf("Seen.ReplanSteps = %v", cs.Seen.ReplanSteps)
+	}
+}
+
+// recoverFixInput is a run whose size check passed and whose plan review
+// fixed once, with the given [review] plan mode.
+func recoverFixInput(mode string) Input {
+	in := baseInput()
+	in.Run.Steps = map[string]*state.StepRecord{}
+	in.Run.PlanReviews = 1
+	in.Cfg.Review.Plan = mode
+	put(&in, rec("size-check", model.StatusDone, 0), rec(PlanReviewStep, model.StatusFixed, 1))
+	return in
+}
+
+// TestRecoverFixNeedsNoReview: a fixed plan review that adopted a fix without
+// a re-review counts as passed, so recovery does not reopen the review (R10):
+// under [review] plan = never, and for a pending bookkeeping or prose fix.
+func TestRecoverFixNeedsNoReview(t *testing.T) {
+	passed := func(in Input) bool {
+		return recoverPlanPassed(&runCtx{walker: newWalker(in), chart: &state.ChartState{}})
+	}
+	pending := func(edit func(*plan.Plan)) func(*Input) {
+		return func(in *Input) {
+			in.Plan = planBase()
+			p := planBase()
+			edit(p)
+			in.PlanFacts = PlanFacts{ProposedHash: "h2", Proposed: p}
+		}
+	}
+	tests := []struct {
+		name   string
+		in     func() Input
+		passed bool
+	}{
+		{"always, fixed once, no pending fix: reviewed", func() Input { return recoverFixInput("always") }, false},
+		{"never: a fix is adopted without review", func() Input { return recoverFixInput("never") }, true},
+		{"always, pending prose fix: adopted without review", func() Input {
+			in := recoverFixInput("always")
+			pending(prose)(&in)
+			return in
+		}, true},
+		{"always, pending bookkeeping fix: adopted without review", func() Input {
+			in := recoverFixInput("always")
+			pending(bookkeeping)(&in)
+			return in
+		}, true},
+		{"always, pending structural fix: reviewed", func() Input {
+			in := recoverFixInput("always")
+			pending(structural)(&in)
+			return in
+		}, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := passed(tc.in()); got != tc.passed {
+				t.Errorf("recoverPlanPassed = %v, want %v", got, tc.passed)
+			}
+		})
 	}
 }
 

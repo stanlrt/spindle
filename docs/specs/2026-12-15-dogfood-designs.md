@@ -208,8 +208,8 @@ Main spec: §3.1, §3.3. Closes follow-ups (8), (8b), (20), (21); gaps 1, 13,
 
 ### S2.3 Stop hook text
 
-`spindle check` prints only the ready step ids and one line: `run spindle
-next`. It prints no brief, report or `done` line, so a controller that
+`spindle check` prints only the ids of the steps that `spindle next` has
+issued and that still run, and one line: `run spindle next`. It prints no brief, report or `done` line, so a controller that
 reads only the hook text cannot dispatch from it. The one addition is
 S17.8's line per issued agent step with no dispatch fact: `dispatch <id>:
 issued, no agent started (spindle next <id> reprints it)`.
@@ -403,10 +403,12 @@ the job supervisor.
 Nothing woke the controller while spindle jobs finished (gap 36): the
 harness wakes a session only for its own events.
 
-- `spindle wait` with no job (`[--timeout <duration>]`) records the set of
-  ready step ids, `human/*` step ids and the ledger length at start, and
-  blocks until that set changes or the run finishes; then it prints `run
-  spindle next` and exits 0. On timeout (default 30 min) it exits 0 with
+- `spindle wait` with no job (`[--timeout <duration>]`) records the ready
+  step ids, the `human/*` step ids (ready, or running) and the ids of the
+  alive jobs at start, and blocks until a step id enters the ready or human
+  set, an alive job at start ends, or the run finishes; ids that leave a set
+  and jobs that start do not wake it. Then it prints `run spindle next` and
+  exits 0. On timeout (default 30 min) it exits 0 with
   `no change; run spindle next`. It takes no lock and polls every 5 s with
   the same read-only evaluation as `spindle check`, which reads the job
   table, so a job end shows without an engine pass.
@@ -994,7 +996,7 @@ diff), as today.
 
 | State | Kind | Entry / exit | Activity (steps it wants) |
 |---|---|---|---|
-| `run` | parallel | – | control steps (job stop and chase, agent chase) and pending-question waits, every pass, unchanged. Recorded exception: these stay an activity in chart-1 because the job lifecycle (A2) is its own human-reviewed PR (roadmap §6.1); the D1 chase rule already ignores a chase whose target is not running |
+| `run` | parallel | – | control steps (job chase, agent chase) and pending-question waits, every pass, unchanged. Recorded exception: these stay an activity in chart-1 because the job lifecycle (A2) is its own human-reviewed PR (roadmap §6.1); the D1 chase rule already ignores a chase whose target is not running |
 | `main.planning` | compound: `checking` (initial), `reviewing`, `scheduling` | entry and exit log the phase | – |
 | `main.planning.checking` | atomic | – | `size-check` auto until done; then `task-<id>/replan` for each leaf that fails its size check (unchanged) |
 | `main.planning.reviewing` | atomic | – | none: waits for `In(plan.approved)` |

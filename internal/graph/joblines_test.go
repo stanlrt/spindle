@@ -87,9 +87,9 @@ func TestStaleJobEmitsNoStop(t *testing.T) {
 	j := jobAt("j1", "task-1/code-check")
 	j.Tree = "0123456789abcdef"
 	in.Jobs = []jobs.Job{j}
-	in.JobAlive["j1"], in.JobStale["j1"], in.JobState["j1"] = true, true, "running"
+	in.JobAlive["j1"], in.JobState["j1"] = true, "running"
 	for _, a := range Decide(in).Ready {
-		if a.Step.ID == JobStopStep("j1") {
+		if a.Step.ID == "job-j1/stop" {
 			t.Errorf("stale job emitted %s", a.Step.ID)
 		}
 	}

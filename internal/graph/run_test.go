@@ -87,7 +87,6 @@ func chartRunInput(mode string) Input {
 	in := mainInput()
 	in.Plan = p
 	in.Run.Mode = mode
-	in.JobStale = map[string]bool{}
 	in.BranchClasses = map[string][]string{"backend": {"a/x.go"}}
 	return in
 }

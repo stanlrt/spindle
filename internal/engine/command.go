@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 
 	"github.com/stanlrt/spindle/internal/cli"
@@ -171,12 +172,18 @@ func issuedSteps(root string) []string {
 	if err != nil {
 		return nil
 	}
+	return runningSteps(rs)
+}
+
+// runningSteps lists the sorted ids of the live running records of rs.
+func runningSteps(rs *state.RunState) []string {
 	var ids []string
-	for _, id := range sortedKeys(rs.Steps) {
-		if r := rs.Steps[id]; !state.Archived(id) && r.State == state.StepRunning {
-			ids = append(ids, id)
+	for key, r := range rs.Steps {
+		if !state.Archived(key) && r.State == state.StepRunning {
+			ids = append(ids, key)
 		}
 	}
+	slices.Sort(ids)
 	return ids
 }
 

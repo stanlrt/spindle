@@ -19,6 +19,17 @@ func IsWriter(r model.Role) bool {
 // never dispatched stops holding the other writers back.
 const undispatchedHold = 5 * time.Minute
 
+// hasDispatchFact reports that some record of the run has a dispatch fact:
+// the gate that undispatched and HoldWriters apply.
+func hasDispatchFact(rs *state.RunState) bool {
+	for _, rec := range rs.Steps {
+		if rec != nil && rec.Dispatched != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // HoldWriters caps how many writers run at once. Running writers are the
 // live running implement and fix records in rs. When some record of the run
 // has a dispatch fact (the gate undispatched uses), a running writer counts
@@ -29,13 +40,7 @@ const undispatchedHold = 5 * time.Minute
 // one Waiting line per running writer, sorted by id, so the decision is a
 // wait.
 func HoldWriters(d *Decision, rs *state.RunState, max int, now time.Time) {
-	gated := false
-	for _, rec := range rs.Steps {
-		if rec != nil && rec.Dispatched != nil {
-			gated = true
-			break
-		}
-	}
+	gated := hasDispatchFact(rs)
 	var running []string
 	for id, rec := range rs.Steps {
 		if rec == nil || rec.State != state.StepRunning || !IsWriter(rec.Role) {

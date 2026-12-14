@@ -79,7 +79,7 @@ func TestChurnEngineStopsStaleRunningJob(t *testing.T) {
 	e.write("a.txt", "changed while the check ran\n")
 
 	d := e.next()
-	want := "stopped job " + j.ID + ": stale: files in the job's scope changed since its tree " + j.Tree[:8]
+	want := "stopped job " + j.ID + ": stale: files in the job's scope changed since its tree " + j.Tree[:7]
 	if !e.hasLedger(state.KindNote, want) {
 		t.Errorf("no note %q", want)
 	}
@@ -119,6 +119,13 @@ func TestChurnEngineStaleStopFails(t *testing.T) {
 	noStopSteps(t, d)
 	if g, err := jobs.Get(e.rsStore().JobsDir(), j.ID); err != nil || !jobs.Alive(g) {
 		t.Errorf("job not alive after a failed stop: %+v %v", g, err)
+	}
+	// A stop that keeps failing is noted once per job, not on every pass.
+	if _, err := Next(context.Background(), e.root, o); err != nil {
+		t.Fatalf("second Next: %v", err)
+	}
+	if n := e.countNotes("stop of job " + j.ID + " failed"); n != 1 {
+		t.Errorf("%d failed-stop notes after two passes, want 1", n)
 	}
 }
 

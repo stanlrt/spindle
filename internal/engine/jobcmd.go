@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -287,13 +286,7 @@ func stepGuard(ctx context.Context, root, step string) error {
 			}
 		}
 	}
-	var running []string
-	for key, r := range rs.Steps {
-		if !state.Archived(key) && r.State == state.StepRunning {
-			running = append(running, key)
-		}
-	}
-	slices.Sort(running)
+	running := runningSteps(rs)
 	list := "none"
 	if len(running) > 0 {
 		list = strings.Join(running, ", ")

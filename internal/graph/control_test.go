@@ -30,7 +30,7 @@ func TestDecideControl(t *testing.T) {
 			j := jobAt("j1", "task-1/code-check")
 			j.Tree = "abcdef0123456789"
 			in.Jobs = []jobs.Job{j}
-			in.JobAlive["j1"], in.JobStale["j1"], in.JobState["j1"] = true, true, "running"
+			in.JobAlive["j1"], in.JobState["j1"] = true, "running"
 		}, nil, []string{"task-1/code-check: job j1 running"}, nil},
 		{"missed deadline is chased", func(in *Input) {
 			in.Jobs = []jobs.Job{jobAt("j1", "task-1/code-check")}

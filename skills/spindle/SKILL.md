@@ -20,7 +20,7 @@ spindle decides order, models, batches, test scope, commits and escalation. Neve
    - role `controller`: do the step yourself.
    - `kind: command`: run the `run:` line, then `spindle wait <job>`; on exit 124, wait again.
    - `kind: human`: write a question with `spindle template question`, then `spindle ask <file> --step <step id>`. When the answer arrives, run the printed `done` line. Without `--step`, answer with `spindle done human/<id> answered --file <answer.md>`. For `human/fix-waves`, options take `action`s from the step's `actions:` line: `wave`, with `stop`, or with `abandon` when a gate is red.
-   - `kind: control`: read `reason`. For `job-<id>/stop` or `job-<id>/chase`, run the printed `done` line with `stopped`. For `chase/<step>`, message that agent, then `done` with `answered` or `stopped`.
+   - `kind: control`: read `reason`. For `job-<id>/chase`, run the printed `done` line with `stopped`. For `chase/<step>`, message that agent, then `done` with `answered` or `stopped`.
    - Brief with `## Context (controller search)`: search the code, record `file:line` findings, then dispatch.
 3. `WAIT`: do what the `wake:` line says. Default: run one `spindle wait` as your only background task, then end the turn. When the wait ends, run `spindle next`. Start a new `spindle wait` only after the last one ended. Tell the user what an `(idle: ...)` job waits on. If this job holds the lock, run `spindle stop <job>` and report why.
 4. `HELD`: the step starts when a writer ends. Do nothing.

@@ -85,7 +85,7 @@ func baseInput() Input {
 	}
 	in := Input{
 		Run: run, Plan: mkPlan(leaf("1", "a.go")), Cfg: testCfg(), Now: at(120),
-		Stale: map[string]bool{}, JobAlive: map[string]bool{}, JobStale: map[string]bool{},
+		Stale: map[string]bool{}, JobAlive: map[string]bool{},
 		JobState: map[string]string{}, InfraExits: map[string]int{},
 	}
 	put(&in, rec("size-check", model.StatusDone, 0), rec("plan-review", model.StatusPass, 1), rec("batches", model.StatusDone, 2))

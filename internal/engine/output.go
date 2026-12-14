@@ -213,10 +213,6 @@ func controlNext(id string, st model.Status) string {
 		return chaseText(st,
 			"the job stays queued and its queue clock restarts",
 			"the job stops; its step runs again later as an infrastructure exit")
-	case isJob && action == "stop":
-		if st == model.StatusStopped {
-			return "the job stops; the engine records it"
-		}
 	case isChase:
 		return chaseText(st,
 			"the agent keeps its step and gets a new deadline",

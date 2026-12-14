@@ -29,13 +29,13 @@ func ParentCheckCmd(cfg *config.Config, p *plan.Task, leafFiles []string) string
 // BranchGates lists the gates that apply to a branch whose diff has the
 // classes of branchClasses (pathclass.Classify of the branch diff, as
 // Input.BranchClasses): the always class and then each class, once per gate
-// name, in walker.gates order.
+// name, in the gate order of the gate steps (record.go's Run section).
 func BranchGates(cfg *config.Config, branchClasses map[string][]string) []config.Gate {
 	return classGates(cfg, slices.Collect(maps.Keys(branchClasses)))
 }
 
 // classGates lists the gates of the always class and then of each class of
-// names, the names in sorted order, once per gate name (walker.gates order).
+// names, the names in sorted order, once per gate name.
 func classGates(cfg *config.Config, names []string) []config.Gate {
 	classes := append([]string{"always"}, slices.Sorted(slices.Values(names))...)
 	var out []config.Gate
