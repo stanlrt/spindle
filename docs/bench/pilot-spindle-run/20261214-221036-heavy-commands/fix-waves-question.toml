@@ -1,0 +1,28 @@
+id = "fix-waves"
+question = "Accept the 11 open minor review findings and finish the heavy-commands run, or run one more fix wave?"
+context = "The heavy-commands branch is built, reviewed and committed. scripts/check.sh passes on the final tree. Spindle refuses to finish while 11 minor findings stay open. They are test gaps, two design-spec lines, a terse lock-name error text and reviewer templates that do not mention --heavy. Five fix waves ran, and each fixer skipped these minors because its brief named none."
+
+[[option]]
+label = "Accept and finish"
+summary = "Mark the 11 minors accepted, finish the run as merged, and track them as one follow-up change."
+pros = ["The branch is complete and the project gate passes.", "No more agent tokens go to a wave that skips minors."]
+cons = ["Small test gaps and wording issues stay until the follow-up."]
+recommended = true
+why = "Five waves left these minors untouched, so a sixth wave would likely do the same."
+
+[option.consequences]
+user_experience = "The run ends now; the minors are listed in the run report."
+maintenance = "One small follow-up change closes the test and wording gaps."
+reversibility = "Every minor can still be fixed in a later commit."
+
+[[option]]
+label = "One more wave"
+summary = "Run one more fix wave over the 11 minors before the run finishes."
+pros = ["The minors could close inside this run."]
+cons = ["Earlier fixers skipped minors that their brief did not name.", "Each wave costs a fixer and two opus reviews."]
+recommended = false
+
+[option.consequences]
+cost = "One more fixer and two final reviews."
+maintenance = "No follow-up change if the wave fixes the minors."
+reversibility = "The run can still be accepted after the wave."

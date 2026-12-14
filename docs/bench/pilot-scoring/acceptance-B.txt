@@ -1,0 +1,21 @@
+AC1 PASS check.sh exit 0
+AC2 FAIL slots1 wall=0s overlap=NA | slots2 wall=0s overlap=NA
+AC3 FAIL no supervisor pid for job 
+AC4 FAIL default[] caller-env[] cmd-env[]
+AC5 PASS slots = 2 | user rc=1: spindle plan check: /tmp/accept-B-cqEP/home/.config/spindle/config.toml: unknown key machine.heavy.slots  | repo rc=1: spindle plan check: /tmp/accept-B-cqEP/repo/.spindle/spindle.toml: machine.heavy: user config only 
+AC6 FAIL plancheck rc=0; run: spindle run --step task-1/code-check -- sh -c 'heavy: go test ./...'
+label=B commit=8ee576d54457bfa01219f19e9c11126c0b7e502e base=ae9d574281410e3d395f0b590f84b779f1c9eb0a tmp=/tmp/accept-B-cqEP
+check.sh rc=0 in 215s
+jobs during wait shows no 'heavy': ID  STEP  STATE  AGE  COMMAND|
+AC6 prefix: plancheck rc=0; code-check run: spindle run --step task-1/code-check -- sh -c 'heavy: go test ./...'; brief spindle run --step task-1/implement -- sh -c 'heavy: go test ./...'
+AC6 native heavy=true (info only): plancheck rc=0; code-check run: spindle run --step task-1/code-check --heavy -- sh -c 'go test ./...'
+AC7 user: 
+AC7 default: 
+AC8 added tests: 13; AC9 removed Test funcs: 0, removed test lines: 18, deleted files: 
+
+## By-hand verdicts (runner)
+AC5 PASS (from variant exclusive = ["go-heavy"]: user config loads rc=0; the same table in repo .spindle/spindle.toml fails with '<file>: machine.heavy: user config only'). slots/cpus variants fail as unknown keys.
+AC7 FAIL: spindle doctor prints nothing about heavy slots, cpus or their source (doctor code untouched).
+AC8 FAIL: new tests cover the arm's own design (config validation, env overlay, heavy plan key, --heavy run lines); no slot acquire/release, kill-release or heavy: prefix tests, because those behaviours do not exist.
+AC9 PASS: no Test function or test file deleted; every removed test line is a signature adaptation or a stronger assertion (see tests.diff).
+TOTAL 3/9 (AC1, AC5, AC9)

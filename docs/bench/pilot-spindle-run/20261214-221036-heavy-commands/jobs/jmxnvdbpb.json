@@ -1,0 +1,33 @@
+{
+  "id": "jmxnvdbpb",
+  "run": "run-20261214-221036-heavy-commands-20b8d2e2bbb7",
+  "step": "final/fix-4",
+  "owner": "383103:11827701",
+  "argv": [
+    "go",
+    "vet",
+    "./internal/jobs/"
+  ],
+  "signature": "go vet ./internal/jobs/",
+  "dir": "/home/devs/work/spindle-bench-arm-c",
+  "tree": "5745ab8d8976eddb887cf2ec8c4eb94309a56458",
+  "supervisor_pid": 2113563,
+  "pid": 2113592,
+  "pgid": 2113592,
+  "supervisor_start": "12154442",
+  "child_start": "12154446",
+  "started": "2026-12-14T22:53:59.04035393Z",
+  "queued_at": "2026-12-14T22:53:59.044221481Z",
+  "child_started": "2026-12-14T22:53:59.080520661Z",
+  "budget": 1200000000000,
+  "deadline": "2026-12-14T23:13:59.080520661Z",
+  "ended": "2026-12-14T22:53:59.275630022Z",
+  "exit_code": 0,
+  "peak_rss_kb": 49920,
+  "cpu_seconds": 0.546258,
+  "stopped": false,
+  "log": "/home/devs/work/spindle-bench-arm-c/.spindle/runs/20261214-221036-heavy-commands/jobs/jmxnvdbpb.log",
+  "memory_max_kb": 32920176,
+  "scope_mode": "auto",
+  "scope": "spindle-92ff1161-jmxnvdbpb"
+}
