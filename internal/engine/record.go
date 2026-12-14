@@ -31,6 +31,15 @@ type DoneOpts struct {
 	Tokens                        *int
 }
 
+// inheritInputs reports whether a re-emitted step with no Action.Inputs
+// falls back to its live record's Inputs. A final reviewer does not: the
+// graph sets its Inputs from RunState.MinorFindings on every emission, so a
+// re-run after a fix wave that consumed every minor must start with nil
+// Inputs, not the live record's stale list.
+func inheritInputs(id string) bool {
+	return !graph.IsFinalReview(id)
+}
+
 // markRunning records every ready agent, human, control and finish step as
 // running, writes the briefs and fills the step's brief, report and workers.
 func (p *pass) markRunning(d *graph.Decision) error {
@@ -64,7 +73,7 @@ func (p *pass) markRunning(d *graph.Decision) error {
 			// longer the D2 drop.
 			p.rs.StalePlanReview = false
 		}
-		if live != nil && len(rec.Inputs) == 0 {
+		if live != nil && len(rec.Inputs) == 0 && inheritInputs(s.ID) {
 			rec.Inputs = live.Inputs
 		}
 		if prev != nil {
@@ -76,18 +85,18 @@ func (p *pass) markRunning(d *graph.Decision) error {
 			}
 			// A re-emitted fix wave keeps the tree its first attempt started
 			// from, so the wave commit holds every attempt's edits.
-			if strings.HasPrefix(s.ID, "final/fix-") && prev.BaseTree != "" {
+			if strings.HasPrefix(s.ID, graph.FinalPrefix+"fix-") && prev.BaseTree != "" {
 				rec.BaseTree = prev.BaseTree
 			}
 		}
 		if len(a.Scope) > 0 {
 			rec.Scope = a.Scope
 		}
-		if t := p.leaf(s.Task); t != nil && strings.HasPrefix(s.ID, "task-") {
+		if t := p.leaf(s.Task); t != nil && graph.IsTaskStep(s.ID) {
 			if len(rec.Scope) == 0 {
 				rec.Scope = lit(t.Files)
 			}
-			if s.ID == fmt.Sprintf("task-%s/implement", s.Task) && p.rs.Items[s.Task] == nil {
+			if s.ID == graph.TaskStep(s.Task, "implement") && p.rs.Items[s.Task] == nil {
 				p.rs.Items[s.Task] = &state.ItemState{Tier: graph.StartTier(p.cfg, t)}
 			}
 			if it := p.rs.Items[s.Task]; it != nil {
@@ -95,7 +104,7 @@ func (p *pass) markRunning(d *graph.Decision) error {
 				if graph.IsWriter(s.Role) {
 					rec.Tier = it.Tier
 				}
-				if s.ID == fmt.Sprintf("task-%s/implement", s.Task) && it.BaseTree == "" {
+				if s.ID == graph.TaskStep(s.Task, "implement") && it.BaseTree == "" {
 					base, err := p.inheritedBase(s.Task, tree)
 					if err != nil {
 						return err
@@ -103,7 +112,7 @@ func (p *pass) markRunning(d *graph.Decision) error {
 					it.BaseTree = base
 				}
 			}
-		} else if strings.HasPrefix(s.ID, "final/fix-") {
+		} else if strings.HasPrefix(s.ID, graph.FinalPrefix+"fix-") {
 			rec.Tier = 0
 		}
 		if s.Kind == model.StepKindAgent {
@@ -228,7 +237,7 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 	var err error
 	rec := p.rs.Steps[stepID]
 	switch {
-	case rec == nil && strings.HasPrefix(stepID, "chase/") && p.lastArchived(stepID) != nil:
+	case rec == nil && strings.HasPrefix(stepID, graph.ChasePrefix) && p.lastArchived(stepID) != nil:
 		// endMootChase archived it when its target finished.
 		return fmt.Errorf("step %s is not running", stepID)
 	case rec == nil && stepID == graph.PlanReviewStep && p.archivedRunningPlanReview():
@@ -298,7 +307,7 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 	}
 
 	var answer *answerInfo
-	if strings.HasPrefix(stepID, "human/") {
+	if graph.IsHumanStep(stepID) {
 		if answer, err = p.checkAnswer(rec, opts.ReportFile); err != nil {
 			return err
 		}
@@ -313,7 +322,7 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 	}
 
 	// A result for a task the plan changed under it is dropped.
-	if strings.HasPrefix(stepID, "task-") && rec.Role != model.RoleController && rec.Kind == model.StepKindAgent {
+	if graph.IsTaskStep(stepID) && rec.Role != model.RoleController && rec.Kind == model.StepKindAgent {
 		t := p.leaf(rec.Task)
 		if t == nil || !slices.Equal(lit(t.Files), rec.Scope) {
 			p.note(stepID, rec.Task, "result of %s dropped: the plan changed its task", stepID)
@@ -351,7 +360,7 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 	}
 
 	switch {
-	case (stepID == fmt.Sprintf("task-%s/implement", rec.Task) || strings.HasPrefix(stepID, fmt.Sprintf("task-%s/fix-", rec.Task))) &&
+	case (stepID == graph.TaskStep(rec.Task, "implement") || strings.HasPrefix(stepID, graph.TaskStepPrefix(rec.Task)+"fix-")) &&
 		(status == model.StatusDone || status == model.StatusDoneWithConcerns) && p.plan != nil:
 		// A fixer can write undeclared files too (W1-N3), so its result is
 		// promoted like an implement result.
@@ -366,22 +375,22 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 		if err := p.replanned(rec, opts.PlanPath); err != nil {
 			return err
 		}
-	case strings.HasPrefix(stepID, "chase/"):
-		p.chased(strings.TrimPrefix(stepID, "chase/"), status)
-	case strings.HasPrefix(stepID, "job-") && (strings.HasSuffix(stepID, "/stop") || strings.HasSuffix(stepID, "/chase")) && status == model.StatusStopped:
-		id := strings.TrimSuffix(strings.TrimPrefix(stepID, "job-"), "/stop")
+	case strings.HasPrefix(stepID, graph.ChasePrefix):
+		p.chased(strings.TrimPrefix(stepID, graph.ChasePrefix), status)
+	case strings.HasPrefix(stepID, graph.JobPrefix) && (strings.HasSuffix(stepID, "/stop") || strings.HasSuffix(stepID, "/chase")) && status == model.StatusStopped:
+		id := strings.TrimSuffix(strings.TrimPrefix(stepID, graph.JobPrefix), "/stop")
 		id = strings.TrimSuffix(id, "/chase")
 		if j, err := jobs.Get(p.store.JobsDir(), id); err == nil && jobs.Alive(j) {
 			if err := jobs.Stop(p.store.JobsDir(), id); err != nil {
 				return err
 			}
 		}
-	case strings.HasPrefix(stepID, "human/job-"):
-		js := jobsByStep(all)[strings.TrimPrefix(stepID, "human/job-")]
+	case strings.HasPrefix(stepID, graph.HumanJobStep("")):
+		js := jobsByStep(all)[strings.TrimPrefix(stepID, graph.HumanJobStep(""))]
 		if len(js) > 0 {
 			rec.JobID = js[len(js)-1].ID
 		}
-	case stepID == "human/auto-"+graph.PlanCommitStep:
+	case stepID == graph.HumanAutoStep(graph.PlanCommitStep):
 		if pl, err := plan.ParseFile(p.rs.PlanPath); err == nil {
 			if err := p.commitPlanFolderOrAsk(pl); err != nil {
 				return err
@@ -611,7 +620,7 @@ func (p *pass) replanned(rec *state.StepRecord, planPath string) error {
 		if state.Archived(key) {
 			continue
 		}
-		if strings.HasPrefix(key, "task-"+tid+"/") || key == "human/consultant-"+tid || key == "human/context-"+tid {
+		if strings.HasPrefix(key, graph.TaskStepPrefix(rec.Task)) || key == graph.HumanTaskStep("consultant", rec.Task) || key == graph.HumanTaskStep("context", rec.Task) {
 			p.archive(key)
 		}
 	}
@@ -665,7 +674,7 @@ func (p *pass) chased(target string, status model.Status) {
 // the chase has nothing left to chase, and a late result for it fails as
 // not running.
 func endMootChase(p *pass, target string) {
-	id := "chase/" + target
+	id := graph.ChaseStep(target)
 	if c := p.rs.Steps[id]; c != nil && c.State == state.StepRunning {
 		p.archive(id)
 		p.note(id, c.Task, "%s finished while chased; chase ended", target)

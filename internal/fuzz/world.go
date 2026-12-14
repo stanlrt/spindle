@@ -661,7 +661,7 @@ func (w *World) markRunning(d *graph.Decision) {
 		rec := &state.StepRecord{ID: s.ID, Kind: s.Kind, Role: s.Role, Task: s.Task, State: state.StepRunning,
 			Statuses: s.Statuses, Model: s.Model, Started: w.stamp(), Deadline: s.Deadline,
 			Reason: s.Reason, BaseTree: tree, Attempt: 1, Inputs: a.Inputs}
-		if live != nil && len(rec.Inputs) == 0 {
+		if live != nil && len(rec.Inputs) == 0 && !graph.IsFinalReview(s.ID) {
 			rec.Inputs = live.Inputs
 		}
 		if prev != nil {

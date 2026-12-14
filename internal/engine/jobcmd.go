@@ -15,6 +15,7 @@ import (
 
 	"github.com/stanlrt/spindle/internal/cli"
 	"github.com/stanlrt/spindle/internal/flock"
+	"github.com/stanlrt/spindle/internal/graph"
 	"github.com/stanlrt/spindle/internal/jobs"
 	"github.com/stanlrt/spindle/internal/state"
 )
@@ -193,12 +194,12 @@ func runView(ctx context.Context, root string, st *state.Store) (string, bool, e
 	human := map[string]bool{}
 	for _, a := range d.Ready {
 		ready = append(ready, a.Step.ID)
-		if strings.HasPrefix(a.Step.ID, "human/") {
+		if graph.IsHumanStep(a.Step.ID) {
 			human[a.Step.ID] = true
 		}
 	}
 	for key, r := range rs.Steps {
-		if !state.Archived(key) && strings.HasPrefix(key, "human/") && r.State == state.StepRunning {
+		if !state.Archived(key) && graph.IsHumanStep(key) && r.State == state.StepRunning {
 			human[key] = true
 		}
 	}

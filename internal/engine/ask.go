@@ -74,10 +74,10 @@ func Ask(ctx context.Context, repoRoot, file string, opts AskOpts, o Options) (s
 		return rendered, logQuestion(repoRoot, q, o)
 	}
 
-	id := "human/" + q.ID
+	id := graph.HumanStep(q.ID)
 	if opts.Step != "" {
 		id = opts.Step
-		if r := p.rs.Steps[id]; r == nil || r.State != state.StepRunning || !strings.HasPrefix(id, "human/") {
+		if r := p.rs.Steps[id]; r == nil || r.State != state.StepRunning || !graph.IsHumanStep(id) {
 			return "", fmt.Errorf("--step %s: not a running human step", opts.Step)
 		}
 	} else if p.rs.Steps[id] != nil {
