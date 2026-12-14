@@ -1254,8 +1254,8 @@ the `human/stuck` record, so the region does not flap.
 
 | From | Event | Guard | To | Actions |
 |---|---|---|---|---|
-| `ok` | `emitted` | not `In(main.finishing.dirty)` (that state owns its `human/stuck`); nothing ready, and nothing waiting or nothing in flight | `stuck` | – (the activity emits `human/stuck` with today's reason text) |
-| `stuck` | `emitted` | a step other than `human/stuck` is ready, or something is in flight | `ok` | – (the exit archives `human/stuck`; ledger `stuck cleared`; G66, G69) |
+| `ok` | `emitted` | not `In(main.finishing.dirty)` (that state owns its `human/stuck`); nothing ready, and nothing waiting or nothing in flight ("in flight" is today's `anyInFlight`, unchanged) | `stuck` | – (the activity emits `human/stuck` with today's reason text) |
+| `stuck` | `emitted` | a step other than `human/stuck` is ready, or something is waiting while something is in flight (the exact negation of the `ok` → `stuck` guard, so the two never hold together) | `ok` | – (the exit archives `human/stuck`; ledger `stuck cleared`; G66, G69) |
 | `stuck` | `step-done(human/stuck, answered)` | – | `ok` | the note goes to the ledger |
 | `ok`, `stuck` | – | `In(main.finished)` | `done` | – |
 
