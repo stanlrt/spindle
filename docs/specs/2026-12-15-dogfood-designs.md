@@ -1370,7 +1370,10 @@ shared file as today; `committing` emits `parent-<id>/commit`;
   final stage); `plan` from the plan-review record; `planfile`,
   `plancommit` and `liveness` by their guards; `Seen.Done` = every done
   record, `Seen.ReplanSteps` = the running replan steps (so no old record
-  fires `step-done`); `Review.Round = RunState.PlanReviews` (a run-wide
+  fires `step-done`), except a replan running while the plan review has
+  not passed: recovery leaves it out of `Seen.ReplanSteps` and recovers
+  `plan` to its review state, so the first pass fires `edit-step-started`
+  and the interrupt row archives the running plan review; `Review.Round = RunState.PlanReviews` (a run-wide
   count, which equals today's per-run cap because today's cap is per run).
   When `Findings` is empty and `MinorFindings` is not, recovery creates one
   `open` minor entry per path (id `<report path>#legacy`); `Waves` stays as
