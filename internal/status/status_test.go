@@ -148,6 +148,44 @@ func TestBuildRunningHumanNeedsYou(t *testing.T) {
 	}
 }
 
+// TestBuildControllerHumanNoAlert checks R9 in a write without a decision:
+// human/fix-waves and human/parent-* are controller work, so they raise no
+// needs-you alert, a carried late alert stays, and other human steps alert.
+func TestBuildControllerHumanNoAlert(t *testing.T) {
+	rs := newRS("r1")
+	rs.Steps["human/fix-waves"] = &state.StepRecord{Kind: model.StepKindHuman, State: "running", Reason: "waves"}
+	rs.Steps["human/parent-1"] = &state.StepRecord{Kind: model.StepKindHuman, State: "running", Reason: "parent"}
+	if got := Build(nil, rs, nil, nil, Cost{}, t0); got.Alert != nil {
+		t.Errorf("alert = %+v, want nil for controller work", got.Alert)
+	}
+	prev := &Snapshot{Schema: Schema, Run: "r1", Phase: "tasks",
+		Alert: &Alert{Kind: "late", Step: "chase/x", Reason: "slow"}}
+	got := Build(prev, rs, nil, nil, Cost{}, t0)
+	if got.Alert == nil || *got.Alert != *prev.Alert {
+		t.Errorf("alert = %+v, want carried late %+v", got.Alert, prev.Alert)
+	}
+	line := RenderLine(&got, LineEnv{Width: 120, ASCII: true})
+	if line != "~ chase: slow" {
+		t.Errorf("line = %q, want the late alert", line)
+	}
+	rs.Steps["human/context-1"] = &state.StepRecord{Kind: model.StepKindHuman, State: "running", Reason: "ctx"}
+	got = Build(prev, rs, nil, nil, Cost{}, t0)
+	if want := (Alert{Kind: "needs-you", Step: "human/context-1", Reason: "ctx"}); got.Alert == nil || *got.Alert != want {
+		t.Errorf("alert = %+v, want %+v", got.Alert, want)
+	}
+}
+
+// TestRenderControllerHumanAsNext checks that a ready human/fix-waves shows
+// as the next controller step on the normal line, not as an alert.
+func TestRenderControllerHumanAsNext(t *testing.T) {
+	s := Snapshot{Schema: Schema, Run: "r1", Active: true, Phase: "final", Percent: 90,
+		Running: []string{}, Next: []string{"human/fix-waves"}}
+	out := RenderLine(&s, LineEnv{Width: 120, ASCII: true})
+	if strings.Contains(out, "needs you") || !strings.Contains(out, "human/fix-waves") {
+		t.Errorf("line = %q, want human/fix-waves as next and no alert", out)
+	}
+}
+
 func TestBuildPercent(t *testing.T) {
 	cases := []struct {
 		name        string

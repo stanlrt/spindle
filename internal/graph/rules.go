@@ -329,12 +329,21 @@ func idleWaitsOn(s *jobs.IdleState) string {
 	return s.WaitsOn
 }
 
+// IsControllerHumanStep reports a human step the controller answers in the
+// normal flow: human/fix-waves and human/parent-*. It raises no needs-you
+// alert and shows as controller work (R9).
+func IsControllerHumanStep(id string) bool {
+	return id == HumanFixWavesStep || strings.HasPrefix(id, HumanParentPrefix)
+}
+
 // alertKind classifies a step that is ready or running; "" means it raises
-// no alert.
+// no alert. A controller human step raises none.
 func alertKind(id, reason string) string {
 	_, action, isJob := JobControl(id)
 	_, isChase := ChaseTarget(id)
 	switch {
+	case IsControllerHumanStep(id):
+		return ""
 	case IsHumanStep(id):
 		return AlertNeedsYou
 	case isChase:
