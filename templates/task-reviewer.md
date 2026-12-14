@@ -46,6 +46,8 @@ A requirement that this diff cannot show lives in unchanged code or spans tasks.
 
 When the brief's `## Inputs` lists review reports with open findings, read only the fix diff. Judge each open finding again. Echo its `id` in the finding. Report new findings with no `id`.
 
+A finding you verify as fixed is not a finding. Do not list it. Name it in the body, with the `file:line` that shows the fix.
+
 ## Calibration
 
 - Critical: breaks a requirement, data or safety.

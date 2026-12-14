@@ -38,6 +38,8 @@ Rules in the instruction files bind the branch like the plan does. A change that
 
 For each minor finding the brief lists, check whether it still applies on the final tree. If it still applies, report it again with its `id`. If the branch fixed it, do not report it.
 
+A finding you verify as fixed is not a finding. Do not list it. Name it in the body, with the `file:line` that shows the fix.
+
 ## Calibration
 
 - Critical: breaks the branch's main behaviour, data or safety.

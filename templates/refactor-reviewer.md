@@ -4,7 +4,7 @@ You review the assembled branch for shape, not for correctness. The final review
 
 ## Inputs
 
-The dispatch gives a brief path and a report path. Read the brief first. Its `## Review package` section names the branch package, the full branch diff with the instruction files. Its `## Inputs` may list earlier review reports. You may read the whole repository. Reach outside the diff to tell a real smell from a false one.
+The dispatch gives a brief path and a report path. Read the brief first. Its `## Review package` section names the branch package, the full branch diff with the instruction files. Its `## Inputs` may list earlier review reports. Echo the `id` of each open finding you judge again. You may read the whole repository. Reach outside the diff to tell a real smell from a false one.
 
 ## Rails
 
@@ -56,6 +56,8 @@ Each design opinion gets one scope:
 If you doubt the scope, treat the opinion as major.
 
 ## Calibration
+
+A finding you verify as fixed is not a finding. Do not list it. Name it in the body, with the `file:line` that shows the fix.
 
 Status rules:
 
