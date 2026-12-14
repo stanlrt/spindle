@@ -5,6 +5,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -238,10 +240,9 @@ func TestUnbind(t *testing.T) {
 
 func TestBindWithoutOwner(t *testing.T) {
 	dir := useBindDir(t)
-	t.Setenv("SPINDLE_OWNER", "")
-	if pid, _ := jobs.Owner(); pid != 0 {
-		t.Skip("this process has an owner from its session")
-	}
+	prev := owner
+	owner = func() (int, string) { return 0, "" }
+	t.Cleanup(func() { owner = prev })
 	if err := Bind("/r", "/r/.spindle/runs/x"); err != nil {
 		t.Fatal(err)
 	}
@@ -302,5 +303,47 @@ func TestNoBindingInTestBinary(t *testing.T) {
 	testutil.RunGit(t, other, "init", "-q")
 	if _, ok, err := Find(other); ok || err != nil {
 		t.Fatalf("Find = %v, %v; want false, nil", ok, err)
+	}
+}
+
+func TestCheckOwnersDirTightensMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no unix permission bits")
+	}
+	dir := filepath.Join(t.TempDir(), "owners")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkOwnersDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fi.Mode().Perm(); got != 0o700 {
+		t.Fatalf("mode = %o, want 700", got)
+	}
+}
+
+func TestCheckOwnersDirRefusesSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no unix symlink semantics")
+	}
+	base := t.TempDir()
+	target := filepath.Join(base, "target")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "owners")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	err := checkOwnersDir(link)
+	if err == nil || !strings.Contains(err.Error(), "is not a directory") {
+		t.Fatalf("err = %v, want not-a-directory", err)
 	}
 }

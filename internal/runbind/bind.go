@@ -27,6 +27,9 @@ import (
 // replace BindDir with a function that returns a temp dir.
 var BindDir = defaultBindDir
 
+// owner names the caller's owner. Tests replace it to run without one.
+var owner = jobs.Owner
+
 func defaultBindDir() (string, error) {
 	if testing.Testing() {
 		return "", nil
@@ -38,6 +41,9 @@ func defaultBindDir() (string, error) {
 	dir := filepath.Join(host, "owners")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", fmt.Errorf("runbind: create %s: %w", dir, err)
+	}
+	if err := checkOwnersDir(dir); err != nil {
+		return "", err
 	}
 	return dir, nil
 }
@@ -86,7 +92,7 @@ func Bind(root, runDir string) error {
 	if dir == "" {
 		return nil
 	}
-	pid, start := jobs.Owner()
+	pid, start := owner()
 	if pid == 0 {
 		return nil
 	}
@@ -181,6 +187,8 @@ func active(runDir string) bool {
 // cwd's own repo wins when it has not finished. Otherwise the caller's own
 // binding is used when its run still exists and has not finished; an invalid
 // binding is removed. Bindings whose owner is dead are removed on every call.
+// ok can be true with a non-nil err: the err is then a sweep error and root
+// is valid.
 func Find(cwd string) (root string, ok bool, err error) {
 	sweepErr := sweep()
 	if repo, oerr := gitx.Open(cwd); oerr == nil {
@@ -192,7 +200,7 @@ func Find(cwd string) (root string, ok bool, err error) {
 	if err != nil || dir == "" {
 		return "", false, err
 	}
-	pid, start := jobs.Owner()
+	pid, start := owner()
 	name := bindName(pid, start)
 	if pid == 0 || name == "" {
 		return "", false, sweepErr
