@@ -92,13 +92,20 @@ func baseInput() Input {
 	return in
 }
 
+// put stores records by hand. It clears the run's chart, so the next Decide
+// recovers it from the records (S17.10, D29); Findings and Waves stay.
 func put(in *Input, recs ...*state.StepRecord) {
 	for _, r := range recs {
 		in.Run.Steps[r.ID] = r
 	}
+	in.Run.Chart = nil
 }
 
-func setItem(in *Input, id string, it state.ItemState) { in.Run.Items[model.TaskID(id)] = &it }
+// setItem stores an item state by hand and clears the run's chart, as put.
+func setItem(in *Input, id string, it state.ItemState) {
+	in.Run.Items[model.TaskID(id)] = &it
+	in.Run.Chart = nil
+}
 
 func ids(as []Action) []string {
 	var out []string

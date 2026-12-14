@@ -553,6 +553,14 @@ func applyRunLevel(c *applyCtx) {
 			c.run.MinorFindings = slices.DeleteFunc(slices.Clone(c.run.MinorFindings), func(p string) bool {
 				return slices.Contains(c.rec.Inputs, p)
 			})
+			// A legacy minor (recovery, S17.8) has no wave entry, so
+			// recordFindings never closes it: it closes with its report.
+			for i := range c.run.Findings {
+				f := &c.run.Findings[i]
+				if f.State == state.FindingOpen && f.ID == f.Report+"#legacy" && slices.Contains(c.rec.Inputs, f.Report) {
+					f.State = state.FindingFixed
+				}
+			}
 		}
 	case IsFinalReview(id):
 		// pass is included so Apply stays total: report.Validate refuses

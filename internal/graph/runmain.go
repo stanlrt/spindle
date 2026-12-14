@@ -272,6 +272,19 @@ var (
 		}
 		c.replanOversize(func(model.TaskID) bool { return true })
 	}}
+	// mnaActReviewing waits on each running replan while the plan region
+	// edits: the review is held for the replan (S8.7), and the wait line
+	// keeps liveness from asking human/stuck while the replan runs.
+	mnaActReviewing = runAction{Name: "wait on each running replan while In(plan.editing)", Fn: func(c *runCtx) {
+		if !c.mainActive() || !c.active(statePlanEditing) {
+			return
+		}
+		for _, id := range sortedStepKeys(c.in.Run) {
+			if r := c.in.Run.Steps[id]; isTaskReplan(id) && r.State == state.StepRunning {
+				c.wait(id + ": running")
+			}
+		}
+	}}
 	mnaActScheduling = runAction{Name: "batches", Fn: func(c *runCtx) {
 		if !c.mainActive() {
 			return
@@ -318,7 +331,7 @@ func mainRegion(b *chart.Spec[*runCtx]) {
 	b.AddState(chart.State[*runCtx]{ID: stateMainPlanning, Parent: stateMain, Kind: chart.Compound, Initial: stateMainPlanningChecking,
 		Entry: []runAction{phaseEntry(stateMainPlanning)}, Exit: []runAction{phaseExit(stateMainPlanning)}})
 	b.AddState(chart.State[*runCtx]{ID: stateMainPlanningChecking, Parent: stateMainPlanning, Kind: chart.Atomic, Activity: mnaActChecking})
-	b.AddState(chart.State[*runCtx]{ID: stateMainPlanningReviewing, Parent: stateMainPlanning, Kind: chart.Atomic})
+	b.AddState(chart.State[*runCtx]{ID: stateMainPlanningReviewing, Parent: stateMainPlanning, Kind: chart.Atomic, Activity: mnaActReviewing})
 	b.AddState(chart.State[*runCtx]{ID: stateMainPlanningScheduling, Parent: stateMainPlanning, Kind: chart.Atomic, Activity: mnaActScheduling})
 	b.AddState(chart.State[*runCtx]{ID: stateMainExecuting, Parent: stateMain, Kind: chart.Atomic, Activity: mnaActExecuting,
 		Entry: []runAction{phaseEntry(stateMainExecuting)}, Exit: []runAction{phaseExit(stateMainExecuting)}})
