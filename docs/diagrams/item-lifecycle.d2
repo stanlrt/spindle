@@ -13,10 +13,6 @@ direction: right
 "needs-human"
 "committed"
 
-"pending" -> "implementing": "dispatch: Decide emits the implement step" {style: {stroke-dash: 4}}
-"implementing" -> "needs-human": "context rounds over the cap: Decide emits human/context" {style: {stroke-dash: 4}}
-"fixing" -> "needs-human": "cap hit again after guidance: Decide emits human/consultant" {style: {stroke-dash: 4}}
-
 "implementing" -> "checking": "writer-done\n/ record writer"
 "implementing" -> "implementing": "writer-blocked-context\n/ context rounds++"
 "implementing" -> "implementing": "writer-blocked-reasoning\n[rung left]\n/ escalate"
@@ -48,3 +44,14 @@ direction: right
 "needs-human" -> "replanning": "promote\n/ set replan reason"
 "replanning" -> "pending": "replanned\n/ clear replan"
 "needs-human" -> "pending": "human-answered\n/ answer acts as guidance"
+"pending" -> "implementing": "dispatch\n[producers committed, no file held, not In(plan.reviewing), size check passed]"
+"implementing" -> "needs-human": "context-cap\n[context rounds over the cap]"
+"fixing" -> "needs-human": "cap-again\n[cap hit again after guidance]"
+"reviewing" -> "checking": "check-stale"
+"committing" -> "checking": "check-stale"
+"committing" -> "reviewing": "review-stale"
+"implementing" -> "implementing": "step-lost"
+"fixing" -> "fixing": "step-lost"
+"checking" -> "checking": "step-lost"
+"reviewing" -> "reviewing": "step-lost"
+"consulting" -> "consulting": "step-lost"

@@ -146,7 +146,10 @@ func TestApplyTransitions(t *testing.T) {
 			tc.rec.Task = "1"
 			run.Steps[tc.rec.ID] = tc.rec
 			evs := Apply(run, tc.rec, tc.rep, testCfg(), nil)
-			if got := *run.Items["1"]; !reflect.DeepEqual(got, tc.want) {
+			// TestApplyStoresPhase covers Phase.
+			got := *run.Items["1"]
+			got.Phase = ""
+			if !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("item = %+v\nwant   %+v", got, tc.want)
 			}
 			if got := kinds(evs); !slices.Equal(got, tc.kinds) {
@@ -206,7 +209,7 @@ func TestApplyRunLevel(t *testing.T) {
 	t.Run("missing item state is created", func(t *testing.T) {
 		run := &state.RunState{Steps: map[string]*state.StepRecord{}, Items: map[model.TaskID]*state.ItemState{}}
 		Apply(run, rec("task-1/review", model.StatusFail, 1), nil, testCfg(), nil)
-		if run.Items["1"] == nil || run.Items["1"].Rounds != 1 {
+		if run.Items["1"] == nil || run.Items["1"].Rounds != 1 || run.Items["1"].Phase != string(PhaseFixing) {
 			t.Errorf("items = %+v", run.Items)
 		}
 	})
@@ -218,10 +221,158 @@ func TestPromote(t *testing.T) {
 	if run.Items["1"].Replan != "undeclared files: z.go" || !slices.Equal(kinds(evs), []string{state.KindPromotion}) {
 		t.Errorf("item %+v events %v", run.Items["1"], kinds(evs))
 	}
+	if run.Items["1"].Phase != string(PhaseReplanning) {
+		t.Errorf("phase = %q, want replanning", run.Items["1"].Phase)
+	}
 	run = newRun(state.ItemState{Committed: true})
 	evs = Promote(run, "1", "x")
 	if run.Items["1"].Replan != "" || !slices.Equal(kinds(evs), []string{state.KindNote}) {
 		t.Errorf("committed item must reject promotion: %+v %v", run.Items["1"], kinds(evs))
+	}
+	if evs[0].Text != "graph: event promote is not allowed in phase committed" || run.Items["1"].Phase != "" {
+		t.Errorf("rejected promotion: note %q phase %q", evs[0].Text, run.Items["1"].Phase)
+	}
+	run = &state.RunState{Steps: map[string]*state.StepRecord{}}
+	Promote(run, "2", "too big")
+	if it := run.Items["2"]; it == nil || it.Phase != string(PhaseReplanning) {
+		t.Errorf("item created by Promote: %+v", it)
+	}
+}
+
+// eventRecord returns a finished record of task 1 that Apply maps to ev in
+// phase from.
+func eventRecord(from ItemPhase, ev Event) *state.StepRecord {
+	writer := "task-1/implement"
+	if from == PhaseFixing {
+		writer = "task-1/fix-1"
+	}
+	byEvent := map[Event]struct {
+		id     string
+		status model.Status
+	}{
+		EventWriterDone:             {writer, model.StatusDone},
+		EventWriterBlockedContext:   {writer, model.StatusBlockedContext},
+		EventWriterBlockedReasoning: {writer, model.StatusBlockedReasoning},
+		EventWriterBlockedDesign:    {writer, model.StatusBlockedDesign},
+		EventCheckPass:              {"task-1/code-check", model.StatusPass},
+		EventCheckFail:              {"task-1/code-check", model.StatusFail},
+		EventReviewPass:             {"task-1/review", model.StatusPass},
+		EventReviewPassMinor:        {"task-1/review", model.StatusPassMinor},
+		EventReviewFail:             {"task-1/review", model.StatusFail},
+		EventConsultReplan:          {"task-1/consultant", model.StatusReplan},
+		EventConsultGuidance:        {"task-1/consultant", model.StatusGuidance},
+		EventConsultNeedsHuman:      {"task-1/consultant", model.StatusNeedsHuman},
+		EventCommit:                 {"task-1/commit", model.StatusDone},
+		EventReplanned:              {"task-1/replan", model.StatusReplanned},
+		EventHumanAnswered:          {"human/consultant-1", model.StatusAnswered},
+	}
+	e := byEvent[ev]
+	r := rec(e.id, e.status, 5)
+	r.Task = "1"
+	return r
+}
+
+// runningIn is a running record of task 1 that puts PhaseOf at phase.
+var runningIn = map[ItemPhase]string{
+	PhaseImplementing: "task-1/implement",
+	PhaseChecking:     "task-1/code-check",
+	PhaseReviewing:    "task-1/review",
+	PhaseCommitting:   "task-1/commit",
+	PhaseFixing:       "task-1/fix-1",
+	PhaseConsulting:   "task-1/consultant",
+	PhaseNeedsHuman:   "human/consultant-1",
+}
+
+// TestApplyStoresPhase fires each lifecycle row through Apply or Promote and
+// checks the stored Phase: it is the row's target, and it equals PhaseOf of
+// the same run, except on the rows a spent cap takes to consulting, where
+// PhaseOf (unchanged, for recovery) still reports the writer or fixing phase
+// and leaves the cap to Decide.
+func TestApplyStoresPhase(t *testing.T) {
+	life := Lifecycle()
+	for i, tr := range life {
+		// A row without a guard after a guarded row of its group is the
+		// fallback: the guards before it must fail.
+		fallback := tr.Guard.Fn == nil && slices.ContainsFunc(life[:i], func(o Transition) bool {
+			return o.From == tr.From && o.Event == tr.Event
+		})
+		name := string(tr.From) + "/" + string(tr.Event)
+		if tr.Guard.Name != "" {
+			name += "/" + tr.Guard.Name
+		} else if fallback {
+			name += "/fallback"
+		}
+		t.Run(name, func(t *testing.T) {
+			it := state.ItemState{}
+			if fallback {
+				it = state.ItemState{Tier: 9, Rounds: testCfg().Thresholds.MaxFixRounds}
+			}
+			if tr.Event == EventReplanned {
+				it.Replan = "consultant"
+			}
+			run := newRun(it)
+			if tr.Event == EventPromote {
+				if id, ok := runningIn[tr.From]; ok {
+					r := running(id, "")
+					r.Task = "1"
+					run.Steps[id] = r
+				}
+				if got := PhaseOf(run, "1"); got != tr.From {
+					t.Fatalf("setup: PhaseOf = %s, want %s", got, tr.From)
+				}
+				Promote(run, "1", "too big")
+			} else {
+				r := eventRecord(tr.From, tr.Event)
+				run.Steps[r.ID] = r
+				Apply(run, r, &report.Report{}, testCfg(), nil)
+			}
+			got := run.Items["1"].Phase
+			if got != string(tr.To) {
+				t.Fatalf("Phase = %q, want %q", got, tr.To)
+			}
+			capSpent := fallback && tr.To == PhaseConsulting
+			if of := PhaseOf(run, "1"); !capSpent && got != string(of) {
+				t.Errorf("Phase = %q, PhaseOf = %q", got, of)
+			}
+		})
+	}
+}
+
+// TestApplyFindingsHook checks that the hook runs once for every task and
+// final review record, and for no other record.
+func TestApplyFindingsHook(t *testing.T) {
+	var seen []string
+	recordFindingsHook = func(_ *state.RunState, rec *state.StepRecord, _ *report.Report) {
+		seen = append(seen, rec.ID+":"+string(rec.Status))
+	}
+	t.Cleanup(func() { recordFindingsHook = nil })
+	recs := []struct {
+		rec  *state.StepRecord
+		rep  *report.Report
+		want bool
+	}{
+		{rec("task-1/review", model.StatusPass, 1), &report.Report{}, true},
+		{rec("task-1/review", model.StatusFail, 2), failMinorReport(), true},
+		{rec("task-1/review", model.StatusDone, 3), nil, true},
+		{rec("final/review", model.StatusPassMinor, 4), minorReport(), true},
+		{rec("final/review", model.StatusPass, 5), &report.Report{}, true},
+		{rec("final/review", model.StatusDone, 6), nil, true},
+		{rec("task-1/implement", model.StatusDone, 7), nil, false},
+		{rec("task-1/code-check", model.StatusPass, 8), nil, false},
+		{rec("final/fix-1", model.StatusDone, 9), nil, false},
+	}
+	for _, r := range recs {
+		seen = nil
+		run := newRun(state.ItemState{})
+		run.Steps[r.rec.ID] = r.rec
+		Apply(run, r.rec, r.rep, testCfg(), nil)
+		want := 0
+		if r.want {
+			want = 1
+		}
+		if len(seen) != want {
+			t.Errorf("%s %s: hook ran %d times, want %d", r.rec.ID, r.rec.Status, len(seen), want)
+		}
 	}
 }
 
