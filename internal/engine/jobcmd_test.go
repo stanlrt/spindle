@@ -3,10 +3,15 @@ package engine
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -149,6 +154,172 @@ func TestWaitWakeSingleInstance(t *testing.T) {
 	unlock()
 	if r := runWait("--timeout", "100ms"); r.code != 0 || r.out != "no change; run spindle next\n" {
 		t.Errorf("wait after the holder ended = %+v, want the no-change line", r)
+	}
+}
+
+func TestWaitWakePollErrorWakes(t *testing.T) {
+	fastWake(t)
+	e := newEnv(t)
+	if _, err := e.start(e.quickPlan(), true, false); err != nil {
+		t.Fatal(err)
+	}
+	e.next()
+	t.Chdir(e.root)
+
+	// failOn makes wakeView fail on its n-th call and delegate otherwise.
+	failOn := func(n int) {
+		calls := 0
+		old := wakeView
+		wakeView = func(ctx context.Context, root string, st *state.Store) (string, bool, error) {
+			calls++
+			if calls == n {
+				return "", false, errors.New("view broke")
+			}
+			return runView(ctx, root, st)
+		}
+		t.Cleanup(func() { wakeView = old })
+	}
+
+	for _, n := range []int{2, 1} {
+		failOn(n)
+		r := runWait("--timeout", "30s")
+		if r.code != 1 || r.out != "run spindle next\n" || r.stderr != "spindle wait: view broke\n" {
+			t.Errorf("wake with view error on call %d = %+v, want exit 1, run spindle next and the error", n, r)
+		}
+	}
+}
+
+// holdWaitLockEnv names the lock TestHelperHoldWaitLock holds.
+const holdWaitLockEnv = "SPINDLE_TEST_HOLD_LOCK"
+
+// TestHelperHoldWaitLock is not a test on its own: TestWaitWakeKilledFreesLock
+// re-runs this test binary with holdWaitLockEnv set to a wait.lock path; the
+// body takes the lock and sleeps until it is killed.
+func TestHelperHoldWaitLock(t *testing.T) {
+	path := os.Getenv(holdWaitLockEnv)
+	if path == "" {
+		return
+	}
+	_, ok, err := flock.TryLock(path)
+	if err != nil || !ok {
+		fmt.Fprintln(os.Stderr, "helper TryLock:", ok, err)
+		os.Exit(1)
+	}
+	time.Sleep(time.Minute)
+	os.Exit(0)
+}
+
+func TestWaitWakeKilledFreesLock(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("SIGKILL and flock semantics are POSIX")
+	}
+	fastWake(t)
+	e := newEnv(t)
+	if _, err := e.start(e.quickPlan(), true, false); err != nil {
+		t.Fatal(err)
+	}
+	e.next()
+	t.Chdir(e.root)
+	st, _ := e.rs()
+	lock := filepath.Join(st.Dir, "wait.lock")
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperHoldWaitLock$")
+	cmd.Env = append(os.Environ(), holdWaitLockEnv+"="+lock)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	waitFor(t, "helper holds wait.lock", func() bool {
+		unlock, ok, err := flock.TryLock(lock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok {
+			unlock() // the helper has not taken it yet
+		}
+		return !ok
+	})
+	if r := runWait("--timeout", "100ms"); r.code != 0 || !strings.HasPrefix(r.out, "already waiting: ") {
+		t.Fatalf("wait while the helper holds the lock = %+v, want already waiting", r)
+	}
+
+	if err := cmd.Process.Signal(syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	_ = cmd.Wait()
+	if r := runWait("--timeout", "100ms"); r.code != 0 || r.out != "no change; run spindle next\n" {
+		t.Errorf("wait after the holder was killed = %+v, want the no-change line", r)
+	}
+}
+
+func TestWaitWakesOnJobEnd(t *testing.T) {
+	fastWake(t)
+	e := newEnv(t)
+	if _, err := e.start(e.quickPlan(), true, false); err != nil {
+		t.Fatal(err)
+	}
+	d := e.next()
+	e.agentDone(d, "plan-review", reviewPass)
+	d = e.next()
+	e.write("a.txt", "alpha\n")
+	e.agentDone(d, "task-1/implement", writerDone)
+	if got := e.ids(e.check()); len(got) != 1 || got[0] != "task-1/code-check" {
+		t.Fatalf("ready = %v, want [task-1/code-check]", got)
+	}
+	t.Chdir(e.root)
+
+	// The job starts before the wait arms, so only its end can wake it.
+	st, rs := e.rs()
+	tree, err := gitTree(e.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := filepath.Join(t.TempDir(), "release")
+	j, err := startTracked(st.JobsDir(), jobs.RunToken(e.root, rs.ID), "task-1/code-check",
+		[]string{"sh", "-c", "while [ ! -e " + release + " ]; do sleep 0.05; done"}, e.root, tree, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = jobs.Stop(st.JobsDir(), j.ID) })
+	waitFor(t, "job alive", func() bool {
+		got, err := jobs.Get(st.JobsDir(), j.ID)
+		return err == nil && jobs.Alive(got)
+	})
+
+	armed := make(chan struct{})
+	oldArmed := wakeArmed
+	wakeArmed = func() { close(armed) }
+	t.Cleanup(func() { wakeArmed = oldArmed })
+	res := make(chan waitResult, 1)
+	go func() { res <- runWait("--timeout", "30s") }()
+	select {
+	case <-armed:
+	case r := <-res:
+		t.Fatalf("wait ended before it armed: %+v", r)
+	case <-time.After(15 * time.Second):
+		t.Fatal("wait never armed")
+	}
+
+	// The alive job alone does not wake the wait.
+	select {
+	case r := <-res:
+		t.Fatalf("wait woke while the job ran: %+v", r)
+	case <-time.After(10 * wakePoll):
+	}
+
+	if err := os.WriteFile(release, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case r := <-res:
+		if r.code != 0 || r.out != "run spindle next\n" || r.stderr != "" {
+			t.Errorf("wake on job end = %+v, want exit 0 and run spindle next", r)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("wait did not wake on the job end")
 	}
 }
 

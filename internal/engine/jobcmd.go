@@ -17,7 +17,6 @@ import (
 	"github.com/stanlrt/spindle/internal/flock"
 	"github.com/stanlrt/spindle/internal/jobs"
 	"github.com/stanlrt/spindle/internal/state"
-	"github.com/stanlrt/spindle/internal/workspace"
 )
 
 // defaultJobWait is how long `spindle wait <job>...` waits by default.
@@ -32,6 +31,10 @@ var wakePoll = 5 * time.Second
 // wakeArmed runs once a wake wait holds its lock and has its first view of
 // the run. Tests replace it to know when a change will be seen.
 var wakeArmed = func() {}
+
+// wakeView is the view a wake wait compares. Tests replace it to inject a
+// read error.
+var wakeView = runView
 
 func init() {
 	jobs.RegisterStepGuard(stepGuard)
@@ -66,7 +69,7 @@ func WaitCommand() cli.Command {
 			return 1
 		}
 		if len(ids) > 0 {
-			dirs, err := waitJobDirs(root)
+			dirs, err := jobs.JobDirs(root)
 			if err != nil {
 				fmt.Fprintf(stderr, "spindle wait: %v\n", err)
 				return 1
@@ -75,24 +78,6 @@ func WaitCommand() cli.Command {
 		}
 		return wakeWait(ctx, root, timeout, stdout, stderr)
 	}}
-}
-
-// waitJobDirs lists the job directories `spindle run` uses: the current
-// run's jobs directory first, when a run is current, then the scratch one.
-func waitJobDirs(root string) ([]string, error) {
-	scratch, err := workspace.Scratch(root)
-	if err != nil {
-		return nil, err
-	}
-	dirs := []string{filepath.Join(scratch, "jobs")}
-	run, ok, err := workspace.CurrentRunDir(root)
-	if err != nil {
-		return nil, err
-	}
-	if ok {
-		dirs = append([]string{filepath.Join(run, "jobs")}, dirs...)
-	}
-	return dirs, nil
 }
 
 // wakeWait waits until the run changes: its ready ids, its human ids or its
@@ -129,10 +114,9 @@ func wakeWait(ctx context.Context, root string, timeout time.Duration, stdout, s
 		return 1
 	}
 
-	base, done, err := runView(ctx, root, st)
+	base, done, err := wakeView(ctx, root, st)
 	if err != nil {
-		fmt.Fprintf(stderr, "spindle wait: %v\n", err)
-		return 1
+		return wakeFail(stdout, stderr, err)
 	}
 	if done {
 		fmt.Fprintln(stdout, "run spindle next")
@@ -153,16 +137,24 @@ func wakeWait(ctx context.Context, root string, timeout time.Duration, stdout, s
 			fmt.Fprintln(stdout, "no change; run spindle next")
 			return 0
 		}
-		view, done, err := runView(ctx, root, st)
+		view, done, err := wakeView(ctx, root, st)
 		if err != nil {
-			fmt.Fprintf(stderr, "spindle wait: %v\n", err)
-			return 1
+			return wakeFail(stdout, stderr, err)
 		}
 		if done || view != base {
 			fmt.Fprintln(stdout, "run spindle next")
 			return 0
 		}
 	}
+}
+
+// wakeFail ends a wake wait whose view of the run failed. It still prints
+// the wake line, so the stop-wake hook always wakes the controller, which
+// then sees the error itself from spindle next.
+func wakeFail(stdout, stderr io.Writer, err error) int {
+	fmt.Fprintf(stderr, "spindle wait: %v\n", err)
+	fmt.Fprintln(stdout, "run spindle next")
+	return 1
 }
 
 // runView summarizes what a wake wait watches: the ready ids, the human ids
