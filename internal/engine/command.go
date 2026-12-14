@@ -6,12 +6,15 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strconv"
 
 	"github.com/stanlrt/spindle/internal/cli"
+	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/graph"
 	"github.com/stanlrt/spindle/internal/model"
+	"github.com/stanlrt/spindle/internal/runbind"
 	"github.com/stanlrt/spindle/internal/state"
 )
 
@@ -35,7 +38,7 @@ func StartCommand() cli.Command {
 			fmt.Fprintln(stderr, "usage: spindle start <plan.md> [--quick] [--label L] [--new]")
 			return 2
 		}
-		root, err := cwdRoot()
+		root, err := repoRoot()
 		if err != nil {
 			fmt.Fprintf(stderr, "spindle start: %v\n", err)
 			return 1
@@ -45,18 +48,24 @@ func StartCommand() cli.Command {
 			fmt.Fprintf(stderr, "spindle start: %v\n", err)
 			return 1
 		}
+		// The binding lets the owner drive the run from another checkout;
+		// without it the run still works from its own worktree.
+		if err := runbind.Bind(root, st.Dir); err != nil {
+			if lerr := st.AppendLedger(state.LedgerEvent{Kind: state.KindNote, Text: fmt.Sprintf("bind run to its owner: %v", err)}); lerr != nil {
+				fmt.Fprintf(stderr, "spindle start: bind run to its owner: %v\n", err)
+			}
+		}
 		fmt.Fprintf(stdout, "started run %s\n", filepath.Base(st.Dir))
 		return 0
 	}}
 }
 
-func decide(ctx context.Context, name string, args []string, stdout, stderr io.Writer, f func(context.Context, string, Options) (graph.Decision, error), exitReady bool) int {
-	fs := flag.NewFlagSet(name, flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	asJSON := fs.Bool("json", false, "print JSON")
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
+// agentStopStdin is the stream check --agent-stop reads; tests swap it.
+var agentStopStdin io.Reader = os.Stdin
+
+// decide runs f and prints its decision: JSON with asJSON, else text.
+// With exitReady it returns 2 while a step is ready and 0 with no run.
+func decide(ctx context.Context, name string, asJSON bool, stdout, stderr io.Writer, f func(context.Context, string, Options) (graph.Decision, error), exitReady bool, text func(root string, w io.Writer, d graph.Decision)) int {
 	root, err := cwdRoot()
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle %s: %v\n", name, err)
@@ -74,10 +83,10 @@ func decide(ctx context.Context, name string, args []string, stdout, stderr io.W
 		fmt.Fprintf(stderr, "spindle %s: %v\n", name, err)
 		return 1
 	}
-	if *asJSON {
+	if asJSON {
 		WriteJSON(stdout, d)
 	} else {
-		WriteText(stdout, d)
+		text(root, stdout, d)
 	}
 	if exitReady && len(d.Ready) > 0 {
 		return 2
@@ -85,17 +94,61 @@ func decide(ctx context.Context, name string, args []string, stdout, stderr io.W
 	return 0
 }
 
-// NextCommand is `spindle next [--json]`.
+// nextFormat is the NextFormat of the repo's harness; the defaults when the
+// config does not load, so the decision still prints.
+func nextFormat(root string) NextFormat {
+	cfg, _, err := config.Load(root)
+	if err != nil {
+		return NextFormat{}
+	}
+	return NextFormat{AgentType: cfg.AgentType(cfg.Harness)}
+}
+
+// NextCommand is `spindle next [--json]` and `spindle next <id>...`.
 func NextCommand() cli.Command {
-	return cli.Command{Name: "next", Summary: "print every ready step", Run: func(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-		return decide(ctx, "next", args, stdout, stderr, Next, false)
+	return cli.Command{Name: "next", Summary: "print every ready step, or print the named steps again", Run: func(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+		fs := flag.NewFlagSet("next", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		asJSON := fs.Bool("json", false, "print JSON")
+		ids, err := parseInterspersed(fs, args)
+		if err != nil {
+			return 2
+		}
+		if len(ids) > 0 {
+			if *asJSON {
+				fmt.Fprintln(stderr, "usage: spindle next [--json] | spindle next <id>... (no --json with ids)")
+				return 2
+			}
+			root, err := cwdRoot()
+			if err != nil {
+				fmt.Fprintf(stderr, "spindle next: %v\n", err)
+				return 1
+			}
+			return Reprint(ctx, root, ids, stdout, stderr)
+		}
+		return decide(ctx, "next", *asJSON, stdout, stderr, Next, false, func(root string, w io.Writer, d graph.Decision) {
+			WriteNext(w, d, nextFormat(root))
+		})
 	}}
 }
 
 // CheckCommand is `spindle check`: exit 2 with the ready steps, else 0.
+// `spindle check --agent-stop` is the agent-stop guard (AgentStopMain).
 func CheckCommand() cli.Command {
 	return cli.Command{Name: "check", Summary: "stop hook: exit 2 while a step is ready (writes nothing)", Run: func(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-		return decide(ctx, "check", args, stdout, stderr, Check, true)
+		fs := flag.NewFlagSet("check", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		asJSON := fs.Bool("json", false, "print JSON")
+		agentStop := fs.Bool("agent-stop", false, "agent-stop guard: read the harness payload from stdin")
+		if err := fs.Parse(args); err != nil {
+			return 2
+		}
+		if *agentStop {
+			return AgentStopMain(ctx, agentStopStdin, stderr)
+		}
+		return decide(ctx, "check", *asJSON, stdout, stderr, Check, true, func(_ string, w io.Writer, d graph.Decision) {
+			WriteCheck(w, d)
+		})
 	}}
 }
 

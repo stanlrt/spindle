@@ -22,6 +22,7 @@ import (
 
 	"github.com/stanlrt/spindle/internal/flock"
 	"github.com/stanlrt/spindle/internal/gitx"
+	"github.com/stanlrt/spindle/internal/pathclass"
 )
 
 const (
@@ -111,7 +112,10 @@ type Job struct {
 	CPUSeconds     float64 `json:"cpu_seconds"`
 	Stopped        bool    `json:"stopped"`
 	Error          string  `json:"error,omitempty"`
-	Log            string  `json:"log"`
+	// RestampError is set when a queued job could not take a fresh snapshot at
+	// start and keeps the tree it was queued with.
+	RestampError string `json:"restamp_error,omitempty"`
+	Log          string `json:"log"`
 	// Leftovers are the processes the supervisor recorded when the child
 	// exited: the sweep and KillTagged match them by pid and start token.
 	Leftovers []ProcRef `json:"leftovers,omitempty"`
@@ -359,6 +363,7 @@ func supervise(ctx context.Context, jobsDir, id string) (int, error) {
 		}
 		memKB, mode = snapshot.MemoryMaxKB, snapshot.ScopeMode
 	}
+	restampQueued(ctx, jobsDir, id, &job, log)
 
 	// The child is built before the job lock is taken: the scope probe may
 	// take seconds, and a Stop must not wait on it.
@@ -394,7 +399,7 @@ func supervise(ctx context.Context, jobsDir, id string) (int, error) {
 	stopReaper()
 	var leftovers []ProcRef
 	if supervisorAdopts {
-		reapRest()
+		reapRest(cmd.Process.Pid)
 		leftovers = listLeftovers(job, cmd.Process.Pid)
 	}
 	sampled, sampledTotal := stopSampler()
@@ -417,6 +422,49 @@ func supervise(ctx context.Context, jobsDir, id string) (int, error) {
 		}
 	}
 	return code, endJob(jobsDir, id, code, peak, cpu, leftovers...)
+}
+
+// restampQueued sets the record's Tree to a fresh snapshot of the job's dir
+// when the job waited in the queue (QueuedAt set), so the job is keyed to the
+// tree it runs against rather than the one it was queued with. A job marked
+// Stopped, or a cancelled supervisor, is skipped: its child never starts. On a
+// snapshot error the old tree stays, and the failure goes to the job log and
+// to the record's RestampError, where `spindle jobs --json` shows it.
+func restampQueued(ctx context.Context, jobsDir, id string, job *Job, log io.Writer) {
+	if ctx.Err() != nil {
+		return
+	}
+	rec, err := Get(jobsDir, id)
+	if err != nil || rec.QueuedAt == nil || rec.Stopped || rec.Dir == "" {
+		return
+	}
+	tree, err := snapshotDir(ctx, rec.Dir)
+	if err == nil {
+		err = update(jobsDir, id, func(j *Job) { j.Tree = tree })
+	}
+	if err != nil {
+		restampFailed(jobsDir, id, rec.Tree, err, log)
+		return
+	}
+	job.Tree = tree
+}
+
+// restampFailed keeps the queued tree and records why the restamp failed. A
+// failure to record it goes to the job log too.
+func restampFailed(jobsDir, id, tree string, cause error, log io.Writer) {
+	msg := fmt.Sprintf("restamp: keeping tree %s: %v", tree, cause)
+	fmt.Fprintf(log, "spindle: %s\n", msg)
+	if err := update(jobsDir, id, func(j *Job) { j.RestampError = msg }); err != nil {
+		fmt.Fprintf(log, "spindle: restamp error not recorded: %v\n", err)
+	}
+}
+
+func snapshotDir(ctx context.Context, dir string) (string, error) {
+	repo, err := gitx.Open(dir)
+	if err != nil {
+		return "", err
+	}
+	return repo.Snapshot(ctx)
 }
 
 // listLeftovers names the processes still running below the supervisor after
@@ -747,7 +795,7 @@ func signature(argv []string, dir string) string {
 			continue
 		}
 		rel, err := filepath.Rel(root, a)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		if err != nil || pathclass.Escapes(rel) {
 			continue
 		}
 		parts[i] = rel

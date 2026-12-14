@@ -17,9 +17,11 @@ import (
 	"github.com/stanlrt/spindle/internal/cli"
 	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/gitx"
+	"github.com/stanlrt/spindle/internal/jobs"
 	"github.com/stanlrt/spindle/internal/metrics"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/plan"
+	"github.com/stanlrt/spindle/internal/runbind"
 	"github.com/stanlrt/spindle/internal/sizecheck"
 	"github.com/stanlrt/spindle/internal/state"
 	"github.com/stanlrt/spindle/internal/workspace"
@@ -36,8 +38,27 @@ func workspacePath(root string) (string, error) {
 	return filepath.Join(filepath.Dir(hist), "artifacts"), nil
 }
 
-// cwdRoot returns the repository root of the working directory.
+func init() { jobs.RegisterRunRoot(runbind.Find) }
+
+// cwdRoot returns the worktree root of the run the working directory drives:
+// the run runbind.Find finds (the cwd repo's own unfinished run, else the
+// caller's bound run), else the repository root of the working directory.
+// The run commands use it, so they reach the bound run from any checkout.
 func cwdRoot() (string, error) {
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	// A sweep error from Find is housekeeping; a found run still counts.
+	if root, ok, _ := runbind.Find(wd); ok {
+		return root, nil
+	}
+	return cwdRootOf(wd)
+}
+
+// repoRoot returns the repository root of the working directory, ignoring
+// any binding: a new run, artifact or plan check stays where it is asked.
+func repoRoot() (string, error) {
 	wd, err := os.Getwd()
 	if err != nil {
 		return "", err
@@ -87,7 +108,7 @@ func newMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "spindle new: slug %q is not kebab-case with at most five words\n", slug)
 		return 2
 	}
-	root, err := cwdRoot()
+	root, err := repoRoot()
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle new: %v\n", err)
 		return 1
@@ -242,7 +263,7 @@ func planCheckMain(_ context.Context, args []string, stdout, stderr io.Writer) i
 		return 2
 	}
 	path := args[0]
-	root, err := cwdRoot()
+	root, err := repoRoot()
 	if err != nil {
 		root, _ = os.Getwd()
 	}

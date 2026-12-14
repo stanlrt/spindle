@@ -9,7 +9,7 @@ import (
 )
 
 func TestRunCommandsAreRegistered(t *testing.T) {
-	for _, name := range []string{"start", "next", "done", "check", "new", "plan", "ask", "check-ask", "status"} {
+	for _, name := range []string{"start", "next", "done", "check", "new", "plan", "ask", "check-ask", "status", "wait"} {
 		if _, ok := cli.Lookup(name); !ok {
 			t.Errorf("command %s is not registered", name)
 		}
@@ -18,7 +18,7 @@ func TestRunCommandsAreRegistered(t *testing.T) {
 	if code := cli.Main(context.Background(), []string{"plan"}, &out, &errb); code != 2 {
 		t.Errorf("plan without subcommand: exit %d", code)
 	}
-	if code := cli.Main(context.Background(), []string{"new", "bogus", "x"}, &out, &errb); code != 2 {
+	if code := cli.Main(context.Background(), []string{"new", "Bad Type", "x"}, &out, &errb); code != 2 {
 		t.Errorf("new with a bad type: exit %d", code)
 	}
 }

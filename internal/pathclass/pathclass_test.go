@@ -224,6 +224,34 @@ func TestModuleRoots(t *testing.T) {
 	}
 }
 
+func TestEscapes(t *testing.T) {
+	sep := string(filepath.Separator)
+	relUp, err := filepath.Rel("x/y", "x/y/../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name string
+		rel  string
+		want bool
+	}{
+		{"parent dir", "..", true},
+		{"child of parent", ".." + sep + "x", true},
+		{"rel result leaving base", relUp, true},
+		{"name starting with dots", "..x", false},
+		{"three dots", "...", false},
+		{"base itself", ".", false},
+		{"inside base", "a", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := Escapes(tt.rel); got != tt.want {
+				t.Errorf("Escapes(%q) = %v, want %v", tt.rel, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestTraitsByClassList(t *testing.T) {
 	notes := map[string][]string{"notes": {"notes/a.md"}}
 	if CodeChanged(notes, []string{"notes"}) {

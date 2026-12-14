@@ -594,8 +594,11 @@ func TestDecideFinal(t *testing.T) {
 			allPass(in, 20, "final/review", "final/refactor", "gate/lint", "gate/unit")
 			in.DirtyPaths = []string{"x.go", "y.go"}
 		}, []string{"human/stuck"}, nil, func(t *testing.T, d Decision) {
-			if r := find(t, d, "human/stuck").Step.Reason; !strings.Contains(r, "x.go") || !strings.Contains(r, "y.go") {
-				t.Errorf("reason = %q", r)
+			// The fuzz oracle parses this suffix (uncommittedMarker,
+			// internal/fuzz/oracle/knownfail.go): rewording it breaks
+			// known-failing masking.
+			if r := find(t, d, "human/stuck").Step.Reason; !strings.HasSuffix(r, "uncommitted paths: x.go, y.go") {
+				t.Errorf("reason = %q; want suffix %q", r, "uncommitted paths: x.go, y.go")
 			}
 		}},
 	}

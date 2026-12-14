@@ -69,6 +69,8 @@ type HarnessEntry struct {
 	Tiers map[string]TierModel `toml:"tiers"`
 	// Capabilities overrides the adapter's capabilities.
 	Capabilities CapOverrides `toml:"capabilities"`
+	// AgentType names the dispatch agent type the harness runs writers as.
+	AgentType string `toml:"agent_type"`
 }
 
 // Branch configures branch naming and protection.

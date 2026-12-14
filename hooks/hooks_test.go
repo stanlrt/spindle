@@ -33,6 +33,11 @@ func fakeEcho(t *testing.T, rc string) string {
 	return writeFake(t, "#!/usr/bin/env bash\ncat >&2\nexit "+rc+"\n")
 }
 
+// fakeArgsEcho writes a spindle script that prints its args and stdin to stderr and exits with rc.
+func fakeArgsEcho(t *testing.T, rc string) string {
+	return writeFake(t, "#!/usr/bin/env bash\necho \"args $*\" >&2\ncat >&2\nexit "+rc+"\n")
+}
+
 func writeFake(t *testing.T, script string) string {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "spindle"), []byte(script), 0o755); err != nil {
@@ -99,6 +104,22 @@ func TestCheckShell(t *testing.T) {
 		}
 	}
 	if code, _, _ := runHookStdin(t, t.TempDir(), "check-shell", payload); code != 0 {
+		t.Errorf("missing binary: code %d, want 0", code)
+	}
+}
+
+func TestAgentStop(t *testing.T) {
+	payload := `{"hook_event_name":"SubagentStop","agent_id":"a1"}`
+	code, _, errOut := runHookStdin(t, fakeArgsEcho(t, "2"), "agent-stop", payload)
+	if code != 2 || !strings.Contains(errOut, "args check --agent-stop") || !strings.Contains(errOut, payload) {
+		t.Fatalf("rc 2: code %d stderr %q", code, errOut)
+	}
+	for _, rc := range []string{"0", "1"} {
+		if code, _, _ := runHookStdin(t, fakeArgsEcho(t, rc), "agent-stop", payload); code != 0 {
+			t.Errorf("check rc %s: hook code %d, want 0", rc, code)
+		}
+	}
+	if code, _, _ := runHookStdin(t, t.TempDir(), "agent-stop", payload); code != 0 {
 		t.Errorf("missing binary: code %d, want 0", code)
 	}
 }
@@ -188,7 +209,7 @@ func TestHooksJSON(t *testing.T) {
 	if err := json.Unmarshal(b, &doc); err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]string{"SessionStart": "session-start", "Stop": "stop"}
+	want := map[string]string{"SessionStart": "session-start", "Stop": "stop", "SubagentStop": "agent-stop"}
 	for event, mode := range want {
 		groups := doc.Hooks[event]
 		if len(groups) != 1 || len(groups[0].Hooks) != 1 ||

@@ -12,6 +12,7 @@ import (
 	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/graph"
 	"github.com/stanlrt/spindle/internal/model"
+	"github.com/stanlrt/spindle/internal/pathclass"
 	"github.com/stanlrt/spindle/internal/plan"
 	"github.com/stanlrt/spindle/internal/sizecheck"
 	"github.com/stanlrt/spindle/internal/state"
@@ -73,18 +74,24 @@ func changeFolder(root, artDir, planPath string) (string, bool) {
 	return filepath.ToSlash(filepath.Join(artDir, rel)), true
 }
 
-// commitPlanFolder commits the change folder's changed files (commit mode).
-func (p *pass) commitPlanFolder(pl *plan.Plan) error {
+// commitPlan commits the live plan's changes (commit mode): the change
+// folder's changed files when the plan sits in one under artifacts.dir, else
+// the plan file alone. A plan outside the repo, a quick run's plan copy and a
+// plan the repo ignores are never committed.
+func (p *pass) commitPlan(pl *plan.Plan) error {
 	if p.cfg.Artifacts.Mode != "commit" {
 		return nil
 	}
-	folder, ok := changeFolder(p.root, p.cfg.Artifacts.Dir, p.rs.PlanPath)
+	path, ok := changeFolder(p.root, p.cfg.Artifacts.Dir, p.rs.PlanPath)
 	if !ok {
-		return nil
+		var err error
+		if path, ok, err = p.planFile(); err != nil || !ok {
+			return err
+		}
 	}
 	subject := p.cfg.Commit.Render(string(pl.Type), pl.Slug, "update plan for "+pl.Slug)
 	msg := p.message(subject, "")
-	sha, done, err := commitPaths(p, []string{folder}, msg)
+	sha, done, err := commitPaths(p, []string{path}, msg)
 	if err != nil {
 		return err
 	}
@@ -94,11 +101,37 @@ func (p *pass) commitPlanFolder(pl *plan.Plan) error {
 	return nil
 }
 
-// commitPlanFolderOrAsk commits the change folder. A commit that git or a
-// hook rejects is recorded as a failure Decide turns into
+// planFile returns the live plan file repo-relative (slash separated) when
+// the engine may commit it alone: not in quick mode, inside the repo and not
+// ignored by git. A check-ignore failure is returned as is.
+func (p *pass) planFile() (string, bool, error) {
+	if p.rs.Mode == "quick" {
+		return "", false, nil
+	}
+	rel, err := filepath.Rel(p.root, p.rs.PlanPath)
+	if err != nil || rel == "." || pathclass.Escapes(rel) {
+		return "", false, nil
+	}
+	rel = filepath.ToSlash(rel)
+	// check-ignore exits 0 for an ignored path, 1 for one it does not ignore
+	// and 128 on an error. It refuses literal pathspecs, so an inherited
+	// GIT_LITERAL_PATHSPECS is turned off.
+	_, err = p.repo.Run(p.ctx, []string{"GIT_LITERAL_PATHSPECS=0"}, "check-ignore", "-q", "--", rel)
+	if err == nil {
+		return "", false, nil
+	}
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 1 {
+		return "", false, err
+	}
+	return rel, true, nil
+}
+
+// commitPlanFolderOrAsk commits the plan's changes (commitPlan). A commit
+// that git or a hook rejects is recorded as a failure Decide turns into
 // human/auto-plan-commit; it never fails the pass or the done call.
 func (p *pass) commitPlanFolderOrAsk(pl *plan.Plan) error {
-	err := p.commitPlanFolder(pl)
+	err := p.commitPlan(pl)
 	if err == nil {
 		delete(p.rs.AutoFailures, graph.PlanCommitStep)
 		return nil
@@ -107,7 +140,7 @@ func (p *pass) commitPlanFolderOrAsk(pl *plan.Plan) error {
 		p.rs.AutoFailures = map[string]string{}
 	}
 	p.rs.AutoFailures[graph.PlanCommitStep] = err.Error()
-	p.note(graph.PlanCommitStep, "", "plan folder commit failed: %v", err)
+	p.note(graph.PlanCommitStep, "", "plan commit failed: %v", err)
 	return nil
 }
 
@@ -156,7 +189,7 @@ func (p *pass) runAuto(a graph.Action) error {
 	rec.Attempt++
 	rec.Ended = p.stamp()
 	p.finishRecord(rec, nil)
-	if p.sha != "" && a.Step.Task != "" && strings.HasPrefix(id, "task-") {
+	if p.sha != "" && a.Step.Task != "" && graph.IsTaskStep(id) {
 		if it := p.rs.Items[a.Step.Task]; it != nil {
 			it.CommitSHA = p.sha
 		}
@@ -197,15 +230,16 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 		return false, err
 	}
 	switch {
-	case strings.HasPrefix(id, "task-"):
+	case graph.IsTaskStep(id):
 		tid := a.Step.Task
 		t := p.plan.Tasks[tid]
-		rv := p.rs.Steps[fmt.Sprintf("task-%s/review", tid)]
+		rv := p.rs.Steps[graph.TaskStep(tid, "review")]
 		it := p.rs.Items[tid]
 		if t == nil || rv == nil || it == nil {
 			return false, fmt.Errorf("commit %s: missing review or item", id)
 		}
-		same, err := p.repo.DiffQuiet(p.ctx, rv.Tree, cur, lit(t.Files)...)
+		files := keptFiles(t, it)
+		same, err := p.repo.DiffQuiet(p.ctx, rv.Tree, cur, lit(files)...)
 		if err != nil {
 			return false, err
 		}
@@ -218,7 +252,7 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 		if base == "" {
 			base = p.rs.BaseCommit
 		}
-		changed, err := p.repo.DiffNames(p.ctx, base, rv.Tree, lit(t.Files)...)
+		changed, err := p.repo.DiffNames(p.ctx, base, rv.Tree, lit(files)...)
 		if err != nil {
 			return false, err
 		}
@@ -230,15 +264,16 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 		if !done {
 			sha = p.priorCommit(tid)
 		}
+		it.Kept = nil
 		p.retirePending(t.Files)
 		p.afterCommit(rec, id, tid, sha, done, subject)
 		rec.Round = it.Rounds
 		p.sha = sha
-	case strings.HasPrefix(id, "parent-"):
+	case strings.HasPrefix(id, graph.ParentPrefix):
 		tid := a.Step.Task
 		t := p.plan.Tasks[tid]
-		chk := p.rs.Steps[fmt.Sprintf("parent-%s/check", tid)]
-		fix := p.rs.Steps[fmt.Sprintf("parent-%s/fix-1", tid)]
+		chk := p.rs.Steps[graph.ParentStep(tid, "check")]
+		fix := p.rs.Steps[graph.ParentStep(tid, "fix-1")]
 		if t == nil || chk == nil || fix == nil {
 			return false, fmt.Errorf("commit %s: missing check or fix", id)
 		}
@@ -262,15 +297,15 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 			return false, err
 		}
 		p.afterCommit(rec, id, tid, sha, done, subject)
-	case strings.HasPrefix(id, "final/commit-"):
-		n := strings.TrimPrefix(id, "final/commit-")
-		fix := p.rs.Steps["final/fix-"+n]
+	case strings.HasPrefix(id, graph.FinalCommitPrefix):
+		n := strings.TrimPrefix(id, graph.FinalCommitPrefix)
+		fix := p.rs.Steps[graph.FinalFixStep(n)]
 		if fix == nil {
 			return false, fmt.Errorf("commit %s: missing fix wave", id)
 		}
 		reviewTree := cur
 		var reviews []*state.StepRecord
-		for _, rid := range []string{"final/review", "final/refactor"} {
+		for _, rid := range []string{graph.FinalReviewStep, graph.FinalRefactorStep} {
 			if r := p.rs.Steps[rid]; r != nil && r.State == state.StepDone && r.Ended.After(fix.Ended) {
 				reviews = append(reviews, r)
 				reviewTree = r.Tree
@@ -347,6 +382,25 @@ func (p *pass) afterCommit(rec *state.StepRecord, id string, tid model.TaskID, s
 	p.ledger(state.LedgerEvent{Kind: state.KindCommit, Step: id, Task: tid, Text: short(sha) + " " + subject})
 }
 
+// otherLeafFiles lists the files other leaves own while they write: the
+// declared files and the kept files of every other leaf that is uncommitted
+// and has a BaseTree. This leaf's own kept files are not in the list.
+func (p *pass) otherLeafFiles(tid model.TaskID) []string {
+	var other []string
+	for _, id := range p.plan.Leaves() {
+		if id == tid {
+			continue
+		}
+		o := p.rs.Items[id]
+		if o == nil || o.Committed || o.BaseTree == "" {
+			continue
+		}
+		other = append(other, p.plan.Tasks[id].Files...)
+		other = append(other, o.Kept...)
+	}
+	return other
+}
+
 // promotion runs the promote check after an implement step is done.
 func (p *pass) promotion(rec *state.StepRecord) error {
 	tid := rec.Task
@@ -374,16 +428,7 @@ func (p *pass) promotion(rec *state.StepRecord) error {
 			changed = append(changed, f)
 		}
 	}
-	var other []string
-	for _, id := range p.plan.Leaves() {
-		if id == tid {
-			continue
-		}
-		if o := p.rs.Items[id]; o == nil || o.Committed || o.BaseTree == "" {
-			continue
-		}
-		other = append(other, p.plan.Tasks[id].Files...)
-	}
+	other := p.otherLeafFiles(tid)
 	// Pending work of a dropped or split task belongs to the leaves that
 	// will declare its files, never to this one.
 	other = append(other, p.pendingOutside(t.Files)...)
@@ -391,7 +436,7 @@ func (p *pass) promotion(rec *state.StepRecord) error {
 	if err != nil {
 		return err
 	}
-	v := sizecheckPromote(changed, t.Files, other, lines, p.cfg)
+	v := sizecheckPromote(changed, keptFiles(t, it), other, lines, p.cfg)
 	if v.OK {
 		return nil
 	}

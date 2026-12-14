@@ -31,6 +31,7 @@ import (
 	"github.com/stanlrt/spindle/internal/stamp"
 	"github.com/stanlrt/spindle/internal/state"
 	"github.com/stanlrt/spindle/internal/status"
+	"github.com/stanlrt/spindle/internal/workspace"
 )
 
 // testdataDir is the absolute testdata directory: tests change directory.
@@ -57,10 +58,17 @@ func TestMain(m *testing.M) {
 		os.Exit(code)
 	}
 	testdataDir, _ = filepath.Abs("testdata")
-	home, err := os.MkdirTemp("", "engine-test-home-")
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+	// The lock helper child re-runs TestMain. It inherits the parent's HOME
+	// and must not create or remove a home of its own.
+	home := os.Getenv("HOME")
+	ownHome := ""
+	if os.Getenv(holdWaitLockEnv) == "" {
+		var err error
+		if home, err = os.MkdirTemp("", "engine-test-home-"); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		ownHome = home
 	}
 	for k, v := range map[string]string{
 		"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
@@ -83,7 +91,9 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "engine tests left processes behind: %s\n", strings.Join(left, ", "))
 		code = 1
 	}
-	os.RemoveAll(home)
+	if ownHome != "" {
+		os.RemoveAll(ownHome)
+	}
 	os.Exit(code)
 }
 
@@ -341,17 +351,38 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
-// stopJobs stops every alive job of the repo, by recorded id only.
+// stopJobs stops every alive job of the repo, by recorded id only, in every
+// run's jobs dir and in the scratch jobs dir, current or not. Then it waits
+// until the supervisor of every listed job, ended or not, has exited:
+// jobs.Alive is false as soon as Ended is set, while the supervisor can still
+// write to the jobs dir. newEnv registers this after its t.TempDir, and
+// cleanups run last-in first-out, so the wait ends before the dir removal.
 func (e *env) stopJobs() {
-	st, err := state.Active(e.root)
-	if err != nil {
-		return
+	dirs, _ := filepath.Glob(filepath.Join(e.root, workspace.Dir, "runs", "*", "jobs"))
+	if scratch, err := workspaceScratch(e.root); err == nil {
+		dirs = append(dirs, filepath.Join(scratch, "jobs"))
 	}
-	all, _ := jobs.List(st.JobsDir())
-	for _, j := range all {
-		if jobs.Alive(j) {
-			_ = jobs.Stop(st.JobsDir(), j.ID)
+	var all []jobs.Job
+	for _, dir := range dirs {
+		list, _ := jobs.List(dir)
+		for _, j := range list {
+			if jobs.Alive(j) {
+				_ = jobs.Stop(dir, j.ID)
+			}
 		}
+		for _, j := range list {
+			if got, err := jobs.Get(dir, j.ID); err == nil {
+				j = got
+			}
+			if j.SupervisorPID != 0 {
+				all = append(all, j)
+			}
+		}
+	}
+	for _, j := range all {
+		waitFor(e.t, "supervisor of "+j.ID+" to exit", func() bool {
+			return !jobs.PIDAlive(j.SupervisorPID, j.SupervisorStart)
+		})
 	}
 }
 
@@ -369,7 +400,7 @@ func (e *env) norm(s string) string {
 
 func (e *env) text(d graph.Decision) string {
 	var b bytes.Buffer
-	WriteText(&b, d)
+	writeText(&b, d)
 	return e.norm(b.String())
 }
 
@@ -1185,7 +1216,7 @@ func TestCheckWritesNothing(t *testing.T) {
 	// The command exits 2 and prints the step.
 	t.Chdir(e.root)
 	var out, errb bytes.Buffer
-	if code := CheckCommand().Run(context.Background(), nil, &out, &errb); code != 2 || !strings.Contains(out.String(), "STEP task-1/commit") {
+	if code := CheckCommand().Run(context.Background(), nil, &out, &errb); code != 2 || !strings.Contains(out.String(), "task-1/commit\n") {
 		t.Errorf("check command %d %q %q", code, out.String(), errb.String())
 	}
 	if after := e.fileState(); !reflect.DeepEqual(before, after) {
@@ -1343,6 +1374,9 @@ func TestAskCommandExitCodes(t *testing.T) {
 // ---- engine lock: parallel passes ----
 
 func TestParallelPassesSerialize(t *testing.T) {
+	// Three implements run at once here; the cap lifts to 3 because this test
+	// is about the engine lock, not writer admission.
+	userMaxWriters(t, 3)
 	e := newEnv(t)
 	e.startPlan(
 		tk{"1", "One", files("a.txt"), "test = \"true\"\nrisk = []\n"},
@@ -1685,6 +1719,51 @@ func userSpare(t *testing.T, exe string) {
 	cfg := fmt.Sprintf("[[processes.spare]]\nexe = %q\n", exe)
 	if err := os.WriteFile(filepath.Join(dir, "spindle", "config.toml"), []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// userMaxWriters sets the user-layer max_writers to n. max_writers is user
+// config only, so a repo spindle.toml cannot set it. It uses t.Setenv, so a
+// caller must not run in parallel.
+func userMaxWriters(t *testing.T, n int) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	if err := os.MkdirAll(filepath.Join(dir, "spindle"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := fmt.Sprintf("[machine]\nmax_writers = %d\n", n)
+	if err := os.WriteFile(filepath.Join(dir, "spindle", "config.toml"), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The default writer cap is 2: a third independent implement is held until a
+// running writer ends.
+func TestWriterCapHoldsThirdImplement(t *testing.T) {
+	e := newEnv(t)
+	e.startPlan(
+		tk{"1", "One", files("a.txt"), "test = \"true\"\nrisk = []\n"},
+		tk{"2", "Two", files("b.txt"), "test = \"true\"\nrisk = []\n"},
+		tk{"3", "Three", files("c.txt"), "test = \"true\"\nrisk = []\n"})
+	d := e.next()
+	if got := e.ids(d); !slices.Equal(got, []string{"task-1/implement", "task-2/implement"}) {
+		t.Fatalf("ready %v, want task-1/implement and task-2/implement", got)
+	}
+	want := "task-3/implement: writer admission: 0 running, max_writers 2"
+	if !slices.Equal(d.Held, []string{want}) {
+		t.Fatalf("held %q, want [%q]", d.Held, want)
+	}
+	s := e.step(d, "task-1/implement")
+	e.write("a.txt", "a\n")
+	e.reportFor(s, writerDone)
+	e.mustDone("task-1/implement", "", DoneOpts{})
+	d = e.next()
+	if !slices.Contains(e.ids(d), "task-3/implement") {
+		t.Errorf("after task-1/implement: ready %v, held %q; want task-3/implement ready", e.ids(d), d.Held)
+	}
+	if len(d.Held) != 0 {
+		t.Errorf("held %q, want none", d.Held)
 	}
 }
 
@@ -2428,5 +2507,35 @@ func TestCheckAskOutsideRepoAndAskMissingFile(t *testing.T) {
 func killPID(pid int) {
 	if p, err := os.FindProcess(pid); err == nil {
 		p.Kill()
+	}
+}
+
+// TestNewAttemptDropsStepFacts checks that a new attempt of a step does not
+// inherit the previous attempt's facts, so its own agent id is accepted.
+func TestNewAttemptDropsStepFacts(t *testing.T) {
+	e := newEnv(t)
+	e.startPlan(three("")...)
+	d := e.next()
+	s := e.step(d, "task-1/implement")
+	st := e.rsStore()
+	if err := st.WriteFacts(s.ID, state.StepFacts{AgentID: "agent-1"}); err != nil {
+		t.Fatal(err)
+	}
+	p, err := openPass(context.Background(), e.root, e.opts(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.close()
+	p.rs.Steps[s.ID].State = "done"
+	dec := graph.Decision{Ready: []graph.Action{{Step: model.Step{ID: s.ID, Kind: model.StepKindAgent,
+		Role: model.RoleImplementer, Task: "1", Statuses: []model.Status{model.StatusDone}}}}}
+	if err := p.markRunning(&dec); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.rs.Steps[s.ID]; got.Attempt != 2 {
+		t.Fatalf("attempt %d, want 2", got.Attempt)
+	}
+	if _, ok, err := st.ReadFacts(s.ID); err != nil || ok {
+		t.Errorf("attempt 2 still sees attempt 1 facts: ok %v err %v", ok, err)
 	}
 }

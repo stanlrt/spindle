@@ -64,6 +64,12 @@ type HarnessCaps struct {
 	NestedSearch bool
 }
 
+// AgentType returns the dispatch agent type for harness, from its merged
+// [harnesses.<harness>] agent_type. An unknown harness returns "".
+func (c *Config) AgentType(harness string) string {
+	return c.Harnesses[harness].AgentType
+}
+
 // HarnessCaps is the single read point for harness capabilities: all false,
 // then each key a layer set in [harnesses.<harness>.capabilities], in layer
 // order. The built-in layer is the adapter's declaration.
@@ -131,11 +137,26 @@ const (
 	ContainOff  = "off"
 )
 
+// DefaultMaxWriters is the writer cap when no layer sets machine.max_writers.
+const DefaultMaxWriters = 2
+
+// WritersCap returns the writer cap: machine.max_writers when a layer sets
+// it, else DefaultMaxWriters. A nil Config gives the default.
+func (c *Config) WritersCap() int {
+	if c != nil && c.Machine.MaxWriters != nil {
+		return *c.Machine.MaxWriters
+	}
+	return DefaultMaxWriters
+}
+
 // Machine holds the host limits that admission checks before starting work. A
 // nil field means the layers did not set it.
 type Machine struct {
 	MinFreeMB      *int     `toml:"min_free_mb"`
 	MaxCPUPressure *float64 `toml:"max_cpu_pressure"`
+	// MaxWriters caps how many writers run at once. Only the built-in and user
+	// layers may set it; it must be positive.
+	MaxWriters *int `toml:"max_writers"`
 	// Contain controls whether a job runs in a resource-contained scope:
 	// auto probes at job start, on probes and warns when containment is
 	// unavailable, off skips it. Only the built-in and user layers may set it.

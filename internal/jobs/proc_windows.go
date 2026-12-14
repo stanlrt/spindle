@@ -113,4 +113,4 @@ func setSubreaper(on bool) error { return nil }
 
 func startReaper(mainPID int) (stop func()) { return func() {} }
 
-func reapRest() {}
+func reapRest(int) {}

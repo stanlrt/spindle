@@ -276,7 +276,7 @@ func leafFiles(pl *plan.Plan, t *plan.Task) []string {
 // stepTask returns the plan task id a step id names: task-<id>/..., or
 // parent-<id>/...
 func stepTask(id string) model.TaskID {
-	for _, pre := range []string{"task-", "parent-"} {
+	for _, pre := range []string{graph.TaskPrefix, graph.ParentPrefix} {
 		if rest, ok := strings.CutPrefix(id, pre); ok {
 			if t, _, found := strings.Cut(rest, "/"); found {
 				return model.TaskID(t)
@@ -289,11 +289,11 @@ func stepTask(id string) model.TaskID {
 // isCommandStep reports ids whose result the engine records from a job.
 func isCommandStep(id string) bool {
 	switch {
-	case strings.HasPrefix(id, "gate/"):
+	case strings.HasPrefix(id, graph.GatePrefix):
 		return true
-	case strings.HasPrefix(id, "task-") && strings.HasSuffix(id, "/code-check"):
+	case graph.IsTaskStep(id) && strings.HasSuffix(id, "/code-check"):
 		return true
-	case strings.HasPrefix(id, "parent-") && strings.HasSuffix(id, "/check"):
+	case strings.HasPrefix(id, graph.ParentPrefix) && strings.HasSuffix(id, "/check"):
 		return true
 	}
 	return false
@@ -310,20 +310,20 @@ func baseKey(key string) string {
 func (p *pass) scopeOf(rec *state.StepRecord, rep *report.Report) ([]string, error) {
 	id := rec.ID
 	declared := func() []string {
-		if t := p.leaf(stepTask(id)); t != nil && strings.HasPrefix(id, "task-") {
+		if t := p.leaf(stepTask(id)); t != nil && graph.IsTaskStep(id) {
 			return lit(t.Files)
 		}
 		return nil
 	}
 	switch {
-	case strings.HasPrefix(id, "task-") && strings.HasSuffix(id, "/review"):
+	case graph.IsTaskStep(id) && strings.HasSuffix(id, "/review"):
 		if rep != nil && len(rep.Findings) > 0 {
 			if sc, ok, err := p.citedScope(rep.CitedPaths(), rec.Tree, p.rs.BaseCommit); err != nil || ok {
 				return sc, err
 			}
 		}
 		return declared(), nil
-	case id == "final/review" || id == "final/refactor":
+	case graph.IsFinalReview(id):
 		if rep != nil && len(rep.Findings) > 0 {
 			if sc, ok, err := p.citedScope(rep.CitedPaths(), rec.Tree, p.rs.BaseCommit); err != nil || ok {
 				return sc, err
@@ -334,13 +334,13 @@ func (p *pass) scopeOf(rec *state.StepRecord, rep *report.Report) ([]string, err
 			return nil, err
 		}
 		return lit(names), nil
-	case strings.HasPrefix(id, "parent-"):
+	case strings.HasPrefix(id, graph.ParentPrefix):
 		if t := p.leaf(stepTask(id)); t != nil {
 			return lit(leafFiles(p.plan, t)), nil
 		}
-	case strings.HasPrefix(id, "gate/"):
-		return p.gateScope(strings.TrimPrefix(id, "gate/")), nil
-	case strings.HasPrefix(id, "task-"):
+	case strings.HasPrefix(id, graph.GatePrefix):
+		return p.gateScope(strings.TrimPrefix(id, graph.GatePrefix)), nil
+	case graph.IsTaskStep(id):
 		return declared(), nil
 	}
 	return nil, nil
@@ -381,7 +381,7 @@ func (p *pass) stampScope(scope []string) []string {
 		return scope
 	}
 	rel, err := filepath.Rel(p.root, p.rs.PlanPath)
-	if err != nil || strings.HasPrefix(rel, "..") {
+	if err != nil || pathclass.Escapes(rel) {
 		return scope
 	}
 	rel = filepath.ToSlash(rel)
@@ -430,7 +430,7 @@ func (p *pass) refreshTiers() {
 		}
 		started := false
 		for key := range p.rs.Steps {
-			if strings.HasPrefix(key, "task-"+string(id)+"/implement") || strings.HasPrefix(key, "task-"+string(id)+"/fix-") {
+			if graph.IsTaskWriterStep(key, id) {
 				started = true
 			}
 		}
@@ -470,7 +470,7 @@ func (p *pass) collectedIdx(js []jobs.Job, step string) int {
 		if r.JobID == "" {
 			continue
 		}
-		if baseKey(key) == step || key == "human/job-"+step {
+		if baseKey(key) == step || key == graph.HumanJobStep(step) {
 			best = max(best, jobIndex(js, r.JobID))
 		}
 	}
@@ -499,6 +499,12 @@ func (p *pass) collect(all []jobs.Job) error {
 	for _, s := range steps {
 		js := by[s]
 		if slices.ContainsFunc(js, jobs.Alive) {
+			continue
+		}
+		// A task or parent step is scoped by the plan. While the plan does
+		// not parse there is none, and an empty scope is the whole tree: a
+		// later pass with a plan collects the job instead.
+		if p.plan == nil && stepTask(s) != "" {
 			continue
 		}
 		after := p.collectedIdx(js, s)
@@ -540,7 +546,7 @@ func (p *pass) collect(all []jobs.Job) error {
 func (p *pass) finishRecord(rec *state.StepRecord, rep *report.Report) {
 	p.rs.Steps[rec.ID] = rec
 	var files []string
-	if strings.HasPrefix(rec.ID, "task-") {
+	if graph.IsTaskStep(rec.ID) {
 		if t := p.leaf(rec.Task); t != nil {
 			files = t.Files
 		}
@@ -578,7 +584,7 @@ func (p *pass) metric(rec *state.StepRecord) {
 		Status: rec.Status, InputTokens: rec.InputTokens, OutputTokens: rec.OutputTokens,
 		TotalTokens: rec.Tokens, Started: rec.Started, Ended: rec.Ended,
 	}
-	if t := p.leaf(rec.Task); t != nil && strings.HasPrefix(rec.ID, "task-") {
+	if t := p.leaf(rec.Task); t != nil && graph.IsTaskStep(rec.ID) {
 		for _, r := range t.Risk {
 			e.Risk = append(e.Risk, string(r))
 		}
@@ -704,7 +710,9 @@ func (p *pass) facts() (graph.Input, error) {
 		in.JobState[j.ID] = jobs.State(j, p.now)
 		if jobs.Alive(j) {
 			in.JobAlive[j.ID] = true
-			if j.Tree != "" {
+			// A queued job has not started its command: it reads the tree
+			// when it starts, so a change made while it waits is never stale.
+			if j.Tree != "" && in.JobState[j.ID] != jobs.StateQueued {
 				sc, _ := p.scopeOf(&state.StepRecord{ID: j.Step, Task: stepTask(j.Step)}, nil)
 				s, err := stamp.Stale(p.ctx, p.repo, stamp.Stamp{Tree: j.Tree, Scope: p.stampScope(sc)}, tree)
 				if err != nil {
@@ -743,12 +751,12 @@ func (p *pass) facts() (graph.Input, error) {
 // stampedStep lists the records whose staleness Decide reads.
 func stampedStep(id string) bool {
 	switch {
-	case strings.HasPrefix(id, "task-"):
+	case graph.IsTaskStep(id):
 		return strings.HasSuffix(id, "/code-check") || strings.HasSuffix(id, "/review")
-	case strings.HasPrefix(id, "parent-"):
+	case strings.HasPrefix(id, graph.ParentPrefix):
 		return strings.HasSuffix(id, "/check")
 	}
-	return id == "final/review" || id == "final/refactor" || strings.HasPrefix(id, "gate/")
+	return graph.IsFinalReview(id) || strings.HasPrefix(id, graph.GatePrefix)
 }
 
 // isPlanFile reports the live plan file when only checkbox marks changed.
@@ -776,8 +784,8 @@ func (p *pass) drift() error {
 	delete(p.rs.Steps, "size-check")
 	// A running plan review stays: the controller edits the plan before it
 	// reports "fixed".
-	if r := p.rs.Steps["plan-review"]; r == nil || r.State != state.StepRunning {
-		delete(p.rs.Steps, "plan-review")
+	if r := p.rs.Steps[graph.PlanReviewStep]; r == nil || r.State != state.StepRunning {
+		delete(p.rs.Steps, graph.PlanReviewStep)
 	}
 	delete(p.rs.Steps, "batches")
 	p.rs.Batches = nil
@@ -859,6 +867,9 @@ func runPass(ctx context.Context, root string, o Options, mark bool) (graph.Deci
 	if err := p.save(); err != nil {
 		return graph.Decision{}, err
 	}
+	if p.mark {
+		p.stopGuardNotes()
+	}
 	var d graph.Decision
 	for i := 0; ; i++ {
 		in, err := p.facts()
@@ -898,6 +909,8 @@ func runPass(ctx context.Context, root string, o Options, mark bool) (graph.Deci
 			}
 		}
 	}
+	// Writer admission runs in check too, so check sees what next marks.
+	graph.HoldWriters(&d, p.rs, p.cfg.WritersCap())
 	if p.mark {
 		if err := p.markRunning(&d); err != nil {
 			return graph.Decision{}, err
@@ -1124,6 +1137,13 @@ func Start(ctx context.Context, repoRoot, planPath string, quick bool, label str
 	if err := os.WriteFile(store.PlanCopyPath(1), b, 0o644); err != nil {
 		return nil, err
 	}
+	// In quick mode plan-1.md is the live plan, edited in place: plan-0.md
+	// keeps version 1 as it started, for the first edit's comparison.
+	if quick {
+		if err := os.WriteFile(store.PlanCopyPath(0), b, 0o644); err != nil {
+			return nil, err
+		}
+	}
 	for _, d := range []string{"questions", "answers"} {
 		if err := os.MkdirAll(filepath.Join(store.Dir, d), 0o755); err != nil {
 			return nil, err
@@ -1160,5 +1180,9 @@ func abandon(ctx context.Context, root string, o Options) error {
 	if err := p.finishRun(string(model.StatusAbandoned), all); err != nil {
 		return err
 	}
-	return p.save()
+	if err := p.save(); err != nil {
+		return err
+	}
+	p.unbindRun()
+	return nil
 }

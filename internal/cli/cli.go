@@ -57,10 +57,11 @@ func Usage(w io.Writer) {
 }
 
 // Main dispatches args (without the program name) and returns the exit code.
-// No args or "help" print usage to stdout and exit 0. An unknown command
+// No args, "help", "--help" or "-h" print usage to stdout and exit 0. A -h
+// after a command name goes to that command. An unknown command
 // prints usage to stderr and exits 2.
 func Main(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	if len(args) == 0 || args[0] == "help" {
+	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
 		Usage(stdout)
 		return 0
 	}

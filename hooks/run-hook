@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Hook entry point for the spindle plugin.
-# Modes: session-start | stop | check-ask | check-shell. Fails open unless a
-# step is ready (stop), the blocking question tool is used while work is ready
-# (check-ask), or a raw flock is run while a run is active (check-shell).
+# Modes: session-start | stop | check-ask | check-shell | agent-stop. Fails open
+# unless a step is ready (stop), the blocking question tool is used while work
+# is ready (check-ask), a raw flock is run while a run is active (check-shell),
+# or a stopping subagent's report is missing or invalid (agent-stop).
 set -u
 
 # CDPATH= keeps cd silent; an unresolved script dir fails open.
@@ -11,10 +12,10 @@ root="$(dirname "$here")"
 spindle="$root/bin/spindle"
 mode="${1:-}"
 
-# check-shell passes the payload on to spindle; every other mode reads and
-# discards it.
+# check-shell and agent-stop pass the payload on to spindle; every other mode
+# reads and discards it.
 case "$mode" in
-  check-shell) ;;
+  check-shell|agent-stop) ;;
   *) cat >/dev/null ;;
 esac
 
@@ -45,6 +46,14 @@ case "$mode" in
     fi
     exit 0
     ;;
+  agent-stop)
+    "$spindle" check --agent-stop
+    rc=$?
+    if [ "$rc" -eq 2 ]; then
+      exit 2
+    fi
+    exit 0
+    ;;
   session-start)
     awk '
       NR == 1 && /^---$/ { infm = 1; next }
@@ -62,7 +71,7 @@ case "$mode" in
     exit 0
     ;;
   *)
-    echo "usage: run-hook <session-start|stop|check-ask|check-shell>" >&2
+    echo "usage: run-hook <session-start|stop|check-ask|check-shell|agent-stop>" >&2
     exit 0
     ;;
 esac

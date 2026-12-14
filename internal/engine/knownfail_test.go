@@ -98,79 +98,7 @@ func driveTo(t *testing.T, b *engineBackend, override map[string]fuzz.Outcome) {
 	}
 }
 
-// chaseAfterDone starts the sequential-final-checks stall with both final
-// reviews out. pastDeadline moves the clock so the next pass chases every
-// running agent.
-func chaseAfterDone(t *testing.T) (e *env, d graph.Decision, pastDeadline func()) {
-	e = loadStall(t, "sequential-final-checks")
-	e.clock = stallNow
-	return e, e.next(), func() { e.clock = stallNow.Add(300 * time.Minute) }
-}
-
 var pinned = map[string]pin{
-	// D1, fix-wave shape: final/fix-1 writes a.txt and is done before its
-	// chase reports stopped; the stopped chase archives the done wave, so no
-	// final commit takes a.txt.
-	"D1-stuck": {run: func(t *testing.T) fuzz.Result {
-		e, d, late := chaseAfterDone(t)
-		e.agentDone(d, "final/review", finalFail)
-		e.agentDone(d, "final/refactor", reviewPass)
-		fix := e.step(e.next(), "final/fix-1")
-		e.write("a.txt", "fixed\n")
-		late()
-		e.step(e.next(), "chase/final/fix-1")
-		e.reportFor(fix, writerDone)
-		e.mustDone("final/fix-1", "", DoneOpts{})
-		e.mustDone("chase/final/fix-1", model.StatusStopped, DoneOpts{})
-		return autopilot(e, faults{fuzz.FeatResultUnderChase: {"a.txt"}})
-	}},
-	// D1, review shape: final/refactor passes while its chase is out; the
-	// chase record stays running, so finish becomes ready next to it.
-	"D1-finish": {run: func(t *testing.T) fuzz.Result {
-		e, d, late := chaseAfterDone(t)
-		e.agentDone(d, "final/review", reviewPass)
-		refactor := e.step(d, "final/refactor")
-		late()
-		e.step(e.next(), "chase/final/refactor")
-		e.reportFor(refactor, reviewPass)
-		e.mustDone("final/refactor", "", DoneOpts{})
-		return autopilot(e, faults{fuzz.FeatResultUnderChase: nil})
-	}},
-	// D2: a drop re-emits plan-review, the harness starts it, and in the
-	// same pass task-<id>/replan finishes replanned and deletes the running
-	// plan-review, so it is ready again while the first one is out.
-	"D2": engineSeed(41),
-	// W1-b: task 1.1 declares [b.txt, a.txt] and writes both; a narrow
-	// removes a.txt, so the task commit takes b.txt only and no leaf owns
-	// a.txt.
-	"W1-b": {run: func(t *testing.T) fuzz.Result {
-		sc := fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: []fuzz.TaskSpec{{ID: "1.1", Files: []string{"b.txt", "a.txt"}}}}
-		b := newEngineBackend(t, sc)
-		driveTo(t, b, map[string]fuzz.Outcome{
-			"task-1.1/implement": {Status: model.StatusDone, Writes: []string{"b.txt", "a.txt"}},
-		})
-		if ok, err := b.Mutate(fuzz.Mutation{Kind: fuzz.MutNarrow, Task: "1.1"}); err != nil || !ok {
-			t.Fatalf("narrow: %v %v", ok, err)
-		}
-		d := fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign)
-		faults{fuzz.FeatNarrow: {"a.txt"}}.note(d)
-		return fuzz.Run(b, d, enginePasses)
-	}},
-	// W1-N3: task-1.1/code-check fails and task-1.1/fix-1 writes b.txt plus
-	// the undeclared c.txt. Only implement results are promoted, so c.txt
-	// never reaches a task review or the task commit.
-	"W1-N3": {run: func(t *testing.T) fuzz.Result {
-		sc := fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: []fuzz.TaskSpec{{ID: "1.1", Files: []string{"b.txt"}}}}
-		b := newEngineBackend(t, sc)
-		driveTo(t, b, map[string]fuzz.Outcome{
-			"task-1.1/implement":  {Status: model.StatusDone, Writes: []string{"b.txt"}},
-			"task-1.1/code-check": {Exit: 1},
-			"task-1.1/fix-1":      {Status: model.StatusDone, Writes: []string{"b.txt", "c.txt"}},
-		})
-		d := fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign)
-		faults{fuzz.FeatUndeclared: {"c.txt"}, fuzz.FeatUndeclaredFix: {"c.txt"}}.note(d)
-		return fuzz.Run(b, d, enginePasses)
-	}},
 	"W1-a": {run: func(t *testing.T) fuzz.Result {
 		e := newEnv(t)
 		e.dropTask2(func() { e.write("c.txt", "C\n") }, r3parent("3"), r3leaf("3.1", "a.txt"))
@@ -262,4 +190,99 @@ func TestKnownFailingStillFail(t *testing.T) {
 			t.Errorf("pinned scenario %s has no line in known-failing.txt", id)
 		}
 	}
+}
+
+// chaseAfterDone starts the sequential-final-checks stall with both final
+// reviews out. pastDeadline moves the clock so the next pass chases every
+// running agent.
+func chaseAfterDone(t *testing.T) (e *env, d graph.Decision, pastDeadline func()) {
+	e = loadStall(t, "sequential-final-checks")
+	e.clock = stallNow
+	return e, e.next(), func() { e.clock = stallNow.Add(300 * time.Minute) }
+}
+
+// mustNotRun fails t unless a late result for the chase step id fails as
+// not running.
+func mustNotRun(t *testing.T, e *env, id string, status model.Status) {
+	t.Helper()
+	err := e.done(id, status, DoneOpts{})
+	if err == nil || !strings.Contains(err.Error(), "step "+id+" is not running") {
+		t.Fatalf("late %s %s: got %v, want step %s is not running", status, id, err, id)
+	}
+}
+
+// noRunningChase fails t when a chase record is still running.
+func noRunningChase(t *testing.T, e *env) {
+	t.Helper()
+	_, rs := e.rs()
+	for k, r := range rs.Steps {
+		if strings.HasPrefix(k, "chase/") && r.State == state.StepRunning {
+			t.Fatalf("%s still running after its target finished", k)
+		}
+	}
+}
+
+// mustEndClean runs e to its end and fails t unless it ends done with no
+// stuck, finish-clean or pass-error violation: the D1 shapes. The stall
+// fixture's other violations (check-ask-finish, terminal-phase) are not D1.
+func mustEndClean(t *testing.T, e *env) {
+	t.Helper()
+	r := autopilot(e, nil)
+	if r.End != fuzz.EndDone {
+		t.Fatalf("end %s, violations %v", r.End, r.Violations)
+	}
+	for _, v := range r.Violations {
+		if v.Invariant == oracle.Stuck || v.Invariant == oracle.FinishClean || v.Invariant == oracle.PassError {
+			t.Errorf("D1 violation: %s", v)
+		}
+	}
+}
+
+// The D1-stuck shape: final/fix-1 writes a.txt and is done before its
+// chase reports stopped. The done wave stays live, so a final commit takes
+// a.txt.
+func TestChaseAfterDoneWave(t *testing.T) {
+	e, d, late := chaseAfterDone(t)
+	e.agentDone(d, "final/review", finalFail)
+	e.agentDone(d, "final/refactor", reviewPass)
+	fix := e.step(e.next(), "final/fix-1")
+	e.write("a.txt", "fixed\n")
+	late()
+	e.step(e.next(), "chase/final/fix-1")
+	e.reportFor(fix, writerDone)
+	e.mustDone("final/fix-1", "", DoneOpts{})
+	noRunningChase(t, e)
+	mustNotRun(t, e, "chase/final/fix-1", model.StatusStopped)
+
+	_, rs := e.rs()
+	if r := rs.Steps["final/fix-1"]; r == nil || r.State != state.StepDone {
+		t.Fatalf("final/fix-1 = %+v, want a live done record", r)
+	}
+	for k := range rs.Steps {
+		if strings.HasPrefix(k, "final/fix-1"+state.ArchiveMarker) {
+			t.Fatalf("done wave archived as %s", k)
+		}
+	}
+	mustEndClean(t, e)
+}
+
+// The D1-finish shape: final/refactor passes while its chase is out. The
+// chase ends with it, so finish never becomes ready next to a running
+// chase, and a late answered chase fails.
+func TestChaseAfterDoneReview(t *testing.T) {
+	e, d, late := chaseAfterDone(t)
+	e.agentDone(d, "final/review", reviewPass)
+	refactor := e.step(d, "final/refactor")
+	late()
+	e.step(e.next(), "chase/final/refactor")
+	e.reportFor(refactor, reviewPass)
+	e.mustDone("final/refactor", "", DoneOpts{})
+	noRunningChase(t, e)
+	mustNotRun(t, e, "chase/final/refactor", model.StatusAnswered)
+
+	_, rs := e.rs()
+	if r := rs.Steps["final/refactor"]; r == nil || r.State != state.StepDone || r.Status != model.StatusPass {
+		t.Fatalf("final/refactor = %+v, want done pass", r)
+	}
+	mustEndClean(t, e)
 }

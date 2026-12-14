@@ -15,18 +15,31 @@ func TestDecoderOrder(t *testing.T) {
 	saved := decoders
 	t.Cleanup(func() { decoders = saved })
 	decoders = nil
-	RegisterDecoder(func([]byte) (string, bool) { return "", false })
-	RegisterDecoder(func(p []byte) (string, bool) {
+	RegisterCallDecoder(func([]byte) (Call, bool) { return Call{}, false })
+	RegisterCallDecoder(func(p []byte) (Call, bool) {
 		if string(p) == "payload" {
-			return "flock x y", true
+			return Call{Command: "flock x y"}, true
 		}
-		return "", false
+		return Call{}, false
 	})
-	if got := decode([]byte("payload")); got != "flock x y" {
-		t.Errorf("decode(payload) = %q", got)
+	if got := decodeCall([]byte("payload")).Command; got != "flock x y" {
+		t.Errorf("decodeCall(payload) = %q", got)
 	}
-	if got := decode([]byte("raw text")); got != "raw text" {
-		t.Errorf("decode(raw text) = %q", got)
+	if got := decodeCall([]byte("raw text")).Command; got != "raw text" {
+		t.Errorf("decodeCall(raw text) = %q", got)
+	}
+}
+
+func sameDecoder([]byte) (Call, bool) { return Call{}, false }
+
+func TestRegisterCallDecoderOnce(t *testing.T) {
+	saved := decoders
+	t.Cleanup(func() { decoders = saved })
+	decoders = nil
+	RegisterCallDecoder(sameDecoder)
+	RegisterCallDecoder(sameDecoder)
+	if len(decoders) != 1 {
+		t.Fatalf("len(decoders) = %d after two registrations, want 1", len(decoders))
 	}
 }
 
@@ -107,11 +120,11 @@ func TestCheckShellCommand(t *testing.T) {
 		saved := decoders
 		t.Cleanup(func() { decoders = saved })
 		decoders = nil
-		RegisterDecoder(func(p []byte) (string, bool) {
+		RegisterCallDecoder(func(p []byte) (Call, bool) {
 			if s, ok := strings.CutPrefix(string(p), "json:"); ok {
-				return s, true
+				return Call{Command: s}, true
 			}
-			return "", false
+			return Call{}, false
 		})
 		if code, _ := runCheck(t, newRepo(t, false), "json:flock /tmp/x true"); code != 2 {
 			t.Errorf("code %d, want 2", code)

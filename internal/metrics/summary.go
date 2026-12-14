@@ -40,6 +40,8 @@ type RunSummary struct {
 	// measurement, so CostUSD undercounts.
 	CostEstimated bool `json:"cost_estimated"`
 	CostPartial   bool `json:"cost_partial"`
+	// Friction holds "<step>: <text>" for each friction event of the run.
+	Friction []string `json:"friction,omitempty"`
 }
 
 // WriteRunSummary writes <history>/runs/<run-id>.json atomically through

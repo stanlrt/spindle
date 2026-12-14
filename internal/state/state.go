@@ -91,6 +91,9 @@ type RunState struct {
 	// started from. The first leaf that declares the file starts its review
 	// base there; the entry goes when a leaf declaring the file commits.
 	PendingBases map[string]string `json:"pending_bases,omitempty"`
+	// StalePlanReview is true while the latest plan-review was archived as it
+	// ran (D2) and no plan-review has started since.
+	StalePlanReview bool `json:"stale_plan_review,omitempty"`
 	// Version counts successful Update calls. The engine compares it to
 	// detect changes made while it worked unlocked.
 	Version int64 `json:"version"`
@@ -135,6 +138,11 @@ type StepRecord struct {
 	// Accept is set on a finished human step whose answer file said
 	// accept = true.
 	Accept bool `json:"accept,omitempty"`
+	// Effort, Advisor and Resume are the dispatch facts the step was emitted
+	// with. Zero values are omitted, so an older state.json reads back unchanged.
+	Effort  string `json:"effort,omitempty"`
+	Advisor bool   `json:"advisor,omitempty"`
+	Resume  string `json:"resume,omitempty"`
 }
 
 // ItemState tracks one plan task through tiers, rounds and commit.
@@ -154,6 +162,9 @@ type ItemState struct {
 	BaseTree string `json:"base_tree"`
 	// Replan is the reason for a replan; empty means none.
 	Replan string `json:"replan"`
+	// Kept lists files a plan edit removed from this writing leaf while they
+	// hold its pending changes.
+	Kept []string `json:"kept,omitempty"`
 }
 
 // Store addresses one run. Root is the repository root; Dir is the run
@@ -384,13 +395,17 @@ func WriteFileAtomic(dir, name string, data []byte) error {
 	return WriteFileAtomicMode(dir, name, data, 0o644)
 }
 
+// TempMark is in the name of the temp files WriteFileAtomicMode leaves while
+// it writes; readers skip them.
+const TempMark = ".tmp-"
+
 // WriteFileAtomicMode writes data to dir/name through a temp file in the same
 // directory and a rename. The temp file gets perm before any data is written,
 // so the content is never wider than perm. On Windows the rename is retried
 // 3 times at 20 ms before the error is returned, because a reader may hold
 // the file open.
 func WriteFileAtomicMode(dir, name string, data []byte, perm os.FileMode) error {
-	tmp, err := os.CreateTemp(dir, name+".tmp-*")
+	tmp, err := os.CreateTemp(dir, name+TempMark+"*")
 	if err != nil {
 		return fmt.Errorf("state: write %s: %w", name, err)
 	}

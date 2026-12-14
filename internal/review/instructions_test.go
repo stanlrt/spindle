@@ -293,6 +293,9 @@ func TestInstructionFilesCommand(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			// The command loads the user config; keep the developer's real
+			// ~/.config/spindle/config.toml out of the test.
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 			var cwd string
 			switch tt.dir {
 			case "outside":

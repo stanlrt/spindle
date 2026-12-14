@@ -5,7 +5,8 @@
 //   - NewWorld: Start (the run state a fresh run begins with).
 //   - Next: runPass, with refreshTiers, collect (and collectedIdx), facts
 //     (and stampedStep), runAuto, runCommit and markRunning.
-//   - Finish: done, with scopeOf (and citedScope), chased and archive.
+//   - Finish: done, with scopeOf (and citedScope), chased, endMootChase
+//     and archive.
 //   - Ask: the record half of Ask.
 //
 // Statechart stage 5 moves this glue into chart actions; the list above
@@ -323,8 +324,6 @@ func worldLeafFiles(pl *plan.Plan, t *plan.Task) []string {
 	return slices.Compact(out)
 }
 
-func worldIsWriter(r model.Role) bool { return r == model.RoleImplementer || r == model.RoleFixer }
-
 func (w *World) leaf(id model.TaskID) *plan.Task { return w.plan.Tasks[id] }
 
 // finishRecord stores a finished record and applies it.
@@ -376,6 +375,7 @@ func (w *World) Next() (graph.Decision, error) {
 			}
 		}
 	}
+	graph.HoldWriters(&d, w.run, w.cfg.WritersCap())
 	w.markRunning(&d)
 	return d, nil
 }
@@ -661,7 +661,7 @@ func (w *World) markRunning(d *graph.Decision) {
 		rec := &state.StepRecord{ID: s.ID, Kind: s.Kind, Role: s.Role, Task: s.Task, State: state.StepRunning,
 			Statuses: s.Statuses, Model: s.Model, Started: w.stamp(), Deadline: s.Deadline,
 			Reason: s.Reason, BaseTree: tree, Attempt: 1, Inputs: a.Inputs}
-		if live != nil && len(rec.Inputs) == 0 {
+		if live != nil && len(rec.Inputs) == 0 && !graph.IsFinalReview(s.ID) {
 			rec.Inputs = live.Inputs
 		}
 		if prev != nil {
@@ -683,7 +683,7 @@ func (w *World) markRunning(d *graph.Decision) {
 			}
 			if it := w.run.Items[s.Task]; it != nil {
 				rec.Round = it.Rounds
-				if worldIsWriter(s.Role) {
+				if graph.IsWriter(s.Role) {
 					rec.Tier = it.Tier
 				}
 				if implement && it.BaseTree == "" {
@@ -719,6 +719,8 @@ func (w *World) Finish(s model.Step, o Outcome) error {
 	}
 	rec := w.run.Steps[s.ID]
 	switch {
+	case rec == nil && strings.HasPrefix(s.ID, "chase/") && w.lastArchived(s.ID) != nil:
+		return fmt.Errorf("step %s is not running", s.ID)
 	case rec == nil:
 		return fmt.Errorf("unknown step %s", s.ID)
 	case rec.State != state.StepRunning:
@@ -750,6 +752,9 @@ func (w *World) Finish(s model.Step, o Outcome) error {
 		w.run.Answers[rec.ID] = "open"
 	}
 	w.finishRecord(rec, rep)
+	if rec.Kind == model.StepKindAgent {
+		w.endMootChase(s.ID)
+	}
 
 	switch {
 	case strings.HasPrefix(s.ID, "chase/"):
@@ -782,7 +787,7 @@ func (w *World) finishCommand(s model.Step, o Outcome) {
 // finding cites the step's first leaf file, or FallbackCite.
 func (w *World) reportOf(rec *state.StepRecord, o Outcome) *report.Report {
 	rep := &report.Report{Status: o.Status}
-	if worldIsWriter(rec.Role) {
+	if graph.IsWriter(rec.Role) {
 		rep.FilesChanged = slices.Clone(o.Writes)
 		rep.Tests = "true"
 	}
@@ -868,7 +873,7 @@ func (w *World) gateScope(name string) []string {
 // chased handles a chase's result for the agent step it names.
 func (w *World) chased(target string, status model.Status) {
 	t := w.run.Steps[target]
-	if t == nil {
+	if t == nil || t.State != state.StepRunning {
 		return
 	}
 	switch status {
@@ -882,6 +887,14 @@ func (w *World) chased(target string, status model.Status) {
 		model.StatusNeedsHuman, model.StatusReplan, model.StatusGuidance,
 		model.StatusReplanned, model.StatusMerged, model.StatusAbandoned:
 		// A chase answers only with stopped or answered; these never reach it.
+	}
+}
+
+// endMootChase archives the running chase of target, which just finished.
+func (w *World) endMootChase(target string) {
+	id := "chase/" + target
+	if c := w.run.Steps[id]; c != nil && c.State == state.StepRunning {
+		w.archive(id)
 	}
 }
 

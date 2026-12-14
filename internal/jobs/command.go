@@ -14,11 +14,14 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"text/tabwriter"
 	"time"
 
 	"github.com/stanlrt/spindle/internal/cli"
+	"github.com/stanlrt/spindle/internal/flock"
 	"github.com/stanlrt/spindle/internal/gitx"
+	"github.com/stanlrt/spindle/internal/pathclass"
 	"github.com/stanlrt/spindle/internal/workspace"
 )
 
@@ -119,6 +122,12 @@ func runMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "spindle run: %v\n", err)
 		return 1
 	}
+	if *step != "" {
+		if err := checkStep(ctx, repo.Root, *step); err != nil {
+			fmt.Fprintf(stderr, "spindle run: %v\n", err)
+			return 2
+		}
+	}
 	dirs, run, err := jobDirsAndToken(repo.Root)
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle run: %v\n", err)
@@ -129,12 +138,47 @@ func runMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "spindle run: %v\n", err)
 		return 1
 	}
+	if *step != "" {
+		// The start lock spans the duplicate check and the start, so two runs
+		// of one step cannot both miss each other. StartExclusive records the
+		// supervisor pid before it returns, so the next holder sees this job
+		// alive. The leading dot keeps the name off every job id and record.
+		if err := os.MkdirAll(dirs[0], 0o755); err != nil {
+			fmt.Fprintf(stderr, "spindle run: %v\n", err)
+			return 1
+		}
+		unlock, err := flock.Lock(filepath.Join(dirs[0], ".start.lock"), lockWait)
+		if err != nil {
+			fmt.Fprintf(stderr, "spindle run: %v\n", err)
+			return 1
+		}
+		dup, ok, err := liveDuplicate(dirs[0], *step, argv, tree)
+		if err != nil {
+			unlock()
+			fmt.Fprintf(stderr, "spindle run: %v\n", err)
+			return 1
+		}
+		if ok {
+			unlock()
+			fmt.Fprintf(stdout, "job %s already running for %s; spindle wait %s\n", dup.ID, *step, dup.ID)
+			return 0
+		}
+		job, err := StartExclusive(dirs[0], run, *step, argv, wd, tree, *deadline, exclusive)
+		unlock()
+		return reportStart(stdout, stderr, dirs[0], job, err)
+	}
 	job, err := StartExclusive(dirs[0], run, *step, argv, wd, tree, *deadline, exclusive)
+	return reportStart(stdout, stderr, dirs[0], job, err)
+}
+
+// reportStart prints the outcome of a job start: the error, or the job with
+// its child pid once recorded.
+func reportStart(stdout, stderr io.Writer, dir string, job *Job, err error) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle run: %v\n", err)
 		return 1
 	}
-	pid, queued := awaitStart(dirs[0], job.ID, time.Second)
+	pid, queued := awaitStart(dir, job.ID, time.Second)
 	switch {
 	case pid > 0:
 		fmt.Fprintf(stdout, "job %s started (pid %d), log %s\n", job.ID, pid, job.Log)
@@ -207,7 +251,7 @@ func jobsMain(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintf(stderr, "spindle jobs: %v\n", err)
 		return 1
 	}
-	dirs, err := jobDirs(repo.Root)
+	dirs, err := JobDirs(repo.Root)
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle jobs: %v\n", err)
 		return 1
@@ -241,10 +285,11 @@ func jobsMain(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 
 			Exclusive          []string `json:"exclusive,omitempty"`
 			ExclusiveInherited []string `json:"exclusive_inherited,omitempty"`
+			RestampError       string   `json:"restamp_error,omitempty"`
 		}
 		rows := make([]row, 0, len(all))
 		for _, j := range all {
-			rows = append(rows, row{j.ID, j.Step, State(j, now), j.QueueReason, j.Started, j.Argv, j.Log, j.Exclusive, j.ExclusiveInherited})
+			rows = append(rows, row{j.ID, j.Step, State(j, now), j.QueueReason, j.Started, j.Argv, j.Log, j.Exclusive, j.ExclusiveInherited, j.RestampError})
 		}
 		b, err := json.MarshalIndent(rows, "", "  ")
 		if err != nil {
@@ -357,7 +402,7 @@ func logsMain(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintf(stderr, "spindle logs: %v\n", err)
 		return 1
 	}
-	dirs, err := jobDirs(repo.Root)
+	dirs, err := JobDirs(repo.Root)
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle logs: %v\n", err)
 		return 1
@@ -414,11 +459,46 @@ func parseArgs(fs *flag.FlagSet, args []string) ([]string, error) {
 	}
 }
 
-// openHere opens the git repository that contains the working directory.
+var (
+	runRootMu sync.Mutex
+	runRoot   func(cwd string) (string, bool, error)
+)
+
+// RegisterRunRoot stores f as the process-wide finder of the bound run's
+// root, replacing any earlier one. f gets the working directory and returns
+// the root of the run bound to it; ok is false when none is bound. A nil f
+// removes the finder. The jobs commands use the found root, so a run line
+// typed in another checkout reaches the run's worktree.
+func RegisterRunRoot(f func(cwd string) (string, bool, error)) {
+	runRootMu.Lock()
+	defer runRootMu.Unlock()
+	runRoot = f
+}
+
+// openHere opens the repository of the bound run, if the registered finder
+// finds one, else the git repository that contains the working directory.
+// The returned directory is where a job starts: the working directory when it
+// lies inside the repository, else the bound run's root. A found run counts
+// even when the finder also returns an error (a failed sweep), as in
+// engine.cwdRoot. A finder error with no run, or a found root that does not
+// open, falls back to the working directory.
 func openHere() (*gitx.Repo, string, error) {
 	wd, err := os.Getwd()
 	if err != nil {
 		return nil, "", err
+	}
+	runRootMu.Lock()
+	find := runRoot
+	runRootMu.Unlock()
+	if find != nil {
+		if root, ok, _ := find(wd); ok {
+			if repo, err := gitx.Open(root); err == nil {
+				if !within(repo.Root, wd) {
+					wd = repo.Root
+				}
+				return repo, wd, nil
+			}
+		}
 	}
 	repo, err := gitx.Open(wd)
 	if err != nil {
@@ -427,16 +507,27 @@ func openHere() (*gitx.Repo, string, error) {
 	return repo, wd, nil
 }
 
-// jobDirs lists the job directories of a repository. The first entry is where
+// within reports whether dir is root or lies below it. dir is resolved
+// through symlinks first, since root comes from git with symlinks resolved
+// while os.Getwd may keep them.
+func within(root, dir string) bool {
+	if real, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = real
+	}
+	rel, err := filepath.Rel(root, dir)
+	return err == nil && !pathclass.Escapes(rel)
+}
+
+// JobDirs lists the job directories of a repository. The first entry is where
 // new jobs go: <run dir>/jobs when a run is current, else <scratch>/jobs.
 // The scratch directory is always last, so jobs started before a run began
 // stay visible.
-func jobDirs(root string) ([]string, error) {
+func JobDirs(root string) ([]string, error) {
 	dirs, _, err := jobDirsAndToken(root)
 	return dirs, err
 }
 
-// jobDirsAndToken is jobDirs plus the run token, both derived from one read
+// jobDirsAndToken is JobDirs plus the run token, both derived from one read
 // of the current run, so a run that becomes current in between cannot split
 // them.
 func jobDirsAndToken(root string) ([]string, string, error) {
@@ -457,14 +548,27 @@ func jobDirsAndToken(root string) ([]string, string, error) {
 
 // findJob returns the directory and record of job id, searching dirs in order.
 func findJob(dirs []string, id string) (string, Job, error) {
+	d, job, ok, err := searchJob(dirs, id)
+	if err != nil {
+		return "", Job{}, err
+	}
+	if !ok {
+		return "", Job{}, fmt.Errorf("no job %q", id)
+	}
+	return d, job, nil
+}
+
+// searchJob returns the directory and record of job id from the first of dirs
+// that holds it; ok is false when none does.
+func searchJob(dirs []string, id string) (string, Job, bool, error) {
 	for _, d := range dirs {
 		job, err := Get(d, id)
 		if err == nil {
-			return d, job, nil
+			return d, job, true, nil
 		}
 		if !errors.Is(err, fs.ErrNotExist) {
-			return "", Job{}, err
+			return "", Job{}, false, err
 		}
 	}
-	return "", Job{}, fmt.Errorf("no job %q", id)
+	return "", Job{}, false, nil
 }

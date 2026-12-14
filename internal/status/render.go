@@ -401,7 +401,7 @@ func fitAlert(glyph, label, reason string, width int) string {
 // Other ids pass through, ASCII only.
 func friendly(id string, wide bool) string {
 	id = ascii(id)
-	rest, ok := strings.CutPrefix(id, "task-")
+	rest, ok := strings.CutPrefix(id, graph.TaskPrefix)
 	if !ok {
 		return id
 	}

@@ -23,6 +23,7 @@ Front matter uses the reviewer schema with no findings. Put the outcome in `stat
 ```report
 +++
 status = "guidance"
+friction = ["the task record was read twice to confirm the retry count"]
 +++
 
 1. Store the retry count in the task record, not in the worker. The worker restarts on every attempt.
@@ -33,4 +34,4 @@ Reason: the plan splits the count across two workers, so the second attempt read
 
 ## Return
 
-Return to the controller, under 15 lines: the outcome, the finding counts (zero), one line per `[[declined]]` entry if any, the path of any file you wrote, and the report path. Write the full report to the report path the brief gives.
+Return to the controller, under 15 lines: the outcome, the finding counts (zero), one line per `[[declined]]` entry if any, the path of any file you wrote, and the report path. Write the full report to the report path the brief gives. The report file is mandatory, and it overrides any rule to return findings in the hand-back. `friction` is optional: one line per friction the run hit, such as a slow lock or a truncated log.

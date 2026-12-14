@@ -217,7 +217,7 @@ func TestStallIdleWhileReady(t *testing.T) {
 	e := loadStall(t, "idle-while-ready")
 	t.Chdir(e.root)
 	var out, errb bytes.Buffer
-	if code := CheckCommand().Run(context.Background(), nil, &out, &errb); code != 2 || !strings.Contains(out.String(), "STEP task-1/code-check") {
+	if code := CheckCommand().Run(context.Background(), nil, &out, &errb); code != 2 || out.String() != "task-1/code-check\nrun spindle next\n" {
 		t.Fatalf("ready state: check exit %d %q", code, out.String())
 	}
 	e.startSleeper("task-1/code-check", time.Hour)

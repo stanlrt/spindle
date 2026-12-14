@@ -117,6 +117,14 @@ func TestMain(m *testing.M) {
 		os.RemoveAll(base)
 		os.Exit(0)
 	}
+	// The tests must not see the SPINDLE_* variables of a job that runs
+	// `go test` (gap 43): a SPINDLE_JOB or SPINDLE_EXCLUSIVE from the caller
+	// would make every Start look nested. The modes above read theirs first.
+	for _, kv := range os.Environ() {
+		if name, _, _ := strings.Cut(kv, "="); strings.HasPrefix(name, "SPINDLE_") {
+			os.Unsetenv(name)
+		}
+	}
 	// In-process supervisors (tests) must not adopt or reap the test binary's
 	// own children; detached supervisors run in another process.
 	supervisorAdopts = false
@@ -1204,25 +1212,28 @@ func TestExitStatusSurvivesGrandchildReaping(t *testing.T) {
 	}
 }
 
-// reapZombies takes the zombie children other than the main child and
+// reapRest takes the zombie children in the main child's process group and
 // leaves the main child's status for its own wait.
-func TestReapZombiesSparesMainChild(t *testing.T) {
+func TestReapRestSparesMainChild(t *testing.T) {
 	requireSubreaper(t)
 	mainCmd := exec.Command("sh", "-c", "exit 3")
+	ownGroup(mainCmd)
 	if err := mainCmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	mainPID := mainCmd.Process.Pid
 	otherCmd := exec.Command("sh", "-c", "exit 0")
+	otherCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: mainPID}
 	if err := otherCmd.Start(); err != nil {
 		mainCmd.Wait()
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { mainCmd.Wait(); otherCmd.Wait() })
-	mainPID, otherPID := mainCmd.Process.Pid, otherCmd.Process.Pid
+	otherPID := otherCmd.Process.Pid
 	waitFor(t, "both children to exit", func() bool { return zombie(mainPID) && zombie(otherPID) })
-	reapZombies(os.Getpid(), mainPID)
+	reapRest(mainPID)
 	if _, err := readStat(otherPID); err == nil {
-		t.Errorf("zombie child %d was not reaped", otherPID)
+		t.Errorf("zombie child %d in the group was not reaped", otherPID)
 	}
 	if !zombie(mainPID) {
 		t.Fatalf("main child %d was reaped by the scan", mainPID)
@@ -1233,19 +1244,26 @@ func TestReapZombiesSparesMainChild(t *testing.T) {
 	}
 }
 
-// reapRest takes every remaining zombie child once the main child is done.
-func TestReapRestTakesRemainingZombies(t *testing.T) {
+// reapRest leaves a zombie child that is outside the main child's group: a
+// git snapshot or systemctl call of this process waits for its own status.
+func TestReapRestSparesOtherGroups(t *testing.T) {
 	requireSubreaper(t)
-	c := exec.Command("sh", "-c", "exit 0")
-	if err := c.Start(); err != nil {
+	mainCmd := exec.Command("sh", "-c", "exit 0")
+	ownGroup(mainCmd)
+	if err := mainCmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { c.Wait() })
-	pid := c.Process.Pid
-	waitFor(t, "child to exit", func() bool { return zombie(pid) })
-	reapRest()
-	if _, err := readStat(pid); err == nil {
-		t.Errorf("zombie child %d remains after reapRest", pid)
+	strayCmd := exec.Command("sh", "-c", "exit 0")
+	if err := strayCmd.Start(); err != nil {
+		mainCmd.Wait()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { mainCmd.Wait(); strayCmd.Wait() })
+	mainPID, strayPID := mainCmd.Process.Pid, strayCmd.Process.Pid
+	waitFor(t, "both children to exit", func() bool { return zombie(mainPID) && zombie(strayPID) })
+	reapRest(mainPID)
+	if !zombie(strayPID) {
+		t.Errorf("zombie child %d outside the group was reaped", strayPID)
 	}
 }
 

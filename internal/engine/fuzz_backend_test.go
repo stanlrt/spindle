@@ -354,7 +354,7 @@ func (b *engineBackend) finishAgent(ctx context.Context, s model.Step, o fuzz.Ou
 	}
 	var body strings.Builder
 	fmt.Fprintf(&body, "+++\nstatus = %q\n", o.Status)
-	if isWriter(s.Role) {
+	if graph.IsWriter(s.Role) {
 		body.WriteString("tests = \"true\"\n")
 	}
 	if o.Severity != "" {

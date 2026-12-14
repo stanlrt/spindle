@@ -27,11 +27,13 @@ func TestDecideControl(t *testing.T) {
 		check   func(*testing.T, Decision)
 	}{
 		{"stale alive job is stopped", func(in *Input) {
-			in.Jobs = []jobs.Job{jobAt("j1", "task-1/code-check")}
+			j := jobAt("j1", "task-1/code-check")
+			j.Tree = "abcdef0123456789"
+			in.Jobs = []jobs.Job{j}
 			in.JobAlive["j1"], in.JobStale["j1"], in.JobState["j1"] = true, true, "running"
 		}, []string{"job-j1/stop"}, nil, func(t *testing.T, d Decision) {
 			s := find(t, d, "job-j1/stop").Step
-			if s.Kind != model.StepKindControl || s.Reason != "stale" || !slices.Equal(s.Statuses, []model.Status{model.StatusStopped}) {
+			if s.Kind != model.StepKindControl || s.Reason != "stale: files in the job's scope changed since its tree abcdef01" || !slices.Equal(s.Statuses, []model.Status{model.StatusStopped}) {
 				t.Errorf("step = %+v", s)
 			}
 		}},

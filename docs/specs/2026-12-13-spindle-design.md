@@ -504,11 +504,14 @@ human's return, never by a timer:
   false; a crash leaves it as it was until the next pass. The file is a
   public contract: `schema` changes only when a key is renamed or removed;
   readers ignore unknown keys and refuse a `schema` they do not know.
-  Readers find it by walking up from the session's working directory to the
-  first `.spindle/status.json`. A run lives in the worktree where `spindle
-  start` ran; a session in another checkout shows nothing for it.
-- **Statusline:** `spindle status --line` renders the file as one line,
-  reads no other file and runs no git. Spindle never replaces an existing
+  Readers find it through the run binding: `runbind.Find` maps the session's
+  working directory to the run bound to its checkout, so a session in another
+  checkout of the same repository finds the run too. Without a binding, a
+  reader walks up from the working directory to the first
+  `.spindle/status.json`.
+- **Statusline:** `spindle status --line` renders the file as one line and
+  reads no other file. It runs git only through `runbind.Find`, which locates
+  the bound run and sweeps dead owner bindings. Spindle never replaces an existing
   statusline. `spindle install`: with no statusline, installs `spindle
   statusline` (minimal renderer). Where the harness statusline is a shell
   command, it offers to wrap it: the installer stores the original command
@@ -1042,8 +1045,8 @@ only `effort` or `escalate_to`.
 `[roles]`, `[artifacts]`, `[prices]`, `[commit]`, `[branch]`, `[commands]`,
 `[review]`, `[executor]` (except `pass_env`), `[integration]`, `[merge]`, `[[merge.gate]]`
 and `[status]` layer like every other key, so a repo file overrides the
-user file. `harness`, `[notify]`, `[machine] contain`, `[executor]
-pass_env`, `[processes]`, `[statusline] embedded` and
+user file. `harness`, `[notify]`, `[machine] contain`, `[machine] max_writers`,
+`[executor] pass_env`, `[processes]`, `[statusline] embedded` and
 `[[statusline.wrapped]]` are read only from
 the built-in defaults and the user file (and `SPINDLE_WEBHOOK_URL`); a repo
 file that sets them is a config error.

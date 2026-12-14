@@ -5,16 +5,19 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
 	"time"
 
 	"github.com/stanlrt/spindle/internal/cli"
-	"github.com/stanlrt/spindle/internal/gitx"
-	"github.com/stanlrt/spindle/internal/state"
+	"github.com/stanlrt/spindle/internal/runbind"
 )
 
 const (
 	maxInput = 1 << 20
 	message  = "spindle: a run is active, so raw flock is refused: a forked child keeps the lock after its parent stops. Use: spindle run --exclusive <name> -- <cmd>"
+
+	backgroundMessage = "spindle: a run is active, so a background or watcher command is refused here: it outlives the step and nothing reads its result. Use: spindle run --step <step> -- <cmd>, then spindle wait <job>"
+	pipeMessage       = "spindle output is short; run it whole"
 )
 
 // Test seams: the input stream, the time budget and the run probe.
@@ -22,52 +25,84 @@ var (
 	stdin     io.Reader = os.Stdin
 	budget              = 200 * time.Millisecond
 	activeRun           = runActive
-	decoders  []Decoder
+	decoders  []CallDecoder
 )
 
-// Decoder extracts the shell command text from a harness hook payload; ok
-// is false when the payload is not its harness's shape.
-type Decoder func(payload []byte) (cmd string, ok bool)
+// Call is one shell tool call of the agent: the command text and what the
+// harness says about how and by whom it runs. AgentKnown is false when the
+// harness cannot tell a subagent from the controller.
+type Call struct {
+	Command                                   string
+	Background, Watcher, Subagent, AgentKnown bool
+}
 
-// RegisterDecoder adds a harness adapter's payload decoder.
-func RegisterDecoder(d Decoder) {
+// CallDecoder extracts a Call from a harness hook payload; ok is false when
+// the payload is not its harness's shape.
+type CallDecoder func(payload []byte) (call Call, ok bool)
+
+// RegisterCallDecoder adds a harness adapter's call decoder. A decoder whose
+// function is already registered is not added again, so a harness install
+// that runs twice keeps one decoder. Identity is the function's code, so two
+// closures made from one literal count as one decoder.
+func RegisterCallDecoder(d CallDecoder) {
+	p := reflect.ValueOf(d).Pointer()
+	for _, e := range decoders {
+		if reflect.ValueOf(e).Pointer() == p {
+			return
+		}
+	}
 	decoders = append(decoders, d)
 }
 
-// decode returns the command text of payload: the first accepting decoder's
-// result, else the payload itself.
-func decode(payload []byte) string {
+// decodeCall returns the first accepting decoder's call, else the payload
+// itself as the command of a call with no caller information.
+func decodeCall(payload []byte) Call {
 	for _, d := range decoders {
-		if cmd, ok := d(payload); ok {
-			return cmd
+		if call, ok := d(payload); ok {
+			return call
 		}
 	}
-	return string(payload)
+	return Call{Command: string(payload)}
 }
 
-// runActive reports whether the repo of the working directory has a run that
-// has not finished.
+// DecodeCall returns the call that the registered decoders read from payload,
+// or the payload as a bare command.
+func DecodeCall(payload []byte) Call {
+	return decodeCall(payload)
+}
+
+// refusal returns the message that refuses call while a run is active, or ""
+// when the call is allowed. A command that cannot be parsed is allowed.
+func refusal(call Call) string {
+	if hit, err := CallsFlock(call.Command); err == nil && hit {
+		return message
+	}
+	if (call.Background || call.Watcher) && (call.Subagent || (!call.AgentKnown && !IsSpindleWait(call.Command))) {
+		return backgroundMessage
+	}
+	if hit, err := PipesSpindleOutput(call.Command); err == nil && hit {
+		return pipeMessage
+	}
+	return ""
+}
+
+// runActive reports whether the run of the working directory's repo, or else
+// the run bound to the caller, has not finished, in the order runbind.Find
+// checks them. Find returns only a run that exists and is unfinished. No repo
+// run and no binding mean no active run.
 func runActive() bool {
-	repo, err := gitx.Open(".")
-	if err != nil {
-		return false
-	}
-	st, err := state.Active(repo.Root)
-	if err != nil {
-		return false
-	}
-	rs, err := st.Load()
-	return err == nil && rs.Finished == nil
+	_, ok, _ := runbind.Find(".")
+	return ok
 }
 
 // CheckShellCommand is `spindle check-shell`: it reads stdin (at most 1 MB),
 // decodes it with the first decoder that accepts it (else treats it as the
-// command text), and exits 2 with the message on stderr when CallsFlock is
-// true and a run is active. Every error exits 0.
+// command text), and exits 2 with the message on stderr when the call is
+// refused (see refusal) and a run is active. Every error exits 0.
 func CheckShellCommand() cli.Command {
 	return cli.Command{
 		Name:    "check-shell",
-		Summary: "pre-tool hook: refuse raw flock while a run is active",
+		Summary: "pre-tool hook: refuse raw flock, subagent background commands and truncated spindle output while a run is active",
 		Run:     checkShellMain,
 	}
 }
@@ -77,19 +112,22 @@ func checkShellMain(ctx context.Context, _ []string, _, stderr io.Writer) int {
 	if err != nil || len(payload) > maxInput {
 		return 0
 	}
-	cmd := decode(payload)
+	call := decodeCall(payload)
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	probe := activeRun
-	refuse := make(chan bool, 1)
+	refuse := make(chan string, 1)
 	go func() {
-		hit, err := CallsFlock(cmd)
-		refuse <- err == nil && hit && probe()
+		if msg := refusal(call); msg != "" && probe() {
+			refuse <- msg
+			return
+		}
+		refuse <- ""
 	}()
 	select {
-	case yes := <-refuse:
-		if yes {
-			fmt.Fprintln(stderr, message)
+	case msg := <-refuse:
+		if msg != "" {
+			fmt.Fprintln(stderr, msg)
 			return 2
 		}
 	case <-ctx.Done():

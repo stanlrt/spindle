@@ -154,6 +154,13 @@ func matchAny(patterns []string, p string) bool {
 	return false
 }
 
+// Escapes reports whether a filepath.Rel result leaves its base. It checks
+// only "..", so "..x" and "..." are not escapes. Callers keep their own err
+// and "." checks.
+func Escapes(rel string) bool {
+	return rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
 func uniqueSorted(paths []string) []string {
 	out := slices.Clone(paths)
 	slices.Sort(out)

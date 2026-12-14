@@ -74,10 +74,10 @@ func Ask(ctx context.Context, repoRoot, file string, opts AskOpts, o Options) (s
 		return rendered, logQuestion(repoRoot, q, o)
 	}
 
-	id := "human/" + q.ID
+	id := graph.HumanStep(q.ID)
 	if opts.Step != "" {
 		id = opts.Step
-		if r := p.rs.Steps[id]; r == nil || r.State != state.StepRunning || !strings.HasPrefix(id, "human/") {
+		if r := p.rs.Steps[id]; r == nil || r.State != state.StepRunning || !graph.IsHumanStep(id) {
 			return "", fmt.Errorf("--step %s: not a running human step", opts.Step)
 		}
 	} else if p.rs.Steps[id] != nil {
@@ -119,7 +119,7 @@ func Ask(ctx context.Context, repoRoot, file string, opts AskOpts, o Options) (s
 var (
 	taskStepRE   = regexp.MustCompile(`^(?:task|parent)-([0-9.]+)/(?:implement|code-check|review|consultant|replan|commit|check|fix-\d+)$`)
 	finalStepRE  = regexp.MustCompile(`^final/(?:review|refactor|fix-\d+|commit-\d+)$`)
-	frontStepSet = []string{"plan-review", "size-check", "batches", "finish"}
+	frontStepSet = []string{graph.PlanReviewStep, "size-check", "batches", "finish"}
 )
 
 // validBlock accepts a step id of the run, a well-formed step id of the plan,
@@ -134,7 +134,7 @@ func (p *pass) validBlock(b string) bool {
 	if m := taskStepRE.FindStringSubmatch(b); m != nil {
 		return p.plan != nil && p.plan.Tasks[model.TaskID(m[1])] != nil
 	}
-	if name, ok := strings.CutPrefix(b, "gate/"); ok {
+	if name, ok := strings.CutPrefix(b, graph.GatePrefix); ok {
 		for _, gs := range p.cfg.Gates {
 			if slices.ContainsFunc(gs, func(g config.Gate) bool { return g.Name == name }) {
 				return true

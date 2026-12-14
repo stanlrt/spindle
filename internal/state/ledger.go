@@ -28,17 +28,20 @@ const (
 	KindConsultant = "consultant"
 	KindMinor      = "minor"
 	KindReplan     = "replan"
+	// KindReplanKept is the ledger event of a replan that kept the plan.
+	KindReplanKept = "replan-kept"
 	KindPlanDrift  = "plan-drift"
 	KindCommit     = "commit"
 	KindNote       = "note"
 	KindQuestion   = "question"
 	KindAnswer     = "answer"
+	KindFriction   = "friction"
 )
 
 var ledgerKinds = []string{
 	KindEscalation, KindPromotion, KindConsultant, KindMinor,
-	KindReplan, KindPlanDrift, KindCommit, KindNote,
-	KindQuestion, KindAnswer,
+	KindReplan, KindReplanKept, KindPlanDrift, KindCommit, KindNote,
+	KindQuestion, KindAnswer, KindFriction,
 }
 
 const ledgerFile = "ledger.jsonl"
@@ -184,12 +187,13 @@ func isKnownKind(k string) bool {
 	return false
 }
 
-// LedgerCommand is `spindle ledger [--md] [--run ID]`: the current run's
-// ledger, or the given run's, as JSON lines or as markdown.
+// LedgerCommand is `spindle ledger [--md] [--friction] [--run ID]`: the current
+// run's ledger, or the given run's, as JSON lines, as markdown, or as the
+// friction lines.
 func LedgerCommand() cli.Command {
 	return cli.Command{
 		Name:    "ledger",
-		Summary: "print the run ledger as JSON lines, or markdown with --md",
+		Summary: "print the run ledger as JSON lines, markdown with --md, or friction lines with --friction",
 		Run:     ledgerMain,
 	}
 }
@@ -199,11 +203,16 @@ func ledgerMain(_ context.Context, args []string, stdout, stderr io.Writer) int 
 	fl.SetOutput(stderr)
 	md := fl.Bool("md", false, "render the ledger as markdown")
 	runID := fl.String("run", "", "run id (default: the current run)")
+	friction := fl.Bool("friction", false, "print only friction events, one per line")
 	if err := fl.Parse(args); err != nil {
 		return 2
 	}
 	if fl.NArg() != 0 {
 		fmt.Fprintf(stderr, "spindle: ledger takes no positional arguments\n")
+		return 2
+	}
+	if *friction && *md {
+		fmt.Fprintf(stderr, "spindle: --friction and --md do not combine\n")
 		return 2
 	}
 	repo, err := gitx.Open(".")
@@ -239,6 +248,20 @@ func ledgerMain(_ context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 	if *md {
 		fmt.Fprint(stdout, RenderLedgerMarkdown(evs))
+		return 0
+	}
+	if *friction {
+		for _, ev := range evs {
+			if ev.Kind != KindFriction {
+				continue
+			}
+			ts := ev.Time.UTC().Format(time.RFC3339)
+			if ev.Step == "" {
+				fmt.Fprintf(stdout, "%s %s\n", ts, ev.Text)
+			} else {
+				fmt.Fprintf(stdout, "%s %s: %s\n", ts, ev.Step, ev.Text)
+			}
+		}
 		return 0
 	}
 	for _, ev := range evs {
