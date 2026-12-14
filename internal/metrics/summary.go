@@ -42,6 +42,9 @@ type RunSummary struct {
 	CostPartial   bool `json:"cost_partial"`
 	// Friction holds "<step>: <text>" for each friction event of the run.
 	Friction []string `json:"friction,omitempty"`
+	// Phases holds "<phase>: <n> min" per main phase in run order, then
+	// "elapsed: <n> min" (G62).
+	Phases []string `json:"phases,omitempty"`
 }
 
 // WriteRunSummary writes <history>/runs/<run-id>.json atomically through

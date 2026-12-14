@@ -296,8 +296,15 @@ func (b *engineBackend) Finish(s model.Step, o fuzz.Outcome) error {
 	case model.StepKindHuman:
 		b.answers++
 		path := filepath.Join(b.qdir, fmt.Sprintf("a%d.md", b.answers))
-		// validQuestion has options, so the answer needs a choice.
-		body := fmt.Sprintf("+++\nchoice = 1\nnote = \"fuzz\"\naccept = %t\n+++\n", o.Accept)
+		// The question has options, so the answer needs a choice. On a step
+		// with actions the World reads accept as stop and no accept as wave
+		// (its records carry no actions), so an accepting answer chooses the
+		// stop option when the step offers it, and any other the first.
+		choice := 1
+		if i := slices.Index(s.Actions, graph.ActionStop); o.Accept && i >= 0 {
+			choice = i + 1
+		}
+		body := fmt.Sprintf("+++\nchoice = %d\nnote = \"fuzz\"\naccept = %t\n+++\n", choice, o.Accept)
 		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 			return err
 		}
@@ -429,7 +436,13 @@ func (b *engineBackend) Ask(s model.Step) error {
 	b.asked[s.ID] = true
 	id := fmt.Sprintf("q%d", b.questions)
 	file := filepath.Join(b.qdir, id+".toml")
-	if err := os.WriteFile(file, []byte(validQuestion(id)), 0o644); err != nil {
+	// A step with actions gets options that carry them in order, so the
+	// answer's choice = 1 takes the first.
+	body := validQuestion(id)
+	if len(s.Actions) > 0 {
+		body = actionQuestion(id, s.Actions...)
+	}
+	if err := os.WriteFile(file, []byte(body), 0o644); err != nil {
 		return err
 	}
 	_, err := Ask(context.Background(), b.root(), file, AskOpts{Step: s.ID}, b.e.opts())

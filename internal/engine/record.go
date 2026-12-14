@@ -100,6 +100,9 @@ func (p *pass) markRunning(d *graph.Decision) error {
 		if c := p.rs.Chart; c != nil {
 			delete(c.Seen.Done, s.ID)
 		}
+		if s.Kind == model.StepKindHuman {
+			p.bindEngineQuestion(rec)
+		}
 		if len(a.Scope) > 0 {
 			rec.Scope = a.Scope
 		}
@@ -140,6 +143,20 @@ func (p *pass) markRunning(d *graph.Decision) error {
 	return p.save()
 }
 
+// bindEngineQuestion points a new human record at the engine question
+// written for its attempt (S17.5). The question is written when the chart
+// enters the state that asks it; when that happens in done's chart pass, no
+// record exists yet and nothing in that pass binds it.
+func (p *pass) bindEngineQuestion(rec *state.StepRecord) {
+	if rec.Question != "" {
+		return
+	}
+	path := p.store.QuestionPath(state.FileName(rec.ID, rec.Attempt))
+	if _, err := os.Stat(path); err == nil {
+		rec.Question = path
+	}
+}
+
 func (p *pass) workerCount() int {
 	if !p.workersN {
 		p.workersN = true
@@ -165,7 +182,14 @@ func (p *pass) writeBrief(a *graph.Action, rec *state.StepRecord, tree string) e
 		}
 		parts = append(parts, strings.TrimRight(text, "\n"))
 	case s.Role == model.RolePlanReviewer:
-		parts = append(parts, "# Plan review\n\nPlan: "+p.rs.PlanPath)
+		// A fixed result arrives as a proposed plan in the step dir of this
+		// attempt (S11.1, S17.4); a new episode or attempt gets a new path.
+		proposed := p.store.ProposedPlanPath(s.ID, rec.Attempt)
+		if err := os.MkdirAll(filepath.Dir(proposed), 0o755); err != nil {
+			return err
+		}
+		parts = append(parts, "# Plan review\n\nPlan: "+p.rs.PlanPath+"\n\nProposed plan: "+proposed+
+			"\n\nTo report fixed, write the full fixed plan to the proposed plan path and run spindle plan check on it first.")
 	default:
 		parts = append(parts, "# "+s.ID)
 	}
@@ -180,10 +204,15 @@ func (p *pass) writeBrief(a *graph.Action, rec *state.StepRecord, tree string) e
 	}
 	switch s.Role {
 	case model.RoleTaskReviewer, model.RoleFinalReviewer, model.RoleRefactorReviewer:
-		opts := review.PackageOptions{Base: p.rs.BaseCommit, Head: tree, Cap: max(p.cfg.Review.ContextCap, 1), InstructionFiles: p.cfg.Review.InstructionFiles}
+		if open := p.openFindingLines(s.ID); len(open) > 0 {
+			parts = append(parts, "## Open findings\n\nThese findings of earlier attempts are open. When you report one again, give it the same id.\n\n- "+
+				strings.Join(open, "\n- "))
+		}
+		base, firstParent := briefBase(*a, p.rs)
+		opts := review.PackageOptions{Base: base, FirstParent: firstParent, Head: tree, Cap: max(p.cfg.Review.ContextCap, 1), InstructionFiles: p.cfg.Review.InstructionFiles}
 		if s.Role == model.RoleTaskReviewer && task != nil {
 			if it := p.rs.Items[s.Task]; it != nil && it.BaseTree != "" {
-				opts.Base = it.BaseTree
+				opts.Base, opts.FirstParent = it.BaseTree, false
 			}
 			opts.Paths = lit(task.Files)
 		}
@@ -213,6 +242,25 @@ func (p *pass) writeBrief(a *graph.Action, rec *state.StepRecord, tree string) e
 		s.Report = p.store.ReportPath(s.ID, rec.Attempt)
 	}
 	return nil
+}
+
+// openFindingLines lists the open findings of the earlier records of step,
+// live or archived, as "<id> (<severity>) <path>: <summary>", in ledger
+// order, so a re-review can echo their ids (S17.5).
+func (p *pass) openFindingLines(step string) []string {
+	keys := map[string]bool{step: true}
+	for k, r := range p.rs.Steps {
+		if (k == step || strings.HasPrefix(k, step+state.ArchiveMarker)) && r.Report != "" {
+			keys[r.Report] = true
+		}
+	}
+	var out []string
+	for _, f := range p.rs.Findings {
+		if f.State == state.FindingOpen && keys[f.Report] {
+			out = append(out, fmt.Sprintf("%s (%s) %s: %s", f.ID, f.Severity, f.Path, f.Summary))
+		}
+	}
+	return out
 }
 
 // searchSection is the brief section that tells an agent whether it may start
@@ -276,7 +324,7 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 			reportPath = p.store.ReportPath(rec.ID, rec.Attempt)
 		}
 		reportPath, _ = filepath.Abs(reportPath)
-		if rep, err = report.ParseFile(reportPath); err != nil {
+		if rep, err = report.ParseFileFor(reportPath, rec.Role, rec.Statuses); err != nil {
 			return err
 		}
 		if err := report.Validate(rep, rec.Role, rec.Statuses); err != nil {
@@ -286,12 +334,22 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 			return fmt.Errorf("status %s does not match report status %s", status, rep.Status)
 		}
 		status = rep.Status
+		if stepID == graph.PlanReviewStep && status == model.StatusFixed {
+			if err := p.checkPlanFix(rec); err != nil {
+				return err
+			}
+		}
 	} else {
 		if status == "" {
 			return fmt.Errorf("step %s needs a status (%s)", stepID, statusList(rec.Statuses))
 		}
 		if len(rec.Statuses) > 0 && !slices.Contains(rec.Statuses, status) {
 			return fmt.Errorf("status %s not allowed for %s (allowed: %s)", status, stepID, statusList(rec.Statuses))
+		}
+		if stepID == "finish" && status == model.StatusMerged {
+			if err := p.checkOpenMinors(); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -513,21 +571,24 @@ func statusList(ss []model.Status) string {
 	return strings.Join(out, " ")
 }
 
+// answerInfo is a checked answer: the answer file, the question of the
+// step's current attempt (nil for a note-only answer) and the chosen action.
 type answerInfo struct {
-	file string
-	q    *ask.Question
-	a    *ask.Answer
+	file   string
+	q      *ask.Question
+	a      *ask.Answer
+	action string
 }
 
 // checkAnswer validates the answer file of a human step before any write.
+// Only a question recorded during the step's current attempt counts (F39).
+// A step with no question and no actions takes an answer with only a note
+// (G66).
 func (p *pass) checkAnswer(rec *state.StepRecord, file string) (*answerInfo, error) {
 	if file == "" {
 		return nil, fmt.Errorf("human step %s needs --file (the answer file)", rec.ID)
 	}
-	if rec.Question == "" {
-		return nil, fmt.Errorf("human step %s has no question (ask with spindle ask --step %s)", rec.ID, rec.ID)
-	}
-	q, err := ask.ParseFile(rec.Question)
+	qpath, err := p.questionOf(rec)
 	if err != nil {
 		return nil, err
 	}
@@ -535,10 +596,95 @@ func (p *pass) checkAnswer(rec *state.StepRecord, file string) (*answerInfo, err
 	if err != nil {
 		return nil, err
 	}
+	if qpath == "" {
+		if len(rec.Actions) > 0 || a.Choice != nil {
+			return nil, fmt.Errorf("human step %s has no question (ask with spindle ask --step %s)", rec.ID, rec.ID)
+		}
+		// An open answer: CheckAnswer on a question with no options wants a
+		// note and no choice.
+		if err := ask.CheckAnswer(&ask.Question{}, a); err != nil {
+			return nil, err
+		}
+		return &answerInfo{file: file, a: a}, nil
+	}
+	q, err := ask.ParseFile(qpath)
+	if err != nil {
+		return nil, err
+	}
 	if err := ask.CheckAnswer(q, a); err != nil {
 		return nil, err
 	}
-	return &answerInfo{file: file, q: q, a: a}, nil
+	choice := 0
+	if a.Choice != nil {
+		choice = *a.Choice
+	}
+	action, err := answerAction(rec, q, choice, a.Accept)
+	if err != nil {
+		return nil, err
+	}
+	return &answerInfo{file: file, q: q, a: a, action: action}, nil
+}
+
+// questionOf returns the question file of rec's current attempt, or "" when
+// rec names none or names one recorded for an earlier attempt of the same
+// step id (F39): the engine question of another attempt, or a file an
+// earlier attempt's record names when no question was asked for the step
+// since this attempt started.
+func (p *pass) questionOf(rec *state.StepRecord) (string, error) {
+	q := rec.Question
+	if q == "" || q == p.store.QuestionPath(state.FileName(rec.ID, rec.Attempt)) {
+		return q, nil
+	}
+	earlier := false
+	for k, r := range p.rs.Steps {
+		if r == rec || (k != rec.ID && !strings.HasPrefix(k, rec.ID+state.ArchiveMarker)) || r.Attempt >= rec.Attempt {
+			continue
+		}
+		if r.Question == q || q == p.store.QuestionPath(state.FileName(rec.ID, r.Attempt)) {
+			earlier = true
+			break
+		}
+	}
+	for k := 1; k < rec.Attempt && !earlier; k++ {
+		earlier = q == p.store.QuestionPath(state.FileName(rec.ID, k))
+	}
+	if !earlier {
+		return q, nil
+	}
+	evs, err := p.store.ReadLedger()
+	if err != nil {
+		return "", err
+	}
+	for _, ev := range evs {
+		if ev.Kind == state.KindQuestion && ev.Step == rec.ID && !ev.Time.Before(rec.Started) {
+			return q, nil
+		}
+	}
+	return "", nil
+}
+
+// answerAction returns the action an answer chooses for a human step with
+// Actions (S17.5, D16): the chosen option's action, which must be one of
+// rec.Actions; else, with accept = true, stop when the step offers it. A
+// step with actions refuses any other answer. A step with no actions takes
+// any answer and has no action.
+func answerAction(rec *state.StepRecord, q *ask.Question, choice int, accept bool) (string, error) {
+	if len(rec.Actions) == 0 {
+		return "", nil
+	}
+	refused := fmt.Errorf("answer needs an option with an action: %s", strings.Join(rec.Actions, ", "))
+	if q != nil && choice >= 1 && choice <= len(q.Options) {
+		if act := q.Options[choice-1].Action; act != "" {
+			if !slices.Contains(rec.Actions, act) {
+				return "", refused
+			}
+			return act, nil
+		}
+	}
+	if accept && slices.Contains(rec.Actions, graph.ActionStop) {
+		return graph.ActionStop, nil
+	}
+	return "", refused
 }
 
 func (p *pass) recordAnswer(rec *state.StepRecord, ai *answerInfo) error {
@@ -554,7 +700,11 @@ func (p *pass) recordAnswer(rec *state.StepRecord, ai *answerInfo) error {
 		return err
 	}
 	rec.Report = dst
-	rec.Accept = ai.a.Accept
+	// On a step with actions the action decides; stop is today's accept.
+	rec.Action, rec.Accept = ai.action, ai.a.Accept
+	if len(rec.Actions) > 0 {
+		rec.Accept = ai.action == graph.ActionStop
+	}
 	text := "open"
 	if ai.a.Choice != nil {
 		text = ai.q.Options[*ai.a.Choice-1].Label
@@ -563,8 +713,62 @@ func (p *pass) recordAnswer(rec *state.StepRecord, ai *answerInfo) error {
 		text += " — " + n
 	}
 	p.rs.Answers[rec.ID] = text
-	p.ledger(state.LedgerEvent{Kind: state.KindAnswer, Step: rec.ID, Task: rec.Task, Text: ai.q.ID + ": " + text})
+	qid := strings.TrimPrefix(rec.ID, graph.HumanPrefix)
+	if ai.q != nil {
+		qid = ai.q.ID
+	}
+	p.ledger(state.LedgerEvent{Kind: state.KindAnswer, Step: rec.ID, Task: rec.Task, Text: qid + ": " + text})
 	return nil
+}
+
+// checkPlanFix refuses `done plan-review fixed` before anything is written
+// when the plan did not change: no proposed plan of this attempt differs
+// from the adopted plan and the live plan does not either (F45, S17.4). A
+// difference that plan.Classify reads as none (whitespace only, G56) is no
+// change. The adopted plan is the plan at review start: the plan region
+// adopts an earlier edit before the review starts and holds every edit made
+// while it runs. A proposed plan, or else a live edit, that fails plan check
+// is refused with every problem. A proposed plan wins over a live edit (D10).
+func (p *pass) checkPlanFix(rec *state.StepRecord) error {
+	proposed := p.store.ProposedPlanPath(rec.ID, max(rec.Attempt, 1))
+	for _, path := range []string{proposed, p.rs.PlanPath} {
+		h, err := planHash(path)
+		if err != nil || h == p.rs.PlanHash {
+			continue
+		}
+		pl, errs := p.parsePlan(path)
+		if len(errs) > 0 {
+			return fmt.Errorf("%s: %w", path, errJoin(errs))
+		}
+		if !p.adoptedKnown() || plan.Classify(p.plan, pl).Kind != plan.ChangeNone {
+			return nil
+		}
+	}
+	return fmt.Errorf("plan review reported fixed but the plan did not change: write %s, then run done again", proposed)
+}
+
+// adoptedKnown reports that the loaded plan is the adopted text: its hash is
+// the adopted hash (S17.8: an unknown adopted text counts every difference
+// as a change).
+func (p *pass) adoptedKnown() bool {
+	_, b, err := p.adoptedPlan()
+	return err == nil && p.plan != nil && hashText(b) == p.rs.PlanHash
+}
+
+// checkOpenMinors refuses `done finish merged` while the finding ledger
+// holds an open minor, naming each id and report (F42, I10). Accepted and
+// fixed minors do not count; `abandoned` is never refused.
+func (p *pass) checkOpenMinors() error {
+	var open []string
+	for _, f := range p.rs.Findings {
+		if f.State == state.FindingOpen && f.Severity == string(report.SeverityMinor) {
+			open = append(open, f.ID+" ("+f.Report+")")
+		}
+	}
+	if len(open) == 0 {
+		return nil
+	}
+	return fmt.Errorf("finish merged refused: open minor findings: %s; fix them in a wave or accept them through human/fix-waves", strings.Join(open, ", "))
 }
 
 // checkReplanPlan parses and validates the plan a replan hands over, before
@@ -695,10 +899,10 @@ func (p *pass) archivedRunningPlanReview() bool {
 	return p.rs.StalePlanReview && r != nil && r.State == state.StepStale
 }
 
-// plainPathsFree reports that neither the brief nor the report of attempt 1
-// of step exists under its plain name.
+// plainPathsFree reports that neither the brief, the report nor the proposed
+// plan of attempt 1 of step exists under its plain name.
 func (p *pass) plainPathsFree(step string) bool {
-	for _, path := range []string{p.store.BriefPath(step, 1), p.store.ReportPath(step, 1)} {
+	for _, path := range []string{p.store.BriefPath(step, 1), p.store.ReportPath(step, 1), p.store.ProposedPlanPath(step, 1)} {
 		if _, err := os.Lstat(path); err == nil {
 			return false
 		}
@@ -707,9 +911,11 @@ func (p *pass) plainPathsFree(step string) bool {
 }
 
 // recordDispatch copies the dispatch facts the step was emitted with onto
-// its record, so a reprint shows the same effort, advisor and resume.
+// its record, so a reprint shows the same effort, advisor and resume, and a
+// human step's record carries the answer actions it accepts.
 func recordDispatch(rec *state.StepRecord, s model.Step) {
 	rec.Effort, rec.Advisor, rec.Resume = s.Effort, s.Advisor, s.Resume
+	rec.Actions = slices.Clone(s.Actions)
 }
 
 // finishRun ends the run: summary, stop alive jobs, sweep every leftover.
@@ -759,6 +965,8 @@ func (p *pass) writeSummary(end time.Time) error {
 				s.Friction = append(s.Friction, ev.Step+": "+ev.Text)
 			}
 		}
+		// The time spent per main phase (G62).
+		s.Phases = phaseSummary(evs, end)
 	}
 	entries, _, _ := metrics.ReadAll(p.root)
 	for _, e := range entries {

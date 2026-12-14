@@ -731,7 +731,7 @@ func (w *World) markRunning(d *graph.Decision) {
 		}
 		rec := &state.StepRecord{ID: s.ID, Kind: s.Kind, Role: s.Role, Task: s.Task, State: state.StepRunning,
 			Statuses: s.Statuses, Model: s.Model, Started: w.stamp(), Deadline: s.Deadline,
-			Reason: s.Reason, BaseTree: tree, Attempt: 1, Inputs: a.Inputs}
+			Reason: s.Reason, BaseTree: tree, Attempt: 1, Inputs: a.Inputs, Actions: slices.Clone(s.Actions)}
 		if live != nil && len(rec.Inputs) == 0 && !graph.IsFinalReview(s.ID) {
 			rec.Inputs = live.Inputs
 		}
@@ -820,6 +820,16 @@ func (w *World) Finish(s model.Step, o Outcome) error {
 	if strings.HasPrefix(s.ID, "human/") {
 		rec.Report = "answers/" + state.FileName(rec.ID, rec.Attempt) + ".md"
 		rec.Accept = o.Accept
+		if len(rec.Actions) > 0 {
+			// As the engine's fuzz backend answers: stop when the outcome
+			// accepts and the step offers stop, else the first action; only
+			// stop accepts (S17.5).
+			rec.Action = rec.Actions[0]
+			if o.Accept && slices.Contains(rec.Actions, graph.ActionStop) {
+				rec.Action = graph.ActionStop
+			}
+			rec.Accept = rec.Action == graph.ActionStop
+		}
 		w.run.Answers[rec.ID] = "open"
 	}
 	w.finishRecord(rec, rep)

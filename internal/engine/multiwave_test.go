@@ -163,7 +163,9 @@ func TestRetriedBlockedWaveCommitsAgain(t *testing.T) {
 	dir := t.TempDir()
 	q := filepath.Join(dir, "q.toml")
 	ans := filepath.Join(dir, "ans.md")
-	if err := os.WriteFile(q, []byte(validQuestion("fix-waves")), 0o644); err != nil {
+	// The options carry the step's actions: a red gate is among the causes,
+	// so wave comes first and abandon second (D17).
+	if err := os.WriteFile(q, []byte(actionQuestion("fix-waves", graph.ActionWave, graph.ActionAbandon)), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(ans, []byte("+++\nchoice = 1\n+++\n"), 0o644); err != nil {
