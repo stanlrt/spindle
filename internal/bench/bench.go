@@ -16,6 +16,7 @@ import (
 
 	"github.com/stanlrt/spindle/internal/cli"
 	"github.com/stanlrt/spindle/internal/gitx"
+	"github.com/stanlrt/spindle/internal/graph"
 	"github.com/stanlrt/spindle/internal/metrics"
 	"github.com/stanlrt/spindle/internal/model"
 )
@@ -128,7 +129,7 @@ func Summarize(entries []metrics.Entry, selector string) (Summary, error) {
 			tierSeen[k] = true
 			lastTier[k] = e.Tier
 		}
-		if e.Status == model.StatusNeedsHuman || strings.HasPrefix(e.Step, "human/") {
+		if e.Status == model.StatusNeedsHuman || graph.IsHumanStep(e.Step) {
 			s.NeedsHuman++
 		}
 
