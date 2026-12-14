@@ -17,6 +17,7 @@ import (
 	"github.com/stanlrt/spindle/internal/jobs"
 	"github.com/stanlrt/spindle/internal/metrics"
 	"github.com/stanlrt/spindle/internal/model"
+	"github.com/stanlrt/spindle/internal/pathclass"
 	"github.com/stanlrt/spindle/internal/plan"
 	"github.com/stanlrt/spindle/internal/report"
 	"github.com/stanlrt/spindle/internal/review"
@@ -232,9 +233,23 @@ func (p *pass) writeBrief(a *graph.Action, rec *state.StepRecord, tree string) e
 		model.RoleUIVision, model.RolePlanConsultant, model.RoleController:
 		// No review package for these roles.
 	}
-	if graph.IsWriter(s.Role) && task != nil && task.Test != "" {
-		parts = append(parts, "## Run\n\n"+graph.RunLine(s.ID, p.cfg.Commands.ShellArgv(runtime.GOOS), task.Test)+
-			"\n\nCopy this line; never type a step id.")
+	if graph.IsWriter(s.Role) {
+		cmds, err := p.runCommands(s, rec, tree)
+		if err != nil {
+			return err
+		}
+		if len(cmds) > 0 {
+			shell := p.cfg.Commands.ShellArgv(runtime.GOOS)
+			lines := make([]string, len(cmds))
+			for i, c := range cmds {
+				lines[i] = graph.RunLine(s.ID, shell, c)
+			}
+			tail := "Copy this line; never type a step id."
+			if len(lines) > 1 {
+				tail = "Copy these lines; never type a step id."
+			}
+			parts = append(parts, "## Run\n\n"+strings.Join(lines, "\n")+"\n\n"+tail)
+		}
 	}
 	path := p.store.BriefPath(s.ID, rec.Attempt)
 	if err := os.WriteFile(path, []byte(strings.Join(parts, "\n\n")+"\n"), 0o644); err != nil {
@@ -245,6 +260,36 @@ func (p *pass) writeBrief(a *graph.Action, rec *state.StepRecord, tree string) e
 		s.Report = p.store.ReportPath(s.ID, rec.Attempt)
 	}
 	return nil
+}
+
+// runCommands lists the commands the Run section of a writer brief offers,
+// each run under the writer's own step id (R12). A final fix wave gets the
+// command of every gate that applies to the branch at tree, in walker.gates
+// order; a parent fix gets the command its parent check runs over the fix's
+// scope, or none when the parent has no integration test; a leaf writer gets
+// its test.
+func (p *pass) runCommands(s *model.Step, rec *state.StepRecord, tree string) ([]string, error) {
+	task := p.leaf(s.Task)
+	switch {
+	case graph.IsFinalFix(s.ID):
+		names, err := p.repo.DiffNames(p.ctx, p.rs.BaseCommit, tree)
+		if err != nil {
+			return nil, err
+		}
+		var out []string
+		for _, g := range graph.BranchGates(p.cfg, pathclass.Classify(p.cfg.Classes, names)) {
+			out = append(out, g.Cmd)
+		}
+		return out, nil
+	case strings.HasPrefix(s.ID, graph.ParentPrefix):
+		if task == nil || task.IntegrationTest == "" {
+			return nil, nil
+		}
+		return []string{graph.ParentCheckCmd(p.cfg, task, rec.Scope)}, nil
+	case task != nil && task.Test != "":
+		return []string{task.Test}, nil
+	}
+	return nil, nil
 }
 
 // openFindingLines lists the open findings of the earlier records of step,
