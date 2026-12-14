@@ -11,13 +11,14 @@ import (
 
 func TestParseFileErrors(t *testing.T) {
 	tests := []struct {
-		file string
-		want string
+		file     string
+		want     string
+		skeleton bool // a front matter error prints the writer skeleton (F53)
 	}{
-		{"missing-front-matter.md", "testdata/missing-front-matter.md:1: missing front matter (first line must be +++)"},
-		{"unterminated.md", "testdata/unterminated.md:1: unterminated front matter (no closing +++)"},
-		{"unknown-key.md", "testdata/unknown-key.md:3: unknown key bogus"},
-		{"missing-status.md", "testdata/missing-status.md:1: missing status"},
+		{"missing-front-matter.md", "testdata/missing-front-matter.md:1: missing front matter (first line must be +++)", true},
+		{"unterminated.md", "testdata/unterminated.md:1: unterminated front matter (no closing +++)", true},
+		{"unknown-key.md", "testdata/unknown-key.md:3: unknown key bogus", false},
+		{"missing-status.md", "testdata/missing-status.md:1: missing status", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.file, func(t *testing.T) {
@@ -25,9 +26,15 @@ func TestParseFileErrors(t *testing.T) {
 			if err == nil {
 				t.Fatalf("ParseFile(%s) = nil error, want %q", tt.file, tt.want)
 			}
-			// The unknown-key and missing-status errors carry no skeleton.
-			if got := err.Error(); got != tt.want && !strings.HasPrefix(got, tt.want+"\nexpected front matter:\n") {
-				t.Errorf("error = %q, want %q (+ skeleton)", got, tt.want)
+			got := err.Error()
+			if !tt.skeleton {
+				if got != tt.want {
+					t.Errorf("error = %q, want exactly %q", got, tt.want)
+				}
+				return
+			}
+			if !strings.HasPrefix(got, tt.want+"\nexpected front matter:\n") {
+				t.Errorf("error = %q, want %q followed by the skeleton", got, tt.want)
 			}
 		})
 	}
@@ -284,9 +291,9 @@ func TestValidateErrors(t *testing.T) {
 			if err == nil {
 				t.Fatalf("Validate = nil, want %q", tt.want)
 			}
-			// The unknown-key and missing-status errors carry no skeleton.
-			if got := err.Error(); got != tt.want && !strings.HasPrefix(got, tt.want+"\nexpected front matter:\n") {
-				t.Errorf("error = %q, want %q (+ skeleton)", got, tt.want)
+			// Validate adds no skeleton: the error is exact.
+			if got := err.Error(); got != tt.want {
+				t.Errorf("error = %q, want %q", got, tt.want)
 			}
 		})
 	}
@@ -398,7 +405,6 @@ func TestFrontMatterErrorFallbackHasOneTomlPrefix(t *testing.T) {
 		t.Errorf("got %q, want %q", got, want)
 	}
 }
-
 
 func TestSkeletonWriter(t *testing.T) {
 	writerStatuses := []model.Status{model.StatusDone, model.StatusDoneWithConcerns, model.StatusBlockedContext}

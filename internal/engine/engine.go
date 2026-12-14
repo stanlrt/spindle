@@ -266,13 +266,12 @@ func (p *pass) stamp() time.Time {
 	return t
 }
 
-// warn prints a warning to Options.Warn, or to stderr when it is nil.
+// warn prints a warning to Options.Warn; a nil Warn discards it (Options).
 func (p *pass) warn(format string, args ...any) {
-	w := p.o.Warn
-	if w == nil {
-		w = os.Stderr
+	if p.o.Warn == nil {
+		return
 	}
-	fmt.Fprintf(w, "spindle: warning: "+format+"\n", args...)
+	fmt.Fprintf(p.o.Warn, "spindle: warning: "+format+"\n", args...)
 }
 
 func (p *pass) save() error {
@@ -660,6 +659,11 @@ func (p *pass) collect(all []jobs.Job) error {
 // records its metrics.
 func (p *pass) finishRecord(rec *state.StepRecord, rep *report.Report) {
 	p.rs.Steps[rec.ID] = rec
+	// A new done record fires step-done whatever its end time: a frozen clock
+	// can give a re-run the end time of the record it replaces.
+	if c := p.rs.Chart; c != nil {
+		delete(c.Seen.Done, rec.ID)
+	}
 	var files []string
 	if graph.IsTaskStep(rec.ID) {
 		if t := p.leaf(rec.Task); t != nil {

@@ -781,7 +781,7 @@ func worldReportPath(step string, attempt int) string {
 // step needs a running record, which ends done.
 func (w *World) Finish(s model.Step, o Outcome) error {
 	w.tick()
-	if _, ok := TaskReplanID(s.ID); ok {
+	if _, ok := graph.TaskReplanID(s.ID); ok {
 		return fmt.Errorf("%w: %s", ErrUnsupported, s.ID)
 	}
 	if s.Kind == model.StepKindCommand {

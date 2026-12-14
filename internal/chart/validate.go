@@ -49,6 +49,16 @@ func Validate[C any](s Spec[C]) []error {
 			hasChild[st.Parent] = true
 		}
 	}
+	// The kernel's activity order, conflict order and the In() walks rely on
+	// a parent being listed before its children.
+	listed := map[string]int{}
+	for i, st := range s.States {
+		if st.ID != "" {
+			if _, dup := listed[st.ID]; !dup {
+				listed[st.ID] = i
+			}
+		}
+	}
 
 	for _, st := range s.States {
 		if st.ID == "" {
@@ -61,6 +71,9 @@ func Validate[C any](s Spec[C]) []error {
 				add("state %s: unknown parent %s", st.ID, st.Parent)
 			case p.Kind != Compound && p.Kind != Parallel:
 				add("state %s: parent %s is %s, not compound or parallel", st.ID, st.Parent, p.Kind)
+			}
+			if pi, ok := listed[st.Parent]; ok && pi > listed[st.ID] {
+				add("state %s is listed before its parent %s", st.ID, st.Parent)
 			}
 		}
 		if st.Kind == Parallel && !hasChild[st.ID] {

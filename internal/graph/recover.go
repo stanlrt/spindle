@@ -12,15 +12,13 @@ import (
 	"github.com/stanlrt/spindle/internal/state"
 )
 
-func init() { recoverChart = Recover }
-
 // legacyMinorSummary is the summary of a finding entry recovery creates for a
 // report that MinorFindings lists in a run without a finding ledger.
 const legacyMinorSummary = "open minor finding recorded before the finding ledger"
 
 // Recover rebuilds the chart of a run that has none (a schema-1 run, or
 // records a test edited by hand; S17.8, D6, D29). It derives each region's
-// state from the records with the rules of today's rule chain, and it is the
+// state from the records with the rules of the run chart, and it is the
 // only code that still derives state from records:
 //
 //   - item phases: PhaseOf per leaf, except that a leaf whose ladder or round
@@ -29,7 +27,7 @@ const legacyMinorSummary = "open minor finding recorded before the finding ledge
 //     parent's fix records (plus the round to run while fixing waits for its
 //     next fix). Both overwrite a stored phase, since Apply and ApplyParent
 //     store phases while the run has no chart;
-//   - main: the first unmet step of today's chain (recoverMain);
+//   - main: the first unmet step of the chain (recoverMain);
 //   - plan, planfile, plancommit and liveness by their guards (recoverPlan);
 //   - Seen: every done record and the running replan steps, so no old record
 //     fires step-done or edit-step-started; Review.Round = PlanReviews;
@@ -168,7 +166,7 @@ func parentRounds(run *state.RunState, id model.TaskID, phase string) int {
 // (implementing and fixing), and a failed code check or review with no fix
 // round left. PhaseOf reports the writer phase or fixing for those; the
 // stored counters already hold Apply's changes, so the caps are read as
-// today's noRung() and fixRound() read them.
+// the noRung() and the fix-round rule read them.
 func recoverLeafPhase(c *runCtx, id model.TaskID, t *plan.Task) ItemPhase {
 	run := c.in.Run
 	ph := PhaseOf(run, id)
@@ -226,17 +224,17 @@ func recoverLegacyMinors(run *state.RunState) {
 	}
 }
 
-// recoverMain returns the main leaf of today's rule chain: the first unmet
+// recoverMain returns the main leaf of the run chart: the first unmet
 // step of size check, plan review, batches and tasks, then the final stage.
 func recoverMain(c *runCtx) string {
 	switch {
-	case c.isDone(stepFinish):
+	case c.isDone(StepFinish):
 		return stateMainFinished
 	case !recoverSizeOK(c):
 		return stateMainPlanningChecking
 	case !recoverPlanPassed(c):
 		return stateMainPlanningReviewing
-	case !c.isDone(stepBatches):
+	case !c.isDone(StepBatches):
 		return stateMainPlanningScheduling
 	case !recoverTopDone(c):
 		return stateMainExecuting
@@ -244,12 +242,12 @@ func recoverMain(c *runCtx) string {
 	return recoverFinal(c)
 }
 
-// recoverSizeOK is today's size-check rule: the size check is done and no
+// recoverSizeOK is the size-check rule: the size check is done and no
 // leaf of the plan fails its verdict (in quick mode, the quick verdict of a
 // plan with leaves).
 func recoverSizeOK(c *runCtx) bool {
 	in := c.in
-	if !c.isDone(stepSizeCheck) {
+	if !c.isDone(StepSizeCheck) {
 		return false
 	}
 	if c.quick {
@@ -264,7 +262,7 @@ func recoverSizeOK(c *runCtx) bool {
 	return true
 }
 
-// recoverPlanPassed is today's finished plan review: it passed, it fixed the
+// recoverPlanPassed is the finished plan review: it passed, it fixed the
 // plan in its second round, or a human answered after it asked for one.
 func recoverPlanPassed(c *runCtx) bool {
 	r := c.rec(PlanReviewStep)
@@ -304,11 +302,11 @@ func recoverTopDone(c *runCtx) bool {
 	return true
 }
 
-// recoverFinal maps today's final stage to a main leaf:
+// recoverFinal maps the final stage to a main leaf:
 //
 //   - the next wave runs: final.fixing;
 //   - a final review is not current: final.reviewing;
-//   - open findings: the escalation of today's wave() (the ceiling without a
+//   - open findings: the escalation of the wave rule (the ceiling without a
 //     later answer, or a last wave that ended not done without an answer
 //     after it) is final.escalated while human/fix-waves is asked, and
 //     final.reviewing while it is not yet (the settle enters escalated by a
@@ -363,7 +361,7 @@ func recoverFinal(c *runCtx) string {
 	return stateMainFinishingReady
 }
 
-// recoverWave places main for a due wave as today's wave() decides it; from
+// recoverWave places main for a due wave as the wave rule decides it; from
 // is the state whose rows start the wave or escalate.
 func recoverWave(c *runCtx, fixEnd time.Time, from string) string {
 	run := c.in.Run
@@ -396,7 +394,7 @@ func recoverWave(c *runCtx, fixEnd time.Time, from string) string {
 // is unreviewed (the settle starts episode 1 once main reaches
 // planning.reviewing); a review that asked for a human, not yet answered, is
 // reviewing.human; else reviewing.agent. Episode is 1 once a plan-review
-// record exists; Round is PlanReviews, today's run-wide count.
+// record exists; Round is PlanReviews, the run-wide count.
 func recoverPlan(c *runCtx, finished, replanning bool) (string, state.ReviewEpisode, bool) {
 	r := c.rec(PlanReviewStep)
 	ep := state.ReviewEpisode{Round: c.in.Run.PlanReviews}

@@ -245,14 +245,18 @@ func TestDispatchFactKeepsFirst(t *testing.T) {
 	registerAgent(t)
 	dir, st := newStepRepo(t)
 	path := st.DispatchPath("task-1/implement", 2)
-	runCheck(t, dir, "agent:task-1/implement")
+	if code, msg := runCheck(t, dir, "agent:task-1/implement"); code != 0 || msg != "" {
+		t.Fatalf("first dispatch: code %d msg %q", code, msg)
+	}
 	first := readFact(t, path)
 	first["dispatched"] = "2020-01-02T03:04:05Z"
 	raw, _ := json.Marshal(first)
 	if err := os.WriteFile(path, raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	runCheck(t, dir, "agent:task-1/implement")
+	if code, msg := runCheck(t, dir, "agent:task-1/implement"); code != 0 || msg != "" {
+		t.Fatalf("second dispatch: code %d msg %q", code, msg)
+	}
 	if got := readFact(t, path)["dispatched"]; got != "2020-01-02T03:04:05Z" {
 		t.Errorf("dispatched = %q, want the first time kept", got)
 	}
@@ -268,5 +272,34 @@ func TestDispatchFactNoRun(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, ".spindle")); !os.IsNotExist(err) {
 		t.Errorf(".spindle created: %v", err)
+	}
+}
+
+// A dispatch temp file a cut-short write left behind is swept by the next
+// dispatch write; a fresh one, which may be a write in progress, stays.
+func TestDispatchSweepsStaleTemps(t *testing.T) {
+	registerAgent(t)
+	dir, st := newStepRepo(t)
+	path := st.DispatchPath("task-1/implement", 2)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(filepath.Dir(path), ".dispatch-stale")
+	fresh := filepath.Join(filepath.Dir(path), ".dispatch-fresh")
+	for _, p := range []string{stale, fresh} {
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(stale, old, old); err != nil {
+		t.Fatal(err)
+	}
+	runCheck(t, dir, "agent:task-1/implement")
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Errorf("stale temp kept: %v", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Errorf("fresh temp removed: %v", err)
 	}
 }

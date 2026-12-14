@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/stanlrt/spindle/internal/model"
-	"github.com/stanlrt/spindle/internal/plan"
 	"github.com/stanlrt/spindle/internal/state"
 )
 
@@ -13,7 +12,7 @@ import (
 // as the run chart configuration.
 func writerCtx(in Input, cfg ...string) *runCtx {
 	return &runCtx{walker: &walker{in: in, seen: map[string]bool{}, files: allFiles(in.Plan),
-		quick: in.Run.Mode == "quick", phase: RunTasks}, chart: &state.ChartState{Config: cfg}}
+		quick: in.Run.Mode == "quick"}, chart: &state.ChartState{Config: cfg}}
 }
 
 // rawIDs lists the ids of as in emission order.
@@ -402,28 +401,15 @@ func TestDispatchOrderHeldDispatchStaysGated(t *testing.T) {
 
 // TestWriterActivityKeptReplanRunsChecks: a replan that kept the plan sends
 // a leaf with a finished writer back to pending; it dispatches and the
-// checking phase's activity emits its checks, as leaf() calls checks().
+// checking phase's activity emits its checks.
 func TestWriterActivityKeptReplanRunsChecks(t *testing.T) {
-	prev, had := itemActivities[PhaseChecking]
-	t.Cleanup(func() {
-		if had {
-			itemActivities[PhaseChecking] = prev
-		} else {
-			delete(itemActivities, PhaseChecking)
-		}
-	})
-	var called []model.TaskID
-	itemActivities[PhaseChecking] = func(c *runCtx, id model.TaskID, _ *plan.Task) {
-		called = append(called, id)
-		c.wait("checks of task-" + string(id))
-	}
 	in := baseInput()
 	setItem(&in, "1", state.ItemState{Phase: string(PhasePending)})
 	put(&in, rec("task-1/implement", model.StatusDone, 5), rec("task-1/replan", model.StatusReplanned, 6))
 	c := writerCtx(in, stateMainExecuting)
 	c.schedule()
-	if !slices.Equal(called, []model.TaskID{"1"}) || !slices.Equal(c.waiting, []string{"checks of task-1"}) {
-		t.Fatalf("check activity calls = %v, waiting = %v", called, c.waiting)
+	if got := rawIDs(c.ready); !slices.Equal(got, []string{"task-1/code-check"}) {
+		t.Fatalf("ready = %v, want the code check (waiting %v)", got, c.waiting)
 	}
 	if got := storedPhase(in, "1"); got != PhaseImplementing {
 		t.Errorf("phase = %q, want implementing", got)
@@ -469,5 +455,24 @@ func TestReplannedLeafWaitsForPlanReview(t *testing.T) {
 	}
 	if got := storedPhase(in, "1"); got != PhaseImplementing {
 		t.Errorf("approved: phase of 1 = %q, want implementing", got)
+	}
+}
+
+// A kernel error from a condition event reaches the ledger as a note:
+// a stored phase the item chart does not know makes the step fail.
+func TestFireItemEventKeepsKernelNote(t *testing.T) {
+	in := baseInput()
+	in.Plan = mkPlan(leaf("1", "a.go"))
+	setItem(&in, "1", state.ItemState{Phase: "bogus"})
+	c := writerCtx(in, stateMainExecuting)
+	c.fireItemEvent("1", in.Plan.Tasks["1"], EvStepLost, itemFacts{})
+	var notes []string
+	for _, e := range c.effects {
+		if e.Kind == RunEffectLedger && e.Event.Kind == state.KindNote {
+			notes = append(notes, e.Event.Text)
+		}
+	}
+	if len(notes) != 1 || notes[0] == "" {
+		t.Fatalf("note effects = %v, want the kernel error", notes)
 	}
 }

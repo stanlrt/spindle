@@ -305,7 +305,7 @@ func (ld *loader) applyData(idx int, name string, data []byte) error {
 		return fmt.Errorf("%s: %w", name, err)
 	}
 	for _, k := range md.Undecoded() {
-		if !slices.Contains(ignoredKeys, k.String()) {
+		if _, ok := ignoredKeys[k.String()]; !ok {
 			return fmt.Errorf("%s: unknown key %s", name, k.String())
 		}
 	}
@@ -315,9 +315,10 @@ func (ld *loader) applyData(idx int, name string, data []byte) error {
 	return nil
 }
 
-// ignoredKeys are retired keys whose meaning changed: a layer that sets one
-// loads, the value does not carry, and apply warns once per layer.
-var ignoredKeys = []string{"thresholds.max_fix_waves"}
+// ignoredKeys maps each retired key whose meaning changed to the key that
+// replaces it: a layer that sets one loads, the value does not carry, and
+// apply warns once per layer, naming the replacement.
+var ignoredKeys = map[string]string{"thresholds.max_fix_waves": "thresholds.fix_wave_ceiling"}
 
 // pick copies src into dst when the layer set the key path.
 func pick[T any](md *toml.MetaData, dst *T, src T, key ...string) {
@@ -367,8 +368,10 @@ func (ld *loader) apply(idx int, name string, l *layer, md *toml.MetaData) error
 		return err
 	}
 
-	if md.IsDefined("thresholds", "max_fix_waves") {
-		c.Warnings = append(c.Warnings, fmt.Sprintf("%s: thresholds.max_fix_waves is ignored; use thresholds.fix_wave_ceiling (its meaning changed; the value does not carry)", name))
+	for _, key := range slices.Sorted(maps.Keys(ignoredKeys)) {
+		if md.IsDefined(strings.Split(key, ".")...) {
+			c.Warnings = append(c.Warnings, fmt.Sprintf("%s: %s is ignored; use %s (its meaning changed; the value does not carry)", name, key, ignoredKeys[key]))
+		}
 	}
 	pick(md, &c.Thresholds.MaxFiles, l.Thresholds.MaxFiles, "thresholds", "max_files")
 	pick(md, &c.Thresholds.MaxModules, l.Thresholds.MaxModules, "thresholds", "max_modules")

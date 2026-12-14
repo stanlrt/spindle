@@ -66,7 +66,7 @@ func TestAskActionsLint(t *testing.T) {
 	if _, rs := e.rs(); rs.Steps[graph.HumanFixWavesStep].Question == "" {
 		t.Error("the question was not recorded")
 	}
-	// A step without actions keeps today's rules: any valid question.
+	// A step without actions accepts any valid question.
 	e2 := humanStepWithActions(t, "human/which-db")
 	if _, err := Ask(context.Background(), e2.root, e2.write("q.toml", validQuestion("which-db")),
 		AskOpts{Step: "human/which-db"}, e2.opts()); err != nil {

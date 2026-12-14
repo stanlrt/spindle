@@ -24,6 +24,7 @@ func TestShellCall(t *testing.T) {
 			shellcheck.Call{Command: "tail -f log", Watcher: true, Subagent: true, AgentKnown: true}, true},
 		{"monitor ws subagent", `{"tool_name":"Monitor","agent_id":"a1","tool_input":{"ws":{"url":"wss://x"}}}`,
 			shellcheck.Call{Watcher: true, Subagent: true, AgentKnown: true}, true},
+		{"agent call is no shell call", `{"tool_name":"Agent","tool_input":{"prompt":"task-5.5/implement"}}`, shellcheck.Call{}, false},
 		{"other tool", `{"tool_name":"Read","tool_input":{"command":"ls"}}`, shellcheck.Call{}, false},
 		{"no command", `{"tool_name":"Bash","tool_input":{}}`, shellcheck.Call{}, false},
 		{"not json", `not json`, shellcheck.Call{}, false},

@@ -196,7 +196,7 @@ func (c *applyCtx) step(ev string) {
 }
 
 // flatItemChart is ItemChart without its root: the phases are top-level
-// states, so the diagram draws them unnested, as before the kernel.
+// states, so the diagram draws them unnested.
 func flatItemChart() chart.Spec[*applyCtx] {
 	s := ItemChart
 	s.States = nil

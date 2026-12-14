@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/stanlrt/spindle/internal/config"
+	"github.com/stanlrt/spindle/internal/graph"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/plan"
 	"github.com/stanlrt/spindle/internal/report"
@@ -228,6 +229,11 @@ func (d *Driver) Outcome(s model.Step, p *plan.Plan) Outcome {
 	case model.StepKindHuman:
 		o.Status = d.pickStatus(s, []choice[model.Status]{{model.StatusAnswered, 1}})
 		o.Accept = !d.src.Chance(20)
+		// An accepting answer to a question that offers stop is the S17.10
+		// stop path: the World and the engine both take it.
+		if o.Accept && slices.Contains(s.Actions, graph.ActionStop) {
+			d.Note(FeatFixWavesStop)
+		}
 	case model.StepKindControl:
 		o.Status = d.pickStatus(s, controlRow)
 		// A stopped chase may leave partial edits, but only of a writer
@@ -278,7 +284,7 @@ func (d *Driver) agent(s model.Step, p *plan.Plan) Outcome {
 			d.Note(FeatReplan)
 		}
 	case model.RoleController:
-		if _, ok := TaskReplanID(s.ID); ok {
+		if _, ok := graph.TaskReplanID(s.ID); ok {
 			o.Status = d.pickStatus(s, []choice[model.Status]{{model.StatusReplanned, 1}})
 		} else {
 			o.Status = d.pickStatus(s, []choice[model.Status]{{model.StatusDone, 1}})

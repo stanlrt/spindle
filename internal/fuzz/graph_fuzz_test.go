@@ -156,4 +156,9 @@ func TestGraphProperty(t *testing.T) {
 	hits := Seeds(t, n, limit, MustLoadKnown(t, knownPath), run)
 	t.Logf("phase checks over %d seeds: %d checked, %d skipped (no recovered phase), %d exempt", n, checked, skipped, exempt)
 	t.Logf("feature hits over %d seeds: %v", n, hits)
+	// The World corpus reaches the S17.10 stop path (TestStopPathDiverges was
+	// deleted; TestGraphProperty only logs hits).
+	if hits[FeatFixWavesStop] == 0 {
+		t.Errorf("no seed reaches the stop path (%s)", FeatFixWavesStop)
+	}
 }

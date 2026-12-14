@@ -140,3 +140,11 @@ func TestClassifySymbolTableForms(t *testing.T) {
 		t.Fatalf("fenced text: Kind = %s, want structural", got)
 	}
 }
+
+// A CRLF plan's closing fence closes its block: the carriage return is not
+// part of the fence.
+func TestIsClosingIgnoresCarriageReturn(t *testing.T) {
+	if !isClosing("```\r", "```") || !isClosing("~~~ \t\r", "~~~") {
+		t.Error("a closing fence with a trailing carriage return does not close")
+	}
+}

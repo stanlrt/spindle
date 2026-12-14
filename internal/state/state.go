@@ -169,6 +169,9 @@ type StepRecord struct {
 	Resume  string `json:"resume,omitempty"`
 	// Dispatched is when the harness dispatched the step's agent (S17.8).
 	Dispatched *time.Time `json:"dispatched,omitempty"`
+	// PlanAtStart is the live plan's hash when a plan review started. A live
+	// edit is a fix of that review only when the hash moved since (S17.4).
+	PlanAtStart string `json:"plan_at_start,omitempty"`
 	// Actions are the answer actions a human step offers; Action is the
 	// one its answer chose.
 	Actions []string `json:"actions,omitempty"`
@@ -280,17 +283,29 @@ func (s *Store) Load() (*RunState, error) {
 	if err != nil {
 		return nil, fmt.Errorf("state: load: %w", err)
 	}
+	// The header first: a newer schema may change field types, so its
+	// message must not depend on parsing the whole state.
+	var head struct {
+		ID     string `json:"id"`
+		Schema int    `json:"schema"`
+		Writer string `json:"writer"`
+	}
+	if err := json.Unmarshal(b, &head); err != nil {
+		return nil, fmt.Errorf("state: parse %s: %w", stateFile, err)
+	}
+	schema := head.Schema
+	if schema == 0 {
+		// A state written before the field existed is schema 1.
+		schema = 1
+	}
+	if schema != 1 && schema != Schema {
+		return nil, &SchemaError{Run: head.ID, Got: schema, Want: Schema, Writer: head.Writer}
+	}
 	var rs RunState
 	if err := json.Unmarshal(b, &rs); err != nil {
 		return nil, fmt.Errorf("state: parse %s: %w", stateFile, err)
 	}
-	if rs.Schema == 0 {
-		// A state written before the field existed is schema 1.
-		rs.Schema = 1
-	}
-	if rs.Schema != 1 && rs.Schema != Schema {
-		return nil, &SchemaError{Run: rs.ID, Got: rs.Schema, Want: Schema, Writer: rs.Writer}
-	}
+	rs.Schema = schema
 	initMaps(&rs)
 	return &rs, nil
 }
@@ -315,8 +330,12 @@ func (s *Store) Update(fn func(*RunState) error) error {
 }
 
 func (s *Store) save(rs *RunState) error {
-	if err := s.backupSchema1(); err != nil {
-		return err
+	// Only a run loaded from schema 1 (or one with no schema) can have a
+	// schema-1 file to back up; a schema-2 run skips the read.
+	if rs.Schema != Schema {
+		if err := s.backupSchema1(); err != nil {
+			return err
+		}
 	}
 	rs.Schema = Schema
 	b, err := json.MarshalIndent(rs, "", "  ")
@@ -364,10 +383,36 @@ func (s *Store) backupSchema1() error {
 	if werr != nil {
 		return fmt.Errorf("state: backup %s: %w", schema1File, werr)
 	}
-	if err := os.Link(tmpName, target); err != nil && !errors.Is(err, fs.ErrExist) {
-		return fmt.Errorf("state: backup %s: %w", schema1File, err)
+	if err := os.Link(tmpName, target); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return nil
+		}
+		// A filesystem without hard links: create the target exclusively.
+		if err := createOnce(target, b); err != nil {
+			return fmt.Errorf("state: backup %s: %w", schema1File, err)
+		}
 	}
 	return nil
+}
+
+// createOnce writes b to a new file at target. An existing target is kept and
+// no error is returned, so the first bytes written under that name stay.
+func createOnce(target string, b []byte) error {
+	f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if errors.Is(err, fs.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(b)
+	if werr == nil {
+		werr = f.Sync()
+	}
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	return werr
 }
 
 // FileName maps a step id to a file name stem: "/" becomes "__", and

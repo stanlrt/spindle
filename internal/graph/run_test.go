@@ -108,7 +108,7 @@ type outcome struct {
 	action   string
 }
 
-// pathDriver runs decideChart pass after pass and finishes every ready step:
+// pathDriver runs Decide pass after pass and finishes every ready step:
 // with the next scripted outcome of its id, else the default status of its
 // kind. before mutates the input ahead of a pass.
 type pathDriver struct {
@@ -170,7 +170,7 @@ func (d *pathDriver) run(want []pathPass) {
 		if f := d.before[i]; f != nil {
 			f(&d.in)
 		}
-		got := decideChart(d.in)
+		got := Decide(d.in)
 		if i >= len(want) {
 			if !got.Done || got.Phase != RunFinished || got.Progress.Done != got.Progress.Total {
 				d.t.Fatalf("pass %d: not done; phase %s ready %v waiting %v progress %+v", i, got.Phase, ids(got.Ready), got.Waiting, got.Progress)
@@ -198,7 +198,7 @@ func (d *pathDriver) finishAll(got Decision) {
 func (d *pathDriver) advance(n int) Decision {
 	var got Decision
 	for range n {
-		got = decideChart(d.in)
+		got = Decide(d.in)
 		d.finishAll(got)
 	}
 	return got
@@ -302,16 +302,16 @@ func TestDecideChartSettlesWithoutEvents(t *testing.T) {
 	// already seen: no fact event fires, and the settles alone move main to
 	// planning.reviewing and plan to reviewing.agent.
 	in := chartRunInput("plan")
-	put(&in, rec(stepSizeCheck, model.StatusDone, 1))
+	put(&in, rec(StepSizeCheck, model.StatusDone, 1))
 	d := &pathDriver{t: t, in: in}
 	d.in.Run.Chart = &state.ChartState{
 		Config: []string{stateLivenessOK, stateMainPlanningChecking, statePlanUnrev, statePlancommitOK, statePlanfileValid},
-		Seen:   state.ChartSeen{Done: map[string]time.Time{stepSizeCheck: at(1)}},
+		Seen:   state.ChartSeen{Done: map[string]time.Time{StepSizeCheck: at(1)}},
 	}
 	if evs, _ := FactEvents(d.in, d.in.Run.Chart.Seen); len(evs) != 0 {
 		t.Fatalf("fact events = %v, want none", evNames(evs))
 	}
-	got := decideChart(d.in)
+	got := Decide(d.in)
 	if !chart.In(d.in.Run.Chart.Config, stateMainPlanningReviewing) || !chart.In(d.in.Run.Chart.Config, statePlanAgent) {
 		t.Fatalf("config = %v", d.in.Run.Chart.Config)
 	}
@@ -328,7 +328,7 @@ func TestDecideChartDoneShortCircuit(t *testing.T) {
 		in := chartRunInput("plan")
 		now := at(5)
 		in.Run.Finished = &now
-		got := decideChart(in)
+		got := Decide(in)
 		if !got.Done || got.Phase != RunFinished || got.Progress.Total == 0 || got.Progress.Done != got.Progress.Total {
 			t.Fatalf("decision = %+v", got)
 		}
@@ -340,7 +340,7 @@ func TestDecideChartDoneShortCircuit(t *testing.T) {
 		in := chartRunInput("plan")
 		cfg := []string{stateLivenessDone, stateMainFinished, statePlanDone, statePlancommitDone, statePlanfileDone}
 		in.Run.Chart = &state.ChartState{Config: slices.Clone(cfg)}
-		got := decideChart(in)
+		got := Decide(in)
 		if !got.Done || got.Phase != RunFinished || got.Progress.Done != got.Progress.Total || len(got.Effects) != 0 {
 			t.Fatalf("decision = %+v", got)
 		}
@@ -354,7 +354,7 @@ func TestDecideChartDoneShortCircuit(t *testing.T) {
 	t.Run("plan errors", func(t *testing.T) {
 		in := chartRunInput("plan")
 		in.PlanErrors = []error{errors.New("bad plan")}
-		got := decideChart(in)
+		got := Decide(in)
 		if !slices.Equal(ids(got.Ready), []string{HumanPlanErrorsStep}) || got.Phase != RunPlanning || in.Run.Chart != nil {
 			t.Fatalf("ready %v phase %s chart %v", ids(got.Ready), got.Phase, in.Run.Chart)
 		}
@@ -362,7 +362,7 @@ func TestDecideChartDoneShortCircuit(t *testing.T) {
 	t.Run("missing plan", func(t *testing.T) {
 		in := chartRunInput("plan")
 		in.Plan = nil
-		got := decideChart(in)
+		got := Decide(in)
 		if !slices.Equal(ids(got.Ready), []string{HumanStuckStep}) || got.Phase != RunPlanning || in.Run.Chart != nil {
 			t.Fatalf("ready %v phase %s chart %v", ids(got.Ready), got.Phase, in.Run.Chart)
 		}
@@ -380,11 +380,11 @@ func TestDecideChartUndispatched(t *testing.T) {
 	resumed := mark(running(TaskFixStep("2", 1), model.StepKindAgent), func(r *state.StepRecord) { r.Role = model.RoleFixer; r.Resume = "abc" })
 	put(&d.in, run1, run2, replan, resumed)
 
-	if got := decideChart(d.in); got.Undispatched != nil {
+	if got := Decide(d.in); got.Undispatched != nil {
 		t.Fatalf("no dispatch fact in the run: Undispatched = %v, want none", got.Undispatched)
 	}
 	run2.Dispatched = &disp
-	if got := decideChart(d.in); !slices.Equal(got.Undispatched, []string{TaskStep("1", "implement")}) {
+	if got := Decide(d.in); !slices.Equal(got.Undispatched, []string{TaskStep("1", "implement")}) {
 		t.Fatalf("Undispatched = %v", got.Undispatched)
 	}
 }
@@ -392,13 +392,13 @@ func TestDecideChartUndispatched(t *testing.T) {
 func TestDecideChartIdempotent(t *testing.T) {
 	d := &pathDriver{t: t, in: chartRunInput("plan")}
 	d.advance(3) // size-check, plan-review, batches: the next pass enters executing
-	first := decideChart(d.in)
+	first := Decide(d.in)
 	cfg := slices.Clone(d.in.Run.Chart.Config)
 	seen := d.in.Run.Chart.Seen.Done
 	if want := []string{"exit " + stateMainPlanning, "enter " + stateMainExecuting}; !slices.Equal(phaseLines(first.Effects), want) {
 		t.Fatalf("first pass phase lines = %v, want %v", phaseLines(first.Effects), want)
 	}
-	second := decideChart(d.in)
+	second := Decide(d.in)
 	if !slices.Equal(ids(second.Ready), ids(first.Ready)) || second.Phase != first.Phase {
 		t.Fatalf("second ready %v phase %s; first %v %s", ids(second.Ready), second.Phase, ids(first.Ready), first.Phase)
 	}
@@ -414,7 +414,7 @@ func TestDecideChartKernelError(t *testing.T) {
 	in := chartRunInput("plan")
 	bad := &state.ChartState{Config: []string{"main.bogus"}}
 	in.Run.Chart = bad
-	got := decideChart(in)
+	got := Decide(in)
 	if !slices.Equal(ids(got.Ready), []string{HumanStuckStep}) || len(got.Effects) != 0 {
 		t.Fatalf("ready %v effects %v", ids(got.Ready), got.Effects)
 	}
@@ -442,10 +442,10 @@ func TestDecideChartKernelErrorAfterActivities(t *testing.T) {
 
 	d := &pathDriver{t: t, in: chartRunInput("plan")}
 	d.advance(2) // size-check, plan-review
-	d.finish(Action{Step: model.Step{ID: stepBatches, Kind: model.StepKindAuto}})
+	d.finish(Action{Step: model.Step{ID: StepBatches, Kind: model.StepKindAuto}})
 	before := snapshot(d.in.Run)
 
-	got := decideChart(d.in)
+	got := Decide(d.in)
 	if !slices.Equal(ids(got.Ready), []string{HumanStuckStep}) || len(got.Effects) != 0 {
 		t.Fatalf("ready %v effects %v", ids(got.Ready), got.Effects)
 	}
@@ -465,7 +465,7 @@ func TestDecideChartKernelErrorAfterActivities(t *testing.T) {
 func TestChartPassNoActivities(t *testing.T) {
 	d := &pathDriver{t: t, in: chartRunInput("plan")}
 	d.advance(2) // size-check, plan-review
-	d.finish(Action{Step: model.Step{ID: stepBatches, Kind: model.StepKindAuto}})
+	d.finish(Action{Step: model.Step{ID: StepBatches, Kind: model.StepKindAuto}})
 
 	got := ChartPass(d.in)
 	if len(got.Ready) != 0 || len(got.Waiting) != 0 || got.Done {
@@ -475,7 +475,7 @@ func TestChartPassNoActivities(t *testing.T) {
 	if !chart.In(cs.Config, stateMainExecuting) || !chart.In(cs.Config, stateLivenessOK) {
 		t.Fatalf("config = %v", cs.Config)
 	}
-	if _, ok := cs.Seen.Done[stepBatches]; !ok {
+	if _, ok := cs.Seen.Done[StepBatches]; !ok {
 		t.Errorf("batches not seen: %v", cs.Seen.Done)
 	}
 	if want := []string{"exit " + stateMainPlanning, "enter " + stateMainExecuting}; !slices.Equal(phaseLines(got.Effects), want) {
@@ -487,10 +487,10 @@ func TestChartPassNoActivities(t *testing.T) {
 			t.Errorf("item %s phase = %q, want none", id, it.Phase)
 		}
 	}
-	// The next decideChart reacts to nothing twice and runs the activities.
-	next := decideChart(d.in)
+	// The next Decide reacts to nothing twice and runs the activities.
+	next := Decide(d.in)
 	if len(phaseLines(next.Effects)) != 0 {
-		t.Errorf("decideChart repeated the rows: %v", phaseLines(next.Effects))
+		t.Errorf("Decide repeated the rows: %v", phaseLines(next.Effects))
 	}
 	if !slices.Equal(ids(next.Ready), []string{"task-1/implement", "task-2/implement"}) {
 		t.Errorf("ready = %v", ids(next.Ready))

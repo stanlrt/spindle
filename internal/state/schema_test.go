@@ -487,3 +487,34 @@ func TestRecordChartFieldsOmitEmpty(t *testing.T) {
 		t.Fatalf("item phase = %s, %v", b, err)
 	}
 }
+
+// A newer schema whose fields changed type reports the schema, not a parse
+// error: Load reads the header before the whole state.
+func TestLoadNewerSchemaWithChangedFieldType(t *testing.T) {
+	s := Open(t.TempDir(), "r")
+	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.File(), []byte(`{"id":"r","schema":99,"steps":5}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var se *SchemaError
+	if _, err := s.Load(); !errors.As(err, &se) || se.Got != 99 {
+		t.Fatalf("Load = %v, want a schema-99 error", err)
+	}
+}
+
+// createOnce writes a new file and keeps the bytes of an existing one, the
+// fallback of the schema-1 backup on a filesystem without hard links.
+func TestCreateOnceKeepsFirstBytes(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "backup.json")
+	if err := createOnce(target, []byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	if err := createOnce(target, []byte("second")); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(target); string(b) != "first" {
+		t.Fatalf("file = %q, want the first bytes", b)
+	}
+}

@@ -9,46 +9,35 @@ import (
 	"github.com/stanlrt/spindle/internal/state"
 )
 
-// The writer phases of the item chart: writerActivity emits their steps
-// (S17.7). Task 4.4 registers the check phases.
-var writerPhases = []ItemPhase{PhasePending, PhaseImplementing, PhaseFixing,
-	PhaseConsulting, PhaseReplanning, PhaseNeedsHuman}
-
-func init() {
-	for _, p := range writerPhases {
-		itemActivities[p] = writerActivity
-	}
-}
-
 // writerActivity is the activity of a leaf in a writer phase (S17.7). It
 // fires the item condition events while their condition holds (dispatch,
 // context-cap, cap-again, step-lost), then emits for the phase the item is in
 // after them: an undispatched leaf waits, a replanning leaf emits its replan,
 // and a leaf in implementing, fixing, consulting or needs-human emits what
-// today's leaf(), consultantResult(), capHit(), consultant(), fixRound() and
-// writerStep() emit for its records. The phase picks what the activity does;
+// writerStep() emits for its records (S17.7). The phase picks what the activity does;
 // the records give the payload (the writer id, tier, resume, inputs and
 // reason), as the old rules read them.
 //
 // A leaf that has writer work in the tree (hasWork: a live or archived
 // writer record, or a BaseTree) is started. A started leaf proceeds whatever
 // happens to its producers, the file holds of other leaves or its size
-// verdict, as scheduleLeaves lets it today (§3.3). For the plan review only
+// verdict (S17.7, §3.3). For the plan review only
 // a live writer record counts as started (D23): a replanned leaf back in
 // pending waits for the review with its wait line (dispatchFacts). An
 // unstarted leaf without a replan flag passes the dispatch gate on every
 // pass, whatever its stored phase: dispatch can move it to implementing in
 // memory while its step is held (a question's Blocks) or before the engine
 // records it, and until it has work a later pass must still see the
-// producers, the holds and the plan review, as scheduleLeaves does. An
+// producers, the holds and the plan review (§3.3). An
 // unstarted leaf that emits a step adds its files to c.held, so the leaves
 // after it in scheduling order see the hold.
 //
-// Context-cap ruling (S17.7 vs today's rule): the chart moves only an
+// Context-cap ruling (S17.7): the chart moves only an
 // implementing leaf to needs-human on context-cap; fixing ignores it. A fix
 // writer over the context cap still gets human/context-<id> from the fixing
-// activity, as today, and stays in fixing; Apply takes the phase of the
-// answer from the step itself, so the answer lands in pending as before.
+// activity and stays in fixing. A human/context answer carries no
+// task, so Apply never routes it: the item's answered row (items.go:68) is
+// the only rule that moves the leaf on the answer.
 func writerActivity(c *runCtx, id model.TaskID, t *plan.Task) {
 	if c.committed(id) {
 		return
@@ -72,14 +61,14 @@ func writerActivity(c *runCtx, id model.TaskID, t *plan.Task) {
 		// stored phase the dispatch row could not move emits nothing,
 		// except the wait line of a leaf the plan review holds (D23).
 		if c.dispatchFacts(id, t, true).PlanReviewing {
-			c.wait(fmt.Sprintf("task-%s: waits for the plan review", id))
+			c.waitPlanReview(id)
 		}
 	case PhaseReplanning:
 		c.emitItemReplan(id, t)
 	case PhaseImplementing, PhaseFixing, PhaseConsulting, PhaseNeedsHuman:
 		c.emitWriterPhase(id, t)
 	case PhaseChecking, PhaseReviewing, PhaseCommitting, PhaseCommitted:
-		// The check phases are task 4.4's activity.
+		// The check phases are checkActivity's.
 	}
 	if gated && len(c.ready) > before {
 		for _, f := range t.Files {
@@ -94,7 +83,7 @@ func writerActivity(c *runCtx, id model.TaskID, t *plan.Task) {
 // cap-again, step-lost and answered, so a leaf dispatched in this pass can
 // still hit a cap in it. A phase without a row for an event ignores it.
 // While a step of the task runs, only dispatch can fire: the caps, the lost
-// step and the answer read finished records, as leaf() does only once
+// step and the answer read finished records, and the writer moves wait until
 // nothing of the task runs.
 func (c *runCtx) fireWriterConditions(id model.TaskID, t *plan.Task) {
 	if c.itemPhase(id) == PhasePending {
@@ -141,7 +130,7 @@ func (c *runCtx) dispatchFacts(id model.TaskID, t *plan.Task, started bool) item
 }
 
 // leafSizeOK reports that the leaf passes its size check: no failing verdict, as
-// sizeCheck() and replanOversize read them (in quick mode only the first leaf
+// the size-check rule and replanOversize read them (in quick mode only the first leaf
 // has one).
 func (c *runCtx) leafSizeOK(id model.TaskID) bool {
 	in := c.in
@@ -163,6 +152,11 @@ func (c *runCtx) fireItemEvent(id model.TaskID, t *plan.Task, ev string, facts i
 	from := c.itemPhase(id)
 	ac := &applyCtx{run: c.in.Run, cfg: c.in.Cfg, task: id, it: &it, from: from, files: t.Files, facts: facts}
 	ac.step(ev)
+	// A kernel error from the condition event is the only note it logs: it
+	// reaches the ledger (condition events that do not apply log nothing).
+	for _, le := range ac.events {
+		c.effect(RunEffect{Kind: RunEffectLedger, Step: le.Step, Event: le})
+	}
 	if it.Phase == "" || ItemPhase(it.Phase) == from {
 		return
 	}
@@ -222,12 +216,17 @@ func (c *runCtx) waitUndispatched(id model.TaskID, t *plan.Task) {
 		return
 	}
 	if c.active(statePlanReviewing) {
-		c.wait(fmt.Sprintf("task-%s: waits for the plan review", id))
+		c.waitPlanReview(id)
 	}
 }
 
+// waitPlanReview writes the wait line of a leaf the plan review holds (D23).
+func (c *runCtx) waitPlanReview(id model.TaskID) {
+	c.wait(fmt.Sprintf("task-%s: waits for the plan review", id))
+}
+
 // emitItemReplan emits task-<id>/replan with the item's replan reason, or
-// "consultant" when the flag is gone, as leaf() and consultantResult() do.
+// "consultant" when the flag is gone (S17.7).
 func (c *runCtx) emitItemReplan(id model.TaskID, t *plan.Task) {
 	reason := c.item(id, t).Replan
 	if reason == "" {
@@ -241,8 +240,8 @@ func (c *runCtx) emitItemReplan(id model.TaskID, t *plan.Task) {
 // emitWriterPhase emits the next writer-side step of a dispatched leaf: a
 // wait line for each running step of the task, else the move of
 // nextWriterMove. When the latest writer finished and no failing result is
-// current, the leaf's checks are next, as leaf() calls checks(): the
-// activity of the checking phase emits them. A replan that kept the plan
+// current, the leaf's checks are next: the activity of the checking
+// phase emits them. A replan that kept the plan
 // (G56) sends a leaf with finished work back to pending, and dispatch then
 // moves it to implementing, so this happens on a real path.
 func (c *runCtx) emitWriterPhase(id model.TaskID, t *plan.Task) {
@@ -265,9 +264,7 @@ func (c *runCtx) emitWriterPhase(id model.TaskID, t *plan.Task) {
 	case mv.writer != "":
 		c.emit(c.writerStep(mv.writer, id, t, c.item(id, t), mv.resume, mv.reason, mv.inputs))
 	case mv.checks:
-		if act := itemActivities[PhaseChecking]; act != nil {
-			act(c, id, t)
-		}
+		checkActivity(c, id, t)
 	}
 }
 
@@ -298,8 +295,8 @@ type writerMove struct {
 	capAgain, checks       bool
 }
 
-// nextWriterMove reads the leaf's records as leaf() does after its replan and
-// running checks, in the same order: a consultant result no older than the
+// nextWriterMove reads the leaf's records after its replan and running checks,
+// in this order: a consultant result no older than the
 // latest writer, then a human answer after the latest writer's cap hit,
 // then the latest writer's status.
 func (c *runCtx) nextWriterMove(id model.TaskID, t *plan.Task) writerMove {
@@ -355,7 +352,7 @@ func (c *runCtx) nextWriterMove(id model.TaskID, t *plan.Task) writerMove {
 }
 
 // failedResult returns the inputs of a fix round when the leaf's current
-// result after its latest writer failed, as checks() reads it: the failed
+// result after its latest writer failed, read as the check rows read it: the failed
 // code check's log, else the failed review's report.
 func (c *runCtx) failedResult(id model.TaskID, wr *state.StepRecord) ([]string, bool) {
 	pre := TaskStepPrefix(id)
@@ -377,7 +374,7 @@ func (c *runCtx) failedResult(id model.TaskID, wr *state.StepRecord) ([]string, 
 }
 
 // fixMove is the next fix round, or a cap hit when the fixer ladder or the
-// round cap is spent, as fixRound() decides. A fix resumes the last writer
+// round cap is spent (S17.7). A fix resumes the last writer
 // while it ran at the same tier and the item is in its first two rounds.
 func (c *runCtx) fixMove(id model.TaskID, t *plan.Task, it state.ItemState, inputs []string) writerMove {
 	if it.Tier >= len(c.in.Cfg.Ladder(model.RoleFixer, t.Files)) || it.Rounds > c.in.Cfg.Thresholds.MaxFixRounds {
@@ -390,7 +387,7 @@ func (c *runCtx) fixMove(id model.TaskID, t *plan.Task, it state.ItemState, inpu
 	return writerMove{writer: TaskFixStep(id, max(it.Rounds, 1)), resume: resume, inputs: inputs}
 }
 
-// capMove handles a spent ladder or round cap, as capHit() does: the first
+// capMove handles a spent ladder or round cap: the first
 // hit goes to the consultant; a hit after the consultant gave guidance, or
 // after a human answered, goes to the human with again as the reason.
 func (c *runCtx) capMove(id model.TaskID, inputs []string, again string) writerMove {

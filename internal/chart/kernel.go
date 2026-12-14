@@ -65,6 +65,9 @@ func In(cfg []string, state string) bool {
 
 // Initial enters the root, running the entry actions of every state entered
 // like any other entry, and returns the configuration.
+//
+// The entry actions Initial runs must raise no events: nothing would process
+// them, so Initial panics when a context raises one.
 func (m *Machine[C]) Initial(ctx C) []string {
 	active := map[string]bool{}
 	var trace []string
@@ -72,6 +75,11 @@ func (m *Machine[C]) Initial(ctx C) []string {
 		active[st.ID] = true
 		runActions(st.Entry, ctx, &trace)
 	})
+	if rz, ok := any(ctx).(raiser); ok {
+		if raised := rz.TakeRaised(); len(raised) > 0 {
+			panic(fmt.Sprintf("chart: Initial raised %v; the entry actions of the initial configuration must raise no events", raised))
+		}
+	}
 	return m.leaves(active)
 }
 

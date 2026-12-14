@@ -14,8 +14,8 @@ import (
 	"github.com/stanlrt/spindle/internal/state"
 )
 
-// The states of main.final that 4.5 builds, and the states its rows target
-// that 4.6 builds (main.final.escalated, main.gates; S17.2).
+// The states of main.final, and the states its rows target that finishRegion
+// builds (main.final.escalated, main.gates; S17.2).
 const (
 	stateMainFinal           = "main.final"
 	stateMainFinalFixing     = "main.final.fixing"
@@ -27,7 +27,7 @@ const (
 func init() { recordFindingsHook = recordFindings }
 
 // finalReviews lists the final reviews the run needs: final/review outside
-// quick mode, final/refactor when code changed (as finalStage()).
+// quick mode, final/refactor when code changed.
 func (c *runCtx) finalReviews() []string {
 	var out []string
 	if !c.quick {
@@ -68,7 +68,7 @@ func severe(sev string) bool {
 
 // reportOpen reports that the failed review report key still has an open
 // critical or important finding. A report with no ledger entry (a record
-// written without Apply, or before the ledger) counts as open, as today.
+// written without Apply, or before the ledger) counts as open.
 func reportOpen(run *state.RunState, key string) bool {
 	known := false
 	for _, f := range run.Findings {
@@ -107,7 +107,7 @@ func (c *runCtx) openFindings() bool {
 }
 
 // redGates returns the current failed gates: the fix inputs of each (its
-// job log, else its report, else its step id, as finalStage()), the wave
+// job log, else its report, else its step id, as the final-stage rows), the wave
 // entries gate/<name>@<scope tree>, and the gates that left no log or report.
 func (c *runCtx) redGates() (inputs, entries, noLog []string) {
 	fixEnd := c.lastFixEnd()
@@ -145,7 +145,7 @@ func (c *runCtx) lastWaveNotDone() *state.StepRecord {
 }
 
 // wavesAtCeiling reports FixWaves at the ceiling (the Go field MaxFixWaves;
-// the key becomes fix_wave_ceiling in 5.3).
+// the key is fix_wave_ceiling).
 func (c *runCtx) wavesAtCeiling() bool {
 	return c.in.Run.FixWaves >= c.in.Cfg.Thresholds.MaxFixWaves
 }
@@ -324,10 +324,10 @@ var (
 	// fngWaveLost: a chase stopped the wave after it edited, so its record
 	// is archived and the edit made a final review stale (S17.5 lost wave).
 	// It needs a record of wave FixWaves+1 (live or archived) that started
-	// after the last human/fix-waves answer, and none running: the wave
-	// started in this visit of final.fixing and is gone. So it never fires on
-	// entry, not even from final.escalated, whose wave row does not check
-	// the reviews, and never while the wave runs.
+	// after the last human/fix-waves answer, and none running
+	// (waveStartedAndGone). So it never fires on entry, not even from
+	// final.escalated, whose wave row does not check the reviews, and never
+	// while the wave runs.
 	fngWaveLost = runGuard{Name: "final/fix-<FixWaves+1> started and none runs; a final review is not current", Fn: func(c *runCtx) bool {
 		return c.waveStartedAndGone() && !c.reviewsCurrent()
 	}}
@@ -364,7 +364,8 @@ func (c *runCtx) waveStartedAndGone() bool {
 // The activities of main.final (S17.2).
 var (
 	// fnaActReviewing emits each final review that is not current, with the
-	// reports that hold an open minor as inputs (as finalStage()).
+	// reports that hold an open minor as inputs and the
+	// re-review base once the gates passed.
 	fnaActReviewing = runAction{Name: "every final review that is not current", Fn: func(c *runCtx) {
 		if !c.mainActive() {
 			return
@@ -382,12 +383,18 @@ var (
 			if len(c.in.Run.MinorFindings) > 0 {
 				a.Inputs = slices.Clone(c.in.Run.MinorFindings)
 			}
+			// A review emitted once the gates passed carries the commit they
+			// passed on as its base: GatesHead is set only then, so
+			// the first final reviews never get a base.
+			if c.chart != nil && c.chart.GatesHead != "" {
+				a.Base = c.chart.GatesHead
+			}
 			c.emit(a)
 		}
 	}}
 	// fnaActFixing emits final/fix-<FixWaves+1> with every open finding
 	// report and open minor as inputs, else the red gate logs with the
-	// no-log reason (as wave()), or waits while the wave runs.
+	// no-log reason, or waits while the wave runs.
 	fnaActFixing = runAction{Name: "final/fix-<FixWaves+1>, or a wait while it runs", Fn: func(c *runCtx) {
 		if !c.mainActive() {
 			return
@@ -435,7 +442,7 @@ var (
 // main, the S17.5 rows whose source is final.reviewing, final.fixing or
 // final.committing, and their ignored pairs. main.final.escalated and
 // main.gates, targets of these rows, and the plan-adopted rows of main.final
-// are built by 4.6 (finishRegion).
+// are built by finishRegion.
 func finalRegion(b *chart.Spec[*runCtx]) {
 	row := func(from, ev, to string, g runGuard, acts ...runAction) {
 		b.AddTransition(chart.Transition[*runCtx]{Source: from, Event: ev, Target: to, Guard: g, Actions: acts})
@@ -449,7 +456,7 @@ func finalRegion(b *chart.Spec[*runCtx]) {
 	b.AddState(chart.State[*runCtx]{ID: stateMainFinalCommitting, Parent: stateMainFinal, Kind: chart.Atomic, Activity: fnaActCommitting})
 
 	// The escalation reasons (the ended wave, the stalled ids, the ceiling)
-	// are built by the escalated activity of 4.6 from the same guards.
+	// are built by the escalated activity from the same guards.
 	row(stateMainFinalReviewing, "", stateMainFinalEscalated, fngNotDone)
 	row(stateMainFinalReviewing, "", stateMainFinalFixing, fngWave)
 	row(stateMainFinalReviewing, "", stateMainFinalEscalated, fngStalled)

@@ -23,9 +23,6 @@ func briefBase(a graph.Action, rs *state.RunState) (base string, firstParent boo
 	return rs.BaseCommit, false
 }
 
-// mainPhasePrefix is the state prefix of the main region's phases.
-const mainPhasePrefix = "main."
-
 // phaseSummary turns the KindPhase "enter <state>" and "exit <state>" events
 // of the main region's phases into one line per phase, "<phase>: <n> min",
 // in the order the run first entered them, then "elapsed: <n> min" from the
@@ -41,13 +38,13 @@ func phaseSummary(evs []state.LedgerEvent, end time.Time) []string {
 		if ev.Kind != state.KindPhase || ev.Task != "" {
 			continue
 		}
-		verb, st, ok := strings.Cut(ev.Text, " ")
-		phase, isMain := strings.CutPrefix(st, mainPhasePrefix)
+		verb, st, ok := graph.ParsePhaseText(ev.Text)
+		phase, isMain := strings.CutPrefix(st, graph.MainPhasePrefix)
 		if !ok || !isMain || phase == "" || strings.Contains(phase, ".") || phase == "finished" {
 			continue
 		}
 		switch verb {
-		case "enter":
+		case graph.PhaseEnter:
 			if _, known := spent[phase]; !known {
 				spent[phase] = 0
 				order = append(order, phase)
@@ -58,7 +55,7 @@ func phaseSummary(evs []state.LedgerEvent, end time.Time) []string {
 			if _, isOpen := open[phase]; !isOpen {
 				open[phase] = ev.Time
 			}
-		case "exit":
+		case graph.PhaseExit:
 			if since, isOpen := open[phase]; isOpen {
 				spent[phase] += ev.Time.Sub(since)
 				delete(open, phase)

@@ -180,7 +180,7 @@ func (p *pass) effArchive(e graph.RunEffect) error {
 			return fmt.Errorf("archive %s: rename without a suffix", e.Step)
 		}
 		for n := 1; n <= r.Attempt; n++ {
-			for _, src := range []string{p.store.BriefPath(e.Step, n), p.store.ReportPath(e.Step, n), p.store.ProposedPlanPath(e.Step, n)} {
+			for _, src := range p.attemptPaths(e.Step, n) {
 				if err := renameOnce(src, strings.TrimSuffix(src, ".md")+e.Suffix+".md"); err != nil {
 					return err
 				}

@@ -100,6 +100,32 @@ func TestFactEventsEditStepDone(t *testing.T) {
 	wantEvents(t, evs, "edit-step-done task-1/replan")
 }
 
+// A re-run replan with a new end time is unseen: edit-step-started fires again
+// with the step's edit-step-done and step-done.
+func TestFactEventsReplanRerunFiresEditStart(t *testing.T) {
+	in := factInput(mkPlan(leaf("1", "a.go")))
+	put(&in, rec("task-1/replan", model.StatusReplanned, 5))
+	seen := state.ChartSeen{Done: map[string]time.Time{"task-1/replan": at(4)}}
+	evs, _ := FactEvents(in, seen)
+	wantEvents(t, evs, "edit-step-started task-1/replan", "edit-step-done task-1/replan", "step-done task-1/replan")
+	seen.Done["task-1/replan"] = at(5)
+	evs, _ = FactEvents(in, seen)
+	wantEvents(t, evs)
+}
+
+// A known live hash with no parsed plan and no problems is a change that is
+// not valid: the edit step ends changed and invalid.
+func TestFactEventsLiveHashWithoutPlanIsInvalid(t *testing.T) {
+	in := factInput(mkPlan(leaf("1", "a.go")))
+	put(&in, rec("task-1/replan", model.StatusReplanned, 5))
+	in.PlanFacts = PlanFacts{LiveHash: "h2"}
+	evs, _ := FactEvents(in, state.ChartSeen{ReplanSteps: []string{"task-1/replan"}})
+	wantEvents(t, evs, "edit-step-done task-1/replan", "step-done task-1/replan")
+	if e := evs[0]; !e.Changed || e.Valid {
+		t.Errorf("edit-step-done = %+v, want changed and invalid", e)
+	}
+}
+
 func TestFactEventsPlanEdited(t *testing.T) {
 	in := factInput(mkPlan(leaf("1", "a.go")))
 	changed := leaf("1", "a.go")
@@ -312,5 +338,26 @@ func TestFactEventsGrantable(t *testing.T) {
 				t.Errorf("Grantable = %v, want %v", evs[0].Grantable, c.want)
 			}
 		})
+	}
+}
+
+// Files added to a task that is not a live leaf, or with no config, are never
+// grantable.
+func TestGrantableNeedsLeafAndConfig(t *testing.T) {
+	cfg := testCfg()
+	cfg.Classes = map[string][]string{"tests": {"**/*_test.go"}}
+	in := factInput(mkPlan(leaf("1", "a/x.go")))
+	in.Cfg = cfg
+	editLive(&in, mkPlan(leaf("1", "a/x.go")))
+	added := map[model.TaskID][]string{"1": {"t/q_test.go"}}
+	if !grantable(in, added) {
+		t.Fatal("a test file of a live leaf is not grantable")
+	}
+	if grantable(in, map[model.TaskID][]string{"9": {"t/q_test.go"}}) {
+		t.Error("files added to a task that is not a live leaf are grantable")
+	}
+	in.Cfg = nil
+	if grantable(in, added) {
+		t.Error("grantable with no config")
 	}
 }

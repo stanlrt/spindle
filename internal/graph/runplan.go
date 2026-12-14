@@ -37,7 +37,7 @@ const (
 	statePlancommitDone   = "plancommit.done"
 )
 
-// The main states the plan regions read (S17.2; 4.2 and 4.6 build them).
+// The main states the plan regions read (S17.2; mainRegion and finishRegion build them).
 const (
 	stateMainPlanningChecking  = "main.planning.checking"
 	stateMainPlanningReviewing = "main.planning.reviewing"
@@ -53,16 +53,19 @@ var runEvents = []string{EvEditStepStarted, EvPlanEdited, EvEditStepDone, EvStep
 
 // The texts of the plan region's ledger lines.
 const (
-	replanKeptText      = "replan kept the plan; done steps stay"
+	ReplanKeptText      = "replan kept the plan; done steps stay"
 	reviewFixBookkeep   = "bookkeeping-only plan fix adopted without re-review"
 	editBookkeep        = "bookkeeping-only plan edit adopted without re-review"
+	editBookkeepUnrev   = "bookkeeping-only plan edit adopted before the first plan review, which covers it"
+	filesAddedTail      = "adopted without re-review; running and finished steps of those tasks stay"
+	filesAddedUnrevTail = "adopted before the first plan review, which covers them; running and finished steps of those tasks stay"
 	planReviewHumanText = "the plan reviewer needs a human decision"
 )
 
 type runGuard = chart.Guard[*runCtx]
 type runAction = chart.Action[*runCtx]
 
-// in reports whether state or a descendant is active.
+// active reports whether state or a descendant is active.
 func (c *runCtx) active(st string) bool { return c.chart != nil && chart.In(c.chart.Config, st) }
 
 // review returns the stored plan-review episode.
@@ -161,7 +164,7 @@ func (c *runCtx) sizeOK() bool {
 // workInFlight reports a running record other than a human step, or an
 // alive job.
 func (c *runCtx) workInFlight() bool {
-	for _, id := range sortedStepKeys(c.in.Run) {
+	for _, id := range sortedIDs(c.in.Run.Steps) {
 		if r := c.in.Run.Steps[id]; r.State == state.StepRunning && !IsHumanStep(id) {
 			return true
 		}
@@ -201,8 +204,9 @@ func (c *runCtx) adoptLive(step string) {
 // ruling logs an engine ruling.
 func (c *runCtx) ruling(step, text string) { c.ledger(state.KindRuling, step, text) }
 
-// filesAddedText names the tasks and files of a files-added change.
-func filesAddedText(added map[model.TaskID][]string) string {
+// filesAddedText names the tasks and files of a files-added change, then the
+// ruling's tail (what the adoption means).
+func filesAddedText(added map[model.TaskID][]string, tail string) string {
 	tasks := make([]model.TaskID, 0, len(added))
 	for t := range added {
 		tasks = append(tasks, t)
@@ -212,7 +216,7 @@ func filesAddedText(added map[model.TaskID][]string) string {
 	for _, t := range tasks {
 		parts = append(parts, fmt.Sprintf("task %s: %s", t, strings.Join(added[t], ", ")))
 	}
-	return "files added (" + strings.Join(parts, "; ") + ") adopted without re-review; running and finished steps of those tasks stay"
+	return "files added (" + strings.Join(parts, "; ") + ") " + tail
 }
 
 // The guards of the S17.4 tables.
@@ -225,15 +229,17 @@ var (
 		f := c.reviewFix()
 		return c.stepDone(PlanReviewStep, model.StatusFixed) && f.ok && f.valid && f.change.Kind == plan.ChangeBookkeeping
 	}}
+	// A fixed result is a fix only when it changes the plan (ok and a
+	// change kind that is not none): an empty fix is no fix (done refuses it).
 	plgFixReReview = runGuard{Name: "plan-review fixed; change valid; Round + 1 < 2", Fn: func(c *runCtx) bool {
 		f := c.reviewFix()
-		return c.stepDone(PlanReviewStep, model.StatusFixed) && f.valid && f.change.Kind != plan.ChangeBookkeeping &&
-			c.review().Round+1 < planReviewCap
+		return c.stepDone(PlanReviewStep, model.StatusFixed) && f.ok && f.valid && f.change.Kind != plan.ChangeBookkeeping &&
+			f.change.Kind != plan.ChangeNone && c.review().Round+1 < planReviewCap
 	}}
 	plgFixCap = runGuard{Name: "plan-review fixed; change valid; Round + 1 >= 2", Fn: func(c *runCtx) bool {
 		f := c.reviewFix()
-		return c.stepDone(PlanReviewStep, model.StatusFixed) && f.valid && f.change.Kind != plan.ChangeBookkeeping &&
-			c.review().Round+1 >= planReviewCap
+		return c.stepDone(PlanReviewStep, model.StatusFixed) && f.ok && f.valid && f.change.Kind != plan.ChangeBookkeeping &&
+			f.change.Kind != plan.ChangeNone && c.review().Round+1 >= planReviewCap
 	}}
 	plgReviewNeedsHuman = runGuard{Name: "plan-review needs-human", Fn: func(c *runCtx) bool { return c.stepDone(PlanReviewStep, model.StatusNeedsHuman) }}
 	plgHumanAnswered    = runGuard{Name: "human/plan-review answered", Fn: func(c *runCtx) bool {
@@ -314,7 +320,19 @@ var (
 		case plan.ChangeBookkeeping:
 			c.ruling("", editBookkeep)
 		case plan.ChangeFilesAdded:
-			c.ruling("", filesAddedText(c.liveChange().Added))
+			c.ruling("", filesAddedText(c.liveChange().Added, filesAddedTail))
+		case plan.ChangeNone, plan.ChangeStructural:
+		}
+	}}
+	// plaRulingEditUnrev is the ruling of an edit adopted before the first
+	// plan review: that review has not started and covers the edit, so the
+	// edit is not adopted without a re-review.
+	plaRulingEditUnrev = runAction{Name: "ruling for bookkeeping and files-added before the first review", Fn: func(c *runCtx) {
+		switch c.ev.Kind {
+		case plan.ChangeBookkeeping:
+			c.ruling("", editBookkeepUnrev)
+		case plan.ChangeFilesAdded:
+			c.ruling("", filesAddedText(c.liveChange().Added, filesAddedUnrevTail))
 		case plan.ChangeNone, plan.ChangeStructural:
 		}
 	}}
@@ -338,18 +356,18 @@ var (
 				Suffix: fmt.Sprintf("__e%di%d", r.Episode, r.Interruptions)})
 		}
 	}}
-	plaReplanKept = runAction{Name: "ledger: " + replanKeptText, Fn: func(c *runCtx) {
-		task, _ := replanTask(c.ev.Step)
+	plaReplanKept = runAction{Name: "ledger: " + ReplanKeptText, Fn: func(c *runCtx) {
+		task, _ := TaskReplanID(c.ev.Step)
 		c.effect(RunEffect{Kind: RunEffectLedger, Step: c.ev.Step,
-			Event: state.LedgerEvent{Kind: state.KindReplanKept, Step: c.ev.Step, Task: task, Text: replanKeptText}})
+			Event: state.LedgerEvent{Kind: state.KindReplanKept, Step: c.ev.Step, Task: task, Text: ReplanKeptText}})
 	}}
 	plaReplanAdopt = runAction{Name: "adopt once; archive the replanned task's records; PlanReviews = 0; recompute the start tier", Fn: func(c *runCtx) {
 		c.adoptLive(c.ev.Step)
-		task, ok := replanTask(c.ev.Step)
+		task, ok := TaskReplanID(c.ev.Step)
 		if !ok {
 			return
 		}
-		for _, key := range sortedStepKeys(c.in.Run) {
+		for _, key := range sortedIDs(c.in.Run.Steps) {
 			if strings.HasPrefix(key, TaskStepPrefix(task)) || key == HumanTaskStep("consultant", task) || key == HumanTaskStep("context", task) {
 				c.effect(RunEffect{Kind: RunEffectArchiveStep, Step: key})
 			}
@@ -373,15 +391,6 @@ var (
 
 // invalidNotePrefix starts the plan: note of planfile.invalid.
 const invalidNotePrefix = "plan: edit not adopted: "
-
-// replanTask returns the task of a task-<id>/replan step.
-func replanTask(step string) (model.TaskID, bool) {
-	if !isTaskReplan(step) {
-		return "", false
-	}
-	rest := strings.TrimPrefix(step, TaskPrefix)
-	return model.TaskID(strings.TrimSuffix(rest, "/replan")), true
-}
 
 // The activities of the plan regions (S17.2).
 var (
@@ -429,7 +438,7 @@ var (
 
 // planRegions adds the plan, planfile and plancommit regions of S17.4 under
 // the run root: their states, every row and every ignored pair. The run
-// chart builder (4.7) adds emitted and plan-adopted to the ignored lists of
+// chart builder adds emitted and plan-adopted to the ignored lists of
 // the states without a row for them (S17.1).
 //
 // The S17.4 ignored lines name some partly ignored pairs ("every step-done
@@ -464,7 +473,7 @@ func planRegions(b *chart.Spec[*runCtx]) {
 
 	row(statePlanUnrev, "", statePlanAgent, plgInPlanningReviewing)
 	row(statePlanUnrev, EvEditStepStarted, statePlanEditing, runGuard{})
-	internal(statePlanUnrev, EvPlanEdited, runGuard{}, plaAdoptEdit, plaRulingEdit)
+	internal(statePlanUnrev, EvPlanEdited, runGuard{}, plaAdoptEdit, plaRulingEditUnrev)
 
 	row(statePlanAgent, EvStepDone, statePlanApproved, plgReviewPass)
 	row(statePlanAgent, EvStepDone, statePlanApproved, plgFixBookkeeping, plaAdoptFix, plaRulingFix)

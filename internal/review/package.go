@@ -226,6 +226,12 @@ func firstParentSegments(ctx context.Context, r *gitx.Repo, o PackageOptions) ([
 		if tip, err = r.Git(ctx, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); err != nil {
 			return nil, fmt.Errorf("review: %s is not a commit and HEAD has no commit: %w", o.Head, err)
 		}
+		// A tree equal to HEAD's tree holds no uncommitted edit.
+		headTree, err := r.Git(ctx, "rev-parse", "--verify", "--quiet", "HEAD^{tree}")
+		if err != nil {
+			return nil, fmt.Errorf("review: HEAD tree: %w", err)
+		}
+		worktree = strings.TrimSpace(headTree) != strings.TrimSpace(o.Head)
 	}
 	out, err := r.Git(ctx, "rev-list", "--first-parent", "--reverse", "--parents", o.Base+".."+tip)
 	if err != nil {
@@ -270,6 +276,12 @@ func checkRemergeDiff(ctx context.Context, r *gitx.Repo) error {
 	if err != nil {
 		return fmt.Errorf("review: git version: %w", err)
 	}
+	return remergeVersionErr(out)
+}
+
+// remergeVersionErr is the error checkRemergeDiff gives for `git version`
+// output out, nil when git has --remerge-diff.
+func remergeVersionErr(out string) error {
 	if !remergeSupported(out) {
 		return fmt.Errorf("review: a merge commit needs git show --remerge-diff, which needs git %d.%d or later; found %q",
 			remergeMinMajor, remergeMinMinor, out)

@@ -108,7 +108,7 @@ func TestParentCheckPassAfterFix(t *testing.T) {
 }
 
 // TestParentCheckPassAfterCommit: a re-check that passes after a fix round
-// and a done parent commit needs no new commit, as parentDone() reads
+// and a done parent commit needs no new commit: the parent's done check reads
 // isDone(commit).
 func TestParentCheckPassAfterCommit(t *testing.T) {
 	run := parentFixRecs(parentAt(ParentChecking, 1), 1)
@@ -195,6 +195,19 @@ func TestParentStepDoneIgnored(t *testing.T) {
 	}
 }
 
+// An ignored step-done of a parent with no item state changes nothing: the
+// item is not created.
+func TestApplyParentIgnoredCreatesNoItem(t *testing.T) {
+	run := parentAt("", 0)
+	delete(run.Items, "0")
+	if evs := ApplyParent(run, rec("parent-0/check", model.StatusPass, 1), testCfg()); len(evs) != 0 {
+		t.Errorf("events %v", evs)
+	}
+	if _, ok := run.Items["0"]; ok {
+		t.Errorf("item created: %+v", run.Items["0"])
+	}
+}
+
 func TestParentCheckStale(t *testing.T) {
 	c := fireParentAt(parentAt(ParentChecking, 0), ParentChecking, EvCheckStale, parentFacts{})
 	if c.it.Phase != ParentChecking {
@@ -268,8 +281,7 @@ func fiveFixesAndFail(in *Input) {
 }
 
 // TestParentPhaseOfMatchesParentDone pins parentPhaseOf on the inputs of
-// today's parent tests; each phase is the one today's parentDone emission
-// implies.
+// the parent tests; each phase is the one the parent's done emission implies.
 func TestParentPhaseOfMatchesParentDone(t *testing.T) {
 	tests := []struct {
 		name   string

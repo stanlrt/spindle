@@ -38,7 +38,9 @@ func TestSchemaMismatchWarns(t *testing.T) {
 	}
 	var out bytes.Buffer
 	code := Run(Env{RepoRoot: repo, Exe: "/opt/spindle"}, &out)
-	if code != 1 || !strings.Contains(out.String(), "warn: run 20261214-000000-x uses state schema 9") {
+	// Schema 9 is newer than this binary's, so the message names the writer's
+	// version (state.SchemaError); the test expected the older-schema text.
+	if code != 1 || !strings.Contains(out.String(), "warn: run 20261214-000000-x was last written by a newer spindle (schema 9)") {
 		t.Fatalf("code %d\n%s", code, out.String())
 	}
 }

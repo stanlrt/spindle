@@ -29,8 +29,7 @@ var runMachine = func() *chart.Machine[*runCtx] {
 	return m
 }()
 
-// buildRunChart composes the regions. finalRegion must run before
-// finishRegion, which wraps main.final.reviewing's activity. The builder then
+// buildRunChart composes the regions. The builder then
 // adds what S17.1 asks of every chart: emitted is ignored by every state
 // without a row for it, plan-adopted by every state outside main.
 func buildRunChart() chart.Spec[*runCtx] {
@@ -76,31 +75,9 @@ func buildRunChart() chart.Spec[*runCtx] {
 	return s
 }
 
-// RunChartD2 renders RunChart as a D2 diagram. chart.D2 builds an edge's
-// path from the dotted state id, which does not hold the root (main, not
-// run.main), so each edge path gets the root prefix here: the edges then
-// reach the states nested in run and draw no second copy of the regions.
-func RunChartD2() string {
-	lines := strings.Split(chart.D2(RunChart), "\n")
-	root := fmt.Sprintf("%q.", runRoot)
-	for i, l := range lines {
-		head, label, labelled := strings.Cut(l, ": \"")
-		src, dst, edge := strings.Cut(head, " -> ")
-		if !edge || !strings.HasPrefix(l, `"`) {
-			continue
-		}
-		lines[i] = root + src + " -> " + root + dst
-		if labelled {
-			lines[i] += ": \"" + label
-		}
-	}
-	return strings.Join(lines, "\n")
-}
-
-// recoverChart rebuilds the chart of a run that has none (task 5.1 sets it
-// to Recover). While it is nil, the pass starts from Initial with Seen from
-// the current facts.
-var recoverChart func(in Input) *state.ChartState
+// RunChartD2 renders RunChart as a D2 diagram. chart.D2 draws each edge along
+// the parent chain of its states, so the edges reach the states nested in run.
+func RunChartD2() string { return chart.D2(RunChart) }
 
 // maxSettles bounds the completion-only macrosteps of one settle, and the
 // activity re-runs of one pass.
@@ -117,7 +94,7 @@ type chartRun struct {
 
 // newWalker returns the walker Decide starts from.
 func newWalker(in Input) *walker {
-	w := &walker{in: in, seen: map[string]bool{}, phase: RunPlanning, quick: in.Run != nil && in.Run.Mode == "quick"}
+	w := &walker{in: in, seen: map[string]bool{}, quick: in.Run != nil && in.Run.Mode == "quick"}
 	if in.Plan != nil {
 		w.files = allFiles(in.Plan)
 	}
@@ -207,8 +184,8 @@ func begin(in Input) (r *chartRun, saved *runSnapshot, err error) {
 	r = &chartRun{in: in}
 	cs := in.Run.Chart
 	r.c = &runCtx{walker: newWalker(in)}
-	if cs == nil && recoverChart != nil {
-		cs = recoverChart(in)
+	if cs == nil {
+		cs = Recover(in)
 	}
 	if cs == nil {
 		cs = &state.ChartState{Seen: factSeen(in)}
@@ -235,7 +212,7 @@ func begin(in Input) (r *chartRun, saved *runSnapshot, err error) {
 // record and every running replan step, so no old record fires.
 func factSeen(in Input) state.ChartSeen {
 	var seen state.ChartSeen
-	for _, id := range sortedStepKeys(in.Run) {
+	for _, id := range sortedIDs(in.Run.Steps) {
 		r := in.Run.Steps[id]
 		switch {
 		case r.State == state.StepDone:
@@ -250,14 +227,14 @@ func factSeen(in Input) state.ChartSeen {
 	return seen
 }
 
-// finishedDecision is today's early return of a finished run.
+// finishedDecision is the early return of a finished run.
 func finishedDecision(w *walker) Decision {
 	p := w.progress()
 	p.Done = p.Total
 	return Decision{Done: true, Phase: RunFinished, Progress: p}
 }
 
-// prelude returns today's decisions that come before the chart pass: no run
+// prelude returns the decisions that come before the chart pass: no run
 // or config, a finished run, problems of the adopted plan copy and a missing
 // plan (S17.8). ok is false when the chart pass runs.
 func prelude(in Input, w *walker) (d Decision, ok bool) {
@@ -290,14 +267,16 @@ func prelude(in Input, w *walker) (d Decision, ok bool) {
 	return w.result(), true
 }
 
-// decideChart is Decide on the run chart (S17.3, S17.8). After the prelude
-// it runs one chart pass: recovery when the run has no chart, settle, one
-// macrostep per fact event, settle, the activities (re-run while a settle
-// after them moves the configuration), emitted to liveness and its activity.
-// It stores Config and Seen in in.Run.Chart. A kernel error restores what
-// the pass wrote in the run (runSnapshot), drops the pass's effects and asks
-// human/stuck with the trace.
-func decideChart(in Input) Decision {
+// Decide returns the steps that are ready now and, when none is ready, what
+// the run waits for. It never returns an empty decision for an unfinished
+// run: it falls back to a human/stuck step. It runs the run chart (S17.3,
+// S17.8). After the prelude it runs one chart pass: recovery when the run has
+// no chart, settle, one macrostep per fact event, settle, the activities
+// (re-run while a settle after them moves the configuration), emitted to
+// liveness and its activity. It stores Config and Seen in in.Run.Chart. A
+// kernel error restores what the pass wrote in the run (runSnapshot), drops
+// the pass's effects and asks human/stuck with the trace.
+func Decide(in Input) Decision {
 	if d, ok := prelude(in, newWalker(in)); ok {
 		return d
 	}
@@ -397,16 +376,16 @@ func (r *chartRun) phase() RunPhase {
 	if chart.In(r.cfg, statePlancommitFailed) {
 		return RunPlanning
 	}
-	// Today an adoption deletes size-check and batches and the rule chain
-	// shows planning until they ran again; executing reruns them.
-	if chart.In(r.cfg, stateMainExecuting) && (!c.frontDone(stepSizeCheck) || !c.frontDone(stepBatches)) {
+	// An adoption deletes size-check and batches, and the phase reads
+	// planning until they run again; executing reruns them.
+	if chart.In(r.cfg, stateMainExecuting) && (!c.frontDone(StepSizeCheck) || !c.frontDone(StepBatches)) {
 		return RunPlanning
 	}
 	return phaseOf(r.cfg, c.walker)
 }
 
-// phaseOf maps the main state to today's phase strings. A wave, its commit
-// or its escalation shows gates when every final review passed, as today:
+// phaseOf maps the main state to the phase strings. A wave, its commit
+// or its escalation shows gates when every final review passed:
 // only a failed gate can have started it.
 func phaseOf(cfg []string, w *walker) RunPhase {
 	switch {
@@ -438,7 +417,7 @@ func undispatched(run *state.RunState) []string {
 		return nil
 	}
 	var out []string
-	for _, id := range sortedStepKeys(run) {
+	for _, id := range sortedIDs(run.Steps) {
 		r := run.Steps[id]
 		if r.State == state.StepRunning && r.Kind == model.StepKindAgent && r.Dispatched == nil &&
 			r.Role != model.RoleController && r.Resume == "" {
@@ -448,7 +427,7 @@ func undispatched(run *state.RunState) []string {
 	return out
 }
 
-// ChartPass runs steps (1)-(4) of decideChart only: recovery when the run has
+// ChartPass runs steps (1)-(4) of Decide only: recovery when the run has
 // no chart, settle, one macrostep per fact event, settle. It runs no
 // activity, raises no emitted and returns no Ready; it stores Config and Seen
 // in in.Run.Chart and returns the effects (S17.8: done uses it). A finished

@@ -515,6 +515,14 @@ func TestGateScopedLoads(t *testing.T) {
 		t.Errorf("repo over user gates.ui = %+v, want %+v", got, want)
 	}
 
+	// The reverse layering: a repo gate without scoped replaces the user's
+	// scoped gate, so the gate is unscoped (1.5).
+	setUser(t, "[[gates.ui]]\nname = \"lint\"\ncmd = \"make lint\"\nscoped = \"golint {dirs}\"\n")
+	cfg, _ = mustLoad(t, repoWith(t, "[[gates.ui]]\nname = \"lint\"\ncmd = \"make lint --fast\"\n"))
+	if got := cfg.Gates["ui"]; !reflect.DeepEqual(got, []Gate{{Name: "lint", Cmd: "make lint --fast"}}) {
+		t.Errorf("repo over user gates.ui without scoped = %+v, want unscoped", got)
+	}
+
 	// An empty scoped is no template: the gate stays unscoped.
 	setUser(t, "")
 	cfg, _ = mustLoad(t, repoWith(t, "[[gates.ui]]\nname = \"lint\"\ncmd = \"make lint\"\nscoped = \"\"\n"))

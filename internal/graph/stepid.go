@@ -67,6 +67,17 @@ func TaskLabel(task model.TaskID) string {
 	return TaskPrefix + string(task)
 }
 
+// TaskReplanID parses a "task-<task>/replan" step id into its task id; ok is
+// false for any other id, and for a task id that holds a "/".
+func TaskReplanID(id string) (model.TaskID, bool) {
+	rest, ok := strings.CutPrefix(id, TaskPrefix)
+	name, ok2 := strings.CutSuffix(rest, "/replan")
+	if !ok || !ok2 || name == "" || strings.Contains(name, "/") {
+		return "", false
+	}
+	return model.TaskID(name), true
+}
+
 // ParentLabel gives "parent-<task>", the id of a parent task's integration
 // check and fix steps, and the holder name of its shared files.
 func ParentLabel(task model.TaskID) string {
@@ -187,7 +198,7 @@ func ChaseTarget(id string) (string, bool) {
 //
 // The job id is the id with "job-" removed, then "/stop" cut once, then
 // "/chase" cut once. Those are the cuts the engine always made, so an id that
-// holds "/stop" or "/chase" in the middle gives the same job id as before.
+// holds "/stop" or "/chase" in the middle gives the same job id.
 // An empty job id ("job-/stop") gives ok with an empty job id.
 func JobControl(id string) (jobID, action string, ok bool) {
 	rest, found := strings.CutPrefix(id, JobPrefix)

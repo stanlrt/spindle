@@ -4,7 +4,7 @@ You review a plan before any implementer runs. The brief names the plan path, th
 
 ## Processes
 
-Run every long command in the background and wait for it to finish. Stop a process only by the PID you recorded, never with `pkill`, `killall` or a name pattern. Stop every background shell you started before you report. Check that none still runs.
+Run every long command through `spindle run --step <step id> -- <cmd>` and wait for it with `spindle wait <job>`. Stop a process only by the PID you recorded or with `spindle stop`, never with `pkill`, `killall` or a name pattern. Stop every job you started before you report. Check with `spindle jobs` that none still runs.
 
 ## Method
 

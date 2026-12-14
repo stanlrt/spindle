@@ -1,9 +1,9 @@
 package graph
 
 import (
+	"maps"
 	"path"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/stanlrt/spindle/internal/config"
@@ -26,33 +26,38 @@ func ParentCheckCmd(cfg *config.Config, p *plan.Task, leafFiles []string) string
 	return scopedCheck(cfg, p.IntegrationTest, leafFiles)
 }
 
+// classGates lists the gates of the always class and then of each class of
+// names, the names in sorted order, once per gate name (walker.gates order).
+func classGates(cfg *config.Config, names []string) []config.Gate {
+	classes := append([]string{"always"}, slices.Sorted(slices.Values(names))...)
+	var out []config.Gate
+	seen := map[string]bool{}
+	for _, c := range classes {
+		for _, g := range cfg.Gates[c] {
+			if !seen[g.Name] {
+				seen[g.Name] = true
+				out = append(out, g)
+			}
+		}
+	}
+	return out
+}
+
 // scopedCheck appends " && " plus the expanded Scoped template of each gate
-// of the always class and of the classes of files, in walker.gates order
-// (always first, then classes sorted, once per gate name). With no files
-// there is no directory to scope a gate to, so the result is test alone.
+// of the always class and of the classes of files, in classGates order. Every
+// scoped gate gets the directories of all of files, whatever class the gate
+// is in: a per-class template must accept the directories of other classes.
+// With no files there is no directory to scope a gate to, so the result is
+// test alone.
 func scopedCheck(cfg *config.Config, test string, files []string) string {
 	if len(files) == 0 {
 		return test
 	}
-	classes := []string{"always"}
-	var matched []string
-	for c := range pathclass.Classify(cfg.Classes, files) {
-		matched = append(matched, c)
-	}
-	sort.Strings(matched)
-	classes = append(classes, matched...)
 	dirs := gateDirs(files)
 	parts := []string{test}
-	seen := map[string]bool{}
-	for _, c := range classes {
-		for _, g := range cfg.Gates[c] {
-			if seen[g.Name] {
-				continue
-			}
-			seen[g.Name] = true
-			if g.Scoped != "" {
-				parts = append(parts, strings.ReplaceAll(g.Scoped, "{dirs}", dirs))
-			}
+	for _, g := range classGates(cfg, slices.Collect(maps.Keys(pathclass.Classify(cfg.Classes, files)))) {
+		if g.Scoped != "" {
+			parts = append(parts, strings.ReplaceAll(g.Scoped, "{dirs}", dirs))
 		}
 	}
 	return strings.Join(parts, " && ")
@@ -69,9 +74,7 @@ func gateDirs(files []string) string {
 	slices.Sort(dirs)
 	dirs = slices.Compact(dirs)
 	for i, d := range dirs {
-		if strings.IndexFunc(d, func(r rune) bool { return !isPlainShellRune(r) }) >= 0 {
-			dirs[i] = shellQuote(d)
-		}
+		dirs[i] = shellWord(d)
 	}
 	return strings.Join(dirs, " ")
 }

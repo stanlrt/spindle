@@ -149,7 +149,7 @@ func lintActions(q *ask.Question, actions []string) []error {
 var (
 	taskStepRE   = regexp.MustCompile(`^(?:task|parent)-([0-9.]+)/(?:implement|code-check|review|consultant|replan|commit|check|fix-\d+)$`)
 	finalStepRE  = regexp.MustCompile(`^final/(?:review|refactor|fix-\d+|commit-\d+)$`)
-	frontStepSet = []string{graph.PlanReviewStep, "size-check", "batches", "finish"}
+	frontStepSet = []string{graph.PlanReviewStep, graph.StepSizeCheck, graph.StepBatches, graph.StepFinish}
 )
 
 // validBlock accepts a step id of the run, a well-formed step id of the plan,

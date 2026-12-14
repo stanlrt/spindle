@@ -975,8 +975,8 @@ Package `internal/chart`, pure, no I/O, generic over a context type.
   and before the atomic save re-runs it (S17.8).
 - A chart's spec lists every ignored (state, event) pair. Validation (a
   test helper and a check at package init in each chart): every state is
-  reachable; every non-final state has an outgoing transition in itself or
-  an ancestor; no two transitions from one state on one event are both
+  reachable; every non-final atomic state has an outgoing transition in itself
+  or an ancestor; no two transitions from one state on one event are both
   unguarded; every guard and action has a name; every event of the event
   enum has a row or an ignored entry for each state that can be active
   when it arrives (an entry on an ancestor covers its descendants). S17.4
@@ -1076,11 +1076,11 @@ declares it, and it has no `schema` trait (D12).
 |---|---|---|---|---|
 | `unreviewed` | – | `In(main.planning.reviewing)` | `reviewing.agent` | – |
 | `unreviewed` | `edit-step-started` | – | `editing` | – |
-| `unreviewed` | `plan-edited` | – | `unreviewed` (internal) | adopt; ruling for `bookkeeping` and `files-added` (no episode: the first review has not started) |
+| `unreviewed` | `plan-edited` | – | `unreviewed` (internal) | adopt; ruling for `bookkeeping` and `files-added`, worded as adopted before the first plan review, which covers the edit (no episode: the first review has not started) |
 | `reviewing.agent` | `step-done(plan-review, pass)` | – | `approved` | – |
 | `reviewing.agent` | `step-done(plan-review, fixed)` | change is `bookkeeping` | `approved` | adopt; ruling `bookkeeping-only plan fix adopted without re-review` (F50) |
-| `reviewing.agent` | `step-done(plan-review, fixed)` | change valid; `Round + 1 < 2` | `reviewing.agent` (self-transition; `reviewing`'s entry does not run) | adopt; `Round + 1` |
-| `reviewing.agent` | `step-done(plan-review, fixed)` | change valid; `Round + 1 >= 2` | `approved` | adopt; `Round + 1`; ledger, `next` note and PR-body line `plan review cap reached: fix of round <n> not re-reviewed by an agent` (G4, S11.1) |
+| `reviewing.agent` | `step-done(plan-review, fixed)` | change valid and not `none` (an empty fix is no fix); `Round + 1 < 2` | `reviewing.agent` (self-transition; `reviewing`'s entry does not run) | adopt; `Round + 1` |
+| `reviewing.agent` | `step-done(plan-review, fixed)` | change valid and not `none`; `Round + 1 >= 2` | `approved` | adopt; `Round + 1`; ledger, `next` note and PR-body line `plan review cap reached: fix of round <n> not re-reviewed by an agent` (G4, S11.1) |
 | `reviewing.agent` | `step-done(plan-review, needs-human)` | – | `reviewing.human` | `Round + 1` |
 | `reviewing.human` | `step-done(human/plan-review, answered)` | – | `approved` | – |
 | `reviewing` | `plan-edited` | – | `reviewing` (internal) | hold: adopt nothing, change no `Seen` field (the edit fires again after the hold) |
@@ -1175,7 +1175,7 @@ code changed) is done and not stale.
 | `final.reviewing` | – | all final reviews current; no open finding; nothing to commit | `gates` | – |
 | `final.fixing` | `step-done(final/fix-<n>, done or done-with-concerns)` | – | `final.reviewing` | fill the wave's `After` ids (`Apply` already counted `FixWaves`); the input minors become `fixed` unless a re-review reports their id again |
 | `final.fixing` | `step-done(final/fix-<n>, any other status)` | – | `final.reviewing` | the wave is recorded as ended not done; the re-reviews and the commit of its partial edits run as today, and the next wave asks the human first (I9) |
-| `final.fixing` | – | no `final/fix-<n>` record runs; a final review is not current (a chase stopped the wave after it edited) | `final.reviewing` | – (after the re-reviews the wave runs again and replaces wave `n` in place; it keeps its `BaseTree`) |
+| `final.fixing` | – | a `final/fix-<FixWaves+1>` record started after the last `human/fix-waves` answer and none runs (`waveStartedAndGone`); a final review is not current (a chase stopped the wave after it edited) | `final.reviewing` | – (after the re-reviews the wave runs again and replaces wave `n` in place; it keeps its `BaseTree`) |
 | `final.committing` | `step-done(final/commit-<n>)` | – | `gates` | – |
 | `final.escalated` | `step-done(human/fix-waves, answered)` | action `wave` | `final.fixing` | – |
 | `final.escalated` | `step-done(human/fix-waves, answered)` | action `stop`; waves not committed | `final.committing` | every open finding and open minor becomes `accepted` (ledger `accepted`, PR body); `rec.Accept` is set, so `Apply` keeps today's accept path |
@@ -1206,7 +1206,7 @@ every event.
 Convergence (F40). A wave **stalls** when, after it:
 
 - a critical or important finding id that was its input is reported
-  again; or
+  again as critical or important; or
 - the number of open critical and important findings is higher than
   before it; or
 - a red gate that was its input fails again on a scope tree (the tree of
@@ -1222,8 +1222,8 @@ stalled wave, or at the ceiling `[thresholds] fix_wave_ceiling` (default
 Records without reports (no ids) count as converged.
 
 Finding identity: the finding's `id` when the reviewer echoes one; else
-`<step id>__a<attempt>#<n>` (the report's file stem; n counts from 1 in
-report order), assigned by `Apply` when it records the report. Re-review
+`<step id>__a<attempt>#<n>` (the raw step id with its `/` kept, then
+`__a<attempt>`, not the report's file name; n counts from 1 in report order), assigned by `Apply` when it records the report. Re-review
 briefs list open findings with their ids, so a reviewer can echo them. A
 re-review that does not echo an id gets a new one, which only grants a
 wave (bounded by the ceiling).
@@ -1255,7 +1255,7 @@ Neither ever counts `human/stuck`, so the region does not flap (I5).
 
 | From | Event | Guard | To | Actions |
 |---|---|---|---|---|
-| `ok` | `emitted` | not `In(main.finishing.dirty)` (that state owns its `human/stuck`); nothing ready, and nothing waiting or nothing in flight ("in flight" is today's `anyInFlight`, unchanged) | `stuck` | – (the activity emits `human/stuck` with today's reason text) |
+| `ok` | `emitted` | not `In(main.finishing.dirty)` (that state owns its `human/stuck`); nothing ready, and nothing waiting or nothing in flight ("in flight" is today's `anyInFlight` minus the `human/stuck` record, as the S17.6 prose says) | `stuck` | – (the activity emits `human/stuck` with today's reason text) |
 | `stuck` | `emitted` | a step other than `human/stuck` is ready, or something is waiting while something is in flight (the exact negation of the `ok` → `stuck` guard, so the two never hold together) | `ok` | – (the exit archives `human/stuck`; ledger `stuck cleared`; G66, G69) |
 | `stuck` | `step-done(human/stuck, answered)` | – | `ok` | the note goes to the ledger |
 | `ok`, `stuck` | – | `In(main.finished)` | `done` | – |
@@ -1298,6 +1298,13 @@ the lifecycle row `needs-human` to `pending` on `human-answered` does not
 fire; `answered` moves the stored phase with the writer the activity emits
 (decision 2026-12-14, task 5.7 consult: recommended option, taken under the
 standing rule; the PR body lists it).
+
+Decision (5.7-a2): the writer that `answered` re-emits takes its inputs from
+the blocked writer's findings alone (its own report, its inputs, the failed
+review and check logs, `findings()`). The `human/context-<id>` answer report
+is not an input of that writer, and the item chart does not read it.
+`TestWriterActivityAnswered` pins that the inputs are empty when the blocked
+writer has no findings.
 
 `dispatch` fires per item in scheduling order (critical path, then plan
 order), and each guard sees the file holds of items dispatched earlier in
@@ -1424,6 +1431,11 @@ shared file as today; `committing` emits `parent-<id>/commit`;
   `Decide` leaves it alone. The ledger writer skips a key it already
   holds. A replay after a crash starts from the last saved `Pass` and runs
   the same effects in the same order, so it gets the same keys.
+  Limit: a rename collision that turns into `human/stuck` keeps `Pass` where
+  it was, so a replay after the person answers can reuse keys of the lines
+  that collided. The ledger writer then skips a line whose key it already
+  holds, so a reused key with different text is dropped silently. Only a
+  collision with a changed effect list after the answer reaches this.
 - A rename collision inside `done`'s chart pass loses no result: `done`
   saves the record first, with a save that does not move `Pass`, then runs
   the pass. On the collision it saves nothing more: every in-memory change of the pass (chart, records, archives) is dropped; it prints a warning and returns success. The next `next` replays the pass
@@ -1567,7 +1579,9 @@ shared file as today; `committing` emits `parent-<id>/commit`;
   action) ended after it and no critical or important finding is open
   (S17.5); a red gate is never accepted; `internal/engine/chart_test.go`
   `TestRunEffects*` keep the stored chart and its `Pass` and expect keys
-  relative to it, since `Decide` now writes keyed phase lines (S17.8);
+  relative to it, since `Decide` now writes keyed phase lines (S17.8); the
+  replay test calls `next` once to settle before it reads the base `Pass`,
+  since the planning-exit pass moves `Pass` twice;
   `internal/engine/engine_test.go`
   `TestReplanArchivesConsultantAndContextRecords` reaches its second
   replan through the consultant's `replan` result, not by setting
@@ -1589,7 +1603,7 @@ shared file as today; `committing` emits `parent-<id>/commit`;
 | Key or format | Change |
 |---|---|
 | `[thresholds] fix_wave_ceiling` | new, default 5: a ceiling on fix waves when every wave converges; a stalled wave escalates earlier. `max_fix_waves` is ignored with a warning naming `fix_wave_ceiling` (its meaning changed; the value does not carry), as `max_diff_lines` → `review_diff_lines` (D13) |
-| `[[gates.<class>]] scoped` | new, optional: a command template with `{dirs}` (the shell-quoted `./`-prefixed directories of the leaf's files, or of the parent's leaves). The code check runs `<test> && <scoped>` for each gate of the files' classes that has one; the parent check likewise. Unset: commands unchanged, so goldens hold. A value without `{dirs}` is a config error |
+| `[[gates.<class>]] scoped` | new, optional: a command template with `{dirs}` (the shell-quoted `./`-prefixed directories of the leaf's files, or of the parent's leaves). The code check runs `<test> && <scoped>` for each gate of the files' classes that has one; the parent check likewise. `{dirs}` is the directories of all the leaf's files for every scoped gate, whatever class the gate is in, so a per-class template must accept the directories of other classes. Unset: commands unchanged, so goldens hold. A value without `{dirs}` is a config error |
 | question option `action` | new, optional string (lower-case letters and `-`); required for steps with actions (S17.5) |
 | report `tests` | a string or a list of strings (joined with `; `) |
 | report front matter errors | a missing or unparsable front matter prints a TOML skeleton for the role: `+++`, the keys the role must give, the allowed statuses, `+++` (F53). YAML front matter is named: `front matter is YAML; use TOML between +++ lines` |

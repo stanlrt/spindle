@@ -490,3 +490,36 @@ func TestNewRejectsInvalidSpec(t *testing.T) {
 		t.Fatalf("New = %v, %v, want an error for a compound with no initial", m, err)
 	}
 }
+
+// An entry action of the initial configuration that raises an event panics:
+// no step would process it.
+func TestInitialPanicsOnRaisedEvent(t *testing.T) {
+	var k kspec
+	k.state("R", "", Compound, "a")
+	k.AddState(State[*kc]{ID: "a", Parent: "R", Kind: Atomic, Entry: []Action[*kc]{raise("e1")}})
+	k.row("a", "go", "a")
+	m := k.machine(t)
+	defer func() {
+		if recover() == nil {
+			t.Fatal("Initial with a raising entry action did not panic")
+		}
+	}()
+	m.Initial(&kc{})
+}
+
+// A child listed before its parent is a spec error: the activities and the
+// In() walks follow the listing.
+func TestValidateParentFirstListing(t *testing.T) {
+	var s Spec[*kc]
+	s.AddState(State[*kc]{ID: "a", Parent: "R", Kind: Atomic})
+	s.AddState(State[*kc]{ID: "R", Kind: Compound, Initial: "a"})
+	found := false
+	for _, err := range Validate(s) {
+		if strings.Contains(err.Error(), "listed before its parent") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("Validate = %v, want a listed-before-parent error", Validate(s))
+	}
+}

@@ -87,7 +87,7 @@ Set `risk` on every leaf. Tag only when its test holds:
 
 ## Splitting
 
-Split a node only when `spindle plan check` reports a leaf size problem. A plan much longer than its spec is a warning: cut code first.
+Split only when `spindle plan check` reports a leaf size problem. Never split as much as possible. Cut code first when a plan outgrows its spec.
 
 ## Finish
 

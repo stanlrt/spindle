@@ -2536,3 +2536,24 @@ func TestNewAttemptDropsStepFacts(t *testing.T) {
 		t.Errorf("attempt 2 still sees attempt 1 facts: ok %v err %v", ok, err)
 	}
 }
+
+// A task that gains a file while its implement runs keeps the result: the
+// result covers the task's files, which grew (F48, D12; the 6.3 drop).
+func TestDriftKeepsResultOfTaskThatGainedFiles(t *testing.T) {
+	e := newEnv(t)
+	e.startPlan(three("")...)
+	d := e.next()
+	s := e.step(d, "task-1/implement")
+	e.step(d, "task-2/implement")
+	plan := filepath.Join(e.root, "plan.md")
+	b, _ := os.ReadFile(plan)
+	os.WriteFile(plan, bytes.Replace(b, []byte(`files = ["a.txt"]`), []byte(`files = ["a.txt", "extra.txt"]`), 1), 0o644)
+	e.next()
+	e.reportFor(s, writerDone)
+	if err := e.done("task-1/implement", "", DoneOpts{}); err != nil {
+		t.Fatalf("done: %v", err)
+	}
+	if _, rs := e.rs(); rs.Steps["task-1/implement"] == nil || rs.Steps["task-1/implement"].State != "done" {
+		t.Errorf("the result of the grown task was not recorded: %+v", rs.Steps["task-1/implement"])
+	}
+}

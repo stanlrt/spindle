@@ -529,8 +529,9 @@ func (f *effFx) effOpts(effs []graph.RunEffect, crash bool) Options {
 
 // TestRunEffectsReplayThroughRunPass crashes a real pass after its effects
 // and replays it with the next pass: the save before Decide must not move
-// Chart.Pass, so the replay keys its lines as the crashed pass did, and
-// each pass moves Pass on once.
+// Chart.Pass, so the replay keys its lines as the crashed pass did. A pass
+// moves Pass on at its last save; the test first calls next to settle the
+// run, because the planning-exit pass moves Pass twice (S17.8).
 func TestRunEffectsReplayThroughRunPass(t *testing.T) {
 	f := newEffFx(t)
 	effs := []graph.RunEffect{
@@ -800,5 +801,40 @@ func TestRunEffectsRenameKeepsEpisodeNumber(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(renamed(st.ReportPath(pr, 1), 1)); string(b) != string(report1) {
 		t.Errorf("__e1 report changed: %q", b)
+	}
+}
+
+// A hand-made run with no plan copy and an adopted hash that matches neither
+// the copy, HEAD nor BaseCommit: a live edit is adopted through Next as an
+// unknown adopted text (AdoptedUnknown, S17.8), so the adopted hash moves to
+// the live plan.
+func TestNextAdoptsUnknownAdoptedText(t *testing.T) {
+	e := newEnv(t)
+	path := e.write("plan.md", planText("feat", "demo", three("")...))
+	e.git("add", "plan.md")
+	e.git("commit", "-q", "-m", "plan")
+	if _, err := e.start(path, false, false); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := e.rs()
+	if err := st.Update(func(rs *state.RunState) error {
+		rs.PlanHash = "adopted-nowhere"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, rs := e.rs()
+	if err := os.Remove(st.PlanCopyPath(rs.PlanVersion)); err != nil {
+		t.Fatal(err)
+	}
+	editPlan(t, e)
+	e.next()
+	live, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rs = e.rs()
+	if rs.PlanHash != hashText(live) || rs.PlanVersion != 2 {
+		t.Errorf("plan hash %s version %d, want the live plan adopted as version 2", rs.PlanHash, rs.PlanVersion)
 	}
 }

@@ -107,7 +107,7 @@ func newMainHarness(t *testing.T, in Input) *mainHarness {
 
 func (h *mainHarness) reset() {
 	h.c = &runCtx{walker: &walker{in: h.in, seen: map[string]bool{}, files: allFiles(h.in.Plan),
-		quick: h.in.Run.Mode == "quick", phase: RunPlanning}, chart: h.chart}
+		quick: h.in.Run.Mode == "quick"}, chart: h.chart}
 }
 
 // set puts a region in st, replacing the region's current leaf.
@@ -205,7 +205,7 @@ func mainInput() Input {
 // executingInput is mainInput past size check and batches.
 func executingInput() Input {
 	in := mainInput()
-	put(&in, rec(stepSizeCheck, model.StatusDone, 0), rec(stepBatches, model.StatusDone, 1))
+	put(&in, rec(StepSizeCheck, model.StatusDone, 0), rec(StepBatches, model.StatusDone, 1))
 	return in
 }
 
@@ -231,25 +231,25 @@ func TestMainRegionPlanningOrder(t *testing.T) {
 
 	h.pass()
 	h.wantIn(stateMainPlanningChecking)
-	if a := h.action(stepSizeCheck); a.Auto != stepSizeCheck || a.Step.Kind != model.StepKindAuto {
+	if a := h.action(StepSizeCheck); a.Auto != StepSizeCheck || a.Step.Kind != model.StepKindAuto {
 		t.Errorf("size-check action = %+v", a)
 	}
 
-	put(&h.in, rec(stepSizeCheck, model.StatusDone, 1))
+	put(&h.in, rec(StepSizeCheck, model.StatusDone, 1))
 	h.pass()
 	h.wantIn(stateMainPlanningReviewing)
-	if got := h.readyIDs(); slices.Contains(got, stepBatches) || slices.Contains(got, stepSizeCheck) {
+	if got := h.readyIDs(); slices.Contains(got, StepBatches) || slices.Contains(got, StepSizeCheck) {
 		t.Errorf("ready while the plan is unreviewed = %v", got)
 	}
 
 	h.set(statePlan, statePlanApproved)
 	h.pass()
 	h.wantIn(stateMainPlanningScheduling)
-	if a := h.action(stepBatches); a.Auto != stepBatches {
+	if a := h.action(StepBatches); a.Auto != StepBatches {
 		t.Errorf("batches action = %+v", a)
 	}
 
-	put(&h.in, rec(stepBatches, model.StatusDone, 2))
+	put(&h.in, rec(StepBatches, model.StatusDone, 2))
 	h.pass()
 	h.wantIn(stateMainExecuting)
 }
@@ -257,7 +257,7 @@ func TestMainRegionPlanningOrder(t *testing.T) {
 func TestMainRegionReplanOnSizeFail(t *testing.T) {
 	isolate(t)
 	in := mainInput()
-	put(&in, rec(stepSizeCheck, model.StatusDone, 1))
+	put(&in, rec(StepSizeCheck, model.StatusDone, 1))
 	in.LeafChecks = map[model.TaskID]sizecheck.Verdict{
 		"1": {OK: true},
 		"2": {OK: false, Reasons: []string{"6 files > 5", "3 symbols > 2"}},
@@ -277,7 +277,7 @@ func TestMainRegionReplanOnSizeFail(t *testing.T) {
 	// Quick mode: a failing quick verdict replans the first leaf.
 	q := mainInput()
 	q.Run.Mode = "quick"
-	put(&q, rec(stepSizeCheck, model.StatusDone, 1))
+	put(&q, rec(StepSizeCheck, model.StatusDone, 1))
 	q.QuickCheck = &sizecheck.Verdict{OK: false, Reasons: []string{"too big"}}
 	hq := newMainHarness(t, q)
 	hq.pass()
@@ -299,8 +299,8 @@ func TestMainRegionAdoptionRestartsChecking(t *testing.T) {
 	h.step(RunEvent{Name: EvPlanAdopted})
 	h.wantIn(stateMainPlanningChecking)
 	want := []RunEffect{
-		{Kind: RunEffectArchiveStep, Step: stepSizeCheck, Remove: true},
-		{Kind: RunEffectArchiveStep, Step: stepBatches, Remove: true},
+		{Kind: RunEffectArchiveStep, Step: StepSizeCheck, Remove: true},
+		{Kind: RunEffectArchiveStep, Step: StepBatches, Remove: true},
 	}
 	if !reflect.DeepEqual(h.c.effects, want) {
 		t.Errorf("effects = %+v, want %+v (planning is not re-entered)", h.c.effects, want)
@@ -310,7 +310,7 @@ func TestMainRegionAdoptionRestartsChecking(t *testing.T) {
 	if err := mainTestMachine.Activities(h.cfg, h.c); err != nil {
 		t.Fatal(err)
 	}
-	if got := h.readyIDs(); !slices.Equal(got, []string{stepSizeCheck}) {
+	if got := h.readyIDs(); !slices.Equal(got, []string{StepSizeCheck}) {
 		t.Errorf("ready after adoption = %v, want size-check", got)
 	}
 
@@ -325,7 +325,7 @@ func TestMainRegionAdoptionRestartsChecking(t *testing.T) {
 	if err := mainTestMachine.Activities(h.cfg, h.c); err != nil {
 		t.Fatal(err)
 	}
-	if got := h.readyIDs(); !slices.Equal(got, []string{stepBatches, stepSizeCheck}) {
+	if got := h.readyIDs(); !slices.Equal(got, []string{StepBatches, StepSizeCheck}) {
 		t.Errorf("executing ready after adoption = %v, want batches and size-check", got)
 	}
 }
@@ -335,13 +335,13 @@ func TestMainRegionExecutingRunsAutosAgain(t *testing.T) {
 	h := executingAt(t, mainInput())
 	h.pass()
 	h.wantIn(stateMainExecuting)
-	if got := h.readyIDs(); !slices.Equal(got, []string{stepBatches, stepSizeCheck}) {
+	if got := h.readyIDs(); !slices.Equal(got, []string{StepBatches, StepSizeCheck}) {
 		t.Errorf("ready = %v, want batches and size-check", got)
 	}
 
 	h = executingAt(t, executingInput())
 	h.pass()
-	if got := h.readyIDs(); slices.Contains(got, stepSizeCheck) || slices.Contains(got, stepBatches) {
+	if got := h.readyIDs(); slices.Contains(got, StepSizeCheck) || slices.Contains(got, StepBatches) {
 		t.Errorf("ready with both records done = %v", got)
 	}
 }
@@ -469,7 +469,7 @@ func TestLivenessStuckAndClear(t *testing.T) {
 		t.Errorf("ledger = %v", got)
 	}
 
-	// Holds that nothing in flight can release: today's blocked-by reason.
+	// Holds that nothing in flight can release: the blocked-by reason.
 	itemActivities[PhasePending] = func(c *runCtx, id model.TaskID, _ *plan.Task) {
 		c.wait("task-" + string(id) + ": waits for task-9 (consumes S)")
 	}
@@ -520,7 +520,7 @@ func TestLivenessDoesNotFlap(t *testing.T) {
 func TestLivenessAnsweredClears(t *testing.T) {
 	isolate(t)
 	in := mainInput()
-	put(&in, rec(stepBatches, model.StatusDone, 1))
+	put(&in, rec(StepBatches, model.StatusDone, 1))
 	h := executingAt(t, in)
 	h.set(stateLiveness, stateLivenessStuck)
 	put(&h.in, rec(HumanStuckStep, model.StatusAnswered, 5))
@@ -555,7 +555,7 @@ func TestMainRegionPhaseLedger(t *testing.T) {
 	// Size check, approval and batches all hold: one settle walks planning
 	// to executing.
 	h.in.Now = at(130)
-	put(&h.in, rec(stepSizeCheck, model.StatusDone, 1), rec(stepBatches, model.StatusDone, 2))
+	put(&h.in, rec(StepSizeCheck, model.StatusDone, 1), rec(StepBatches, model.StatusDone, 2))
 	h.set(statePlan, statePlanApproved)
 	snapCfg, snapChart := slices.Clone(h.cfg), h.chart.Clone()
 	h.pass()
@@ -613,7 +613,7 @@ func TestLivenessInFlightNothingWaitingNoFlap(t *testing.T) {
 	}
 }
 
-// inFlight is today's anyInFlight, except that it never counts human/stuck.
+// inFlight agrees with anyInFlight, except that it never counts human/stuck as in flight.
 func TestLivenessInFlightIsAnyInFlight(t *testing.T) {
 	cases := []struct {
 		name string

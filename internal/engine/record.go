@@ -72,6 +72,9 @@ func (p *pass) markRunning(d *graph.Decision) error {
 			// A new plan review: a stray result of an archived one is no
 			// longer the D2 drop.
 			p.rs.StalePlanReview = false
+			if h, err := planHash(p.rs.PlanPath); err == nil {
+				rec.PlanAtStart = h
+			}
 		}
 		if live != nil && len(rec.Inputs) == 0 && inheritInputs(s.ID) {
 			rec.Inputs = live.Inputs
@@ -346,7 +349,7 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 		if len(rec.Statuses) > 0 && !slices.Contains(rec.Statuses, status) {
 			return fmt.Errorf("status %s not allowed for %s (allowed: %s)", status, stepID, statusList(rec.Statuses))
 		}
-		if stepID == "finish" && status == model.StatusMerged {
+		if stepID == graph.StepFinish && status == model.StatusMerged {
 			if err := p.checkOpenMinors(); err != nil {
 				return err
 			}
@@ -469,7 +472,7 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 				return err
 			}
 		}
-	case stepID == "finish":
+	case stepID == graph.StepFinish:
 		if err := p.finishRun(string(status), all); err != nil {
 			return err
 		}
@@ -487,7 +490,7 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 	p.buffering = true
 	if err := p.chartPass(); err != nil {
 		if !errors.Is(err, errRenameCollision) {
-			return err
+			return fmt.Errorf("%s recorded; its chart pass failed: %w; the next spindle next replays the pass", stepID, err)
 		}
 		p.pendEvents, p.pendMetrics = nil, nil
 		p.warn("%s recorded; its chart pass stopped: %v; the next spindle next asks human/stuck", stepID, err)
@@ -495,7 +498,7 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 			return err
 		}
 	}
-	if stepID == "finish" {
+	if stepID == graph.StepFinish {
 		p.unbindRun()
 	}
 	p.writeStatus(nil, nil)
@@ -700,7 +703,7 @@ func (p *pass) recordAnswer(rec *state.StepRecord, ai *answerInfo) error {
 		return err
 	}
 	rec.Report = dst
-	// On a step with actions the action decides; stop is today's accept.
+	// On a step with actions the action decides; stop is the accept.
 	rec.Action, rec.Accept = ai.action, ai.a.Accept
 	if len(rec.Actions) > 0 {
 		rec.Accept = ai.action == graph.ActionStop
@@ -734,6 +737,11 @@ func (p *pass) checkPlanFix(rec *state.StepRecord) error {
 	for _, path := range []string{proposed, p.rs.PlanPath} {
 		h, err := planHash(path)
 		if err != nil || h == p.rs.PlanHash {
+			continue
+		}
+		// A live edit is a change only when it was made since the review
+		// started (S17.4): a plan edited before the review is not a fix.
+		if path == p.rs.PlanPath && h == rec.PlanAtStart {
 			continue
 		}
 		pl, errs := p.parsePlan(path)
@@ -870,28 +878,6 @@ func endMootChase(p *pass, target string) {
 	}
 }
 
-// replanKept is the ledger text of a replan that kept the plan.
-const replanKept = "replan kept the plan; done steps stay"
-
-// planAdoptedSince reports whether the engine adopted a plan version at or
-// after t: a drift, a plan-review fix or another task's replan. An unread
-// ledger counts as adopted, so a replan then archives as before gap 56.
-func (p *pass) planAdoptedSince(t time.Time) bool {
-	evs, err := p.store.ReadLedger()
-	if err != nil {
-		return true
-	}
-	for _, ev := range evs {
-		if ev.Time.Before(t) {
-			continue
-		}
-		if ev.Kind == state.KindPlanDrift || ev.Kind == state.KindReplan {
-			return true
-		}
-	}
-	return false
-}
-
 // archivedRunningPlanReview reports whether the latest archived plan-review
 // was archived while it ran and no plan-review has started since.
 func (p *pass) archivedRunningPlanReview() bool {
@@ -899,10 +885,18 @@ func (p *pass) archivedRunningPlanReview() bool {
 	return p.rs.StalePlanReview && r != nil && r.State == state.StepStale
 }
 
+// attemptPaths returns the files one attempt of a step writes: its brief, its
+// report and its proposed plan. The archive rename and the plain-name check
+// both read this list, so an artifact kind added here is renamed and checked
+// alike.
+func (p *pass) attemptPaths(step string, n int) []string {
+	return []string{p.store.BriefPath(step, n), p.store.ReportPath(step, n), p.store.ProposedPlanPath(step, n)}
+}
+
 // plainPathsFree reports that neither the brief, the report nor the proposed
 // plan of attempt 1 of step exists under its plain name.
 func (p *pass) plainPathsFree(step string) bool {
-	for _, path := range []string{p.store.BriefPath(step, 1), p.store.ReportPath(step, 1), p.store.ProposedPlanPath(step, 1)} {
+	for _, path := range p.attemptPaths(step, 1) {
 		if _, err := os.Lstat(path); err == nil {
 			return false
 		}

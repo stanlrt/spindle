@@ -77,7 +77,7 @@ func (h *finishHarness) seeAll() {
 
 func (h *finishHarness) reset() {
 	h.c = &runCtx{walker: &walker{in: h.in, seen: map[string]bool{}, files: allFiles(h.in.Plan),
-		quick: h.in.Run.Mode == "quick", phase: RunPlanning}, chart: h.chart}
+		quick: h.in.Run.Mode == "quick"}, chart: h.chart}
 }
 
 func (h *finishHarness) set(region, st string) {
@@ -348,6 +348,35 @@ func TestEscalationAcceptWithoutActionIsStop(t *testing.T) {
 	}
 }
 
+// A gate-cause question offers wave and abandon only (D17): an accept, or a
+// stop action, is not an answer it offered, so no row accepts the open
+// findings and the run stays escalated.
+func TestEscalationGateCauseRefusesStop(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		action string
+		accept bool
+	}{{"accept", "", true}, {"stop action", ActionStop, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := gatesInput(t, 3, model.StatusFail)
+			h.pass()
+			h.wantIn(stateMainFinalEscalated)
+			h.answer(20, FixWavesActions(true), tc.action, tc.accept)
+			h.pass()
+			h.wantIn(stateMainFinalEscalated)
+			if got := h.ledgerTexts(state.KindAccepted); len(got) != 0 {
+				t.Errorf("accepted ledger = %v, want none", got)
+			}
+			for id, st := range findingStates(h.in.Run) {
+				if st == state.FindingAccepted {
+					t.Errorf("finding %s accepted on a question that did not offer stop", id)
+				}
+			}
+			h.action(HumanFixWavesStep)
+		})
+	}
+}
+
 func TestEscalationOldRecordEmptyIsWave(t *testing.T) {
 	h := ceilingInput(t, false)
 	h.pass()
@@ -412,7 +441,7 @@ func TestFinishRegionPostGateBase(t *testing.T) {
 	if h.chart.GatesHead != "head-1" {
 		t.Fatalf("GatesHead = %q", h.chart.GatesHead)
 	}
-	if a := h.action(stepFinish); !slices.Equal(a.Step.Statuses, []model.Status{model.StatusMerged, model.StatusAbandoned}) {
+	if a := h.action(StepFinish); !slices.Equal(a.Step.Statuses, []model.Status{model.StatusMerged, model.StatusAbandoned}) {
 		t.Errorf("finish statuses = %v", a.Step.Statuses)
 	}
 	want := []string{"exit " + stateMainGates, "enter " + stateMainFinishing}
@@ -470,7 +499,7 @@ func TestFinishRegionDirtyClears(t *testing.T) {
 			if got := h.ledgerTexts(state.KindNote); !slices.Equal(got, []string{stuckClearedText}) {
 				t.Errorf("notes = %v, want one %q", got, stuckClearedText)
 			}
-			h.action(stepFinish)
+			h.action(StepFinish)
 		})
 	}
 }
@@ -485,7 +514,7 @@ func TestFinishRegionAbandonOnly(t *testing.T) {
 	if got := h.ledgerTexts(state.KindNote); !slices.Contains(got, abandonChosenText) {
 		t.Errorf("notes = %v, want %q", got, abandonChosenText)
 	}
-	if a := h.action(stepFinish); !slices.Equal(a.Step.Statuses, []model.Status{model.StatusAbandoned}) {
+	if a := h.action(StepFinish); !slices.Equal(a.Step.Statuses, []model.Status{model.StatusAbandoned}) {
 		t.Errorf("finish statuses = %v", a.Step.Statuses)
 	}
 	if h.chart.GatesHead != "" {
@@ -497,11 +526,11 @@ func TestFinishRegionAbandonOnly(t *testing.T) {
 	h.in.Stale[GateStep("unit")] = true
 	h.pass()
 	h.wantIn(stateMainFinishingAbandon)
-	if got := ids(h.c.ready); !slices.Equal(got, []string{stepFinish}) {
+	if got := ids(h.c.ready); !slices.Equal(got, []string{StepFinish}) {
 		t.Errorf("ready = %v, want [finish]", got)
 	}
 
-	put(&h.in, rec(stepFinish, model.StatusAbandoned, 30))
+	put(&h.in, rec(StepFinish, model.StatusAbandoned, 30))
 	h.pass()
 	h.wantIn(stateMainFinished)
 	if got := h.ledgerTexts(state.KindPhase); !slices.Contains(got, "enter "+stateMainFinished) {
@@ -517,6 +546,9 @@ func TestFinishRegionNewLeafBackToExecuting(t *testing.T) {
 	h.in.PlanFacts = PlanFacts{LiveHash: "h2", Live: mkPlan(leaf("1", "a.go"), leaf("2", "b.go"))}
 	h.pass()
 	h.wantIn(stateMainExecuting)
+	if !chart.In(h.cfg, stateLivenessOK) {
+		t.Errorf("liveness left ok in the adoption pass: config %v", h.cfg)
+	}
 	if h.chart.GatesHead != "" {
 		t.Errorf("GatesHead = %q after going back to executing", h.chart.GatesHead)
 	}
@@ -535,5 +567,18 @@ func TestFinishRegionNewLeafBackToExecuting(t *testing.T) {
 	h.c.in = h.in
 	if !fsgUncommitted.Fn(h.c) {
 		t.Errorf("new leaf 2 not found")
+	}
+}
+
+// The re-review of a fix wave that runs after the gates passed carries the
+// commit the gates passed on as its base: GatesHead survives final.fixing
+// (F44).
+func TestFinalReviewBaseAfterFixWave(t *testing.T) {
+	h := newFinishHarness(t, finalInput(), stateMainFinalReviewing)
+	h.chart.GatesHead = "head-1"
+	h.reset()
+	fnaActReviewing.Fn(h.c)
+	if a := h.action(FinalReviewStep); a.Base != "head-1" {
+		t.Errorf("Base = %q, want head-1", a.Base)
 	}
 }

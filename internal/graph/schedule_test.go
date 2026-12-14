@@ -18,8 +18,8 @@ func sleaf(id string, files []string, produces, consumes []string) *plan.Task {
 	return t
 }
 
-// walkLines runs the rules without Decide's filtering and returns the ready
-// step ids in emission order plus every waiting line.
+// walkLines runs runCtx.schedule without Decide's filtering and returns the
+// ready step ids in emission order plus every waiting line.
 func walkLines(in Input) ([]string, []string) {
 	c := writerCtx(in)
 	c.schedule()

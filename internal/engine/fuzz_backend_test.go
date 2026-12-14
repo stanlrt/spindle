@@ -297,9 +297,11 @@ func (b *engineBackend) Finish(s model.Step, o fuzz.Outcome) error {
 		b.answers++
 		path := filepath.Join(b.qdir, fmt.Sprintf("a%d.md", b.answers))
 		// The question has options, so the answer needs a choice. On a step
-		// with actions the World reads accept as stop and no accept as wave
-		// (its records carry no actions), so an accepting answer chooses the
-		// stop option when the step offers it, and any other the first.
+		// with actions the chosen option carries the action (S17.5), as
+		// World.Finish records it (world.go): an accepting answer chooses the
+		// stop option when the step offers it, and any other answer the first
+		// option. Choosing the first option for every answer would leave the
+		// stop path unexercised, since the World predicts stop on accept.
 		choice := 1
 		if i := slices.Index(s.Actions, graph.ActionStop); o.Accept && i >= 0 {
 			choice = i + 1
@@ -341,7 +343,7 @@ func (b *engineBackend) finishAgent(ctx context.Context, s model.Step, o fuzz.Ou
 		return err
 	}
 	if s.Role == model.RoleController {
-		if task, ok := fuzz.TaskReplanID(s.ID); ok {
+		if task, ok := graph.TaskReplanID(s.ID); ok {
 			reason := ""
 			if it := rs.Items[task]; it != nil {
 				reason = it.Replan

@@ -101,6 +101,7 @@ func writeDispatch(step, harness string) {
 	if os.MkdirAll(dir, 0o755) != nil {
 		return
 	}
+	sweepDispatchTemps(dir)
 	tmp, err := os.CreateTemp(dir, ".dispatch-*")
 	if err != nil {
 		return
@@ -112,6 +113,18 @@ func writeDispatch(step, harness string) {
 	}
 	// Link fails when the fact exists, so the first dispatch time stays.
 	_ = os.Link(tmp.Name(), path)
+}
+
+// sweepDispatchTemps removes the temp files of dispatch writes that a budget
+// or a process exit cut short before their deferred Remove ran. Only
+// files older than a minute go, so a write in progress is never removed.
+func sweepDispatchTemps(dir string) {
+	stale, _ := filepath.Glob(filepath.Join(dir, ".dispatch-*"))
+	for _, p := range stale {
+		if fi, err := os.Stat(p); err == nil && time.Since(fi.ModTime()) > time.Minute {
+			_ = os.Remove(p)
+		}
+	}
 }
 
 // Call is one shell tool call of the agent: the command text and what the

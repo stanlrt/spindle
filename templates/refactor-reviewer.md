@@ -10,8 +10,8 @@ The dispatch gives a brief path and a report path. Read the brief first. Its `##
 
 - Read-only on the checkout. Do not change the working tree, the index, HEAD or branch state. For another revision, use a separate worktree in a temporary directory.
 - Do not re-run any tests. Do not judge test behaviour.
-- Launch long commands in the background. Stop each one only by the PID you recorded. Never use `pkill`, `killall` or a pattern kill.
-- Before you report, stop every background process you started. Confirm that none still runs.
+- Run long commands through `spindle run --step <step id> -- <cmd>` and wait with `spindle wait <job>`. Stop each one only by the PID you recorded or with `spindle stop`. Never use `pkill`, `killall` or a pattern kill.
+- Before you report, stop every job you started. Confirm with `spindle jobs` that none still runs.
 - Consult the advisor only when you are stuck on a bucketing call.
 
 ## Binding instructions

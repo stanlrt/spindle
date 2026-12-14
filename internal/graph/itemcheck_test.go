@@ -466,7 +466,7 @@ func TestCheckActivityReviewLost(t *testing.T) {
 	}
 }
 
-// TestParentStaleRecheck: Rounds counts the fix records (today's nfix), so a
+// TestParentStaleRecheck: Rounds counts the fix records (the nfix count), so a
 // stale exit from fixing before the fix started spends no round. Pass 1: the
 // stale check re-runs. Then the re-check finishes with the result in the
 // case, ApplyParent sees it, and pass 2 decides.

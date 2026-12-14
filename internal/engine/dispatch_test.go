@@ -201,6 +201,20 @@ func mapsEqual(a, b map[string]string) bool {
 	return true
 }
 
+// The JSON of check names the undispatched steps it blocks for (7.5).
+func TestWriteJSONNamesUndispatched(t *testing.T) {
+	var b bytes.Buffer
+	WriteJSON(&b, graph.Decision{Undispatched: []string{"task-2/implement"}})
+	if want := `"undispatched":["task-2/implement"]`; !strings.Contains(b.String(), want) {
+		t.Errorf("JSON = %s, want %s", b.String(), want)
+	}
+	b.Reset()
+	WriteJSON(&b, graph.Decision{})
+	if strings.Contains(b.String(), "undispatched") {
+		t.Errorf("empty decision JSON names undispatched: %s", b.String())
+	}
+}
+
 func TestUndispatchedNeedsHarnessFact(t *testing.T) {
 	noBlocks := func(t *testing.T, e *env) {
 		t.Helper()

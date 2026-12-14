@@ -13,8 +13,9 @@ import (
 	"github.com/stanlrt/spindle/internal/state"
 )
 
-// ItemPhase is where a plan task stands in its lifecycle. ItemState has no
-// phase field, so PhaseOf derives it from the run's step records.
+// ItemPhase is where a plan task stands in its lifecycle. The item chart
+// stores the phase it lands in (ItemState.Phase, S17.8); PhaseOf derives one
+// from the run's step records, for recovery and for a promote.
 type ItemPhase string
 
 const (
@@ -488,10 +489,12 @@ func phaseAfter(part string, status model.Status) ItemPhase {
 	return PhasePending
 }
 
+// sortedIDs returns the sorted ids of the live step records: archived records
+// and nil records never fire.
 func sortedIDs(steps map[string]*state.StepRecord) []string {
 	ids := make([]string, 0, len(steps))
-	for id := range steps {
-		if !state.Archived(id) {
+	for id, r := range steps {
+		if r != nil && !state.Archived(id) {
 			ids = append(ids, id)
 		}
 	}
@@ -569,7 +572,7 @@ func applyRunLevel(c *applyCtx) {
 		}
 	case IsFinalReview(id):
 		// pass is included so Apply stays total: report.Validate refuses
-		// pass with findings, so done never delivers that case today.
+		// pass with findings, so done never delivers that case.
 		switch c.rec.Status {
 		case model.StatusPass, model.StatusPassMinor, model.StatusFail:
 			c.recordMinor()

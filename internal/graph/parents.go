@@ -29,7 +29,7 @@ const (
 )
 
 // parentFacts are the conditions the run chart computes for one parent
-// before it fires a condition event (S17.7). 4.4's parentActivity fills them.
+// before it fires a condition event (S17.7). parentActivity fills them.
 type parentFacts struct {
 	// IntegrationTest: the parent task has an integration test.
 	IntegrationTest bool
@@ -45,18 +45,8 @@ type parentCtx struct {
 	parent parentFacts
 }
 
-// finalStarted reports that the final stage has begun: a final review, a
-// fix wave or a gate has a live record in the run.
+// finalStarted reports that the final stage has begun (runFinalStarted).
 func (c *parentCtx) finalStarted() bool { return runFinalStarted(c.run) }
-
-func runFinalStarted(run *state.RunState) bool {
-	for id := range run.Steps {
-		if !state.Archived(id) && (strings.HasPrefix(id, FinalPrefix) || strings.HasPrefix(id, GatePrefix)) {
-			return true
-		}
-	}
-	return false
-}
 
 // recIs reports a finished record of this parent's step kind ("check",
 // "commit" or "fix" for any fix-<n>).
@@ -81,7 +71,7 @@ func (c *parentCtx) humanAnswered() bool {
 
 func (c *parentCtx) checkStatus(s model.Status) bool { return c.recIs("check") && c.rec.Status == s }
 
-// commitDone reports a finished parent-<id>/commit record, as parentDone()
+// commitDone reports a finished parent-<id>/commit record, as the parent rows
 // reads isDone(commit): a pass after a fix needs no new commit once one is
 // done.
 func (c *parentCtx) commitDone() bool {
@@ -89,22 +79,28 @@ func (c *parentCtx) commitDone() bool {
 	return r != nil && r.State == state.StepDone
 }
 
-// fixes counts the parent-<id>/fix-<n> records in a row from fix-1, as
-// parentDone() counts nfix, and returns the last of them (nil when none).
+// fixes counts the parent-<id>/fix-<n> records of this parent (parentFixRecords).
 func (c *parentCtx) fixes() (int, *state.StepRecord) {
-	pre := ParentStepPrefix(c.task)
+	return parentFixRecords(c.run.Steps, c.task)
+}
+
+// parentFixRecords counts the parent-<id>/fix-<n> records in a row from fix-1
+// of steps, as the parent rows count nfix, and returns the last of them (nil
+// when none). Every reader of the fix count uses it.
+func parentFixRecords(steps map[string]*state.StepRecord, id model.TaskID) (int, *state.StepRecord) {
+	pre := ParentStepPrefix(id)
 	n := 0
-	for c.run.Steps[fmt.Sprintf("%sfix-%d", pre, n+1)] != nil {
+	for steps[fmt.Sprintf("%sfix-%d", pre, n+1)] != nil {
 		n++
 	}
 	if n == 0 {
 		return 0, nil
 	}
-	return n, c.run.Steps[fmt.Sprintf("%sfix-%d", pre, n)]
+	return n, steps[fmt.Sprintf("%sfix-%d", pre, n)]
 }
 
 // roundLeft reports that one more fix fits under the cap, or that the human
-// answered after the last fix (today's answeredAfter grant).
+// answered after the last fix (the answeredAfter grant).
 func (c *parentCtx) roundLeft() bool {
 	n, last := c.fixes()
 	if n+1 <= c.cfg.Thresholds.MaxFixRounds {
@@ -160,7 +156,7 @@ var paRound = chart.Action[*parentCtx]{Name: "Rounds = fix records + 1", Fn: fun
 }}
 
 // ParentChart is the parent lifecycle on the kernel (S17.7, D35): the rows of
-// today's parentDone(). committed is atomic, not final: a stale check before
+// the parent rows. committed is atomic, not final: a stale check before
 // the final stage and a pending leaf leave it.
 var ParentChart = buildParentChart()
 
@@ -191,7 +187,7 @@ func buildParentChart() chart.Spec[*parentCtx] {
 	add(ParentChecking, EvCheckStale, parentGuard{}, ParentChecking)
 	add(ParentFixing, EvStepDone, pgFixDone, ParentChecking)
 	add(ParentCommitting, EvStepDone, pgCommitDone, ParentCommitted)
-	// The accept row logs nothing: applyRunLevel keeps today's note.
+	// The accept row logs nothing: applyRunLevel keeps the note.
 	add(ParentNeedsHuman, EvStepDone, pgAccept, ParentCommitted)
 	add(ParentNeedsHuman, EvStepDone, pgRetry, ParentFixing, paRound)
 	add(ParentCommitted, EvCheckStale, pgFinalNotStarted, ParentChecking)
@@ -199,7 +195,7 @@ func buildParentChart() chart.Spec[*parentCtx] {
 	add(ParentFixing, EvCheckStale, parentGuard{}, ParentChecking)
 	add(ParentCommitting, EvCheckStale, parentGuard{}, ParentChecking)
 	// A replan or an edit added a leaf to the subtree. These rows have no
-	// action: 4.4's parentActivity emits RunEffectArchiveStep for a running
+	// action: parentActivity emits RunEffectArchiveStep for a running
 	// parent-<id>/check when it fires children-pending.
 	for _, p := range []string{ParentChecking, ParentFixing, ParentCommitting, ParentCommitted} {
 		add(p, EvChildrenPending, pgLeafPending, ParentWaiting)
@@ -249,15 +245,31 @@ func parentOfRecord(id string) (model.TaskID, bool) {
 // ApplyParent fires the step-done rows of the parent chart for a finished
 // record of parent-<id>/... or human/parent-<id> and writes the parent's
 // ItemState.Phase. Other records change nothing. It returns the ledger
-// events; the accept row logs none, because applyRunLevel keeps today's
+// events; the accept row logs none, because applyRunLevel keeps the
 // note.
 func ApplyParent(run *state.RunState, rec *state.StepRecord, cfg *config.Config) []state.LedgerEvent {
 	task, ok := parentOfRecord(rec.ID)
 	if !ok || state.Archived(rec.ID) {
 		return nil
 	}
-	c := &parentCtx{applyCtx: &applyCtx{run: run, rec: rec, cfg: cfg, task: task, it: itemOf(run, task)}}
+	// As fireParentRec: a parent with no item state gets one only when its
+	// phase moves, so an ignored step-done changes nothing.
+	var it state.ItemState
+	stored := run.Items[task]
+	if stored != nil {
+		it = *stored
+	}
+	c := &parentCtx{applyCtx: &applyCtx{run: run, rec: rec, cfg: cfg, task: task, it: &it}}
 	c.fire(EvStepDone)
+	switch {
+	case stored != nil:
+		*stored = it
+	case it.Phase != "" && it.Phase != ParentWaiting:
+		if run.Items == nil {
+			run.Items = map[model.TaskID]*state.ItemState{}
+		}
+		run.Items[task] = &it
+	}
 	return c.events
 }
 
@@ -277,7 +289,7 @@ func ParentLifecycleD2() string {
 }
 
 // parentPhaseOf derives a parent's phase from the run's records with the
-// rules of today's parentDone(). Only recovery uses it. It reads records
+// rules of the parent rows. Only recovery uses it. It reads records
 // with its own predicates and calls no walker method.
 func parentPhaseOf(in Input, p *plan.Task) string {
 	steps := in.Run.Steps
@@ -312,14 +324,7 @@ func parentPhaseOf(in Input, p *plan.Task) string {
 	if answered && human.Accept && r != nil && human.Ended.After(r.Ended) {
 		return ParentCommitted
 	}
-	nfix := 0
-	for get(fmt.Sprintf("%sfix-%d", pre, nfix+1)) != nil {
-		nfix++
-	}
-	var lastFix *state.StepRecord
-	if nfix > 0 {
-		lastFix = get(fmt.Sprintf("%sfix-%d", pre, nfix))
-	}
+	nfix, lastFix := parentFixRecords(steps, p.ID)
 	if lastFix != nil && lastFix.State == state.StepRunning {
 		return ParentFixing
 	}

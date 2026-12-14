@@ -11,7 +11,7 @@ import (
 	"github.com/stanlrt/spindle/internal/state"
 )
 
-// The states of the main region that 4.2 builds, and the main states other
+// The states of the main region, and the main states other
 // leaves build that its rows and guards name (S17.2).
 const (
 	stateMain                   = "main"
@@ -30,24 +30,28 @@ const (
 	stateLivenessDone  = "liveness.done"
 )
 
-// The front auto steps the main region emits.
-const (
-	stepSizeCheck = "size-check"
-	stepBatches   = "batches"
-)
-
 // stuckClearedText is the ledger line of a cleared human/stuck (G66, G69).
 const stuckClearedText = "stuck cleared"
 
 // itemActivities maps a leaf's stored phase to the activity that emits its
-// steps. Task 4.3 sets the writer phases and task 4.4 the check phases; a
-// phase with no entry emits nothing, so this leaf compiles and runs alone.
-// A missing or empty phase is pending.
-var itemActivities = map[ItemPhase]func(c *runCtx, id model.TaskID, t *plan.Task){}
+// steps: the writer phases to writerActivity, the check phases to
+// checkActivity. A phase with no entry emits nothing. A missing or empty
+// phase is pending. Tests may swap an entry.
+var itemActivities = map[ItemPhase]func(c *runCtx, id model.TaskID, t *plan.Task){
+	PhasePending:      writerActivity,
+	PhaseImplementing: writerActivity,
+	PhaseFixing:       writerActivity,
+	PhaseConsulting:   writerActivity,
+	PhaseReplanning:   writerActivity,
+	PhaseNeedsHuman:   writerActivity,
+	PhaseChecking:     checkActivity,
+	PhaseReviewing:    checkActivity,
+	PhaseCommitting:   checkActivity,
+}
 
-// parentActivityFn emits one parent's steps (task 4.4 sets it); nil emits
-// nothing.
-var parentActivityFn func(c *runCtx, p *plan.Task)
+// parentActivityFn emits one parent's steps (parentActivity); nil emits
+// nothing. Tests may swap it.
+var parentActivityFn = parentActivity
 
 // phaseEntry returns the entry action of a main state that logs its phase:
 // a KindPhase ledger effect "enter <state>" and Chart.Entered[state] = Now
@@ -61,7 +65,7 @@ func phaseEntry(st string) runAction {
 			}
 			c.chart.Entered[st] = c.in.Now
 		}
-		c.phaseLedger("enter " + st)
+		c.phaseLedger(PhaseText(PhaseEnter, st))
 	}}
 }
 
@@ -73,9 +77,26 @@ func phaseExit(st string) runAction {
 		if c.chart != nil {
 			delete(c.chart.Entered, st)
 		}
-		c.phaseLedger("exit " + st)
+		c.phaseLedger(PhaseText(PhaseExit, st))
 	}}
 }
+
+// The KindPhase ledger text of a main phase is "enter <state>" or
+// "exit <state>", where the state is "main.<phase>". The engine reads the same
+// text (engine/brief.go phaseSummary), so both sides use these helpers.
+const (
+	PhaseEnter = "enter"
+	PhaseExit  = "exit"
+	// MainPhasePrefix starts the state name of a main phase: "main.".
+	MainPhasePrefix = stateMain + "."
+)
+
+// PhaseText returns the KindPhase ledger text of verb (PhaseEnter or
+// PhaseExit) for state st.
+func PhaseText(verb, st string) string { return verb + " " + st }
+
+// ParsePhaseText splits a KindPhase ledger text into its verb and its state.
+func ParsePhaseText(text string) (verb, st string, ok bool) { return strings.Cut(text, " ") }
 
 // phaseLedger records a KindPhase ledger effect stamped with the pass's Now.
 func (c *runCtx) phaseLedger(text string) {
@@ -97,8 +118,7 @@ func (c *runCtx) frontDone(id string) bool {
 // plancommit.failed is active (S17.2).
 func (c *runCtx) mainActive() bool { return !c.planCommitFailed() }
 
-// replanLeaf emits task-<id>/replan with the size-check reasons, as
-// sizeCheck() does.
+// replanLeaf emits task-<id>/replan with the size-check reasons.
 func (c *runCtx) replanLeaf(id model.TaskID, reasons []string) {
 	a := c.agent(TaskStep(id, "replan"), model.RoleController, id, nil, 0, []model.Status{model.StatusReplanned})
 	a.Step.Reason = strings.Join(reasons, "; ")
@@ -202,10 +222,10 @@ func (c *runCtx) schedule() {
 	}
 }
 
-// inFlight reports work that can still change the run without the human:
-// today's anyInFlight, unchanged (a live running record that is not a command
-// step, auto included, or an alive job; S17.6), except that it never counts
-// the human/stuck record, so the liveness region does not flap.
+// inFlight reports work that can still change the run without the human: a
+// live running record that is not a command step, auto included, or an alive
+// job (S17.6). It never counts the human/stuck record, so the liveness region
+// does not flap.
 func (c *runCtx) inFlight() bool {
 	for _, id := range sortedIDs(c.in.Run.Steps) {
 		if r := c.in.Run.Steps[id]; id != HumanStuckStep && r.State == state.StepRunning && r.Kind != model.StepKindCommand {
@@ -241,19 +261,24 @@ func (c *runCtx) stuckHolds() bool {
 // The guards of the S17.5 main rows.
 var (
 	mngSizeOK = runGuard{Name: "size-check done; every leaf passes", Fn: func(c *runCtx) bool {
-		return c.frontDone(stepSizeCheck) && c.sizeOK()
+		return c.frontDone(StepSizeCheck) && c.sizeOK()
 	}}
 	mngApproved    = runGuard{Name: "In(plan.approved)", Fn: func(c *runCtx) bool { return c.active(statePlanApproved) }}
-	mngBatchesDone = runGuard{Name: "batches done", Fn: func(c *runCtx) bool { return c.frontDone(stepBatches) }}
-	mngTopDone     = runGuard{Name: "every top-level task done; In(plan.approved)", Fn: func(c *runCtx) bool {
-		return c.topDone() && c.active(statePlanApproved)
+	mngBatchesDone = runGuard{Name: "batches done", Fn: func(c *runCtx) bool { return c.frontDone(StepBatches) }}
+	// mngTopDone does not fire in a pass that adopts a plan: its guard reads
+	// Input.Plan, which is still the old plan (the adopt effect lands after
+	// the pass), and In(plan.approved), read from the macrostep's start. Else a
+	// plan-adopted row below sends the run back to executing and it bounces
+	// straight back to final in the same macrostep.
+	mngTopDone = runGuard{Name: "every top-level task done; In(plan.approved); no plan adopted in this pass", Fn: func(c *runCtx) bool {
+		return c.topDone() && c.active(statePlanApproved) && !c.adopting()
 	}}
 )
 
-// mnaArchiveFront removes the size-check and batches records, as today's
-// drift deletes them; the activity of the target runs them again.
+// mnaArchiveFront removes the size-check and batches records, as a drift
+// does; the activity of the target runs them again.
 var mnaArchiveFront = runAction{Name: "archive size-check and batches", Fn: func(c *runCtx) {
-	for _, id := range []string{stepSizeCheck, stepBatches} {
+	for _, id := range []string{StepSizeCheck, StepBatches} {
 		if c.in.Run.Steps[id] != nil {
 			c.effect(RunEffect{Kind: RunEffectArchiveStep, Step: id, Remove: true})
 		}
@@ -266,8 +291,8 @@ var (
 		if !c.mainActive() {
 			return
 		}
-		if !c.frontDone(stepSizeCheck) {
-			c.emit(c.auto(stepSizeCheck, stepSizeCheck, ""))
+		if !c.frontDone(StepSizeCheck) {
+			c.emit(c.auto(StepSizeCheck, StepSizeCheck, ""))
 			return
 		}
 		c.replanOversize(func(model.TaskID) bool { return true })
@@ -279,7 +304,7 @@ var (
 		if !c.mainActive() || !c.active(statePlanEditing) {
 			return
 		}
-		for _, id := range sortedStepKeys(c.in.Run) {
+		for _, id := range sortedIDs(c.in.Run.Steps) {
 			if r := c.in.Run.Steps[id]; isTaskReplan(id) && r.State == state.StepRunning {
 				c.wait(id + ": running")
 			}
@@ -289,17 +314,17 @@ var (
 		if !c.mainActive() {
 			return
 		}
-		c.emit(c.auto(stepBatches, stepBatches, ""))
+		c.emit(c.auto(StepBatches, StepBatches, ""))
 	}}
 	mnaActExecuting = runAction{Name: "missing autos; replan of unstarted oversize leaves; item and parent activities", Fn: func(c *runCtx) {
 		if !c.mainActive() {
 			return
 		}
-		if !c.frontDone(stepSizeCheck) {
-			c.emit(c.auto(stepSizeCheck, stepSizeCheck, ""))
+		if !c.frontDone(StepSizeCheck) {
+			c.emit(c.auto(StepSizeCheck, StepSizeCheck, ""))
 		}
-		if !c.frontDone(stepBatches) {
-			c.emit(c.auto(stepBatches, stepBatches, ""))
+		if !c.frontDone(StepBatches) {
+			c.emit(c.auto(StepBatches, StepBatches, ""))
 		}
 		c.replanOversize(func(id model.TaskID) bool { return !c.committed(id) && !c.hasWork(id) })
 		c.schedule()
@@ -311,7 +336,7 @@ var (
 // Recorded exception of S17.2: these stay an activity in chart-1 because the
 // job lifecycle (A2) is its own human-reviewed PR (roadmap §6.1); the D1
 // chase rule already ignores a chase whose target is not running. The run
-// chart builder (4.7) sets it on the root.
+// chart builder sets it on the root.
 var runActivity = runAction{Name: "control steps and question waits", Fn: func(c *runCtx) {
 	c.control()
 	c.questions()
@@ -321,7 +346,7 @@ var runActivity = runAction{Name: "control steps and question waits", Fn: func(c
 // planning), main.planning (checking, reviewing, scheduling) and
 // main.executing, the S17.5 rows whose source is one of them, and their
 // ignored pairs. main.final.reviewing, the target of the executing row, is
-// built by 4.6.
+// built by finishRegion.
 func mainRegion(b *chart.Spec[*runCtx]) {
 	row := func(from, ev, to string, g runGuard, acts ...runAction) {
 		b.AddTransition(chart.Transition[*runCtx]{Source: from, Event: ev, Target: to, Guard: g, Actions: acts})
@@ -371,7 +396,7 @@ var (
 		}
 		c.ledger(state.KindNote, HumanStuckStep, stuckClearedText)
 	}}
-	// lvaActStuck emits human/stuck with the reason result() builds today. It
+	// lvaActStuck emits human/stuck with the reason result() builds. It
 	// emits nothing once the stuck condition no longer holds (another step
 	// became ready), so a pass that clears the region never asks the human.
 	lvaActStuck = runAction{Name: "human/stuck", Fn: func(c *runCtx) {

@@ -102,7 +102,7 @@ func newFinalHarness(t *testing.T, in Input) *finalHarness {
 
 func (h *finalHarness) reset() {
 	h.c = &runCtx{walker: &walker{in: h.in, seen: map[string]bool{}, files: allFiles(h.in.Plan),
-		quick: h.in.Run.Mode == "quick", phase: RunPlanning}, chart: h.chart}
+		quick: h.in.Run.Mode == "quick"}, chart: h.chart}
 }
 
 func (h *finalHarness) set(region, st string) {

@@ -2,6 +2,7 @@ package graph
 
 import (
 	"fmt"
+	"maps"
 	"runtime"
 	"slices"
 	"sort"
@@ -22,6 +23,14 @@ const PlanCommitStep = "plan-commit"
 // PlanReviewStep is the plan review step id.
 const PlanReviewStep = "plan-review"
 
+// The ids of the front auto steps and the finish step. The engine spells the
+// same ids (record.go, ask.go, auto.go), so they are exported.
+const (
+	StepSizeCheck = "size-check"
+	StepBatches   = "batches"
+	StepFinish    = "finish"
+)
+
 var (
 	writerStatuses = []model.Status{model.StatusDone, model.StatusDoneWithConcerns, model.StatusBlockedContext,
 		model.StatusBlockedReasoning, model.StatusBlockedDesign, model.StatusNeedsContext}
@@ -34,11 +43,6 @@ var (
 	stoppedOrAnswered = []model.Status{model.StatusStopped, model.StatusAnswered}
 )
 
-// Decide returns the steps that are ready now and, when none is ready, what
-// the run waits for. It never returns an empty decision for an unfinished
-// run: it falls back to a human/stuck step. It runs the run chart (S17.3).
-func Decide(in Input) Decision { return decideChart(in) }
-
 // walker accumulates the decision.
 type walker struct {
 	in      Input
@@ -47,8 +51,6 @@ type walker struct {
 	seen    map[string]bool
 	files   []string
 	quick   bool
-	// phase is the run phase a decision built from the walker alone reports.
-	phase RunPhase
 	// queued lists command steps waiting on a queued job, for the alert.
 	queued []Alert
 	// held maps files to the work holding them, set by runCtx.schedule.
@@ -67,7 +69,7 @@ func (w *walker) result() Decision {
 		// that nothing in flight can release: never wait forever on holds.
 		w.emit(w.humanAction(HumanStuckStep, "no step is ready and nothing is running; blocked by: "+strings.Join(w.waiting, "; ")))
 	}
-	d := Decision{Ready: w.ready, Waiting: w.waiting, Phase: w.phase, Alert: w.alert(), Progress: w.progress(), JobLines: w.jobLines}
+	d := Decision{Ready: w.ready, Waiting: w.waiting, Phase: RunPlanning, Alert: w.alert(), Progress: w.progress(), JobLines: w.jobLines}
 	if len(d.Ready) > 0 {
 		d.Waiting = nil
 	}
@@ -411,17 +413,22 @@ func RunLine(step string, shell []string, cmd string) string {
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
+// shellWord returns s as one shell word: as is when it is not empty and holds
+// only plain runes, else single-quoted.
+func shellWord(s string) string {
+	if s != "" && strings.IndexFunc(s, func(r rune) bool { return !isPlainShellRune(r) }) < 0 {
+		return s
+	}
+	return shellQuote(s)
+}
+
 // shellLine renders a command step's argv for `spindle run --`: each shell
 // word as is when it holds only [A-Za-z0-9_./=:-], else single-quoted; the
 // command always single-quoted.
 func shellLine(shell []string, cmd string) string {
 	words := make([]string, 0, len(shell)+1)
 	for _, s := range shell {
-		if s != "" && strings.IndexFunc(s, func(r rune) bool { return !isPlainShellRune(r) }) < 0 {
-			words = append(words, s)
-		} else {
-			words = append(words, shellQuote(s))
-		}
+		words = append(words, shellWord(s))
 	}
 	return strings.Join(append(words, shellQuote(cmd)), " ")
 }
@@ -447,7 +454,7 @@ func allFiles(p *plan.Plan) []string {
 	return slices.Compact(out)
 }
 
-// control is rule 1: jobs and agent steps that need a stop or a chase.
+// control lists the jobs and agent steps that need a stop or a chase.
 func (w *walker) control() {
 	in := w.in
 	for _, j := range in.Jobs {
@@ -663,10 +670,10 @@ func (w *walker) answeredAfter(id string, t time.Time) bool {
 	return h != nil && h.State == state.StepDone && h.Status == model.StatusAnswered && h.Ended.After(t)
 }
 
-// finalStarted reports that the final stage has begun: a final review, a fix
-// wave or a gate has a live record.
-func (w *walker) finalStarted() bool {
-	for id := range w.in.Run.Steps {
+// runFinalStarted reports that the final stage has begun: a final review, a
+// fix wave or a gate has a live record in the run.
+func runFinalStarted(run *state.RunState) bool {
+	for id := range run.Steps {
 		if !state.Archived(id) && (strings.HasPrefix(id, FinalPrefix) || strings.HasPrefix(id, GatePrefix)) {
 			return true
 		}
@@ -689,22 +696,9 @@ type gate struct{ Name, Cmd string }
 // gates lists the gates of the always class and of every class in the branch
 // diff, once per name.
 func (w *walker) gates() []gate {
-	classes := []string{"always"}
-	var branch []string
-	for c := range w.in.BranchClasses {
-		branch = append(branch, c)
-	}
-	sort.Strings(branch)
-	classes = append(classes, branch...)
 	var out []gate
-	seen := map[string]bool{}
-	for _, c := range classes {
-		for _, g := range w.in.Cfg.Gates[c] {
-			if !seen[g.Name] {
-				seen[g.Name] = true
-				out = append(out, gate{g.Name, g.Cmd})
-			}
-		}
+	for _, g := range classGates(w.in.Cfg, slices.Collect(maps.Keys(w.in.BranchClasses))) {
+		out = append(out, gate{g.Name, g.Cmd})
 	}
 	return out
 }
@@ -737,9 +731,9 @@ func (w *walker) progress() Progress {
 			p.Done++
 		}
 	}
-	unit(w.isDone("size-check"))
+	unit(w.isDone(StepSizeCheck))
 	unit(w.planReviewPassed())
-	unit(w.isDone("batches"))
+	unit(w.isDone(StepBatches))
 	for _, id := range w.in.Plan.Leaves() {
 		pre := TaskStepPrefix(id)
 		committed := w.committed(id)
@@ -767,7 +761,7 @@ func (w *walker) progress() Progress {
 	for _, g := range w.gates() {
 		unit(w.unitDone(GateStep(g.Name), []model.Status{model.StatusPass}))
 	}
-	unit(w.isDone("finish"))
+	unit(w.isDone(StepFinish))
 	return p
 }
 
@@ -784,7 +778,7 @@ func (w *walker) parentCheckSettled(p *plan.Task) bool {
 // later fix round has changed under.
 func (w *walker) parentCheckPassed(p *plan.Task) bool {
 	pre := ParentStepPrefix(p.ID)
-	if w.finalStarted() && w.parentCheckSettled(p) {
+	if runFinalStarted(w.in.Run) && w.parentCheckSettled(p) {
 		return true
 	}
 	if !w.unitDone(pre+"check", []model.Status{model.StatusPass}) {

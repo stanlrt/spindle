@@ -91,6 +91,29 @@ func TestDoneChartFixedWithoutChangeRefused(t *testing.T) {
 	e.refusedUnchanged(proposed+": ", func() error { return e.done(graph.PlanReviewStep, "", DoneOpts{}) })
 }
 
+// A live edit made before the review started is not a fix of it (S17.4): the
+// review's fixed with no proposed plan is refused, and an edit made after the
+// start is a change.
+func TestDoneChartFixedRefusesEditBeforeReviewStart(t *testing.T) {
+	e := newEnv(t)
+	path := e.write("plan.md", planText("feat", "demo", three("")...))
+	e.git("add", "plan.md")
+	e.git("commit", "-q", "-m", "plan")
+	if _, err := e.start(path, false, false); err != nil {
+		t.Fatal(err)
+	}
+	editPlan(t, e)
+	s := e.step(e.next(), graph.PlanReviewStep)
+	st, rs := e.rs()
+	proposed := st.ProposedPlanPath(graph.PlanReviewStep, rs.Steps[graph.PlanReviewStep].Attempt)
+	e.reportFor(s, "status = \"fixed\"\n")
+	want := "plan review reported fixed but the plan did not change: write " + proposed + ", then run done again"
+	e.refusedUnchanged(want, func() error { return e.done(graph.PlanReviewStep, "", DoneOpts{}) })
+
+	editPlan(t, e)
+	e.mustDone(graph.PlanReviewStep, "", DoneOpts{})
+}
+
 func TestDoneChartFixedProposedAdopted(t *testing.T) {
 	e, s, path := planReviewRunning(t)
 	st, rs := e.rs()

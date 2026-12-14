@@ -11,6 +11,7 @@ import (
 
 	"github.com/stanlrt/spindle/internal/fuzz"
 	"github.com/stanlrt/spindle/internal/fuzz/oracle"
+	"github.com/stanlrt/spindle/internal/graph"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/state"
 )
@@ -146,7 +147,7 @@ func TestReplanSamePlanKeepsDone(t *testing.T) {
 	// The controller keeps the plan: no edit, no --plan.
 	e.mustDone("task-1/replan", model.StatusReplanned, DoneOpts{})
 	_, rs := e.rs()
-	if !e.hasLedger(state.KindReplanKept, replanKept) {
+	if !e.hasLedger(state.KindReplanKept, graph.ReplanKeptText) {
 		t.Error("no keep event")
 	}
 	if e.hasLedger("replan", "replanned task 1") {
@@ -212,10 +213,8 @@ func TestFixUndeclaredWritePromotes(t *testing.T) {
 		d := fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign)
 		faults{fuzz.FeatUndeclared: {"c.txt"}, fuzz.FeatUndeclaredFix: {"c.txt"}}.note(d)
 		r := fuzz.Run(b, d, enginePasses)
-		for _, v := range r.Violations {
-			if !slices.Contains(knownIDs(t, v, r), "check-ask-finish") {
-				t.Errorf("end %s, violation %v", r.End, v)
-			}
+		if len(r.Violations) > 0 {
+			t.Errorf("end %s, violations %v", r.End, r.Violations)
 		}
 	})
 	t.Run("blocked", func(t *testing.T) {

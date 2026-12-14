@@ -206,8 +206,9 @@ type Gate struct {
 	Cmd  string `toml:"cmd"`
 	// Scoped is an optional command template for a leaf's changed directories.
 	// {dirs} expands to the shell-quoted, ./-prefixed directories of the
-	// leaf's files. Empty means the gate is not scoped. A non-empty template
-	// must contain {dirs}.
+	// leaf's files, for every scoped gate whatever its class: a per-class
+	// template must accept the directories of other classes. Empty means the
+	// gate is not scoped. A non-empty template must contain {dirs}.
 	Scoped string `toml:"scoped"`
 }
 

@@ -294,7 +294,7 @@ func finalScens() []scen {
 			in := finalInput()
 			reviewsPass(&in, 20)
 			gatesPass(&in)
-			put(&in, rec(stepFinish, model.StatusMerged, 50))
+			put(&in, rec(StepFinish, model.StatusMerged, 50))
 			return in
 		}},
 		{"stuck in executing", func() Input {
@@ -379,7 +379,7 @@ func checkRecover(t *testing.T, c recoverCase) {
 			t.Errorf("item %s = %+v, want rounds %d", id, it, want)
 		}
 	}
-	d := decideChart(in)
+	d := Decide(in)
 	if d.Phase != c.phase || !slices.Equal(ids(d.Ready), c.ready) || !slices.Equal(d.Waiting, c.waiting) {
 		t.Errorf("pass: phase %s ready %q waiting %q; want %s %q %q", d.Phase, ids(d.Ready), d.Waiting, c.phase, c.ready, c.waiting)
 	}
@@ -566,7 +566,7 @@ func TestRecoverReplanDuringReview(t *testing.T) {
 	if evs, _ := FactEvents(in, cs.Seen); len(evs) == 0 || evs[0].Name != EvEditStepStarted || evs[0].Step != "task-1/replan" {
 		t.Fatalf("fact events = %v, want edit-step-started first", evNames(evs))
 	}
-	d := decideChart(in)
+	d := Decide(in)
 	got := in.Run.Chart
 	if !slices.Equal(got.Config, conf(stateMainPlanningReviewing, statePlanEditing)) {
 		t.Errorf("config after the pass = %v", got.Config)
@@ -588,7 +588,7 @@ func TestRecoverReplanDuringReview(t *testing.T) {
 // each running replan, and liveness stays ok (F-3).
 func TestRecoverReplanWaits(t *testing.T) {
 	in := replanDuringReview(false)
-	d := decideChart(in)
+	d := Decide(in)
 	if d.Phase != RunPlanning || len(d.Ready) != 0 || !slices.Equal(d.Waiting, []string{"task-1/replan: running"}) {
 		t.Errorf("pass: phase %s ready %q waiting %q", d.Phase, ids(d.Ready), d.Waiting)
 	}
@@ -596,7 +596,7 @@ func TestRecoverReplanWaits(t *testing.T) {
 		t.Errorf("config = %v, want %v", in.Run.Chart.Config, want)
 	}
 	// The next pass, with the chart stored, still waits.
-	d = decideChart(in)
+	d = Decide(in)
 	if len(d.Ready) != 0 || !slices.Equal(d.Waiting, []string{"task-1/replan: running"}) || chart.In(in.Run.Chart.Config, stateLivenessStuck) {
 		t.Errorf("second pass: ready %q waiting %q config %v", ids(d.Ready), d.Waiting, in.Run.Chart.Config)
 	}
@@ -616,7 +616,7 @@ func TestRecoverFreshRunNil(t *testing.T) {
 		t.Fatalf("Recover = %+v, want nil", cs)
 	}
 	in := fresh()
-	d := decideChart(in)
+	d := Decide(in)
 	if !slices.Contains(phaseLines(d.Effects), "enter "+stateMainPlanning) {
 		t.Errorf("phase lines = %v, want enter %s", phaseLines(d.Effects), stateMainPlanning)
 	}
@@ -650,7 +650,7 @@ func TestRecoverEntered(t *testing.T) {
 		}
 	}
 	in := itemScens()[0].in()
-	if d := decideChart(in); len(phaseLines(d.Effects)) != 0 {
+	if d := Decide(in); len(phaseLines(d.Effects)) != 0 {
 		t.Errorf("phase lines = %v, want none", phaseLines(d.Effects))
 	}
 }
@@ -681,7 +681,7 @@ func TestRecoverLegacyFixClosed(t *testing.T) {
 	}
 }
 
-// TestRecoverFinalSubstates: today's final stage mapped to main's leaves. A
+// TestRecoverFinalSubstates: the final stage mapped to main's leaves. A
 // due wave recovers to the state whose rows start it (they record its
 // input), an escalation not yet asked likewise (the entry writes its
 // question), one asked to final.escalated, a wave granted at the ceiling to
@@ -703,7 +703,7 @@ func TestRecoverFinalSubstates(t *testing.T) {
 		{config: fin(stateMainFinalCommitting), review: epReviewed, phase: RunGates, ready: []string{"final/commit-1"}},
 		{config: fin(stateMainGates), review: epReviewed, phase: RunGates, ready: []string{"final/fix-1"}, after: fin(stateMainFinalFixing)},
 		{config: fin(stateMainFinishingDirty), review: epReviewed, phase: RunFinishing, ready: []string{HumanStuckStep}},
-		{config: fin(stateMainFinishingReady), review: epReviewed, phase: RunFinishing, ready: []string{stepFinish}},
+		{config: fin(stateMainFinishingReady), review: epReviewed, phase: RunFinishing, ready: []string{StepFinish}},
 		{config: []string{stateLivenessDone, stateMainFinished, statePlanDone, statePlancommitDone, statePlanfileDone},
 			review: epReviewed, phase: RunFinished},
 	})

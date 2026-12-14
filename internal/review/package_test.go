@@ -653,6 +653,10 @@ func TestPackageFirstParentLinear(t *testing.T) {
 	mustHave(t, pkg, "ROOT_RULE")
 	mustLack(t, pkg, "### working tree")
 
+	// A tree equal to HEAD's tree holds no uncommitted edit: no segment.
+	headTree := testutil.RunGit(t, repo, "rev-parse", "HEAD^{tree}")
+	mustLack(t, firstParentPackage(t, repo, base, headTree), "### working tree")
+
 	// A tree head adds the uncommitted working-tree edits after the commits.
 	fileIn(t, repo, "one.txt", "WORKTREE_EDIT\n")
 	testutil.RunGit(t, repo, "add", "-A")
@@ -683,5 +687,47 @@ func TestPackageRemergeVersion(t *testing.T) {
 		if got := remergeSupported(v); got != want {
 			t.Errorf("remergeSupported(%q) = %v, want %v", v, got, want)
 		}
+	}
+}
+
+// A first-parent range mixing a merge with plain commits shows the merge's
+// conflict resolution and each plain commit, and no trunk line.
+func TestPackageFirstParentMixesMergeAndCommits(t *testing.T) {
+	repo := newTestRepo(t)
+	fileIn(t, repo, "f.txt", "a\nb\nc\n")
+	commitAll(t, repo, "A")
+	testutil.RunGit(t, repo, "checkout", "-q", "-b", "feat")
+	fileIn(t, repo, "f.txt", "a\nFEAT\nc\n")
+	commitAll(t, repo, "B")
+	gates := testutil.RunGit(t, repo, "rev-parse", "HEAD")
+	testutil.RunGit(t, repo, "checkout", "-q", "main")
+	fileIn(t, repo, "f.txt", "a\nTRUNK\nc\n")
+	fileIn(t, repo, "trunk_only.txt", "TRUNK_ONLY_LINE\n")
+	commitAll(t, repo, "T")
+	testutil.RunGit(t, repo, "checkout", "-q", "feat")
+	cmd := exec.Command("git", "merge", "-q", "main", "-m", "M")
+	cmd.Dir = repo
+	if err := cmd.Run(); err == nil {
+		t.Fatal("merge: want a conflict")
+	}
+	fileIn(t, repo, "f.txt", "a\nRESOLVED\nc\n")
+	commitAll(t, repo, "M")
+	fileIn(t, repo, "plain.txt", "PLAIN_COMMIT\n")
+	commitAll(t, repo, "P")
+
+	pkg := firstParentPackage(t, repo, gates, "HEAD")
+	mustHave(t, pkg, "### merge ")
+	mustLine(t, pkg, "+RESOLVED")
+	mustLine(t, pkg, "+PLAIN_COMMIT")
+	mustLack(t, pkg, "TRUNK_ONLY_LINE")
+}
+
+// The version error of a merge range names the needed git and the one found.
+func TestPackageRemergeVersionError(t *testing.T) {
+	if err := remergeVersionErr("git version 2.35.8"); err == nil || !strings.Contains(err.Error(), `found "git version 2.35.8"`) {
+		t.Errorf("error = %v, want the found version named", err)
+	}
+	if err := remergeVersionErr("git version 2.36.0"); err != nil {
+		t.Errorf("supported version: %v", err)
 	}
 }

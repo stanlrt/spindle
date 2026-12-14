@@ -8,27 +8,16 @@ import (
 	"github.com/stanlrt/spindle/internal/state"
 )
 
-// The check phases of the item chart: checkActivity emits their steps
-// (S17.7).
-var checkPhases = []ItemPhase{PhaseChecking, PhaseReviewing, PhaseCommitting}
-
-func init() {
-	for _, p := range checkPhases {
-		itemActivities[p] = checkActivity
-	}
-	parentActivityFn = parentActivity
-}
-
 // checkActivity is the activity of a leaf in a check phase (S17.7). It fires
 // check-stale and review-stale while the leaf's code check or review result
-// is stale (level, S17.3), then emits what today's checks() and fixRound()
+// is stale (level, S17.3), then emits what the check rows and the fix-round rule
 // emit for the leaf's records: the code check (CodeCheckCmd), the review,
 // a fix round or its cap hit, or the commit.
 //
 // It decides from the records, not from the stored phase: a replan that
 // kept the plan (G56) sends a leaf with a finished writer back to pending,
 // dispatch moves it to implementing, and writerActivity then hands it here.
-// So it reads the records as leaf() does: the replan flag, the running steps
+// So it reads the records
 // of the task, then the writer-side move; only when the latest writer
 // finished with no failing result current are the checks next. Any other
 // move is the writer side's, which emitWriterPhase emits.
@@ -97,7 +86,7 @@ func (c *runCtx) resultStale(id string, wr *state.StepRecord) bool {
 }
 
 // emitChecks emits the next check step of a leaf whose latest writer
-// finished and has no failing result current, as checks() does: the code
+// finished and has no failing result current,
 // check until it is current and passed, then the review until it is current
 // and passed, then the commit. A failing current result is a fix round,
 // which nextWriterMove has already chosen.
@@ -129,8 +118,8 @@ func (c *runCtx) emitChecks(id model.TaskID, t *plan.Task) {
 // check is stale. Then it emits for the phase the parent is in: checking
 // emits parent-<id>/check (ParentCheckCmd) while it is not current, fixing
 // emits parent-<id>/fix-<n> or waits on a shared file, committing emits
-// parent-<id>/commit, and needs-human emits human/parent-<id>, with today's
-// payloads from the records, as parentDone() reads them.
+// parent-<id>/commit, and needs-human emits human/parent-<id>, with the
+// payloads from the records.
 //
 // schedule visits children before their parent, so a child parent's stored
 // phase is already this pass's.
@@ -153,7 +142,7 @@ func parentActivity(c *runCtx, p *plan.Task) {
 		if r := c.rec(ParentStep(p.ID, "check")); c.parentCheckCurrent(p, r) && (r.Status == model.StatusPass || r.Status == model.StatusFail) {
 			// A current result that no step-done moved on: the check
 			// went stale and back to its stamped tree with no new record.
-			// Its row decides now, as parentDone() goes on from it.
+			// Its row decides now.
 			c.fireParentRec(p, EvStepDone, f, r)
 		}
 	}
@@ -165,7 +154,7 @@ func parentActivity(c *runCtx, p *plan.Task) {
 	case ParentCommitting:
 		c.emitParentCommit(p)
 	case ParentNeedsHuman:
-		nfix, _ := c.parentFixes(p.ID)
+		nfix, _ := parentFixRecords(c.in.Run.Steps, p.ID)
 		c.emit(c.humanAction(HumanTaskStep("parent", p.ID), fmt.Sprintf("parent %s check still fails after %d fixes", p.ID, nfix)))
 	}
 }
@@ -244,33 +233,19 @@ func (c *runCtx) leafPending(p *plan.Task) bool {
 
 // parentCheckStale reports a finished parent check whose stamp is stale. A
 // check the human accepted after it ended is not judged again, as
-// parentDone() reads the accept before staleness; nor is one while a parent
-// fix runs, as parentDone() emits the running fix first.
+// the parent rows reads the accept before staleness; nor is one while a parent
+// fix runs.
 func (c *runCtx) parentCheckStale(p *plan.Task) bool {
 	r := c.rec(ParentStep(p.ID, "check"))
 	if r == nil || r.State != state.StepDone || !c.in.Stale[r.ID] {
 		return false
 	}
-	if _, lastFix := c.parentFixes(p.ID); lastFix != nil && lastFix.State == state.StepRunning {
+	if _, lastFix := parentFixRecords(c.in.Run.Steps, p.ID); lastFix != nil && lastFix.State == state.StepRunning {
 		return false
 	}
 	h := c.rec(HumanTaskStep("parent", p.ID))
 	accepted := h != nil && h.Accept && h.State == state.StepDone && h.Status == model.StatusAnswered && h.Ended.After(r.Ended)
 	return !accepted
-}
-
-// parentFixes returns the number of parent-<id>/fix-<n> records in a row
-// from fix-1, and the last of them (nil when none).
-func (c *runCtx) parentFixes(id model.TaskID) (int, *state.StepRecord) {
-	pre := ParentStepPrefix(id)
-	n := 0
-	for c.rec(fmt.Sprintf("%sfix-%d", pre, n+1)) != nil {
-		n++
-	}
-	if n == 0 {
-		return 0, nil
-	}
-	return n, c.rec(fmt.Sprintf("%sfix-%d", pre, n))
 }
 
 // emitParentCheck emits parent-<id>/check while it is not current: no
@@ -287,15 +262,15 @@ func (c *runCtx) emitParentCheck(p *plan.Task) {
 // parentCheckCurrent reports that r, the parent's check record, is finished,
 // not stale and no older than the last parent fix.
 func (c *runCtx) parentCheckCurrent(p *plan.Task, r *state.StepRecord) bool {
-	_, lastFix := c.parentFixes(p.ID)
+	_, lastFix := parentFixRecords(c.in.Run.Steps, p.ID)
 	return r != nil && r.State == state.StepDone && !c.in.Stale[r.ID] && (lastFix == nil || !lastFix.Ended.After(r.Ended))
 }
 
 // emitParentFix emits the running last fix again, else the next fix round
 // over the parent's leaf files with the failed check log as inputs, or a
-// wait when another holder has one of those files, as parentDone() does.
+// wait when another holder has one of those files.
 func (c *runCtx) emitParentFix(p *plan.Task) {
-	nfix, lastFix := c.parentFixes(p.ID)
+	nfix, lastFix := parentFixRecords(c.in.Run.Steps, p.ID)
 	if lastFix != nil && lastFix.State == state.StepRunning {
 		c.emit(c.parentFixStep(p, nfix))
 		return
@@ -320,7 +295,7 @@ func (c *runCtx) parentFixStep(p *plan.Task, n int) Action {
 }
 
 // emitParentCommit emits parent-<id>/commit while it is not done, as
-// parentDone() reads isDone(commit); its step-done moves the parent to
+// the parent rows reads isDone(commit); its step-done moves the parent to
 // committed.
 func (c *runCtx) emitParentCommit(p *plan.Task) {
 	if !c.isDone(ParentStep(p.ID, "commit")) {

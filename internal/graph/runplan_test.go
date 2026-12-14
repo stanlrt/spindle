@@ -85,7 +85,7 @@ func newHarness(t *testing.T, in Input, mainState string) *planHarness {
 
 func (h *planHarness) reset() {
 	h.c = &runCtx{walker: &walker{in: h.in, seen: map[string]bool{}, files: allFiles(h.in.Plan),
-		quick: h.in.Run.Mode == "quick", phase: RunPlanning}, chart: h.chart}
+		quick: h.in.Run.Mode == "quick"}, chart: h.chart}
 }
 
 // setMain replaces the main leaf of the configuration.
@@ -312,6 +312,26 @@ func TestPlanRegionCapNote(t *testing.T) {
 	}
 }
 
+// A fixed review with no change to fix is no fix: the plan stays in the agent
+// state with the round unchanged and no adoption.
+func TestPlanRegionFixedWithoutChangeIsNoFix(t *testing.T) {
+	in := planInput()
+	put(&in, rec(PlanReviewStep, model.StatusFixed, 5))
+	h := reviewingAt(t, in, 1, 0)
+	delete(h.chart.Seen.Done, PlanReviewStep)
+	h.pass()
+	h.wantIn(statePlanAgent)
+	if h.chart.Review != (state.ReviewEpisode{Episode: 1, Round: 0}) {
+		t.Errorf("review = %+v, want episode 1 round 0", h.chart.Review)
+	}
+	if a := h.effectsOf(RunEffectAdoptPlan); len(a) != 0 {
+		t.Errorf("adopts = %+v, want none", a)
+	}
+	if got := h.ledgerTexts(); len(got) != 0 {
+		t.Errorf("ledger = %v, want none", got)
+	}
+}
+
 func TestPlanRegionBookkeepingNoReview(t *testing.T) {
 	t.Run("review fix", func(t *testing.T) {
 		in := planInput()
@@ -326,6 +346,19 @@ func TestPlanRegionBookkeepingNoReview(t *testing.T) {
 		}
 		if h.chart.Review.Round != 0 {
 			t.Errorf("round = %d, want 0", h.chart.Review.Round)
+		}
+	})
+	t.Run("live edit before the first review", func(t *testing.T) {
+		in := planInput()
+		liveWith(&in, bookkeeping)
+		h := newHarness(t, in, stateMainPlanningChecking)
+		h.set(statePlan, statePlanUnrev)
+		h.pass()
+		if got := h.ledgerTexts(); !slices.Equal(got, []string{"ruling: " + editBookkeepUnrev}) {
+			t.Errorf("ledger = %v", got)
+		}
+		if h.chart.Review.Episode != 0 {
+			t.Errorf("episode = %d, want 0 (no review has started)", h.chart.Review.Episode)
 		}
 	})
 	t.Run("live edit while approved", func(t *testing.T) {

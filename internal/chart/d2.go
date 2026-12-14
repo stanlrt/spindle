@@ -31,11 +31,7 @@ func D2[C any](s Spec[C]) string {
 		b.WriteString("\n")
 	}
 	for _, t := range s.Transitions {
-		target := t.Target
-		if target == "" {
-			target = t.Source
-		}
-		fmt.Fprintf(&b, "%s -> %s", d2Path(t.Source), d2Path(target))
+		fmt.Fprintf(&b, "%s -> %s", d2PathOf(t.Source, byID), d2PathOf(t.Target, byID))
 		if label := d2Label(t); label != "" {
 			fmt.Fprintf(&b, ": \"%s\"", label)
 		}
@@ -77,20 +73,30 @@ func localName[C any](st State[C]) string {
 	return strings.TrimPrefix(st.ID, st.Parent+".")
 }
 
-// d2Path quotes each segment of a dotted state id, so that D2 reads the id as
-// a path into the nested containers and not as one key with dots in it.
-func d2Path(id string) string {
-	segs := strings.Split(id, ".")
-	for i, s := range segs {
-		segs[i] = fmt.Sprintf("%q", s)
+// d2PathOf returns the D2 path of state id along its parent chain: the path
+// of the parent, then the quoted local name writeD2Node gives the state, so an
+// edge reaches the container the state is drawn in. An unknown id is a path
+// of its own (Validate refuses such a transition).
+func d2PathOf[C any](id string, byID map[string]State[C]) string {
+	st, ok := byID[id]
+	switch {
+	case !ok:
+		return fmt.Sprintf("%q", id)
+	case st.Parent == "":
+		return fmt.Sprintf("%q", st.ID)
 	}
-	return strings.Join(segs, ".")
+	return d2PathOf(st.Parent, byID) + "." + fmt.Sprintf("%q", localName(st))
 }
 
 // d2Label joins the event, the guard and the actions, one per line. Absent
 // parts are left out. Double quotes are escaped for the quoted D2 label.
 func d2Label[C any](t Transition[C]) string {
 	var parts []string
+	if t.Internal {
+		// An internal row runs its actions without exit or entry: drawn as
+		// a self-loop, it says so, not as an external transition.
+		parts = append(parts, "internal")
+	}
 	if t.Event != "" {
 		parts = append(parts, t.Event)
 	}

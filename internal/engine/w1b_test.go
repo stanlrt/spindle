@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/stanlrt/spindle/internal/fuzz"
-	"github.com/stanlrt/spindle/internal/fuzz/oracle"
 	"github.com/stanlrt/spindle/internal/graph"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/state"
@@ -35,10 +34,8 @@ func narrowAfterImplement(t *testing.T, writes []string) (*engineBackend, *fuzz.
 func TestW1bNarrowedFileIsCommittedByItsTask(t *testing.T) {
 	b, d := narrowAfterImplement(t, []string{"b.txt", "a.txt"})
 	r := fuzz.Run(b, d, enginePasses)
-	// check-ask-finish (known-failing.txt) is a separate known defect.
-	vs := slices.DeleteFunc(slices.Clone(r.Violations), func(v oracle.Violation) bool { return v.Invariant == oracle.CheckAsk })
-	if r.End != fuzz.EndDone || len(vs) > 0 {
-		t.Fatalf("end %s, violations %v", r.End, vs)
+	if r.End != fuzz.EndDone || len(r.Violations) > 0 {
+		t.Fatalf("end %s, violations %v", r.End, r.Violations)
 	}
 	_, rs := b.e.rs()
 	it := rs.Items["1.1"]
@@ -95,14 +92,12 @@ func finishPlanReview(t *testing.T, b *engineBackend, d graph.Decision) {
 }
 
 // mustFinishClean runs b benignly to the end with d and fails t unless it
-// ends done with nothing left uncommitted. check-ask-finish
-// (known-failing.txt) is a separate known defect and is ignored.
+// ends done with nothing left uncommitted.
 func mustFinishClean(t *testing.T, b *engineBackend, d *fuzz.Driver, paths ...string) {
 	t.Helper()
 	r := fuzz.Run(b, d, enginePasses)
-	vs := slices.DeleteFunc(slices.Clone(r.Violations), func(v oracle.Violation) bool { return v.Invariant == oracle.CheckAsk })
-	if r.End != fuzz.EndDone || len(vs) > 0 {
-		t.Fatalf("end %s, violations %v", r.End, vs)
+	if r.End != fuzz.EndDone || len(r.Violations) > 0 {
+		t.Fatalf("end %s, violations %v", r.End, r.Violations)
 	}
 	if st := b.e.git(append([]string{"status", "--porcelain", "--"}, paths...)...); st != "" {
 		t.Fatalf("left uncommitted: %q", st)

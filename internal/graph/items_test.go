@@ -219,11 +219,18 @@ func TestWriterActivityAnswered(t *testing.T) {
 			t.Fatalf("context-cap: phase = %q, want needs-human", got)
 		}
 
-		put(&in, rec("human/context-1", model.StatusAnswered, 6))
+		ans := rec("human/context-1", model.StatusAnswered, 6)
+		ans.Report = "/answers/context-1.md"
+		put(&in, ans)
 		c = writerCtx(in, stateMainExecuting)
 		c.schedule()
 		if got, want := rawIDs(c.ready), []string{"task-1/implement"}; !slices.Equal(got, want) {
 			t.Fatalf("answered: ready = %v, want %v (waiting %v)", got, want, c.waiting)
+		}
+		// The writer's inputs are the blocked writer's findings (none here):
+		// the human answer report is not one of them (S17.7).
+		if got := c.ready[0].Inputs; len(got) != 0 {
+			t.Errorf("answered: inputs = %v, want the blocked writer's findings only (none)", got)
 		}
 		if got := c.ready[0].Step.Reason; got != "add context to brief" {
 			t.Errorf("answered: reason = %q", got)

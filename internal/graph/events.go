@@ -4,7 +4,6 @@ import (
 	"maps"
 	"path"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/stanlrt/spindle/internal/model"
@@ -52,7 +51,7 @@ const traitTests = "tests"
 //
 // A first call with an empty seen returns step-done for every done record.
 // Callers pass the seen that recovery derives for a run that has records
-// (task 5.1), not an empty one.
+// (recovery), not an empty one.
 func FactEvents(in Input, seen state.ChartSeen) (evs []RunEvent, next state.ChartSeen) {
 	next = state.ChartSeen{
 		Done:        maps.Clone(seen.Done),
@@ -62,7 +61,7 @@ func FactEvents(in Input, seen state.ChartSeen) (evs []RunEvent, next state.Char
 		end, ok := seen.Done[r.ID]
 		return !ok || !end.Equal(r.Ended)
 	}
-	steps := sortedStepKeys(in.Run)
+	steps := sortedIDs(in.Run.Steps)
 
 	// edit-step-started, by step id.
 	for _, key := range steps {
@@ -124,24 +123,10 @@ func FactEvents(in Input, seen state.ChartSeen) (evs []RunEvent, next state.Char
 	return evs, next
 }
 
-// sortedStepKeys returns the sorted keys of the run's live records: archived
-// records never fire.
-func sortedStepKeys(rs *state.RunState) []string {
-	keys := make([]string, 0, len(rs.Steps))
-	for key, r := range rs.Steps {
-		if r != nil && !state.Archived(key) {
-			keys = append(keys, key)
-		}
-	}
-	slices.Sort(keys)
-	return keys
-}
-
-// isTaskReplan reports whether id is task-<id>/replan.
+// isTaskReplan reports whether id is task-<id>/replan (TaskReplanID).
 func isTaskReplan(id string) bool {
-	rest, ok := strings.CutPrefix(id, TaskPrefix)
-	task, ok2 := strings.CutSuffix(rest, "/replan")
-	return ok && ok2 && task != "" && !strings.Contains(task, "/")
+	_, ok := TaskReplanID(id)
+	return ok
 }
 
 // grantable reports whether every added file meets an S11.4 grant case: it
@@ -161,7 +146,7 @@ func grantable(in Input, added map[model.TaskID][]string) bool {
 	}
 	classes := pathclass.Classify(cfg.Classes, all)
 	tests := pathclass.InClasses(classes, cfg.TraitClasses(traitTests))
-	schema := pathclass.InClasses(classes, cfg.TraitClasses(pathclass.Schema))
+	schema := cfg.SchemaPaths(all)
 	leaves := live.Leaves()
 	for task, files := range added {
 		if !slices.Contains(leaves, task) {

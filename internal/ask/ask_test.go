@@ -392,6 +392,15 @@ reversibility = "Easy to resume."
 	if Render(q, 80) == "" {
 		t.Fatal("render is empty")
 	}
+	// The action is for the machine: the human render of the question is the
+	// render of the same question without its action lines (1.6).
+	plain, err := Parse([]byte(strings.ReplaceAll(src, "action = \"wave\"\n", "")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := Render(q, 80), Render(plain, 80); got != want {
+		t.Errorf("render with actions:\n%s\nwithout:\n%s", got, want)
+	}
 }
 
 func TestOptionActionInvalid(t *testing.T) {

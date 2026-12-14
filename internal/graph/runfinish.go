@@ -13,7 +13,7 @@ import (
 	"github.com/stanlrt/spindle/internal/state"
 )
 
-// The states of main.finishing that 4.6 builds (S17.2). main.final.escalated
+// The states of main.finishing that finishRegion builds (S17.2). main.final.escalated
 // and main.gates are named in runfinal.go, main.finishing.dirty in
 // runmain.go and main.finished in runplan.go.
 const (
@@ -22,9 +22,6 @@ const (
 	stateMainFinishingAbandon = "main.finishing.abandon"
 )
 
-// stepFinish is the finish step.
-const stepFinish = "finish"
-
 // The ledger and reason texts of the finishing states.
 const (
 	abandonChosenText = "abandon chosen at human/fix-waves"
@@ -32,7 +29,7 @@ const (
 )
 
 // gatesState reports whether every gate is settled (current and passed or
-// failed, as finalStage() reads them) and whether a settled gate failed. A
+// failed. A
 // gate that is not settled runs again, and no gate row fires while one runs.
 func (c *runCtx) gatesState() (settled, failed bool) {
 	fixEnd := c.lastFixEnd()
@@ -76,7 +73,7 @@ func (c *runCtx) gateCause() bool {
 // escalationReason builds the reason of human/fix-waves in the order of the
 // rows into final.escalated: the ended wave, the stalled ids or gates, then
 // the ceiling. A configuration with none of them (one recovery restored) keeps
-// today's ceiling text.
+// the ceiling text.
 func (c *runCtx) escalationReason() string {
 	run := c.in.Run
 	if r := c.lastWaveNotDone(); r != nil {
@@ -98,11 +95,14 @@ func (c *runCtx) escalationReason() string {
 
 // fixWavesAnswer returns the action of the human/fix-waves answer of this
 // step-done event, read from the step record (the event carries no answer
-// fields): the chosen action; stop for an accept with no action (today's
-// accept path); wave for a record with neither field that offered no
+// fields): the chosen action; stop for an accept with no action (accept path);
+// wave for a record with neither field that offered no
 // actions (written before records carried actions, S17.5). A record that
 // offered actions and carries neither field gives "": no row fires, and the
-// run stays escalated and asks again (done refuses such answers).
+// run stays escalated and asks again (done refuses such answers). An action
+// or an accept that the question did not offer gives "" too: an accept is
+// stop only when the question offered stop, so a gate-cause question
+// (wave, abandon) never accepts the open findings.
 func (c *runCtx) fixWavesAnswer() string {
 	if !c.stepDone(HumanFixWavesStep, model.StatusAnswered) {
 		return ""
@@ -111,16 +111,17 @@ func (c *runCtx) fixWavesAnswer() string {
 	if r == nil {
 		return ""
 	}
-	if r.Action != "" {
-		return r.Action
+	act := r.Action
+	if act == "" && r.Accept {
+		act = ActionStop
 	}
-	if r.Accept {
-		return ActionStop
+	if act == "" && len(r.Actions) == 0 {
+		act = ActionWave
 	}
-	if len(r.Actions) == 0 {
-		return ActionWave
+	if act != "" && len(r.Actions) > 0 && !slices.Contains(r.Actions, act) {
+		return ""
 	}
-	return ""
+	return act
 }
 
 // adoptingPlan returns the plan the last adopt effect of this pass adopts:
@@ -190,7 +191,7 @@ var (
 )
 
 // The guards of the S17.5 rows whose source is gates. Each failed-gate row
-// needs every gate settled: no wave starts while a gate runs (finalStage()).
+// needs every gate settled: no wave starts while a gate runs (the final-stage rows).
 var (
 	gsgReview = runGuard{Name: "a final review is not current", Fn: func(c *runCtx) bool { return !c.reviewsCurrent() }}
 	gsgPassed = runGuard{Name: "every gate current and passed", Fn: func(c *runCtx) bool {
@@ -228,14 +229,14 @@ var (
 		return c.reviewsCurrent() && !c.gatesPassed()
 	}}
 	// fsgDirty also needs the reviews and gates current, so a stale result
-	// goes back first (today's order) and dirty is not entered and left in
+	// goes back first (the order) and dirty is not entered and left in
 	// one settle with a spurious stuck cleared.
 	fsgDirty = runGuard{Name: "DirtyPaths non-empty", Fn: func(c *runCtx) bool {
 		return len(c.in.DirtyPaths) > 0 && c.reviewsCurrent() && c.gatesPassed()
 	}}
 	fsgClean  = runGuard{Name: "DirtyPaths empty", Fn: func(c *runCtx) bool { return len(c.in.DirtyPaths) == 0 }}
 	fsgFinish = runGuard{Name: "step-done(finish, merged or abandoned)", Fn: func(c *runCtx) bool {
-		return c.stepDone(stepFinish, model.StatusMerged) || c.stepDone(stepFinish, model.StatusAbandoned)
+		return c.stepDone(StepFinish, model.StatusMerged) || c.stepDone(StepFinish, model.StatusAbandoned)
 	}}
 	fsgUncommitted   = runGuard{Name: "an uncommitted leaf exists", Fn: func(c *runCtx) bool { return c.uncommittedLeaf() }}
 	fsgNoUncommitted = runGuard{Name: "no uncommitted leaf", Fn: func(c *runCtx) bool { return !c.uncommittedLeaf() }}
@@ -314,7 +315,7 @@ var (
 		a.Step.Actions = FixWavesActions(c.gateCause())
 		c.emit(a)
 	}}
-	// gsaActGates emits every gate that is not settled, as finalStage().
+	// gsaActGates emits every gate that is not settled.
 	gsaActGates = runAction{Name: "every gate that is not current", Fn: func(c *runCtx) {
 		if !c.mainActive() {
 			return
@@ -334,7 +335,7 @@ var (
 		if !c.mainActive() {
 			return
 		}
-		c.emit(Action{Step: model.Step{ID: stepFinish, Kind: model.StepKindFinish,
+		c.emit(Action{Step: model.Step{ID: StepFinish, Kind: model.StepKindFinish,
 			Statuses: []model.Status{model.StatusMerged, model.StatusAbandoned}}})
 	}}
 	fsaActDirty = runAction{Name: "human/stuck with the dirty paths", Fn: func(c *runCtx) {
@@ -347,70 +348,21 @@ var (
 		if !c.mainActive() {
 			return
 		}
-		c.emit(Action{Step: model.Step{ID: stepFinish, Kind: model.StepKindFinish,
+		c.emit(Action{Step: model.Step{ID: StepFinish, Kind: model.StepKindFinish,
 			Statuses: []model.Status{model.StatusAbandoned}}})
 	}}
 )
 
-// notAdopting composes g with "no plan adopted in this pass".
-func notAdopting(g runGuard) runGuard {
-	return runGuard{Name: g.Name + "; no plan adopted in this pass", Fn: func(c *runCtx) bool {
-		return !c.adopting() && g.Fn(c)
-	}}
-}
-
-// withReviewBase wraps the activity of main.final.reviewing so a final
-// review it emits while Chart.GatesHead is set carries it as Action.Base
-// (F44): GatesHead is set only once the gates passed, so the first final
-// reviews never get a base. The engine builds the first-parent, remerge
-// package from it (6.1).
-func withReviewBase(inner runAction) runAction {
-	return runAction{Name: inner.Name + "; Base = Chart.GatesHead once the gates passed", Fn: func(c *runCtx) {
-		n := len(c.ready)
-		inner.Fn(c)
-		if c.chart == nil || c.chart.GatesHead == "" {
-			return
-		}
-		for i := n; i < len(c.ready); i++ {
-			if IsFinalReview(c.ready[i].Step.ID) {
-				c.ready[i].Base = c.chart.GatesHead
-			}
-		}
-	}}
-}
-
 // finishRegion adds main.final.escalated, main.gates, main.finishing (ready
 // initial, dirty, abandon) and main.finished, the S17.5 rows whose source is
 // one of them, the plan-adopted rows of main.final, main.gates and
-// main.finishing, and their ignored pairs. It runs after mainRegion and
-// finalRegion: it wraps the activity of main.final.reviewing to set the
-// re-review base, and the guard of the executing -> final.reviewing row so it
-// does not fire in a pass that adopts a plan.
+// main.finishing, and their ignored pairs. The re-review base and the
+// no-adoption guard of the executing -> final.reviewing row are part of
+// finalRegion and mainRegion.
 func finishRegion(b *chart.Spec[*runCtx]) {
 	row := func(from, ev, to string, g runGuard, acts ...runAction) {
 		b.AddTransition(chart.Transition[*runCtx]{Source: from, Event: ev, Target: to, Guard: g, Actions: acts})
 	}
-
-	i := slices.IndexFunc(b.States, func(s chart.State[*runCtx]) bool { return s.ID == stateMainFinalReviewing })
-	if i < 0 {
-		panic("finishRegion: " + stateMainFinalReviewing + " not built; call finalRegion first")
-	}
-	b.States[i].Activity = withReviewBase(b.States[i].Activity)
-
-	// The executing -> final.reviewing row must not fire in a pass that
-	// adopts a plan: its guard reads Input.Plan, which is still the old plan
-	// (the adopt effect lands after the pass), and In(plan.approved), which
-	// reads the configuration from the start of the macrostep. Without this,
-	// a plan-adopted row below that sends the run back to executing for a new
-	// leaf bounces straight back to final in the same macrostep. 4.7 or 5.x
-	// may fold this condition into mngTopDone in runmain.go.
-	j := slices.IndexFunc(b.Transitions, func(t chart.Transition[*runCtx]) bool {
-		return t.Source == stateMainExecuting && t.Target == stateMainFinalReviewing && t.Event == ""
-	})
-	if j < 0 {
-		panic("finishRegion: the " + stateMainExecuting + " -> " + stateMainFinalReviewing + " row is not built; call mainRegion first")
-	}
-	b.Transitions[j].Guard = notAdopting(b.Transitions[j].Guard)
 
 	b.AddState(chart.State[*runCtx]{ID: stateMainFinalEscalated, Parent: stateMainFinal, Kind: chart.Atomic,
 		Entry: []runAction{esaQuestion}, Activity: esaActEscalated})

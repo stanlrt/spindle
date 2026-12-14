@@ -71,7 +71,10 @@ type LedgerEvent struct {
 
 // AppendLedger appends ev as one JSON line. A zero Time is set to now (UTC).
 // An event with a non-empty Key the ledger already holds is skipped; keyed
-// appends hold the ledger lock across the check and the write.
+// appends hold the ledger lock across the check and the write. A keyed append
+// reads and decodes the whole ledger, so a run's keyed lines cost O(n) per
+// append and O(n^2) over the run. That cost is accepted: a run writes a few
+// hundred lines; a per-run key index would replace the scan if ledgers grew.
 func (s *Store) AppendLedger(ev LedgerEvent) error {
 	if ev.Key != "" {
 		unlock, err := acquireLock(filepath.Join(s.Dir, ledgerLock))

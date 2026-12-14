@@ -122,7 +122,7 @@ func AgentStopMain(ctx context.Context, stdin io.Reader, stderr io.Writer) int {
 			path = store.ReportPath(rec.ID, rec.Attempt)
 		}
 		if rep, err := report.ParseFile(path); err != nil {
-			reasons = append(reasons, fmt.Sprintf("report: %v; write %s as your template says, front matter first", err, path))
+			reasons = append(reasons, fmt.Sprintf("report: write %s as your template says, front matter first; %v", path, err))
 		} else if err := report.Validate(rep, rec.Role, rec.Statuses); err != nil {
 			reasons = append(reasons, fmt.Sprintf("report: %v; fix %s as your template says", err, path))
 		}

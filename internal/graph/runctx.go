@@ -6,7 +6,7 @@ import "github.com/stanlrt/spindle/internal/state"
 // stored chart state, the event being processed, the events raised in this
 // pass and the effects the engine performs after it.
 //
-// ev is the external event of the current macrostep: the chart pass (4.7)
+// ev is the external event of the current macrostep: the chart pass
 // sets it before chart.Step(cfg, ev.Name, c), and guards read its payload.
 // The kernel does not tell the context which raised event it processes, so
 // a row that needs the kind of a raised plan-adopted reads the last entry of

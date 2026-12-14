@@ -205,7 +205,7 @@ func DoneCommand() cli.Command {
 			fmt.Fprintf(stderr, "spindle done: %v\n", err)
 			return 1
 		}
-		err = Done(ctx, root, pos[0], status, opts, Options{})
+		err = Done(ctx, root, pos[0], status, opts, Options{Warn: stderr})
 		if errors.Is(err, ErrResultDropped) {
 			fmt.Fprintf(stdout, "%s: %v\n", pos[0], err)
 			return 0

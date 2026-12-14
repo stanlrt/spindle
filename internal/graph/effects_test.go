@@ -50,10 +50,21 @@ func TestRunEventNamesDistinct(t *testing.T) {
 		}
 		seen[n] = true
 	}
-	// The S17.3 spellings.
-	if EvEditStepStarted != "edit-step-started" || EvPlanEdited != "plan-edited" ||
-		EvChildrenPending != "children-pending" {
-		t.Error("run event names do not match S17.3")
+	// The S17.3 spellings, every name.
+	spelled := map[string]string{
+		EvEditStepStarted: "edit-step-started", EvPlanEdited: "plan-edited", EvEditStepDone: "edit-step-done",
+		EvStepDone: "step-done", EvPlanAdopted: "plan-adopted", EvEmitted: "emitted", EvDispatch: "dispatch",
+		EvCheckStale: "check-stale", EvReviewStale: "review-stale", EvContextCap: "context-cap",
+		EvCapAgain: "cap-again", EvStepLost: "step-lost", EvChildrenDone: "children-done",
+		EvChildrenPending: "children-pending",
+	}
+	for name, want := range spelled {
+		if name != want {
+			t.Errorf("run event name %q, want %q (S17.3)", name, want)
+		}
+	}
+	if len(spelled) != len(names) {
+		t.Errorf("%d spellings for %d names", len(spelled), len(names))
 	}
 }
 
@@ -71,7 +82,10 @@ func TestDecideNewFieldsKeepJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, _ := json.Marshal(oldAction{Step: a.Step, Auto: "commit"})
+	want, err := json.Marshal(oldAction{Step: a.Step, Auto: "commit"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if string(got) != string(want) {
 		t.Errorf("Action JSON = %s, want %s", got, want)
 	}
@@ -81,7 +95,9 @@ func TestDecideNewFieldsKeepJSON(t *testing.T) {
 	}
 	for _, k := range []string{"Effects", "PlanNote", "Undispatched"} {
 		var m map[string]any
-		_ = json.Unmarshal(b, &m)
+		if err := json.Unmarshal(b, &m); err != nil {
+			t.Fatal(err)
+		}
 		if _, ok := m[k]; ok {
 			t.Errorf("empty Decision JSON carries %s: %s", k, b)
 		}

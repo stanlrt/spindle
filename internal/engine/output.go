@@ -264,11 +264,14 @@ type jsonOut struct {
 	Ready   []model.Step `json:"ready"`
 	Waiting []string     `json:"waiting"`
 	Done    bool         `json:"done"`
+	// Undispatched lists the steps check blocks for (exit 2), so the JSON
+	// says why the exit is 2.
+	Undispatched []string `json:"undispatched,omitempty"`
 }
 
 // WriteJSON prints a decision as JSON.
 func WriteJSON(w io.Writer, d graph.Decision) {
-	out := jsonOut{Ready: []model.Step{}, Waiting: d.Waiting, Done: d.Done}
+	out := jsonOut{Ready: []model.Step{}, Waiting: d.Waiting, Done: d.Done, Undispatched: d.Undispatched}
 	if out.Waiting == nil {
 		out.Waiting = []string{}
 	}

@@ -162,11 +162,11 @@ func (p *pass) runAuto(a graph.Action) error {
 	}
 	rec.Tree = tree
 	switch a.Auto {
-	case "size-check":
+	case graph.StepSizeCheck:
 		if !p.sizeOK() {
 			rec.Status = model.StatusFail
 		}
-	case "batches":
+	case graph.StepBatches:
 		res, err := batches.Compute(p.plan)
 		if err != nil {
 			return err
