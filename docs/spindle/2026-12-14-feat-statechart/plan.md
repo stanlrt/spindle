@@ -532,12 +532,13 @@ Decisions (new `internal/graph/runplan.go`):
 - The "plan unchanged" `edit-step-done` rows write the one `replan-kept` ledger line (kind `KindReplanKept`, today's text); the `replanned task <id>` line comes from the adopt effect only (3.6).
 - The `edit-step-done` rows adopt only a changed and valid live plan; with an invalid live plan they adopt nothing and go to the state the episode implies (three rows, S17.4). The adopt rows set `PlanReviews = 0` (the adopt effect writes `replanned task <id>`), recompute the start tier of a kept leaf that has not started writing (`StartTier`), and mark a multi-leaf plan for mode `plan` (all as today's `replanned()`).
 - `planfile` treats an unknown live plan (empty `PlanFacts`) as valid.
+- runctx.go (added by replan): runCtx gains `ev RunEvent` (the external event of the current macrostep; 4.7 sets it before `chart.Step`), `pending []string`, `raise(RunEvent)` (appends to `raised` and `pending`) and `TakeRaised() []string` (returns `pending`, then clears it). Plan-region guards read the event payload from `c.ev`; a row that needs the kind of a raised `plan-adopted` reads the last entry of `c.raised`.
 Tests (`runplan_test.go`, on a test chart with these regions and a stub `main`): `TestPlanRegionPassApproves`, `TestPlanRegionFixedReReviewsOnce` (the round survives the self-transition), `TestPlanRegionCapNote`, `TestPlanRegionBookkeepingNoReview`, `TestPlanRegionFilesAddedGrantable`, `TestPlanRegionFilesAddedNotGrantableReviews`, `TestPlanRegionStructuralReviews`, `TestPlanRegionHeldEditAdoptedAfterPass` (C2), `TestPlanRegionReplanDuringPlanning` (from `unreviewed`), `TestPlanRegionReplanInterruptsReview` (resume keeps the round), `TestPlanRegionNewEpisodeRemovesRenamed`, `TestPlanRegionReplanAdoptResetsReviews`, `TestPlanRegionReplanFinishedUnseen` (one call: started, held edit, done adopts with the replan actions), `TestPlanRegionReplanInvalidAdoptsNothing`, `TestPlanfileUnknownIsValid`, `TestPlanfileInvalidAndRevert`, `TestPlancommitFailedKeepsReviewState`, `TestPlanRegionsValid` (`chart.Validate` empty).
 Review Focus: hold then release adopts once; the episode starts only from outside `reviewing`; `human/plan-errors` never while work runs; a commit failure during a review resumes the review.
 
 ```spindle-task
 id = "4.1"
-files = ["internal/graph/runplan.go", "internal/graph/runplan_test.go"]
+files = ["internal/graph/runplan.go", "internal/graph/runplan_test.go", "internal/graph/runctx.go"]
 produces = ["graph.planRegions"]
 consumes = ["graph.FactEvents", "chart.In", "state.KindRuling", "graph.ParentChart"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph -run "TestPlanRegion|TestPlanfile|TestPlancommit" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/graph'
