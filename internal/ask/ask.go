@@ -35,6 +35,19 @@ type Option struct {
 	Recommended  bool         `toml:"recommended"`
 	Why          string       `toml:"why"`
 	Consequences Consequences `toml:"consequences"`
+	// Action names what the engine does when this option is chosen. It is
+	// optional; the engine decides which steps require one (S17.5).
+	Action string `toml:"action"`
+}
+
+// Actions returns the action of each option in order. An option without an
+// action contributes an empty string.
+func (q *Question) Actions() []string {
+	out := make([]string, len(q.Options))
+	for i, o := range q.Options {
+		out[i] = o.Action
+	}
+	return out
 }
 
 // Consequences holds the per-dimension consequences of an option. At least
@@ -143,6 +156,9 @@ func Validate(q *Question) []error {
 		if !anyDimension(o.Consequences) {
 			add("option %d: no consequences (give at least one of: user_experience, security, performance, cost, maintenance, reversibility)", n)
 		}
+		if o.Action != "" && !validAction(o.Action) {
+			add("option %d: invalid action %q (use lower-case letters and -)", n, o.Action)
+		}
 		switch {
 		case o.Recommended:
 			recommended = append(recommended, n)
@@ -231,6 +247,16 @@ func badList(items []string) bool {
 		}
 	}
 	return false
+}
+
+// validAction reports whether action uses only lower-case letters and '-'.
+func validAction(action string) bool {
+	for _, r := range action {
+		if !(r >= 'a' && r <= 'z') && r != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 func anyDimension(c Consequences) bool {
