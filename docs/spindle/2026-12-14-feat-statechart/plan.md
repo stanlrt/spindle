@@ -1092,9 +1092,11 @@ Decisions:
 Tests: the test line (graph, fuzz, engine suites, goldens, stall, World).
 Review Focus: no dead code left (`go vet` and the linter clean); recovery still compiles its chain; nothing exported is removed that another package uses.
 
+- Attempt 2 (file granted): `internal/graph/schedule_test.go` `walkLines` stops calling `walker.main()` and reads `c.ready` and `c.waiting` after `c := writerCtx(in); c.schedule()` (attempt 1's scratch patch); delete `internal/fuzz/diff_test.go` as planned.
+
 ```spindle-task
 id = "6.4"
-files = ["internal/graph/rules.go", "internal/graph/apply.go", "internal/fuzz/diff_test.go"]
+files = ["internal/graph/rules.go", "internal/graph/apply.go", "internal/fuzz/diff_test.go", "internal/graph/schedule_test.go"]
 produces = []
 consumes = ["fuzz.legacyMachine", "engine.actionLint", "graph.Recover"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph ./internal/fuzz/... ./internal/engine -run "TestDecide|TestRecover|TestWorldTracksEngine|TestGraphProperty|TestQuickRunGolden|TestPlanRunGolden|TestStall" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/graph ./internal/engine ./internal/fuzz/...'
