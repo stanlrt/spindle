@@ -30,7 +30,8 @@ type NextFormat struct {
 	AgentType string
 }
 
-// WriteNext prints a decision for the controller: one block per ready step
+// WriteNext prints a decision for the controller: the plan note, when set,
+// as its own first line (S17.4), then one block per ready step
 // with the prompt to pass verbatim, then HELD, then WAIT with its wake line.
 // After any steps the last line names every printed id.
 func WriteNext(w io.Writer, d graph.Decision, f NextFormat) {
@@ -44,6 +45,10 @@ func WriteNext(w io.Writer, d graph.Decision, f NextFormat) {
 			fmt.Fprintln(w)
 		}
 		sections++
+	}
+	if d.PlanNote != "" {
+		section()
+		fmt.Fprintln(w, oneLine(d.PlanNote))
 	}
 	var printed []string
 	for _, a := range d.Ready {
@@ -159,6 +164,9 @@ func writeNextStep(w io.Writer, s model.Step, f NextFormat) {
 	case s.Kind != model.StepKindAuto:
 		line("done", fmt.Sprintf("spindle done %s <status>", s.ID))
 	}
+	if s.Kind == model.StepKindHuman && len(s.Actions) > 0 {
+		line("actions", strings.Join(s.Actions, " ")+" (set action in each question option)")
+	}
 	if agent {
 		line("advisor", fmt.Sprint(s.Advisor))
 		resume := s.Resume
@@ -236,16 +244,20 @@ func chaseText(st model.Status, answered, stopped string) string {
 	return ""
 }
 
-// WriteCheck prints one line per ready step id, then a pointer to spindle
-// next; nothing when no step is ready.
-func WriteCheck(w io.Writer, d graph.Decision) {
-	if len(d.Ready) == 0 {
-		return
-	}
+// WriteCheck prints one line per ready step id, then one dispatch line per
+// undispatched id (S2.3, S17.8), then, when a step is ready, a pointer to
+// spindle next; nothing when neither list has an id. undispatched is the
+// list dispatchBlocks kept, never the decision's raw candidates.
+func WriteCheck(w io.Writer, d graph.Decision, undispatched ...string) {
 	for _, a := range d.Ready {
 		fmt.Fprintln(w, a.Step.ID)
 	}
-	fmt.Fprintln(w, "run spindle next")
+	for _, id := range undispatched {
+		fmt.Fprintf(w, "dispatch %s: issued, no agent started (spindle next %s reprints it)\n", id, id)
+	}
+	if len(d.Ready) > 0 {
+		fmt.Fprintln(w, "run spindle next")
+	}
 }
 
 type jsonOut struct {
