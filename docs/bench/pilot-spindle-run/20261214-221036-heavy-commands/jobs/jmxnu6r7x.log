@@ -1,0 +1,5 @@
+# github.com/stanlrt/spindle/internal/model [github.com/stanlrt/spindle/internal/model.test]
+internal/model/exclusive_test.go:10:7: undefined: ValidExclusive
+internal/model/exclusive_test.go:15:6: undefined: ValidExclusive
+FAIL	github.com/stanlrt/spindle/internal/model [build failed]
+FAIL

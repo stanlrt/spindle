@@ -1,0 +1,33 @@
+{
+  "id": "jmxnuk67v",
+  "run": "run-20261214-221036-heavy-commands-20b8d2e2bbb7",
+  "step": "parent-2/check",
+  "owner": "383103:11827701",
+  "argv": [
+    "sh",
+    "-c",
+    "GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test -count=1 ./internal/plan/ ./internal/graph/ ./internal/fuzz/... \u0026\u0026 GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test -count=1 -run 'Brief|RunCommands|Golden' ./internal/engine/"
+  ],
+  "signature": "sh -c GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test -count=1 ./internal/plan/ ./internal/graph/ ./internal/fuzz/... \u0026\u0026 GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test -count=1 -run 'Brief|RunCommands|Golden' ./internal/engine/",
+  "dir": "/home/devs/work/spindle-bench-arm-c",
+  "tree": "a81753938933564123f9c95a83ca1e2fc4c2d406",
+  "supervisor_pid": 1682481,
+  "pid": 1682560,
+  "pgid": 1682560,
+  "supervisor_start": "12018429",
+  "child_start": "12018435",
+  "started": "2026-12-14T22:31:18.909335441Z",
+  "queued_at": "2026-12-14T22:31:18.913254059Z",
+  "child_started": "2026-12-14T22:31:18.97222277Z",
+  "budget": 1200000000000,
+  "deadline": "2026-12-14T22:51:18.97222277Z",
+  "ended": "2026-12-14T22:31:36.682530226Z",
+  "exit_code": 0,
+  "peak_rss_kb": 284256,
+  "cpu_seconds": 20.245816,
+  "stopped": false,
+  "log": "/home/devs/work/spindle-bench-arm-c/.spindle/runs/20261214-221036-heavy-commands/jobs/jmxnuk67v.log",
+  "memory_max_kb": 944764,
+  "scope_mode": "auto",
+  "scope": "spindle-92ff1161-jmxnuk67v"
+}

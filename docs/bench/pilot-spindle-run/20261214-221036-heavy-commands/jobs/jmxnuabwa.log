@@ -1,0 +1,7 @@
+# github.com/stanlrt/spindle/internal/config [github.com/stanlrt/spindle/internal/config.test]
+internal/config/heavy_test.go:15:19: cfg.Machine.Heavy undefined (type Machine has no field or method Heavy)
+internal/config/heavy_test.go:27:24: cfg.Machine.Heavy undefined (type Machine has no field or method Heavy)
+internal/config/heavy_test.go:30:17: cfg.Machine.Heavy undefined (type Machine has no field or method Heavy)
+internal/config/heavy_test.go:31:52: cfg.Machine.Heavy undefined (type Machine has no field or method Heavy)
+FAIL	github.com/stanlrt/spindle/internal/config [build failed]
+FAIL
