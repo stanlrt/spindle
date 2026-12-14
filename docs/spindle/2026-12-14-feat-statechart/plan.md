@@ -850,7 +850,7 @@ spindle run --step task-5.6/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$P
 
 ### Task 5.7: Differential fuzz, old against new; the item phase follows the human answer (roadmap §6.2 stage 6, D5, S17.7)
 
-Constraints: spec `docs/specs/2026-12-15-dogfood-designs.md` S17 (the `answered` row, D5 and S17.8 as ruled 2026-12-14). Goldens, stall expectations and stall fixtures do not change (only S17.10 changes are allowed). Keep your Go package compiling; add no rule to `internal/graph/rules.go`. Start long commands only with the run line at the end and wait with `spindle wait`. Your first attempt's `diff_test.go` passes; keep it. Read `.spindle/runs/20261214-024710-statechart/reports/task-5.7__consultant.md`.
+Constraints: spec `docs/specs/2026-12-15-dogfood-designs.md` S17 (the `answered` row, D5 and S17.8 as ruled 2026-12-14). Goldens, stall expectations and stall fixtures do not change (only S17.10 changes are allowed). Keep your Go package compiling; add no rule to `internal/graph/rules.go`. Start long commands only with the run line at the end and wait with `spindle wait`. Your first attempt's `diff_test.go` passes; keep it. This is attempt 2 after the consult of 2026-12-14; the first attempt's report is `.spindle/runs/20261214-024710-statechart/reports/task-5.7__implement.md`. Read `.spindle/runs/20261214-024710-statechart/reports/task-5.7__consultant.md`.
 
 Decisions:
 - The S17.5 `stop` path is an intended divergence (S17.10): legacy blocks gates after a failed final review that a `stop` answer accepted; the chart runs them. Exclude it from the equivalence check and assert it separately.
