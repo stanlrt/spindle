@@ -21,15 +21,13 @@ func sleaf(id string, files []string, produces, consumes []string) *plan.Task {
 // walkLines runs the rules without Decide's filtering and returns the ready
 // step ids in emission order plus every waiting line.
 func walkLines(in Input) ([]string, []string) {
-	w := &walker{in: in, seen: map[string]bool{}, phase: RunPlanning}
-	w.files = allFiles(in.Plan)
-	w.quick = in.Run.Mode == "quick"
-	w.main()
+	c := writerCtx(in)
+	c.schedule()
 	var order []string
-	for _, a := range w.ready {
+	for _, a := range c.ready {
 		order = append(order, a.Step.ID)
 	}
-	return order, w.waiting
+	return order, c.waiting
 }
 
 func schedInput(tasks ...*plan.Task) Input {

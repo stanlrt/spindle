@@ -300,6 +300,11 @@ func buildLifecycle() []Transition {
 		add(p, EventPromote, none, PhaseReplanning, effPromote)
 	}
 	add(PhaseReplanning, EventReplanned, none, PhasePending, effClearReplan)
+	// This row, effHumanAnswered and stepPart's human-consultant and
+	// human-context branch never fire: human task steps carry no Task, so
+	// Apply never routes their records here. They stay because S17.7 pins
+	// the table and PhaseOf keeps partPhase for recovery. The S17.7
+	// answered row of the item chart moves the item instead.
 	add(PhaseNeedsHuman, EventHumanAnswered, none, PhasePending, effHumanAnswered)
 	return t
 }
