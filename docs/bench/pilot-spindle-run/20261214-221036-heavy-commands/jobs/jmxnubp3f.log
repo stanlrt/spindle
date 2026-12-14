@@ -1,0 +1,5 @@
+--- FAIL: TestClassifyHeavy (0.00s)
+    diff_test.go:198: heavy only: Classify = {Kind:none Added:map[] Tasks:[]}, want bookkeeping
+FAIL
+FAIL	github.com/stanlrt/spindle/internal/plan	0.018s
+FAIL

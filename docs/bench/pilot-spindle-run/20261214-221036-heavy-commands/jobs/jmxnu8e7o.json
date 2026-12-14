@@ -1,0 +1,33 @@
+{
+  "id": "jmxnu8e7o",
+  "run": "run-20261214-221036-heavy-commands-20b8d2e2bbb7",
+  "step": "task-3.1/code-check",
+  "owner": "383103:11827701",
+  "argv": [
+    "sh",
+    "-c",
+    "GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test -count=1 ./templates/"
+  ],
+  "signature": "sh -c GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test -count=1 ./templates/",
+  "dir": "/home/devs/work/spindle-bench-arm-c",
+  "tree": "a47d0a8dacd525b6aaf430b5fe1cdb3f0238478a",
+  "supervisor_pid": 1269778,
+  "pid": 1269840,
+  "pgid": 1269840,
+  "supervisor_start": "11963478",
+  "child_start": "11963485",
+  "started": "2026-12-14T22:22:09.399108234Z",
+  "queued_at": "2026-12-14T22:22:09.404565485Z",
+  "child_started": "2026-12-14T22:22:09.46716049Z",
+  "budget": 1200000000000,
+  "deadline": "2026-12-14T22:42:09.46716049Z",
+  "ended": "2026-12-14T22:22:09.859366893Z",
+  "exit_code": 0,
+  "peak_rss_kb": 90480,
+  "cpu_seconds": 0.360458,
+  "stopped": false,
+  "log": "/home/devs/work/spindle-bench-arm-c/.spindle/runs/20261214-221036-heavy-commands/jobs/jmxnu8e7o.log",
+  "memory_max_kb": 614048,
+  "scope_mode": "auto",
+  "scope": "spindle-92ff1161-jmxnu8e7o"
+}

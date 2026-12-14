@@ -1,0 +1,7 @@
+spindle run 20261214-221036-heavy-commands: 95% (47/49 steps, finishing)
+done: 47 of 49 steps
+running: none
+next: none
+blockers: none
+cost so far: unpriced
+updated: 2026-12-14T22:58:14Z (13 min ago)
