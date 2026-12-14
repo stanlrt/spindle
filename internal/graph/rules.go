@@ -37,8 +37,12 @@ var (
 
 // Decide returns the steps that are ready now and, when none is ready, what
 // the run waits for. It never returns an empty decision for an unfinished
-// run: it falls back to a human/stuck step.
-func Decide(in Input) Decision {
+// run: it falls back to a human/stuck step. It runs the run chart (S17.3).
+func Decide(in Input) Decision { return decideChart(in) }
+
+// DecideLegacy is the rule chain Decide ran before the run chart. It is kept
+// for the differential fuzz and deleted in 6.4.
+func DecideLegacy(in Input) Decision {
 	w := &walker{in: in, seen: map[string]bool{}, phase: RunPlanning, quick: in.Run != nil && in.Run.Mode == "quick"}
 	if in.Run == nil || in.Cfg == nil {
 		w.emit(w.humanAction(HumanStuckStep, "the engine gave Decide no run or config"))

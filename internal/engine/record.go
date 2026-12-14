@@ -78,6 +78,12 @@ func (p *pass) markRunning(d *graph.Decision) error {
 		}
 		if prev != nil {
 			rec.Attempt = prev.Attempt + 1
+			if live == nil && s.ID == graph.PlanReviewStep && p.plainPathsFree(s.ID) {
+				// The chart archives a plan review with its files renamed to
+				// the episode names (D33): a new plan-review record starts
+				// at attempt 1 when no file holds the plain attempt-1 names.
+				rec.Attempt = 1
+			}
 			// The previous attempt's facts must not answer for this one:
 			// spindle done would otherwise refuse this attempt's own agent id.
 			if err := p.store.RemoveFacts(s.ID); err != nil {
@@ -88,6 +94,11 @@ func (p *pass) markRunning(d *graph.Decision) error {
 			if graph.IsFinalFix(s.ID) && prev.BaseTree != "" {
 				rec.BaseTree = prev.BaseTree
 			}
+		}
+		// A new record of the step opens: the chart has not seen it done, so
+		// its result fires step-done whatever its end time (S17.3).
+		if c := p.rs.Chart; c != nil {
+			delete(c.Seen.Done, s.ID)
 		}
 		if len(a.Scope) > 0 {
 			rec.Scope = a.Scope
@@ -321,10 +332,12 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 		}
 	}
 
-	// A result for a task the plan changed under it is dropped.
+	// A result for a task the plan changed under it is dropped: the task is
+	// gone, or its files no longer cover the step's scope. Files added to the
+	// task keep the result (F48, D12).
 	if graph.IsTaskStep(stepID) && rec.Role != model.RoleController && rec.Kind == model.StepKindAgent {
 		t := p.leaf(rec.Task)
-		if t == nil || !slices.Equal(lit(t.Files), rec.Scope) {
+		if t == nil || !covers(lit(t.Files), rec.Scope) {
 			p.note(stepID, rec.Task, "result of %s dropped: the plan changed its task", stepID)
 			p.archive(stepID)
 			if err := p.save(); err != nil {
@@ -335,6 +348,11 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 		}
 	}
 
+	// A run without a chart recovers it before the record is written, so the
+	// result is not in the recovered Seen and fires step-done (S17.8).
+	if err := p.recoverChart(); err != nil {
+		return err
+	}
 	tree, err := p.snapshot()
 	if err != nil {
 		return err
@@ -369,12 +387,8 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 		if err := p.promotion(rec); err != nil {
 			return err
 		}
-	case stepID == graph.PlanReviewStep && status == model.StatusFixed:
-		if err := p.planReviewFixed(); err != nil {
-			return err
-		}
 	case status == model.StatusReplanned && strings.HasSuffix(stepID, "/replan"):
-		if err := p.replanned(rec, opts.PlanPath); err != nil {
+		if err := p.replanned(opts.PlanPath); err != nil {
 			return err
 		}
 	case isChase:
@@ -402,8 +416,26 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 			return err
 		}
 	}
+	// The record is saved first, with a save that does not move Chart.Pass,
+	// and its ledger lines are written. Then one chart pass lands the
+	// result's run-level rows within done: a replan's or a plan-review fix's
+	// adoption, archiving and ledger lines. A rename collision in that pass
+	// drops all of the pass's in-memory changes and its buffered lines; the
+	// next pass replays it and asks human/stuck (S17.8).
 	if err := p.save(); err != nil {
 		return err
+	}
+	p.flush()
+	p.buffering = true
+	if err := p.chartPass(); err != nil {
+		if !errors.Is(err, errRenameCollision) {
+			return err
+		}
+		p.pendEvents, p.pendMetrics = nil, nil
+		p.warn("%s recorded; its chart pass stopped: %v; the next spindle next asks human/stuck", stepID, err)
+		if err := p.load(); err != nil {
+			return err
+		}
 	}
 	if stepID == "finish" {
 		p.unbindRun()
@@ -535,23 +567,6 @@ func (p *pass) recordAnswer(rec *state.StepRecord, ai *answerInfo) error {
 	return nil
 }
 
-// planReviewFixed handles `done plan-review fixed` (reading 9).
-func (p *pass) planReviewFixed() error {
-	h, err := planHash(p.rs.PlanPath)
-	if err != nil || h == p.rs.PlanHash {
-		return err
-	}
-	if err := p.adoptPlan(h); err != nil {
-		return err
-	}
-	delete(p.rs.Steps, "size-check")
-	delete(p.rs.Steps, "batches")
-	p.rs.Batches = nil
-	p.ledger(state.LedgerEvent{Kind: state.KindReplan, Step: graph.PlanReviewStep, Text: "plan review fixes"})
-	p.loadPlan()
-	return nil
-}
-
 // checkReplanPlan parses and validates the plan a replan hands over, before
 // anything is written.
 func (p *pass) checkReplanPlan(planPath string) error {
@@ -573,8 +588,13 @@ func (p *pass) checkReplanPlan(planPath string) error {
 	return nil
 }
 
-// replanned handles `done task-<id>/replan replanned`.
-func (p *pass) replanned(rec *state.StepRecord, planPath string) error {
+// replanned handles `done task-<id>/replan replanned`: it takes the plan
+// path a quick replan hands over and validates the plan. The chart's
+// edit-step-done rows do the rest in done's chart pass (S17.4): a kept plan
+// logs the one replan-kept line (G56); a changed plan is adopted once, the
+// task's records are archived and the adopt effect logs "replanned task
+// <id>".
+func (p *pass) replanned(planPath string) error {
 	if planPath != "" {
 		abs, err := filepath.Abs(planPath)
 		if err != nil {
@@ -586,53 +606,17 @@ func (p *pass) replanned(rec *state.StepRecord, planPath string) error {
 	if err != nil {
 		return err
 	}
-	if errs := pl.Validate(p.cfg.PlanLimits()); len(errs) > 0 {
-		return errJoin(errs)
-	}
-	h, err := planHash(p.rs.PlanPath)
-	if err != nil {
-		return err
-	}
-	// The same plan (gap 56): nothing it planned changed, so the done steps,
-	// the plan reviews, the size check and the batches stay. A plan the
-	// engine adopted while the replan ran (drift on a Next between the
-	// in-place edit and this result) is a changed plan, not a kept one.
-	if h == p.rs.PlanHash && !p.planAdoptedSince(rec.Started) {
-		p.ledger(state.LedgerEvent{Kind: state.KindReplanKept, Step: rec.ID, Task: rec.Task, Text: replanKept})
-		return nil
-	}
-	if err := p.adoptPlan(h); err != nil {
-		return err
-	}
-	if len(pl.Leaves()) > 1 {
-		p.rs.Mode = "plan"
-	}
-	for _, id := range []string{"size-check", "batches"} {
-		delete(p.rs.Steps, id)
-	}
-	// A running plan review is archived, so its late result is dropped
-	// (D2); a finished one is deleted.
-	archiveRunningPlanReview(p)
-	delete(p.rs.Steps, graph.PlanReviewStep)
-	p.rs.Batches = nil
-	p.rs.PlanReviews = 0
-	tid := string(rec.Task)
-	for _, key := range sortedKeys(p.rs.Steps) {
-		if state.Archived(key) {
-			continue
-		}
-		if strings.HasPrefix(key, graph.TaskStepPrefix(rec.Task)) || key == graph.HumanTaskStep("consultant", rec.Task) || key == graph.HumanTaskStep("context", rec.Task) {
-			p.archive(key)
+	return errJoin(pl.Validate(p.cfg.PlanLimits()))
+}
+
+// covers reports whether every entry of scope is in files.
+func covers(files, scope []string) bool {
+	for _, s := range scope {
+		if !slices.Contains(files, s) {
+			return false
 		}
 	}
-	p.ledger(state.LedgerEvent{Kind: state.KindReplan, Step: rec.ID, Task: rec.Task, Text: "replanned task " + tid})
-	p.loadPlan()
-	// A leaf that keeps its id gets the start tier of its current risk tags,
-	// as on its first emission.
-	if it, t := p.rs.Items[rec.Task], p.leaf(rec.Task); it != nil && !it.Committed && t != nil && len(t.Children) == 0 {
-		it.Tier = graph.StartTier(p.cfg, t)
-	}
-	return nil
+	return true
 }
 
 func sortedKeys(m map[string]*state.StepRecord) []string {
@@ -704,23 +688,22 @@ func (p *pass) planAdoptedSince(t time.Time) bool {
 	return false
 }
 
-// archiveRunningPlanReview archives the plan-review step if it runs: the
-// plan it reviews is replaced, and its late result is dropped rather than
-// landing on an unknown step (D2). Its chase, if any, ends with it.
-func archiveRunningPlanReview(p *pass) {
-	if r := p.rs.Steps[graph.PlanReviewStep]; r != nil && r.State == state.StepRunning {
-		p.archive(graph.PlanReviewStep)
-		p.rs.StalePlanReview = true
-		p.note(graph.PlanReviewStep, "", "plan-review ran while the plan was replaced; archived")
-		endMootChase(p, graph.PlanReviewStep)
-	}
-}
-
 // archivedRunningPlanReview reports whether the latest archived plan-review
 // was archived while it ran and no plan-review has started since.
 func (p *pass) archivedRunningPlanReview() bool {
 	r := p.lastArchived(graph.PlanReviewStep)
 	return p.rs.StalePlanReview && r != nil && r.State == state.StepStale
+}
+
+// plainPathsFree reports that neither the brief nor the report of attempt 1
+// of step exists under its plain name.
+func (p *pass) plainPathsFree(step string) bool {
+	for _, path := range []string{p.store.BriefPath(step, 1), p.store.ReportPath(step, 1)} {
+		if _, err := os.Lstat(path); err == nil {
+			return false
+		}
+	}
+	return true
 }
 
 // recordDispatch copies the dispatch facts the step was emitted with onto

@@ -56,7 +56,7 @@ type Options struct {
 	// it ran a Decide call's effects, before anything saves them.
 	crashAfterEffects bool
 	// testEffects is a test hook: its effects are appended to those of the
-	// i-th Decide call of a locked pass, since the old Decide emits none.
+	// i-th Decide call of a locked pass, after the chart's own effects.
 	testEffects func(i int) []graph.RunEffect
 }
 
@@ -115,6 +115,18 @@ type pass struct {
 	// scopeTrees caches scopeTree results; emptyTree is git's empty tree.
 	scopeTrees map[string]string
 	emptyTree  string
+	// adoptedCache caches adoptedPlan for one plan state (version, path, hash
+	// and mode), so a pass reads the adopted text, and runs its git
+	// lookups, once.
+	adoptedCache *adoptedText
+}
+
+// adoptedText is a cached adoptedPlan result and the plan state it holds for.
+type adoptedText struct {
+	key  string
+	name string
+	src  []byte
+	err  error
 }
 
 // openPass opens the active run. With mark it takes the engine lock before
@@ -165,11 +177,17 @@ func (p *pass) load() error {
 	return nil
 }
 
-// loadPlan parses and validates the live plan file. Problems go to p.errs and
-// the plan stays nil on a parse error.
+// loadPlan parses and validates the adopted plan (adoptedPlan; S17.8). Its
+// problems go to p.errs and the plan stays nil on a parse error. The live
+// file's own problems are PlanFacts.LiveErrs (planFacts).
 func (p *pass) loadPlan() {
 	p.plan, p.errs = nil, nil
-	pl, err := plan.ParseFile(p.rs.PlanPath)
+	name, src, err := p.adoptedPlan()
+	if err != nil {
+		p.errs = []error{fmt.Errorf("read plan: %w", err)}
+		return
+	}
+	pl, err := plan.Parse(name, src)
 	if err != nil {
 		p.errs = []error{err}
 		return
@@ -179,6 +197,44 @@ func (p *pass) loadPlan() {
 	}
 	derive(pl, p.cfg)
 	p.plan = pl
+}
+
+// adoptedPlan returns the name and text of the adopted plan: the copy of the
+// current plan version, or, when that copy is missing (a hand-made run), the
+// first of the live file, the plan file at HEAD and at BaseCommit whose hash
+// is the adopted hash, else the live file (planFacts then sets
+// PlanFacts.AdoptedUnknown, S17.8). So a live edit made before the first pass
+// of such a run is still an edit, not the adopted plan. The result is cached
+// for the plan state it was found for.
+func (p *pass) adoptedPlan() (string, []byte, error) {
+	key := fmt.Sprintf("%d\x00%s\x00%s\x00%s", p.rs.PlanVersion, p.rs.PlanPath, p.rs.PlanHash, p.rs.Mode)
+	if a := p.adoptedCache; a != nil && a.key == key {
+		return a.name, a.src, a.err
+	}
+	name, src, err := p.findAdopted()
+	p.adoptedCache = &adoptedText{key: key, name: name, src: src, err: err}
+	return name, src, err
+}
+
+// findAdopted searches the adopted text for adoptedPlan.
+func (p *pass) findAdopted() (string, []byte, error) {
+	cp := p.planCopyBefore(p.rs.PlanVersion)
+	if b, err := os.ReadFile(cp); err == nil {
+		return cp, b, nil
+	}
+	live, err := os.ReadFile(p.rs.PlanPath)
+	if err != nil || hashText(live) == p.rs.PlanHash {
+		return p.rs.PlanPath, live, err
+	}
+	if rel, err := filepath.Rel(p.root, p.rs.PlanPath); err == nil && !pathclass.Escapes(rel) {
+		for _, rev := range []string{"HEAD", p.rs.BaseCommit} {
+			b, err := p.repo.Run(p.ctx, nil, "show", rev+":"+filepath.ToSlash(rel))
+			if err == nil && hashText(b) == p.rs.PlanHash {
+				return p.rs.PlanPath, b, nil
+			}
+		}
+	}
+	return p.rs.PlanPath, live, nil
 }
 
 // derive adds the data-migration risk tag to a leaf that declares a schema
@@ -204,6 +260,15 @@ func (p *pass) stamp() time.Time {
 	}
 	p.last = t
 	return t
+}
+
+// warn prints a warning to Options.Warn, or to stderr when it is nil.
+func (p *pass) warn(format string, args ...any) {
+	w := p.o.Warn
+	if w == nil {
+		w = os.Stderr
+	}
+	fmt.Fprintf(w, "spindle: warning: "+format+"\n", args...)
 }
 
 func (p *pass) save() error {
@@ -287,9 +352,13 @@ func planHash(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	b = []byte(plan.UncheckBoxes(string(b)))
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:]), nil
+	return hashText(b), nil
+}
+
+// hashText is the plan hash of a plan text.
+func hashText(b []byte) string {
+	sum := sha256.Sum256([]byte(plan.UncheckBoxes(string(b))))
+	return hex.EncodeToString(sum[:])
 }
 
 // leaf returns the plan task of a task id, or nil.
@@ -827,25 +896,37 @@ func (p *pass) isPlanFile(rel string) bool {
 	return err == nil && h == p.rs.PlanHash
 }
 
-// drift detects a plan changed outside the engine.
-func (p *pass) drift() error {
-	h, err := planHash(p.rs.PlanPath)
-	if err != nil || h == p.rs.PlanHash {
+// recoverChart rebuilds the chart of a run that has none (S17.8): it runs
+// right after the load, before job collection, so a result this pass
+// collects or records is not in the recovered Seen and fires step-done.
+// Without an adopted plan Recover has nothing to read; Decide's prelude
+// answers then.
+func (p *pass) recoverChart() error {
+	if p.rs.Chart != nil || p.plan == nil {
 		return nil
 	}
-	if err := p.adoptPlan(h); err != nil {
+	in, err := p.facts()
+	if err != nil {
 		return err
 	}
-	delete(p.rs.Steps, "size-check")
-	// A running plan review stays: the controller edits the plan before it
-	// reports "fixed".
-	if r := p.rs.Steps[graph.PlanReviewStep]; r == nil || r.State != state.StepRunning {
-		delete(p.rs.Steps, graph.PlanReviewStep)
+	p.rs.Chart = graph.Recover(in)
+	return nil
+}
+
+// chartPass runs one chart pass without activities (graph.ChartPass) on the
+// same Input as next, runs its effects and saves, moving Chart.Pass on.
+// done calls it after it recorded a result, so a replan's or a plan-review
+// fix's adoption, archiving and ledger lines land within done (S17.8).
+func (p *pass) chartPass() error {
+	in, err := p.facts()
+	if err != nil {
+		return err
 	}
-	delete(p.rs.Steps, "batches")
-	p.rs.Batches = nil
-	p.ledger(state.LedgerEvent{Kind: state.KindPlanDrift, Text: fmt.Sprintf("plan changed; now version %d", p.rs.PlanVersion)})
-	p.loadPlan()
+	d := graph.ChartPass(in)
+	if err := p.runEffects(d.Effects); err != nil {
+		return err
+	}
+	p.finalSave = true
 	return p.save()
 }
 
@@ -905,7 +986,7 @@ func runPass(ctx context.Context, root string, o Options, mark bool) (graph.Deci
 	if p.rs.Finished != nil {
 		return graph.Decision{Done: true, Phase: graph.RunFinished}, nil
 	}
-	if err := p.drift(); err != nil {
+	if err := p.recoverChart(); err != nil {
 		return graph.Decision{}, err
 	}
 	if p.mark {
