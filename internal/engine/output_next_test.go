@@ -219,16 +219,30 @@ func TestWriteNextDone(t *testing.T) {
 
 func TestWriteCheck(t *testing.T) {
 	var b bytes.Buffer
-	WriteCheck(&b, graph.Decision{Waiting: []string{"x: running"}})
+	WriteCheck(&b, graph.Decision{Waiting: []string{"x: running"}}, nil)
 	if b.Len() != 0 {
 		t.Errorf("nothing ready printed %q", b.String())
 	}
-	b.Reset()
-	WriteCheck(&b, graph.Decision{Ready: []graph.Action{
+	ready := graph.Decision{Ready: []graph.Action{
 		{Step: model.Step{ID: "task-1/review"}}, {Step: model.Step{ID: "task-2/implement"}},
-	}})
-	if want := "task-1/review\ntask-2/implement\nrun spindle next\n"; b.String() != want {
-		t.Errorf("got %q, want %q", b.String(), want)
+	}}
+	// Only unissued ready steps: one pointer line, never a step id.
+	b.Reset()
+	WriteCheck(&b, ready, nil)
+	if want := "run spindle next\n"; b.String() != want {
+		t.Errorf("unissued: got %q, want %q", b.String(), want)
+	}
+	// Issued and unissued together: the issued id, then the pointer.
+	b.Reset()
+	WriteCheck(&b, ready, []string{"task-2/implement", "task-9/fix"})
+	if want := "task-2/implement\nrun spindle next\n"; b.String() != want {
+		t.Errorf("issued and unissued: got %q, want %q", b.String(), want)
+	}
+	// Every ready step issued: the ids, no pointer.
+	b.Reset()
+	WriteCheck(&b, ready, []string{"task-1/review", "task-2/implement"})
+	if want := "task-1/review\ntask-2/implement\n"; b.String() != want {
+		t.Errorf("all issued: got %q, want %q", b.String(), want)
 	}
 }
 

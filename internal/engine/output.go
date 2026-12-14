@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -244,18 +245,25 @@ func chaseText(st model.Status, answered, stopped string) string {
 	return ""
 }
 
-// WriteCheck prints one line per ready step id, then one dispatch line per
-// undispatched id (S2.3, S17.8), then, when a step is ready, a pointer to
-// spindle next; nothing when neither list has an id. undispatched is the
-// list dispatchBlocks kept, never the decision's raw candidates.
-func WriteCheck(w io.Writer, d graph.Decision, undispatched ...string) {
+// WriteCheck prints one line per ready step id that is issued (a running
+// record in the run state, R7), then one dispatch line per undispatched id
+// (S2.3, S17.8), then, when a ready step is not issued yet, the single line
+// run spindle next; it never prints an unissued step id, and nothing when no
+// list has an id. issued comes from the caller's run state; undispatched is
+// the list dispatchBlocks kept, never the decision's raw candidates.
+func WriteCheck(w io.Writer, d graph.Decision, issued []string, undispatched ...string) {
+	pending := false
 	for _, a := range d.Ready {
-		fmt.Fprintln(w, a.Step.ID)
+		if slices.Contains(issued, a.Step.ID) {
+			fmt.Fprintln(w, a.Step.ID)
+		} else {
+			pending = true
+		}
 	}
 	for _, id := range undispatched {
 		fmt.Fprintf(w, "dispatch %s: issued, no agent started (spindle next %s reprints it)\n", id, id)
 	}
-	if len(d.Ready) > 0 {
+	if pending {
 		fmt.Fprintln(w, "run spindle next")
 	}
 }

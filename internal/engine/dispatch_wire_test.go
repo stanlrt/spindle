@@ -57,7 +57,7 @@ func TestDispatchWireCheckExits2(t *testing.T) {
 	e.reportFor(model.Step{Report: st.ReportPath("task-1/implement", 1)}, writerDone)
 	e.mustDone("task-1/implement", "", DoneOpts{})
 	e.next()
-	want := "task-1/code-check\n" + wireTask2Line + "run spindle next\n"
+	want := wireTask2Line + "run spindle next\n"
 	if code, out := wireCheckCmd(t, e); code != 2 || out != want {
 		t.Fatalf("check = %d %q, want 2 %q", code, out, want)
 	}
@@ -65,7 +65,7 @@ func TestDispatchWireCheckExits2(t *testing.T) {
 		t.Fatalf("block count = %d, want 2", n)
 	}
 	// The cap is spent: the ready step alone keeps exit 2, the line is gone.
-	if code, out := wireCheckCmd(t, e); code != 2 || out != "task-1/code-check\nrun spindle next\n" {
+	if code, out := wireCheckCmd(t, e); code != 2 || out != "run spindle next\n" {
 		t.Fatalf("check after cap = %d %q", code, out)
 	}
 }

@@ -153,10 +153,31 @@ func CheckCommand() cli.Command {
 			o.dispatchBlock = true
 			return Check(ctx, root, o)
 		}
-		return decide(ctx, "check", *asJSON, stdout, stderr, check, true, func(_ string, w io.Writer, d graph.Decision) {
-			WriteCheck(w, d, d.Undispatched...)
+		return decide(ctx, "check", *asJSON, stdout, stderr, check, true, func(root string, w io.Writer, d graph.Decision) {
+			WriteCheck(w, d, issuedSteps(root), d.Undispatched...)
 		})
 	}}
+}
+
+// issuedSteps lists the ids of the live running records in the run state:
+// the steps spindle next has issued. It reads without the lock; a run state
+// that cannot be read lists none, so check prints only its pointer line.
+func issuedSteps(root string) []string {
+	store, err := state.Active(root)
+	if err != nil {
+		return nil
+	}
+	rs, err := store.Load()
+	if err != nil {
+		return nil
+	}
+	var ids []string
+	for _, id := range sortedKeys(rs.Steps) {
+		if r := rs.Steps[id]; !state.Archived(id) && r.State == state.StepRunning {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 // DoneCommand is `spindle done <step> [<status>] [--file F] ...`.

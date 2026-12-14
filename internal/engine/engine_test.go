@@ -1213,10 +1213,10 @@ func TestCheckWritesNothing(t *testing.T) {
 	if after := e.fileState(); !reflect.DeepEqual(before, after) {
 		t.Errorf("check wrote something:\nbefore %v\nafter  %v", before, after)
 	}
-	// The command exits 2 and prints the step.
+	// The command exits 2 and points at spindle next: the step is not issued.
 	t.Chdir(e.root)
 	var out, errb bytes.Buffer
-	if code := CheckCommand().Run(context.Background(), nil, &out, &errb); code != 2 || !strings.Contains(out.String(), "task-1/commit\n") {
+	if code := CheckCommand().Run(context.Background(), nil, &out, &errb); code != 2 || out.String() != "run spindle next\n" {
 		t.Errorf("check command %d %q %q", code, out.String(), errb.String())
 	}
 	if after := e.fileState(); !reflect.DeepEqual(before, after) {
