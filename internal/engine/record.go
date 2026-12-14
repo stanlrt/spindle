@@ -58,6 +58,12 @@ func (p *pass) markRunning(d *graph.Decision) error {
 		rec := &state.StepRecord{ID: s.ID, Kind: s.Kind, Role: s.Role, Task: s.Task, State: state.StepRunning,
 			Statuses: s.Statuses, Model: s.Model, Started: p.stamp(), Deadline: s.Deadline,
 			Reason: s.Reason, BaseTree: tree, Attempt: 1, Inputs: a.Inputs}
+		recordDispatch(rec, *s)
+		if s.ID == graph.PlanReviewStep {
+			// A new plan review: a stray result of an archived one is no
+			// longer the D2 drop.
+			p.rs.StalePlanReview = false
+		}
 		if live != nil && len(rec.Inputs) == 0 {
 			rec.Inputs = live.Inputs
 		}
@@ -582,7 +588,7 @@ func (p *pass) replanned(rec *state.StepRecord, planPath string) error {
 	// engine adopted while the replan ran (drift on a Next between the
 	// in-place edit and this result) is a changed plan, not a kept one.
 	if h == p.rs.PlanHash && !p.planAdoptedSince(rec.Started) {
-		p.ledger(state.LedgerEvent{Kind: state.KindReplan, Step: rec.ID, Task: rec.Task, Text: replanKept})
+		p.ledger(state.LedgerEvent{Kind: state.KindReplanKept, Step: rec.ID, Task: rec.Task, Text: replanKept})
 		return nil
 	}
 	if err := p.adoptPlan(h); err != nil {
@@ -681,7 +687,7 @@ func (p *pass) planAdoptedSince(t time.Time) bool {
 		if ev.Time.Before(t) {
 			continue
 		}
-		if ev.Kind == state.KindPlanDrift || (ev.Kind == state.KindReplan && ev.Text != replanKept) {
+		if ev.Kind == state.KindPlanDrift || ev.Kind == state.KindReplan {
 			return true
 		}
 	}
@@ -694,16 +700,23 @@ func (p *pass) planAdoptedSince(t time.Time) bool {
 func archiveRunningPlanReview(p *pass) {
 	if r := p.rs.Steps[graph.PlanReviewStep]; r != nil && r.State == state.StepRunning {
 		p.archive(graph.PlanReviewStep)
+		p.rs.StalePlanReview = true
 		p.note(graph.PlanReviewStep, "", "plan-review ran while the plan was replaced; archived")
 		endMootChase(p, graph.PlanReviewStep)
 	}
 }
 
 // archivedRunningPlanReview reports whether the latest archived plan-review
-// was archived while it ran.
+// was archived while it ran and no plan-review has started since.
 func (p *pass) archivedRunningPlanReview() bool {
 	r := p.lastArchived(graph.PlanReviewStep)
-	return r != nil && r.State == state.StepStale
+	return p.rs.StalePlanReview && r != nil && r.State == state.StepStale
+}
+
+// recordDispatch copies the dispatch facts the step was emitted with onto
+// its record, so a reprint shows the same effort, advisor and resume.
+func recordDispatch(rec *state.StepRecord, s model.Step) {
+	rec.Effort, rec.Advisor, rec.Resume = s.Effort, s.Advisor, s.Resume
 }
 
 // finishRun ends the run: summary, stop alive jobs, sweep every leftover.

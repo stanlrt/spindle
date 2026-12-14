@@ -123,7 +123,7 @@ func TestReplanSamePlanKeepsDone(t *testing.T) {
 	// The controller keeps the plan: no edit, no --plan.
 	e.mustDone("task-1/replan", model.StatusReplanned, DoneOpts{})
 	_, rs := e.rs()
-	if !e.hasLedger("replan", "replan kept the plan; done steps stay") {
+	if !e.hasLedger(state.KindReplanKept, replanKept) {
 		t.Error("no keep event")
 	}
 	if e.hasLedger("replan", "replanned task 1") {
