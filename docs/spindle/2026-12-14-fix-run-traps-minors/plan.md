@@ -39,6 +39,7 @@ Folded items: E-F (`cwdRoot` versus `openHere`) is fixed in 5.1 only: `openHere`
 | `engine.otherLeafFiles` | 4.2 |
 | `engine.planCopyBefore` | 4.3 |
 | `engine.inheritInputs` | 6.3 |
+| `graph.IsFinalReview` | 1.3 |
 | `jobs.JobDirs` | 5.1 |
 | `shellcheck.DecodeCall` | 5.3 |
 
@@ -517,7 +518,7 @@ Review Focus: `chase/` handling in `done` and `endMootChase`; the job-control tr
 id = "6.3"
 files = ["internal/engine/record.go", "internal/engine/ask.go", "internal/engine/jobcmd.go", "internal/fuzz/world.go", "internal/engine/final_inputs_test.go"]
 produces = ["engine.inheritInputs"]
-consumes = ["graph.TaskStep", "graph.HumanStep", "graph.ChaseStep", "graph.ChaseTarget", "graph.IsHumanStep", "engine.recordDispatch", "engine.wakeFail"]
+consumes = ["graph.TaskStep", "graph.HumanStep", "graph.ChaseStep", "graph.ChaseTarget", "graph.IsHumanStep", "engine.recordDispatch", "engine.wakeFail", "graph.IsFinalReview"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine ./internal/fuzz/... -run "TestQuickRunGolden|TestPlanRunGolden|TestStall|TestD2|TestWorldTracksEngine|TestWait|TestAsk|TestDone|TestInheritInputs|TestFinalRerun"'
 risk = []
 ```
