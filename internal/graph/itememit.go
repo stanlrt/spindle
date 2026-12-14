@@ -262,10 +262,31 @@ func (c *runCtx) emitWriterPhase(id model.TaskID, t *plan.Task) {
 	case mv.replan:
 		c.emitItemReplan(id, t)
 	case mv.writer != "":
-		c.emit(c.writerStep(mv.writer, id, t, c.item(id, t), mv.resume, mv.reason, mv.inputs))
+		a := c.writerStep(mv.writer, id, t, c.item(id, t), mv.resume, mv.reason, mv.inputs)
+		if m := c.resumedModel(id, mv.resume); m != "" {
+			// A resumed fix continues the writer's session: print the
+			// model that session runs, not the fixer rung's.
+			a.Step.Model = m
+		}
+		c.emit(a)
 	case mv.checks:
 		checkActivity(c, id, t)
 	}
+}
+
+// resumedModel returns the recorded model of the leaf's writer record
+// (implement or fix, live or archived) whose AgentID is agent, the first by
+// step id; "" when agent is empty or no such record has a model.
+func (c *runCtx) resumedModel(id model.TaskID, agent string) string {
+	if agent == "" {
+		return ""
+	}
+	for _, sid := range sortedIDs(c.in.Run.Steps) {
+		if r := c.in.Run.Steps[sid]; IsTaskWriterStep(sid, id) && r.AgentID == agent && r.Model != "" {
+			return r.Model
+		}
+	}
+	return ""
 }
 
 // runningTaskSteps lists, by id, the running steps of the task other than

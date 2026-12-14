@@ -2,6 +2,7 @@ package graph
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/plan"
@@ -250,13 +251,48 @@ func (c *runCtx) parentCheckStale(p *plan.Task) bool {
 
 // emitParentCheck emits parent-<id>/check while it is not current: no
 // finished record, a stale one, one older than the last fix, or one whose
-// status is neither pass nor fail.
+// status is neither pass nor fail. While a running writer has a file in the
+// parent's scope, it issues no new check and adds a wait line instead: the
+// check runs on the first pass after that writer ends, once, whatever the
+// writer changed meanwhile. A check already running is shown as before.
 func (c *runCtx) emitParentCheck(p *plan.Task) {
 	r := c.rec(ParentStep(p.ID, "check"))
 	if c.parentCheckCurrent(p, r) && (r.Status == model.StatusPass || r.Status == model.StatusFail) {
 		return
 	}
+	if r == nil || r.State != state.StepRunning {
+		if step, path := c.runningWriterOn(c.leafFiles(p)); step != "" {
+			c.wait(fmt.Sprintf("parent-%s: check waits for %s (shared file %s)", p.ID, step, path))
+			return
+		}
+	}
 	c.emit(c.command(ParentStep(p.ID, "check"), p.ID, ParentCheckCmd(c.in.Cfg, p, c.leafFiles(p))))
+}
+
+// runningWriterOn returns the first running writer record, by step id, that
+// has a file of files, and the first such file in sorted order. A writer's
+// files are its record's Scope, else the plan files of its task. Only live
+// running implement and fix records count: a task whose writer has ended
+// holds nothing here, unlike runningFiles.
+func (c *runCtx) runningWriterOn(files []string) (step, path string) {
+	for _, sid := range sortedIDs(c.in.Run.Steps) {
+		r := c.in.Run.Steps[sid]
+		if r == nil || r.State != state.StepRunning || !IsWriter(r.Role) || state.Archived(sid) {
+			continue
+		}
+		mine := r.Scope
+		if len(mine) == 0 {
+			if t := c.in.Plan.Tasks[r.Task]; t != nil {
+				mine = t.Files
+			}
+		}
+		for _, f := range slices.Sorted(slices.Values(files)) {
+			if slices.Contains(mine, f) {
+				return sid, f
+			}
+		}
+	}
+	return "", ""
 }
 
 // parentCheckCurrent reports that r, the parent's check record, is finished,
