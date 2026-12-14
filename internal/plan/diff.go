@@ -18,6 +18,9 @@ const (
 	ChangeBookkeeping ChangeKind = "bookkeeping"
 	// ChangeFilesAdded: the only difference is new entries in tasks' files.
 	ChangeFilesAdded ChangeKind = "files-added"
+	// ChangeProse: only task body text differs, outside spindle-task blocks
+	// and heading lines. The preamble is never prose.
+	ChangeProse ChangeKind = "prose"
 	// ChangeStructural: any other difference.
 	ChangeStructural ChangeKind = "structural"
 )
@@ -32,6 +35,10 @@ type Change struct {
 	Tasks []model.TaskID
 }
 
+// headingRE matches a Markdown ATX heading line: up to three spaces, one to
+// six #, then a space or the line end.
+var headingRE = regexp.MustCompile(`^ {0,3}#{1,6}([ \t]|$)`)
+
 var checkedBoxRE = regexp.MustCompile(`(?m)^(\s*[-*+] )\[[xX]\]`)
 
 // UncheckBoxes turns every checked list box into an unchecked one. The plan
@@ -39,7 +46,8 @@ var checkedBoxRE = regexp.MustCompile(`(?m)^(\s*[-*+] )\[[xX]\]`)
 func UncheckBoxes(s string) string { return checkedBoxRE.ReplaceAllString(s, "${1}[ ]") }
 
 // Classify compares an adopted plan with a live plan. A nil plan counts as an
-// empty one.
+// empty one. Prose with bookkeeping is bookkeeping; prose with files-added is
+// files-added.
 func Classify(old, next *Plan) Change {
 	if old == nil {
 		old = &Plan{}
@@ -51,6 +59,7 @@ func Classify(old, next *Plan) Change {
 	newProse, newRows := splitPreamble(next.Preamble)
 	structural := oldProse != newProse
 	bookkeeping := !slices.Equal(oldRows, newRows)
+	prose := false
 	added := map[model.TaskID][]string{}
 	differ := map[model.TaskID]bool{}
 
@@ -67,7 +76,13 @@ func Classify(old, next *Plan) Change {
 			differ[id] = true
 			continue
 		}
-		if taskProse(ot) != taskProse(nt) || ot.Title != nt.Title || ot.Parent != nt.Parent ||
+		oldHeads, oldBody := taskProse(ot)
+		newHeads, newBody := taskProse(nt)
+		if oldBody != newBody {
+			prose = true
+			differ[id] = true
+		}
+		if oldHeads != newHeads || ot.Title != nt.Title || ot.Parent != nt.Parent ||
 			ot.Test != nt.Test || ot.IntegrationTest != nt.IntegrationTest ||
 			ot.RiskDeclared != nt.RiskDeclared ||
 			!sameSet(ot.OpenQuestions, nt.OpenQuestions) || !sameSet(ot.Risk, nt.Risk) {
@@ -113,6 +128,8 @@ func Classify(old, next *Plan) Change {
 		return Change{Kind: ChangeFilesAdded, Added: added}
 	case bookkeeping:
 		return Change{Kind: ChangeBookkeeping}
+	case prose:
+		return Change{Kind: ChangeProse}
 	default:
 		return Change{Kind: ChangeNone}
 	}
@@ -132,23 +149,42 @@ func normalizeSpace(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
 
-// taskProse is a task's section text without its spindle-task block.
-func taskProse(t *Task) string {
+// taskProse splits a task's section text without its spindle-task block
+// into its heading lines and its body text, both normalized. A heading line
+// is a Markdown heading (headingRE) outside fenced blocks.
+func taskProse(t *Task) (string, string) {
 	lines := strings.Split(t.Section, "\n")
 	start := t.BlockLine - t.HeadingLine
-	if start < 0 || start >= len(lines) {
-		return normalizeSpace(t.Section)
-	}
-	marker, _ := fenceOpen(strings.TrimLeft(lines[start], " "))
-	end := len(lines)
-	for i := start + 1; i < len(lines); i++ {
-		trimmed := strings.TrimLeft(strings.TrimSuffix(lines[i], "\r"), " ")
-		if marker != "" && isClosing(trimmed, marker) {
-			end = i + 1
-			break
+	if start >= 0 && start < len(lines) {
+		marker, _ := fenceOpen(strings.TrimLeft(lines[start], " "))
+		end := len(lines)
+		for i := start + 1; i < len(lines); i++ {
+			trimmed := strings.TrimLeft(strings.TrimSuffix(lines[i], "\r"), " ")
+			if marker != "" && isClosing(trimmed, marker) {
+				end = i + 1
+				break
+			}
 		}
+		lines = slices.Concat(lines[:start], lines[end:])
 	}
-	return normalizeSpace(strings.Join(slices.Concat(lines[:start], lines[end:]), "\n"))
+	var heads, body []string
+	var marker string
+	for _, line := range lines {
+		trimmed := strings.TrimLeft(line, " ")
+		switch {
+		case marker != "":
+			if isClosing(trimmed, marker) {
+				marker = ""
+			}
+		case headingRE.MatchString(strings.TrimSuffix(line, "\r")):
+			heads = append(heads, line)
+			continue
+		default:
+			marker, _ = fenceOpen(trimmed)
+		}
+		body = append(body, line)
+	}
+	return normalizeSpace(strings.Join(heads, "\n")), normalizeSpace(strings.Join(body, "\n"))
 }
 
 // splitPreamble returns the normalized preamble prose without the shared

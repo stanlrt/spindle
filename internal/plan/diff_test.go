@@ -84,17 +84,43 @@ func TestClassifyFileRemovedIsStructural(t *testing.T) {
 	}
 }
 
-func TestClassifyProseIsStructural(t *testing.T) {
+func TestClassifyProse(t *testing.T) {
 	base := diffParse(t, diffBase)
-	got := Classify(base, edit(t, "Child prose.", "Child prose changed."))
-	if got.Kind != ChangeStructural || fmt.Sprint(got.Tasks) != "[1.1]" {
-		t.Fatalf("task prose: %+v", got)
+	for name, p := range map[string]*Plan{
+		"leaf text":   edit(t, "Child prose.", "Child prose changed."),
+		"parent text": edit(t, "Do one.", "Do one, then more."),
+		"step text":   edit(t, "- [ ] step", "- [ ] step with more words"),
+		"issue ref":   edit(t, "Child prose.", "Child prose.\n\n#123 is fixed."),
+		"shebang":     edit(t, "Child prose.", "Child prose.\n\n#!/bin/sh"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := Classify(base, p); got.Kind != ChangeProse || got.Tasks != nil || got.Added != nil {
+				t.Fatalf("Classify = %+v, want prose", got)
+			}
+		})
 	}
-	if got := Classify(base, edit(t, "Intro prose.", "Other intro.")); got.Kind != ChangeStructural {
-		t.Fatalf("preamble prose Kind = %s", got.Kind)
+}
+
+func TestClassifyStructural(t *testing.T) {
+	base := diffParse(t, diffBase)
+	for name, tc := range map[string]struct {
+		p     *Plan
+		tasks string
+	}{
+		"preamble prose": {edit(t, "Intro prose.", "Other intro."), "[]"},
+		"test key":       {edit(t, "files = [\"d.go\"]\ntest = \"go test\"", "files = [\"d.go\"]\ntest = \"go test ./x/\""), "[2]"},
+		"heading text":   {edit(t, "### Task 1.1: Child", "### Task 1.1: Kid"), "[1.1]"},
+		"inner heading":  {edit(t, "Child prose.", "Child prose.\n\n#### Notes"), "[1.1]"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := Classify(base, tc.p)
+			if got.Kind != ChangeStructural || fmt.Sprint(got.Tasks) != tc.tasks {
+				t.Fatalf("Classify = %+v, want structural %s", got, tc.tasks)
+			}
+		})
 	}
 	extra := diffBase + "\n## Task 3: Three\n\nDo three.\n\n```spindle-task\nid = \"3\"\nfiles = [\"e.go\"]\ntest = \"go test\"\n```\n"
-	got = Classify(base, diffParse(t, extra))
+	got := Classify(base, diffParse(t, extra))
 	if got.Kind != ChangeStructural || fmt.Sprint(got.Tasks) != "[3]" {
 		t.Fatalf("added task: %+v", got)
 	}
@@ -107,6 +133,12 @@ func TestClassifyProseIsStructural(t *testing.T) {
 	if got := Classify(diffParse(t, extra), base); got.Kind != ChangeStructural || fmt.Sprint(got.Tasks) != "[3]" {
 		t.Fatalf("removed task: %+v", got)
 	}
+	// A heading-like line inside a fenced block of the body is body text.
+	fenced := strings.Replace(diffBase, "Child prose.", "Child prose.\n\n```sh\n# one\n```", 1)
+	other := strings.Replace(fenced, "# one", "# two", 1)
+	if got := Classify(diffParse(t, fenced), diffParse(t, other)).Kind; got != ChangeProse {
+		t.Fatalf("fenced comment: Kind = %s, want prose", got)
+	}
 }
 
 func TestClassifyMixedIsStructural(t *testing.T) {
@@ -118,8 +150,18 @@ func TestClassifyMixedIsStructural(t *testing.T) {
 	}
 	prose := diffParse(t, strings.Replace(strings.Replace(diffBase, "consumes = []", `consumes = ["B"]`, 1),
 		"Do two.", "Do two differently.", 1))
-	if got := Classify(base, prose); got.Kind != ChangeStructural {
-		t.Fatalf("consumes plus prose: %+v", got)
+	if got := Classify(base, prose); got.Kind != ChangeBookkeeping {
+		t.Fatalf("consumes plus prose: %+v, want bookkeeping", got)
+	}
+	grant := diffParse(t, strings.Replace(strings.Replace(diffBase, `["c.go"]`, `["c.go", "c_test.go"]`, 1),
+		"Do two.", "Do two differently.", 1))
+	if got := Classify(base, grant); got.Kind != ChangeFilesAdded || fmt.Sprint(got.Added) != "map[1.1:[c_test.go]]" {
+		t.Fatalf("files plus prose: %+v, want files-added", got)
+	}
+	heading := diffParse(t, strings.Replace(strings.Replace(diffBase, "consumes = []", `consumes = ["B"]`, 1),
+		"## Task 2: Two", "## Task 2: Second", 1))
+	if got := Classify(base, heading); got.Kind != ChangeStructural {
+		t.Fatalf("consumes plus heading: %+v, want structural", got)
 	}
 }
 

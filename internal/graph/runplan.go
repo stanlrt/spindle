@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/stanlrt/spindle/internal/chart"
+	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/plan"
 	"github.com/stanlrt/spindle/internal/state"
@@ -57,6 +58,11 @@ const (
 	reviewFixBookkeep   = "bookkeeping-only plan fix adopted without re-review"
 	editBookkeep        = "bookkeeping-only plan edit adopted without re-review"
 	editBookkeepUnrev   = "bookkeeping-only plan edit adopted before the first plan review, which covers it"
+	reviewFixProse      = "prose-only plan fix adopted without re-review"
+	editProse           = "prose-only plan edit adopted without re-review"
+	editProseUnrev      = "prose-only plan edit adopted before the first plan review, which covers it"
+	reviewSkipped       = `plan review skipped: [review] plan = "never"`
+	replanProse         = "prose-only replan adopted without re-review"
 	filesAddedTail      = "adopted without re-review; running and finished steps of those tasks stay"
 	filesAddedUnrevTail = "adopted before the first plan review, which covers them; running and finished steps of those tasks stay"
 	planReviewHumanText = "the plan reviewer needs a human decision"
@@ -137,14 +143,47 @@ func (c *runCtx) editChanged() bool {
 func (c *runCtx) editKept() bool    { return c.ev.Valid && !c.editChanged() }
 func (c *runCtx) editInvalid() bool { return !c.ev.Valid }
 
-// editGrantable reports a bookkeeping change, or a files-added change whose
-// every file is grantable.
+// editGrantable reports a bookkeeping or prose change, or a files-added
+// change whose every file is grantable.
 func (c *runCtx) editGrantable() bool {
 	ch := c.liveChange()
-	if ch.Kind == plan.ChangeBookkeeping {
+	if noReviewKind(ch.Kind) {
 		return true
 	}
 	return ch.Kind == plan.ChangeFilesAdded && grantable(c.in, ch.Added)
+}
+
+// noReviewKind reports a change kind that never opens a plan review:
+// bookkeeping or prose.
+func noReviewKind(k plan.ChangeKind) bool {
+	return k == plan.ChangeBookkeeping || k == plan.ChangeProse
+}
+
+// planReviewMode is the [review] plan setting; no config or an empty setting
+// is always.
+func (c *runCtx) planReviewMode() string {
+	if c.in.Cfg == nil || c.in.Cfg.Review.Plan == "" {
+		return config.PlanReviewAlways
+	}
+	return c.in.Cfg.Review.Plan
+}
+
+// reReviews reports that a plan edit or fix after the run-start review can
+// open a plan review ([review] plan = always).
+func (c *runCtx) reReviews() bool { return c.planReviewMode() == config.PlanReviewAlways }
+
+// noReviewText is the ruling of an edit or fix that [review] plan adopts
+// without a review.
+func (c *runCtx) noReviewText(what string) string {
+	return fmt.Sprintf("%s adopted without review: [review] plan = %q", what, c.planReviewMode())
+}
+
+// fixReviewed reports a fix that opens a re-review: a change that is not
+// none, bookkeeping or prose, while [review] plan = always or in the
+// run-start episode, which with initial runs its re-review rounds as always.
+func (c *runCtx) fixReviewed(f reviewFix) bool {
+	return f.change.Kind != plan.ChangeNone && !noReviewKind(f.change.Kind) &&
+		(c.reReviews() || c.review().Episode <= 1)
 }
 
 // sizeOK reports that every leaf passes its size check (a missing verdict
@@ -221,39 +260,49 @@ func filesAddedText(added map[model.TaskID][]string, tail string) string {
 
 // The guards of the S17.4 tables.
 var (
-	plgInPlanningReviewing = runGuard{Name: "In(main.planning.reviewing)", Fn: func(c *runCtx) bool { return c.active(stateMainPlanningReviewing) }}
+	plgInPlanningReviewing = runGuard{Name: "In(main.planning.reviewing); [review] plan != never", Fn: func(c *runCtx) bool {
+		return c.active(stateMainPlanningReviewing) && c.planReviewMode() != config.PlanReviewNever
+	}}
+	// With never, the plan is approved once main leaves planning.checking;
+	// a replan that sends the plan back to unreviewed is approved again.
+	plgSkipReview = runGuard{Name: "[review] plan = never; not In(main.planning.checking)", Fn: func(c *runCtx) bool {
+		return c.planReviewMode() == config.PlanReviewNever && !c.active(stateMainPlanningChecking)
+	}}
 	plgInFinished          = runGuard{Name: "In(main.finished)", Fn: func(c *runCtx) bool { return c.active(stateMainFinished) }}
 
 	plgReviewPass     = runGuard{Name: "plan-review pass", Fn: func(c *runCtx) bool { return c.stepDone(PlanReviewStep, model.StatusPass) }}
-	plgFixBookkeeping = runGuard{Name: "plan-review fixed; change is bookkeeping", Fn: func(c *runCtx) bool {
-		f := c.reviewFix()
-		return c.stepDone(PlanReviewStep, model.StatusFixed) && f.ok && f.valid && f.change.Kind == plan.ChangeBookkeeping
-	}}
 	// A fixed result is a fix only when it changes the plan (ok and a
 	// change kind that is not none): an empty fix is no fix (done refuses it).
-	plgFixReReview = runGuard{Name: "plan-review fixed; change valid; Round + 1 < 2", Fn: func(c *runCtx) bool {
+	plgFixNoReReview = runGuard{Name: "plan-review fixed; change valid; bookkeeping or prose, or [review] plan != always after the run-start episode", Fn: func(c *runCtx) bool {
 		f := c.reviewFix()
-		return c.stepDone(PlanReviewStep, model.StatusFixed) && f.ok && f.valid && f.change.Kind != plan.ChangeBookkeeping &&
-			f.change.Kind != plan.ChangeNone && c.review().Round+1 < planReviewCap
+		return c.stepDone(PlanReviewStep, model.StatusFixed) && f.ok && f.valid && f.change.Kind != plan.ChangeNone && !c.fixReviewed(f)
 	}}
-	plgFixCap = runGuard{Name: "plan-review fixed; change valid; Round + 1 >= 2", Fn: func(c *runCtx) bool {
+	plgFixReReview = runGuard{Name: "plan-review fixed; change valid; [review] plan = always, or the run-start episode; Round + 1 < 2", Fn: func(c *runCtx) bool {
 		f := c.reviewFix()
-		return c.stepDone(PlanReviewStep, model.StatusFixed) && f.ok && f.valid && f.change.Kind != plan.ChangeBookkeeping &&
-			f.change.Kind != plan.ChangeNone && c.review().Round+1 >= planReviewCap
+		return c.stepDone(PlanReviewStep, model.StatusFixed) && f.ok && f.valid && c.fixReviewed(f) && c.review().Round+1 < planReviewCap
+	}}
+	plgFixCap = runGuard{Name: "plan-review fixed; change valid; [review] plan = always, or the run-start episode; Round + 1 >= 2", Fn: func(c *runCtx) bool {
+		f := c.reviewFix()
+		return c.stepDone(PlanReviewStep, model.StatusFixed) && f.ok && f.valid && c.fixReviewed(f) && c.review().Round+1 >= planReviewCap
 	}}
 	plgReviewNeedsHuman = runGuard{Name: "plan-review needs-human", Fn: func(c *runCtx) bool { return c.stepDone(PlanReviewStep, model.StatusNeedsHuman) }}
 	plgHumanAnswered    = runGuard{Name: "human/plan-review answered", Fn: func(c *runCtx) bool {
 		return c.stepDone(HumanPlanReviewStep, model.StatusAnswered)
 	}}
 
-	plgEditBookkeeping = runGuard{Name: "bookkeeping", Fn: func(c *runCtx) bool { return c.ev.Kind == plan.ChangeBookkeeping }}
+	plgEditBookkeeping = runGuard{Name: "bookkeeping or prose", Fn: func(c *runCtx) bool { return noReviewKind(c.ev.Kind) }}
 	plgEditGrantable   = runGuard{Name: "files-added; every added file grantable", Fn: func(c *runCtx) bool {
 		return c.ev.Kind == plan.ChangeFilesAdded && c.ev.Grantable
 	}}
-	plgEditNotGrantable = runGuard{Name: "files-added; a file not grantable", Fn: func(c *runCtx) bool {
-		return c.ev.Kind == plan.ChangeFilesAdded && !c.ev.Grantable
+	plgEditNoReview = runGuard{Name: "files-added with a file not grantable, or structural; [review] plan != always", Fn: func(c *runCtx) bool {
+		return (c.ev.Kind == plan.ChangeFilesAdded && !c.ev.Grantable || c.ev.Kind == plan.ChangeStructural) && !c.reReviews()
 	}}
-	plgEditStructural = runGuard{Name: "structural", Fn: func(c *runCtx) bool { return c.ev.Kind == plan.ChangeStructural }}
+	plgEditNotGrantable = runGuard{Name: "files-added; a file not grantable; [review] plan = always", Fn: func(c *runCtx) bool {
+		return c.ev.Kind == plan.ChangeFilesAdded && !c.ev.Grantable && c.reReviews()
+	}}
+	plgEditStructural = runGuard{Name: "structural; [review] plan = always", Fn: func(c *runCtx) bool {
+		return c.ev.Kind == plan.ChangeStructural && c.reReviews()
+	}}
 
 	plgKeptInterrupted = runGuard{Name: "plan unchanged and valid; episode interrupted", Fn: func(c *runCtx) bool {
 		return c.editKept() && c.review().Interrupted
@@ -270,11 +319,11 @@ var (
 	plgChangedInterrupted = runGuard{Name: "plan changed and valid; episode interrupted", Fn: func(c *runCtx) bool {
 		return c.editChanged() && c.review().Interrupted
 	}}
-	plgChangedGrantable = runGuard{Name: "plan changed and valid; Review.Episode > 0; bookkeeping, or files-added with every file grantable", Fn: func(c *runCtx) bool {
-		return c.editChanged() && !c.review().Interrupted && c.review().Episode > 0 && c.editGrantable()
+	plgChangedGrantable = runGuard{Name: "plan changed and valid; Review.Episode > 0; bookkeeping, prose, or files-added with every file grantable, or [review] plan != always", Fn: func(c *runCtx) bool {
+		return c.editChanged() && !c.review().Interrupted && c.review().Episode > 0 && (c.editGrantable() || !c.reReviews())
 	}}
-	plgChangedOther = runGuard{Name: "plan changed and valid; Review.Episode > 0; any other change", Fn: func(c *runCtx) bool {
-		return c.editChanged() && !c.review().Interrupted && c.review().Episode > 0 && !c.editGrantable()
+	plgChangedOther = runGuard{Name: "plan changed and valid; Review.Episode > 0; any other change; [review] plan = always", Fn: func(c *runCtx) bool {
+		return c.editChanged() && !c.review().Interrupted && c.review().Episode > 0 && !c.editGrantable() && c.reReviews()
 	}}
 	plgInvalidInterrupted = runGuard{Name: "live plan invalid; episode interrupted", Fn: func(c *runCtx) bool {
 		return c.editInvalid() && c.review().Interrupted
@@ -315,32 +364,52 @@ var (
 		}
 	}}
 	plaAdoptEdit  = runAction{Name: "adopt", Fn: func(c *runCtx) { c.adopt("", c.in.PlanFacts.LiveHash, "", c.ev.Kind) }}
-	plaRulingEdit = runAction{Name: "ruling for bookkeeping and files-added", Fn: func(c *runCtx) {
-		switch c.ev.Kind {
-		case plan.ChangeBookkeeping:
-			c.ruling("", editBookkeep)
-		case plan.ChangeFilesAdded:
-			c.ruling("", filesAddedText(c.liveChange().Added, filesAddedTail))
-		case plan.ChangeNone, plan.ChangeStructural:
-		}
-	}}
+	plaRulingEdit = runAction{Name: "ruling for an edit adopted without review", Fn: editRuling}
 	// plaRulingEditUnrev is the ruling of an edit adopted before the first
 	// plan review: that review has not started and covers the edit, so the
-	// edit is not adopted without a re-review.
-	plaRulingEditUnrev = runAction{Name: "ruling for bookkeeping and files-added before the first review", Fn: func(c *runCtx) {
+	// edit is not adopted without a re-review. With [review] plan = never no
+	// review covers it: the ruling is that of an edit adopted without review.
+	plaRulingEditUnrev = runAction{Name: "ruling for an edit adopted before the first review", Fn: func(c *runCtx) {
+		if c.planReviewMode() == config.PlanReviewNever {
+			editRuling(c)
+			return
+		}
 		switch c.ev.Kind {
 		case plan.ChangeBookkeeping:
 			c.ruling("", editBookkeepUnrev)
+		case plan.ChangeProse:
+			c.ruling("", editProseUnrev)
 		case plan.ChangeFilesAdded:
 			c.ruling("", filesAddedText(c.liveChange().Added, filesAddedUnrevTail))
 		case plan.ChangeNone, plan.ChangeStructural:
 		}
 	}}
+	// plaRulingReplan is the ruling of a replan adopted without review: a
+	// prose replan, or one that [review] plan adopts without review. A
+	// bookkeeping or grantable files-added replan has none.
+	plaRulingReplan = runAction{Name: "ruling for a prose replan, or when [review] plan skips the review", Fn: func(c *runCtx) {
+		switch {
+		case c.liveChange().Kind == plan.ChangeProse:
+			c.ruling(c.ev.Step, replanProse)
+		case !c.editGrantable():
+			c.ruling(c.ev.Step, c.noReviewText("replanned plan"))
+		}
+	}}
+	plaRulingSkip = runAction{Name: "ruling: " + reviewSkipped, Fn: func(c *runCtx) { c.ruling("", reviewSkipped) }}
 	plaAdoptFix = runAction{Name: "adopt the review fix", Fn: func(c *runCtx) {
 		f := c.reviewFix()
 		c.adopt(PlanReviewStep, f.hash, f.proposed, f.change.Kind)
 	}}
-	plaRulingFix = runAction{Name: "ruling: " + reviewFixBookkeep, Fn: func(c *runCtx) { c.ruling(PlanReviewStep, reviewFixBookkeep) }}
+	plaRulingFix = runAction{Name: "ruling for a fix adopted without re-review", Fn: func(c *runCtx) {
+		switch k := c.reviewFix().change.Kind; {
+		case k == plan.ChangeBookkeeping:
+			c.ruling(PlanReviewStep, reviewFixBookkeep)
+		case k == plan.ChangeProse:
+			c.ruling(PlanReviewStep, reviewFixProse)
+		default:
+			c.ruling(PlanReviewStep, c.noReviewText("plan fix"))
+		}
+	}}
 	plaRound     = runAction{Name: "Round + 1", Fn: func(c *runCtx) { c.review().Round++ }}
 	plaCapNote   = runAction{Name: "plan review cap note", Fn: func(c *runCtx) {
 		text := fmt.Sprintf("plan review cap reached: fix of round %d not re-reviewed by an agent", c.review().Round)
@@ -388,6 +457,25 @@ var (
 		c.effect(RunEffect{Kind: RunEffectRetryPlanCommit, Step: HumanAutoStep(PlanCommitStep)})
 	}}
 )
+
+// editRuling logs the ruling of a live edit adopted without review.
+func editRuling(c *runCtx) {
+	switch c.ev.Kind {
+	case plan.ChangeBookkeeping:
+		c.ruling("", editBookkeep)
+	case plan.ChangeProse:
+		c.ruling("", editProse)
+	case plan.ChangeFilesAdded:
+		if c.ev.Grantable {
+			c.ruling("", filesAddedText(c.liveChange().Added, filesAddedTail))
+		} else {
+			c.ruling("", filesAddedText(c.liveChange().Added, c.noReviewText("plan edit")))
+		}
+	case plan.ChangeStructural:
+		c.ruling("", c.noReviewText("plan edit"))
+	case plan.ChangeNone:
+	}
+}
 
 // invalidNotePrefix starts the plan: note of planfile.invalid.
 const invalidNotePrefix = "plan: edit not adopted: "
@@ -472,11 +560,12 @@ func planRegions(b *chart.Spec[*runCtx]) {
 	b.AddState(st(statePlanDone, statePlan, chart.Final, ""))
 
 	row(statePlanUnrev, "", statePlanAgent, plgInPlanningReviewing)
+	row(statePlanUnrev, "", statePlanApproved, plgSkipReview, plaRulingSkip)
 	row(statePlanUnrev, EvEditStepStarted, statePlanEditing, runGuard{})
 	internal(statePlanUnrev, EvPlanEdited, runGuard{}, plaAdoptEdit, plaRulingEditUnrev)
 
 	row(statePlanAgent, EvStepDone, statePlanApproved, plgReviewPass)
-	row(statePlanAgent, EvStepDone, statePlanApproved, plgFixBookkeeping, plaAdoptFix, plaRulingFix)
+	row(statePlanAgent, EvStepDone, statePlanApproved, plgFixNoReReview, plaAdoptFix, plaRulingFix)
 	row(statePlanAgent, EvStepDone, statePlanAgent, plgFixReReview, plaAdoptFix, plaRound)
 	row(statePlanAgent, EvStepDone, statePlanApproved, plgFixCap, plaAdoptFix, plaRound, plaCapNote)
 	row(statePlanAgent, EvStepDone, statePlanHuman, plgReviewNeedsHuman, plaRound)
@@ -486,6 +575,7 @@ func planRegions(b *chart.Spec[*runCtx]) {
 
 	internal(statePlanApproved, EvPlanEdited, plgEditBookkeeping, plaAdoptEdit, plaRulingEdit)
 	internal(statePlanApproved, EvPlanEdited, plgEditGrantable, plaAdoptEdit, plaRulingEdit)
+	internal(statePlanApproved, EvPlanEdited, plgEditNoReview, plaAdoptEdit, plaRulingEdit)
 	row(statePlanApproved, EvPlanEdited, statePlanReviewing, plgEditNotGrantable, plaAdoptEdit)
 	row(statePlanApproved, EvPlanEdited, statePlanReviewing, plgEditStructural, plaAdoptEdit)
 	row(statePlanApproved, EvEditStepStarted, statePlanEditing, runGuard{})
@@ -496,7 +586,7 @@ func planRegions(b *chart.Spec[*runCtx]) {
 	row(statePlanEditing, EvEditStepDone, statePlanApproved, plgKeptReviewed, plaReplanKept)
 	row(statePlanEditing, EvEditStepDone, statePlanUnrev, plgChangedFirst, plaReplanAdopt)
 	row(statePlanEditing, EvEditStepDone, statePlanReviewing, plgChangedInterrupted, plaReplanAdopt)
-	row(statePlanEditing, EvEditStepDone, statePlanApproved, plgChangedGrantable, plaReplanAdopt)
+	row(statePlanEditing, EvEditStepDone, statePlanApproved, plgChangedGrantable, plaReplanAdopt, plaRulingReplan)
 	row(statePlanEditing, EvEditStepDone, statePlanReviewing, plgChangedOther, plaReplanAdopt)
 	row(statePlanEditing, EvEditStepDone, statePlanAgent, plgInvalidInterrupted)
 	row(statePlanEditing, EvEditStepDone, statePlanUnrev, plgInvalidFirst)

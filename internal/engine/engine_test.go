@@ -758,7 +758,7 @@ func TestPlanRunGolden(t *testing.T) {
 	if s := e.snap(); s.Phase != "planning" || s.Percent != 5 || !s.Active {
 		t.Errorf("status after first next: %+v", s)
 	}
-	e.write(dir+"/plan.md", planText1+"\nA note the reviewer added.\n")
+	e.write(dir+"/plan.md", planText1+"\n#### A note the reviewer added.\n")
 	e.agentDone(d, "plan-review", "status = \"fixed\"\n")
 	_, rs := e.rs()
 	if rs.PlanVersion != 2 {
@@ -844,11 +844,19 @@ func TestPlanRunGolden(t *testing.T) {
 	e.write("b.txt", "fixed\n")
 	e.agentDone(d, "final/fix-1", writerDone)
 	d = e.next()
-	if got := strings.Join(e.ids(d), ","); got != "final/review,final/refactor" {
+	// The refactor passed: the done wave issues only the review again, and
+	// its package is the wave's tree diff, not the whole branch (R11).
+	if got := strings.Join(e.ids(d), ","); got != "final/review" {
 		t.Fatalf("re-reviews %v", got)
 	}
+	rr := e.step(d, "final/review")
+	rrBrief, _ := os.ReadFile(rr.Brief)
+	rrPath := strings.TrimSpace(string(rrBrief[strings.Index(string(rrBrief), "## Review package")+len("## Review package"):]))
+	rrPkg, err := os.ReadFile(rrPath)
+	if err != nil || !strings.Contains(string(rrPkg), "-second attempt") || !strings.Contains(string(rrPkg), "+fixed") {
+		t.Errorf("re-review package is not the wave diff: %v\n%s", err, rrPkg)
+	}
 	e.agentDone(d, "final/review", reviewPass)
-	e.agentDone(d, "final/refactor", reviewPass)
 	d = e.next()
 	if got := e.git("log", "-1", "--format=%B"); !strings.HasPrefix(got, "feat: fix wave 1\n\nSpindle-Wave: 1") {
 		t.Errorf("wave commit %q", got)
@@ -1470,7 +1478,7 @@ func TestReplanArchivesRecords(t *testing.T) {
 	// Replan in plan mode: the plan file changes in place.
 	plan := filepath.Join(e.root, "plan.md")
 	b, _ := os.ReadFile(plan)
-	os.WriteFile(plan, append(b, []byte("\nSplit later.\n")...), 0o644)
+	os.WriteFile(plan, append(b, []byte("\n#### Split later.\n")...), 0o644)
 	if err := e.done("task-1/replan", model.StatusReplanned, DoneOpts{}); err != nil {
 		t.Fatal(err)
 	}
@@ -2038,13 +2046,15 @@ func TestReEmittedFixWaveKeepsBaseTree(t *testing.T) {
 	if err := Done(context.Background(), e.root, "final/fix-1", "", DoneOpts{}, stageAt(307)); err != nil {
 		t.Fatal(err)
 	}
+	// The wave ended done and the refactor passed: only the review runs
+	// again (R11).
 	d, _ = Next(context.Background(), e.root, stageAt(308))
+	if got := strings.Join(e.ids(d), ","); got != "final/review" {
+		t.Fatalf("re-reviews after the done wave %v, want final/review", got)
+	}
 	e.reportFor(e.step(d, "final/review"), reviewPass)
-	e.reportFor(e.step(d, "final/refactor"), reviewPass)
-	for i, id := range []string{"final/review", "final/refactor"} {
-		if err := Done(context.Background(), e.root, id, "", DoneOpts{}, stageAt(309+i)); err != nil {
-			t.Fatal(err)
-		}
+	if err := Done(context.Background(), e.root, "final/review", "", DoneOpts{}, stageAt(309)); err != nil {
+		t.Fatal(err)
 	}
 	Next(context.Background(), e.root, stageAt(312))
 	got := e.git("show", "--name-only", "--format=", "HEAD")
@@ -2230,7 +2240,7 @@ func TestReplanArchivesConsultantAndContextRecords(t *testing.T) {
 	}
 	plan := filepath.Join(e.root, "plan.md")
 	b, _ := os.ReadFile(plan)
-	os.WriteFile(plan, append(b, []byte("\nreplanned\n")...), 0o644)
+	os.WriteFile(plan, append(b, []byte("\n#### replanned\n")...), 0o644)
 	e.mustDone("task-1/replan", model.StatusReplanned, DoneOpts{})
 	_, rs := e.rs()
 	e.assertArchivedNotRunning(rs, "human/context-1@r1")
@@ -2259,7 +2269,7 @@ func TestReplanArchivesConsultantAndContextRecords(t *testing.T) {
 	d = e.next()
 	e.step(d, "task-1/replan")
 	b, _ = os.ReadFile(plan)
-	os.WriteFile(plan, append(b, []byte("\nreplanned twice\n")...), 0o644)
+	os.WriteFile(plan, append(b, []byte("\n#### replanned twice\n")...), 0o644)
 	e.mustDone("task-1/replan", model.StatusReplanned, DoneOpts{})
 	_, rs = e.rs()
 	for _, id := range []string{"task-1/replan@r1", "task-1/replan@r2", "task-1/implement@r2", "task-1/consultant@r2"} {

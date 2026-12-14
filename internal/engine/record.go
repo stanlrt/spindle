@@ -172,6 +172,19 @@ func (p *pass) workerCount() int {
 	return p.workers
 }
 
+// previousReviewedPlan is the copy of the plan the last completed plan review
+// read, for a re-review of its fix; else "". Only a re-review round of an
+// episode no replan interrupted qualifies: there the fix is the one adoption
+// since that review, so the reviewed plan is version PlanVersion-1. A first
+// review, a new episode or an interrupted episode reviews the whole plan.
+func (p *pass) previousReviewedPlan() string {
+	c := p.rs.Chart
+	if c == nil || c.Review.Round == 0 || c.Review.Interruptions > 0 || p.rs.PlanVersion < 2 {
+		return ""
+	}
+	return p.planCopyBefore(p.rs.PlanVersion - 1)
+}
+
 // writeBrief writes the brief (and review package) of an agent step and sets
 // the step's brief and report paths.
 func (p *pass) writeBrief(a *graph.Action, rec *state.StepRecord, tree string) error {
@@ -192,7 +205,11 @@ func (p *pass) writeBrief(a *graph.Action, rec *state.StepRecord, tree string) e
 		if err := os.MkdirAll(filepath.Dir(proposed), 0o755); err != nil {
 			return err
 		}
-		parts = append(parts, "# Plan review\n\nPlan: "+p.rs.PlanPath+"\n\nProposed plan: "+proposed+
+		text := "# Plan review\n\nPlan: " + p.rs.PlanPath + "\n\nProposed plan: " + proposed
+		if prev := p.previousReviewedPlan(); prev != "" {
+			text += "\n\nPrevious reviewed plan: " + prev
+		}
+		parts = append(parts, text+
 			"\n\nTo report fixed, write the full fixed plan to the proposed plan path and run spindle plan check on it first.")
 	default:
 		parts = append(parts, "# "+s.ID)
