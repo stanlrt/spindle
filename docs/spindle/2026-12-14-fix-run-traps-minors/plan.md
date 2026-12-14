@@ -38,6 +38,7 @@ Folded items: E-F (`cwdRoot` versus `openHere`) is fixed in 5.1 only: `openHere`
 | `engine.wakeFail` | 4.1 |
 | `engine.otherLeafFiles` | 4.2 |
 | `engine.planCopyBefore` | 4.3 |
+| `engine.inheritInputs` | 6.3 |
 | `jobs.JobDirs` | 5.1 |
 | `shellcheck.DecodeCall` | 5.3 |
 
@@ -147,6 +148,8 @@ Decisions:
 - minor-on-pass (`internal/graph/apply.go:582`): for `final/review` and `final/refactor`, call `c.recordMinor()` for `StatusPass` as well as `StatusPassMinor` and `StatusFail`. `recordMinor` already returns when the report has no minor. Note in a comment that `report.Validate` refuses `pass` with findings, so `done` never delivers this case today. The call only keeps Apply total.
 - joblines-doc (`internal/graph/graph.go:70-72`): the `JobLines` doc says it is set wherever a wait line for the job is built. It stays set when `Ready` is non-empty and `Waiting` is cleared, and printers show it only with `WAIT`. No behaviour change.
 - joblines-agent-test (`joblines_test.go:42`): the "agent step adds none" case gives the running agent step `task-1/code-review` a live job (`jobAt("j1", "task-1/code-review")`, `JobAlive["j1"] = true`, state running) and still wants nil.
+- rerun-test: `TestFinalReReviewAfterWaveHasNoFixedMinors` in `minors_test.go` (written by the first attempt's fix-1; keep it): a final/review that fails with `MinorFindings = ["r1.md"]`, then final/fix-1 done and applied, leaves `MinorFindings` empty, and Decide re-emits final/review with nil Inputs.
+- Out of scope: the engine and fuzz Inputs fallback (`markRunning` in `internal/engine/record.go`, its mirror in `internal/fuzz/world.go`) copies the live record's Inputs into a re-run whose Inputs are empty. Task 6.3 fixes it for final reviewers. Do not change those files here, and do not raise it as a finding against this task.
 Tests (`internal/graph/minors_test.go`): `TestTemplateFor` (all 8 roles), `TestAgentStepsUseTemplateFor` (every agent `Action` in a plan-review decision and a final-stage decision has `Template == TemplateFor(Role)`), `TestFinalReviewersGetMinorInputs` (a run with `MinorFindings = ["r1.md"]` emits `final/review` and `final/refactor` with `Inputs == ["r1.md"]`), `TestApplyFinalPassRecordsMinor` (Apply over a `final/review` record with status pass and a report that holds a minor adds its path to `MinorFindings`). Also the updated `TestDecideJobLines`.
 Review Focus: a replan controller step still has no template; the Inputs slice is a copy, not an alias of RunState; no minor findings gives nil Inputs; the fix wave still deletes the minors it was given.
 
@@ -503,19 +506,23 @@ Rules (repeated for each R-3 leaf):
 - Done when `grep -nE '"(task-|human/|final/|job-|chase/)' <this leaf's files>` lists only message text that the leaf names as kept.
 
 Decisions: sites in `internal/engine/record.go` (`strings.HasPrefix(s.ID, "final/fix-")`, `fmt.Sprintf("task-%s/implement", ...)`, the `chase/`, `job-`, `human/job-` and `human/auto-` cases in `done`, the `task-"+tid+"/` replan sweep, `"chase/" + target` in `endMootChase`; about lines 73-100, 225, 295, 310, 348, 363-378, 608, 662). The job-control case (`job-<id>/stop` or `/chase`) keeps its two `TrimSuffix` calls on `graph.JobPrefix`, `internal/engine/ask.go` (77, 80) and `internal/engine/jobcmd.go` (204, 209).
+- final-inputs-fallback (`internal/engine/record.go`, `markRunning`, the fallback `if live != nil && len(rec.Inputs) == 0 { rec.Inputs = live.Inputs }`, about line 67): add `func inheritInputs(id string) bool` in record.go. It returns `!graph.IsFinalReview(id)`. Its doc says: the graph sets a final reviewer's Inputs from `RunState.MinorFindings` on every emission (task 2.1), so a re-run after a fix wave that consumed every minor must start with nil Inputs, not the live record's stale list. The fallback condition becomes `live != nil && len(rec.Inputs) == 0 && inheritInputs(s.ID)`. Every other step, `final/fix-N` included, keeps the fallback.
+- fuzz-mirror (`internal/fuzz/world.go`, the same fallback in the World's running loop, about line 664): the condition becomes `live != nil && len(rec.Inputs) == 0 && !graph.IsFinalReview(s.ID)`. The World mirrors the engine, so `TestWorldTracksEngine` keeps agreeing.
+- No other change in either file. Do not archive final review records when a wave starts (option B of the task 2.1 fix-1 report).
+Also tests (`internal/engine/final_inputs_test.go`): `TestInheritInputs` (false for `final/review` and `final/refactor`, true for `task-1/implement` and `final/fix-1`). `TestFinalRerunDropsFixedMinors`: build the pass as the tests in `record_minors_test.go` do; a RunState holds done `final/review` and `final/refactor` records with Inputs `["r1.md"]` and a done `task-1/code-review` record with Inputs `["x.md"]`; `markRunning` over a Decision that re-emits all three with nil Inputs leaves both final records with nil Inputs and the task record with `["x.md"]`.
 Tests: the golden, stall, D2 and world tests.
 Review Focus: `chase/` handling in `done` and `endMootChase`; the job-control trim keeps its old result; `human/` question ids from `spindle ask`.
 
 ```spindle-task
 id = "6.3"
-files = ["internal/engine/record.go", "internal/engine/ask.go", "internal/engine/jobcmd.go"]
-produces = []
+files = ["internal/engine/record.go", "internal/engine/ask.go", "internal/engine/jobcmd.go", "internal/fuzz/world.go", "internal/engine/final_inputs_test.go"]
+produces = ["engine.inheritInputs"]
 consumes = ["graph.TaskStep", "graph.HumanStep", "graph.ChaseStep", "graph.ChaseTarget", "graph.IsHumanStep", "engine.recordDispatch", "engine.wakeFail"]
-test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestQuickRunGolden|TestPlanRunGolden|TestStall|TestD2|TestWorldTracksEngine|TestWait|TestAsk|TestDone"'
+test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine ./internal/fuzz/... -run "TestQuickRunGolden|TestPlanRunGolden|TestStall|TestD2|TestWorldTracksEngine|TestWait|TestAsk|TestDone|TestInheritInputs|TestFinalRerun"'
 risk = []
 ```
 
-spindle run --step task-6.3/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestQuickRunGolden|TestPlanRunGolden|TestStall|TestD2|TestWorldTracksEngine|TestWait|TestAsk|TestDone"'
+spindle run --step task-6.3/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine ./internal/fuzz/... -run "TestQuickRunGolden|TestPlanRunGolden|TestStall|TestD2|TestWorldTracksEngine|TestWait|TestAsk|TestDone|TestInheritInputs|TestFinalRerun"'
 
 ### Task 6.4: Engine engine, inherit, output, auto
 
