@@ -206,11 +206,82 @@ func finalBlockers(o Observation) []string {
 		if acceptedFail(o, id) {
 			continue
 		}
-		if !currentPass(o, id, model.StatusPass, model.StatusPassMinor) {
+		if !currentPass(o, id, model.StatusPass, model.StatusPassMinor) && (id != finalRefactor || !cleanRefactor(o)) {
 			out = append(out, id+" is not a current pass")
 		}
 	}
 	return out
+}
+
+// cleanRefactor reports a done final/refactor that later done fix waves
+// made stale and that needs no re-review (R11): it passed, or passed with
+// minors none of which is open (no open ledger entry of its report, its
+// report not in MinorFindings); a done wave ended after it; no wave ended
+// lost or blocked after it; no task or parent step ended after it; and
+// every open input finding of a done wave after it is left to a final/review
+// that is stale, failed before that wave, or ended after it.
+func cleanRefactor(o Observation) bool {
+	r := liveRec(o.Run, finalRefactor)
+	if r == nil || r.State != state.StepDone || (r.Status != model.StatusPass && r.Status != model.StatusPassMinor) {
+		return false
+	}
+	doneWave := func(f *state.StepRecord) bool {
+		return f.State == state.StepDone && (f.Status == model.StatusDone || f.Status == model.StatusDoneWithConcerns)
+	}
+	waveAfter := false
+	for k, f := range o.Run.Steps {
+		id, _, _ := strings.Cut(k, state.ArchiveMarker)
+		if !f.Ended.After(r.Ended) {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(id, finalFix) && f.State != state.StepRunning:
+			if !doneWave(f) {
+				return false
+			}
+			waveAfter = waveAfter || !state.Archived(k)
+		case strings.HasPrefix(id, "task-") || strings.HasPrefix(id, "parent-"):
+			return false
+		}
+	}
+	if !waveAfter {
+		return false
+	}
+	key := r.Report
+	if key == "" {
+		key = r.ID
+	}
+	if slices.Contains(o.Run.MinorFindings, key) {
+		return false
+	}
+	open := map[string]bool{}
+	for _, f := range o.Run.Findings {
+		if f.State != state.FindingOpen {
+			continue
+		}
+		if f.Report == key {
+			return false
+		}
+		open[f.ID] = true
+	}
+	for _, wv := range o.Run.Waves {
+		fix := liveRec(o.Run, fmt.Sprintf("%s%d", finalFix, wv.N))
+		if fix == nil || !doneWave(fix) || !fix.Ended.After(r.Ended) ||
+			!slices.ContainsFunc(wv.Inputs, func(id string) bool { return open[id] }) {
+			continue
+		}
+		if o.Run.Mode == "plan" {
+			rv := liveRec(o.Run, finalReview)
+			// As finalCurrent: a failed final/review that ended before this
+			// done wave is not current, so it runs again and closes the inputs.
+			if stale, known := o.Stale[finalReview]; (known && stale) || rv == nil || rv.State != state.StepDone ||
+				rv.Status == model.StatusFail || rv.Ended.After(fix.Ended) {
+				continue
+			}
+		}
+		return false
+	}
+	return true
 }
 
 // acceptedFail reports a current failed final review that the S17.5 stop

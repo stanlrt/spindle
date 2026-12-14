@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -681,13 +682,102 @@ func runFinalStarted(run *state.RunState) bool {
 }
 
 // finalCurrent reports a finished review or gate that still stands: not
-// stale, and a failure is not already answered by a later fix wave.
+// stale, and a failure is not already answered by a later fix wave. A
+// final/refactor made stale only by later done fix waves also stands when
+// refactorStands holds (R11).
 func (w *walker) finalCurrent(id string, fixEnd time.Time) bool {
 	r := w.rec(id)
-	if r == nil || !w.current(id) {
+	if r == nil {
 		return false
 	}
+	if !w.current(id) {
+		return id == FinalRefactorStep && w.isDone(id) && w.refactorStands(r, fixEnd)
+	}
 	return !(r.Status == model.StatusFail && fixEnd.After(r.Ended))
+}
+
+// refactorStands reports a done final/refactor that later fix waves made
+// stale and that needs no re-review (R11): a done wave ended after it, it
+// passed with no finding still open (refactorClean), no wave ended lost or
+// blocked after it, no task or parent step ended after it (a replan's new
+// work), and every open input finding of a done wave after it is left to
+// final/review, which runs again or already ran after that wave. Only a
+// refactor that failed or left an open finding runs again after a wave.
+func (w *walker) refactorStands(r *state.StepRecord, fixEnd time.Time) bool {
+	if !fixEnd.After(r.Ended) || !w.refactorClean(r) || w.notDoneWaveAfter(r.Ended) {
+		return false
+	}
+	for k, o := range w.in.Run.Steps {
+		id := unarchived(k)
+		if (IsTaskStep(id) || strings.HasPrefix(id, ParentPrefix)) && o.Ended.After(r.Ended) {
+			return false
+		}
+	}
+	open := map[string]bool{}
+	for _, f := range w.in.Run.Findings {
+		if f.State == state.FindingOpen {
+			open[f.ID] = true
+		}
+	}
+	for _, wv := range w.in.Run.Waves {
+		fix := w.rec(FinalFixStep(strconv.Itoa(wv.N)))
+		if fix == nil || !fixDone(fix) || !fix.Ended.After(r.Ended) {
+			continue
+		}
+		if !slices.ContainsFunc(wv.Inputs, func(id string) bool { return open[id] }) {
+			continue
+		}
+		// recordFindings closes a wave's inputs only through a final review
+		// that ends after it: final/review, when the run has it, must be that
+		// review.
+		if !w.quick {
+			rv := w.rec(FinalReviewStep)
+			if !w.finalCurrent(FinalReviewStep, fixEnd) || (rv != nil && rv.Ended.After(fix.Ended)) {
+				continue
+			}
+		}
+		return false
+	}
+	return true
+}
+
+// refactorClean reports a refactor review that passed, or passed with minors
+// none of which is still open: no open ledger entry of its report and its
+// report not in MinorFindings.
+func (w *walker) refactorClean(r *state.StepRecord) bool {
+	if r.Status != model.StatusPass && r.Status != model.StatusPassMinor {
+		return false
+	}
+	key := findingKey(r)
+	if slices.Contains(w.in.Run.MinorFindings, key) {
+		return false
+	}
+	for _, f := range w.in.Run.Findings {
+		if f.Report == key && f.State == state.FindingOpen {
+			return false
+		}
+	}
+	return true
+}
+
+// notDoneWaveAfter reports a final fix wave record, live or archived, that
+// ended after t neither done nor done-with-concerns: a lost or blocked wave.
+func (w *walker) notDoneWaveAfter(t time.Time) bool {
+	for k, r := range w.in.Run.Steps {
+		if IsFinalFix(unarchived(k)) && r.State != state.StepRunning && !fixDone(r) && r.Ended.After(t) {
+			return true
+		}
+	}
+	return false
+}
+
+// unarchived is the step id of a record key: the key without its archive
+// suffix.
+func unarchived(key string) string {
+	if i := strings.Index(key, state.ArchiveMarker); i >= 0 {
+		return key[:i]
+	}
+	return key
 }
 
 type gate struct{ Name, Cmd string }

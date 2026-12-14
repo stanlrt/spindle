@@ -11,11 +11,14 @@ import (
 
 // briefBase returns the review base of a review package and whether the
 // package covers only the first-parent commits since it (F44, D19): a final
-// re-review after the gates passed carries Action.Base = Chart.GatesHead;
-// every other review covers the whole branch since BaseCommit.
+// re-review after the gates passed carries Action.Base = Chart.GatesHead and
+// gets the first-parent commits; a final re-review after a done fix wave
+// carries the wave's base tree and gets one tree diff from it (R11); every
+// other review covers the whole branch since BaseCommit.
 func briefBase(a graph.Action, rs *state.RunState) (base string, firstParent bool) {
 	if a.Base != "" {
-		return a.Base, true
+		gates := rs != nil && rs.Chart != nil && rs.Chart.GatesHead != ""
+		return a.Base, gates && a.Base == rs.Chart.GatesHead
 	}
 	if rs == nil {
 		return "", false

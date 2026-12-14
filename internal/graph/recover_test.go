@@ -428,8 +428,10 @@ func TestRecoverStallFixtures(t *testing.T) {
 			nil, []string{"human/which-db: waiting for answer", "task-1/review: running", "task-2/review: running"}},
 		{"check-does-not-mark", exec, epReviewed, nil, RunTasks, []string{"task-1/implement", "task-2/implement"}, nil},
 		{"endless-wait", exec, epReviewed, map[model.TaskID]string{"1": "checking"}, RunTasks, []string{"task-1/code-check"}, nil},
-		{"gates-before-rereview", conf(stateMainFinalReviewing, statePlanApproved), epReviewed,
-			map[model.TaskID]string{"1": "committed", "2": "committed"}, RunFinal, []string{"final/refactor"}, nil},
+		// The refactor passed before the done wave: it stands (R11), so the
+		// wave commits.
+		{"gates-before-rereview", conf(stateMainFinalCommitting, statePlanApproved), epReviewed,
+			map[model.TaskID]string{"1": "committed", "2": "committed"}, RunFinal, []string{"final/commit-1"}, nil},
 		{"idle-while-ready", exec, epReviewed, map[model.TaskID]string{"1": "checking", "2": "committed"}, RunTasks,
 			[]string{"task-1/code-check"}, nil},
 		{"infra-exit", exec, epReviewed, map[model.TaskID]string{"1": "checking"}, RunTasks, []string{"task-1/code-check"}, nil},
