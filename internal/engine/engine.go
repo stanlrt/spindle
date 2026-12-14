@@ -62,6 +62,9 @@ type Options struct {
 	// issued step no agent started (F47): only spindle check sets it, so
 	// wait, reprint and check-ask never write a block counter.
 	dispatchBlock bool
+	// stopJob is a test hook: it replaces jobs.Stop when the engine stops a
+	// stale job.
+	stopJob func(jobsDir, id string) error
 }
 
 func (o Options) now() time.Time {
@@ -746,6 +749,9 @@ func (p *pass) metric(rec *state.StepRecord) {
 		Status: rec.Status, InputTokens: rec.InputTokens, OutputTokens: rec.OutputTokens,
 		TotalTokens: rec.Tokens, Started: rec.Started, Ended: rec.Ended,
 	}
+	if rec.Dispatched != nil {
+		e.Dispatched = *rec.Dispatched
+	}
 	if t := p.leaf(rec.Task); t != nil && graph.IsTaskStep(rec.ID) {
 		for _, r := range t.Risk {
 			e.Risk = append(e.Risk, string(r))
@@ -884,15 +890,12 @@ func (p *pass) facts() (graph.Input, error) {
 		in.JobState[j.ID] = jobs.State(j, p.now)
 		if jobs.Alive(j) {
 			in.JobAlive[j.ID] = true
-			// A queued job has not started its command: it reads the tree
-			// when it starts, so a change made while it waits is never stale.
-			if j.Tree != "" && in.JobState[j.ID] != jobs.StateQueued {
-				sc, _ := p.scopeOf(&state.StepRecord{ID: j.Step, Task: stepTask(j.Step)}, nil)
-				s, err := stamp.Stale(p.ctx, p.repo, stamp.Stamp{Tree: j.Tree, Scope: p.stampScope(sc)}, tree)
-				if err != nil {
-					return in, err
-				}
-				in.JobStale[j.ID] = s
+			s, err := p.jobStale(j, tree)
+			if err != nil {
+				return in, err
+			}
+			if s {
+				in.JobStale[j.ID] = true
 			}
 		}
 	}
@@ -920,6 +923,63 @@ func (p *pass) facts() (graph.Input, error) {
 		}
 	}
 	return in, nil
+}
+
+// jobStale reports an alive job with a path in its step's scope changed
+// since the job's tree. A queued job has not started its command: it reads
+// the tree when it starts, so a change made while it waits is never stale.
+func (p *pass) jobStale(j jobs.Job, tree string) (bool, error) {
+	if j.Tree == "" || jobs.State(j, p.now) == jobs.StateQueued {
+		return false, nil
+	}
+	sc, _ := p.scopeOf(&state.StepRecord{ID: j.Step, Task: stepTask(j.Step)}, nil)
+	return stamp.Stale(p.ctx, p.repo, stamp.Stamp{Tree: j.Tree, Scope: p.stampScope(sc)}, tree)
+}
+
+// stopStaleJobs stops each alive, non-queued job whose scope changed since
+// its tree (R5), through jobs.Stop as spindle done job-<id>/stop does, and
+// notes each stop. A failed stop is noted with its error and the run goes on.
+// A stopped job is neither a result nor an infrastructure exit, so the rules
+// re-issue its step. It reports whether it stopped or tried to stop a job.
+// Only a locked pass calls it.
+func (p *pass) stopStaleJobs(all []jobs.Job) (bool, error) {
+	tree, err := p.snapshot()
+	if err != nil {
+		return false, err
+	}
+	stop := jobs.Stop
+	if p.o.stopJob != nil {
+		stop = p.o.stopJob
+	}
+	acted := false
+	for _, j := range all {
+		if !jobs.Alive(j) {
+			continue
+		}
+		stale, err := p.jobStale(j, tree)
+		if err != nil {
+			return acted, err
+		}
+		if !stale {
+			continue
+		}
+		acted = true
+		reason := "stale: files in the job's scope changed since its tree " + shortTree(j.Tree)
+		if err := stop(p.store.JobsDir(), j.ID); err != nil {
+			p.note(j.Step, stepTask(j.Step), "stop of job %s failed (%s): %v", j.ID, reason, err)
+			continue
+		}
+		p.note(j.Step, stepTask(j.Step), "stopped job %s: %s", j.ID, reason)
+	}
+	return acted, nil
+}
+
+// shortTree returns the first 8 characters of a tree hash.
+func shortTree(tree string) string {
+	if len(tree) > 8 {
+		return tree[:8]
+	}
+	return tree
 }
 
 // stampedStep lists the records whose staleness Decide reads.
@@ -1058,6 +1118,15 @@ func runPass(ctx context.Context, root string, o Options, mark bool) (graph.Deci
 	}
 	if p.mark {
 		p.stopGuardNotes()
+		stopped, err := p.stopStaleJobs(all)
+		if err != nil {
+			return graph.Decision{}, err
+		}
+		if stopped {
+			if all, err = jobs.List(p.store.JobsDir()); err != nil {
+				return graph.Decision{}, err
+			}
+		}
 	}
 	var d graph.Decision
 	for i := 0; ; i++ {

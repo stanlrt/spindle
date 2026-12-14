@@ -80,15 +80,18 @@ func TestDecideJobLineOncePerStep(t *testing.T) {
 	}
 }
 
-func TestStaleStopReason(t *testing.T) {
+// R5: Decide emits no stop step for a stale job; the engine stops it and
+// notes the reason (internal/engine/churn_engine_test.go).
+func TestStaleJobEmitsNoStop(t *testing.T) {
 	in := checkingInput()
 	j := jobAt("j1", "task-1/code-check")
 	j.Tree = "0123456789abcdef"
 	in.Jobs = []jobs.Job{j}
 	in.JobAlive["j1"], in.JobStale["j1"], in.JobState["j1"] = true, true, "running"
-	s := find(t, Decide(in), "job-j1/stop").Step
-	if want := "stale: files in the job's scope changed since its tree 01234567"; s.Reason != want {
-		t.Errorf("reason = %q, want %q", s.Reason, want)
+	for _, a := range Decide(in).Ready {
+		if a.Step.ID == JobStopStep("j1") {
+			t.Errorf("stale job emitted %s", a.Step.ID)
+		}
 	}
 }
 

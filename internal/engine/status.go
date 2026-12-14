@@ -7,6 +7,7 @@ import (
 	"github.com/stanlrt/spindle/internal/admit"
 	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/graph"
+	"github.com/stanlrt/spindle/internal/jobs"
 	"github.com/stanlrt/spindle/internal/metrics"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/state"
@@ -52,7 +53,9 @@ func (p *pass) costOf() status.Cost {
 
 // writeStatus writes status.json when this run is the current run. A write
 // error goes to stderr and changes nothing else. The caller holds the engine
-// lock and has written its last state.
+// lock and has written its last state. With no live steps given it lists
+// the jobs itself, so a write from done or ask counts a step with an alive
+// job as running (R6).
 func (p *pass) writeStatus(d *graph.Decision, live []string) {
 	if !p.mark {
 		return
@@ -60,6 +63,11 @@ func (p *pass) writeStatus(d *graph.Decision, live []string) {
 	cur, err := state.Active(p.root)
 	if err != nil || cur.Dir != p.store.Dir {
 		return
+	}
+	if live == nil {
+		if all, err := jobs.List(p.store.JobsDir()); err == nil {
+			live = p.liveSteps(all)
+		}
 	}
 	prev, _ := status.Read(p.root)
 	snap := status.Build(prev, p.rs, d, live, p.costOf(), p.now)

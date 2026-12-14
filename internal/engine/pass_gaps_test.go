@@ -65,8 +65,18 @@ func TestPassGapsQueuedJobNotStale(t *testing.T) {
 	e.step(d, "task-1/code-check")
 	j := e.queueJob("task-1/code-check")
 	e.write("a.txt", "changed while queued\n")
-	if got := e.ids(e.check()); slices.Contains(got, "job-"+j.ID+"/stop") {
-		t.Errorf("queued job stopped as stale: ready %v", got)
+	e.next()
+	e.queuedJobKept(j)
+}
+
+// queuedJobKept fails the test when a pass stopped queued job j as stale.
+func (e *env) queuedJobKept(j jobs.Job) {
+	e.t.Helper()
+	if g, err := jobs.Get(e.rsStore().JobsDir(), j.ID); err != nil || !jobs.Alive(g) || g.Stopped {
+		e.t.Errorf("queued job %s not kept alive: %+v %v", j.ID, g, err)
+	}
+	if e.hasLedger("note", "stopped job "+j.ID) {
+		e.t.Errorf("queued job %s noted as stopped", j.ID)
 	}
 }
 
@@ -110,9 +120,8 @@ func TestPassGapsParentCheckStaysCurrent(t *testing.T) {
 
 	j := e.queueJob("parent-1/check")
 	e.write("c.txt", "outside, while the check is queued\n")
-	if got := e.ids(e.next()); slices.Contains(got, "job-"+j.ID+"/stop") {
-		t.Errorf("queued parent check stopped as stale: ready %v", got)
-	}
+	e.next()
+	e.queuedJobKept(j)
 	e.endJob(j)
 
 	e.runCmd("parent-1/check", "true")

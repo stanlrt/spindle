@@ -446,14 +446,6 @@ func isPlainShellRune(r rune) bool {
 	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_./=:-", r)
 }
 
-// shortTree returns the first 8 characters of a tree hash.
-func shortTree(tree string) string {
-	if len(tree) > 8 {
-		return tree[:8]
-	}
-	return tree
-}
-
 func allFiles(p *plan.Plan) []string {
 	var out []string
 	for _, id := range p.Leaves() {
@@ -463,15 +455,13 @@ func allFiles(p *plan.Plan) []string {
 	return slices.Compact(out)
 }
 
-// control lists the jobs and agent steps that need a stop or a chase.
+// control lists the jobs and agent steps that need a chase. The engine
+// stops stale jobs itself, before Decide (R5).
 func (w *walker) control() {
 	in := w.in
 	for _, j := range in.Jobs {
 		id := j.ID
 		switch {
-		case in.JobAlive[id] && in.JobStale[id]:
-			w.emit(Action{Step: model.Step{ID: JobStopStep(id), Kind: model.StepKindControl, Statuses: stoppedStatus,
-				Reason: "stale: files in the job's scope changed since its tree " + shortTree(j.Tree)}})
 		case in.JobState[id] == jobs.StateDeadlineMissed:
 			w.emit(Action{Step: model.Step{ID: JobChaseStep(id), Kind: model.StepKindControl, Statuses: stoppedStatus,
 				Reason: fmt.Sprintf("deadline missed for %s", j.Step)}})

@@ -26,17 +26,12 @@ func TestDecideControl(t *testing.T) {
 		waiting []string
 		check   func(*testing.T, Decision)
 	}{
-		{"stale alive job is stopped", func(in *Input) {
+		{"stale alive job waits: the engine stops it, not Decide", func(in *Input) {
 			j := jobAt("j1", "task-1/code-check")
 			j.Tree = "abcdef0123456789"
 			in.Jobs = []jobs.Job{j}
 			in.JobAlive["j1"], in.JobStale["j1"], in.JobState["j1"] = true, true, "running"
-		}, []string{"job-j1/stop"}, nil, func(t *testing.T, d Decision) {
-			s := find(t, d, "job-j1/stop").Step
-			if s.Kind != model.StepKindControl || s.Reason != "stale: files in the job's scope changed since its tree abcdef01" || !slices.Equal(s.Statuses, []model.Status{model.StatusStopped}) {
-				t.Errorf("step = %+v", s)
-			}
-		}},
+		}, nil, []string{"task-1/code-check: job j1 running"}, nil},
 		{"missed deadline is chased", func(in *Input) {
 			in.Jobs = []jobs.Job{jobAt("j1", "task-1/code-check")}
 			in.JobAlive["j1"], in.JobState["j1"] = true, "deadline missed"
@@ -121,8 +116,8 @@ func TestDecideControl(t *testing.T) {
 		}, nil, []string{"task-1/implement: running"}, nil},
 		{"control steps join ready work", func(in *Input) {
 			in.Jobs = []jobs.Job{jobAt("j1", "gate/x")}
-			in.JobAlive["j1"], in.JobStale["j1"], in.JobState["j1"] = true, true, "running"
-		}, []string{"job-j1/stop", "task-1/code-check"}, nil, nil},
+			in.JobAlive["j1"], in.JobState["j1"] = true, "deadline missed"
+		}, []string{"job-j1/chase", "task-1/code-check"}, nil, nil},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

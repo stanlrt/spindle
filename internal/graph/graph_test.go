@@ -695,7 +695,7 @@ func TestDecidePhase(t *testing.T) {
 		}, RunFinished},
 		{"control steps do not move the phase", func(in *Input) {
 			in.Jobs = []jobs.Job{jobAt("j1", "gate/x")}
-			in.JobAlive["j1"], in.JobStale["j1"], in.JobState["j1"] = true, true, "running"
+			in.JobAlive["j1"], in.JobState["j1"] = true, "deadline missed"
 		}, RunTasks},
 	}
 	for _, tc := range tests {
@@ -841,9 +841,9 @@ func TestDecideQuestionBlocking(t *testing.T) {
 	t.Run("a question never holds human or control steps", func(t *testing.T) {
 		in := checkingInput()
 		in.Jobs = []jobs.Job{jobAt("j1", "gate/x")}
-		in.JobAlive["j1"], in.JobStale["j1"], in.JobState["j1"] = true, true, "running"
-		put(&in, humanRunning("human/q1", "1", "job-j1/stop"))
-		if got := ids(Decide(in).Ready); !slices.Equal(got, []string{"job-j1/stop"}) {
+		in.JobAlive["j1"], in.JobState["j1"] = true, "deadline missed"
+		put(&in, humanRunning("human/q1", "1", "job-j1/chase"))
+		if got := ids(Decide(in).Ready); !slices.Equal(got, []string{"job-j1/chase"}) {
 			t.Errorf("ready = %v", got)
 		}
 	})
