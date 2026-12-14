@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/stanlrt/spindle/internal/testutil"
+	"github.com/stanlrt/spindle/internal/workspace"
 )
 
 // newRepo makes a git repository without changing the working directory.
@@ -250,4 +251,56 @@ func TestRunRootStopReachesFoundRoot(t *testing.T) {
 		t.Errorf("stop stdout = %q, want %q", out.String(), want)
 	}
 	awaitEnd(t, dirs[0], id)
+}
+
+func TestRunRootAcceptsSweepError(t *testing.T) {
+	withHostDir(t)
+	bound := newRepo(t)
+	here := newRepoHere(t)
+	registerRunRoot(t, func(string) (string, bool, error) { return bound, true, errors.New("sweep") })
+	RegisterStepGuard(nil)
+
+	var out, errb bytes.Buffer
+	if code := runMain(context.Background(), []string{"--", "true"}, &out, &errb); code != 0 {
+		t.Fatalf("run: exit %d (stderr %q)", code, errb.String())
+	}
+	dirs, err := jobDirs(bound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	js, err := List(dirs[0])
+	if err != nil || len(js) != 1 {
+		t.Fatalf("jobs in found root = %v, %v; want one", js, err)
+	}
+	awaitEnd(t, dirs[0], js[0].ID)
+	hereDirs, err := jobDirs(here)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if js, err := List(hereDirs[0]); err != nil || len(js) != 0 {
+		t.Errorf("jobs in cwd repo = %v, %v; want none", js, err)
+	}
+}
+
+func TestJobDirs(t *testing.T) {
+	withHostDir(t)
+	repo := newRepo(t)
+	got, err := JobDirs(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := jobDirs(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("JobDirs = %q, want %q", got, want)
+	}
+	scratch, err := workspace.Scratch(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) == 0 || got[len(got)-1] != filepath.Join(scratch, "jobs") {
+		t.Errorf("JobDirs = %q, want scratch jobs dir %q last", got, filepath.Join(scratch, "jobs"))
+	}
 }

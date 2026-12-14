@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -213,6 +214,57 @@ func TestRunDedupe(t *testing.T) {
 			id := j.ID
 			t.Cleanup(func() { cleanupJob(t, dirs[0], id) })
 		}
+	}
+}
+
+// TestRunDedupeConcurrent pins the dedupe under the start lock: two runs of
+// the same step, argv and tree at once give one job, and the other run reports
+// it already running.
+func TestRunDedupeConcurrent(t *testing.T) {
+	withHostDir(t)
+	repo := newRepoHere(t)
+	RegisterStepGuard(nil)
+	dirs, err := jobDirs(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--step", "s", "--", "sleep", "30"}
+
+	type result struct {
+		code      int
+		out, errs string
+	}
+	results := make(chan result, 2)
+	start := make(chan struct{})
+	for range 2 {
+		go func() {
+			<-start
+			var out, errb bytes.Buffer
+			code := runMain(context.Background(), args, &out, &errb)
+			results <- result{code, out.String(), errb.String()}
+		}()
+	}
+	close(start)
+	dups := 0
+	for range 2 {
+		r := <-results
+		if r.code != 0 {
+			t.Errorf("run: exit %d (stderr %q)", r.code, r.errs)
+		}
+		if strings.Contains(r.out, "already running") {
+			dups++
+		}
+	}
+	js, err := List(dirs[0])
+	for _, j := range js {
+		id := j.ID
+		t.Cleanup(func() { cleanupJob(t, dirs[0], id) })
+	}
+	if err != nil || len(js) != 1 {
+		t.Fatalf("jobs = %v, %v; want one", js, err)
+	}
+	if dups != 1 {
+		t.Errorf("%d runs printed already running, want 1", dups)
 	}
 }
 

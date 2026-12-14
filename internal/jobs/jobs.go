@@ -22,6 +22,7 @@ import (
 
 	"github.com/stanlrt/spindle/internal/flock"
 	"github.com/stanlrt/spindle/internal/gitx"
+	"github.com/stanlrt/spindle/internal/pathclass"
 )
 
 const (
@@ -794,7 +795,7 @@ func signature(argv []string, dir string) string {
 			continue
 		}
 		rel, err := filepath.Rel(root, a)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		if err != nil || pathclass.Escapes(rel) {
 			continue
 		}
 		parts[i] = rel

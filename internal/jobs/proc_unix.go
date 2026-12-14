@@ -231,6 +231,11 @@ var setSubreaper = func(on bool) error { return nil }
 // goroutine) keeps its own exit status, and mainPID's status stays with the
 // supervisor's own wait, which records the exit code and peak memory. Call it
 // on SIGCHLD and again after the main child's wait. Linux only.
+//
+// Orphans that leave the main child's group with setsid or setpgid are not
+// reaped here. They stay zombies until the supervisor exits, and until then
+// they count against the scope's pids limit. Reaping them would need
+// wait(-1), which would steal other children's exit statuses.
 func reapRest(mainPID int) {
 	if runtime.GOOS != "linux" {
 		return

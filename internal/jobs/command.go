@@ -19,7 +19,9 @@ import (
 	"time"
 
 	"github.com/stanlrt/spindle/internal/cli"
+	"github.com/stanlrt/spindle/internal/flock"
 	"github.com/stanlrt/spindle/internal/gitx"
+	"github.com/stanlrt/spindle/internal/pathclass"
 	"github.com/stanlrt/spindle/internal/workspace"
 )
 
@@ -137,22 +139,46 @@ func runMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if *step != "" {
-		dup, ok, err := liveDuplicate(dirs[0], *step, argv, tree)
+		// The start lock spans the duplicate check and the start, so two runs
+		// of one step cannot both miss each other. StartExclusive records the
+		// supervisor pid before it returns, so the next holder sees this job
+		// alive. The leading dot keeps the name off every job id and record.
+		if err := os.MkdirAll(dirs[0], 0o755); err != nil {
+			fmt.Fprintf(stderr, "spindle run: %v\n", err)
+			return 1
+		}
+		unlock, err := flock.Lock(filepath.Join(dirs[0], ".start.lock"), lockWait)
 		if err != nil {
 			fmt.Fprintf(stderr, "spindle run: %v\n", err)
 			return 1
 		}
+		dup, ok, err := liveDuplicate(dirs[0], *step, argv, tree)
+		if err != nil {
+			unlock()
+			fmt.Fprintf(stderr, "spindle run: %v\n", err)
+			return 1
+		}
 		if ok {
+			unlock()
 			fmt.Fprintf(stdout, "job %s already running for %s; spindle wait %s\n", dup.ID, *step, dup.ID)
 			return 0
 		}
+		job, err := StartExclusive(dirs[0], run, *step, argv, wd, tree, *deadline, exclusive)
+		unlock()
+		return reportStart(stdout, stderr, dirs[0], job, err)
 	}
 	job, err := StartExclusive(dirs[0], run, *step, argv, wd, tree, *deadline, exclusive)
+	return reportStart(stdout, stderr, dirs[0], job, err)
+}
+
+// reportStart prints the outcome of a job start: the error, or the job with
+// its child pid once recorded.
+func reportStart(stdout, stderr io.Writer, dir string, job *Job, err error) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle run: %v\n", err)
 		return 1
 	}
-	pid, queued := awaitStart(dirs[0], job.ID, time.Second)
+	pid, queued := awaitStart(dir, job.ID, time.Second)
 	switch {
 	case pid > 0:
 		fmt.Fprintf(stdout, "job %s started (pid %d), log %s\n", job.ID, pid, job.Log)
@@ -452,8 +478,10 @@ func RegisterRunRoot(f func(cwd string) (string, bool, error)) {
 // openHere opens the repository of the bound run, if the registered finder
 // finds one, else the git repository that contains the working directory.
 // The returned directory is where a job starts: the working directory when it
-// lies inside the repository, else the bound run's root. A finder error, or a
-// found root that does not open, falls back to the working directory.
+// lies inside the repository, else the bound run's root. A found run counts
+// even when the finder also returns an error (a failed sweep), as in
+// engine.cwdRoot. A finder error with no run, or a found root that does not
+// open, falls back to the working directory.
 func openHere() (*gitx.Repo, string, error) {
 	wd, err := os.Getwd()
 	if err != nil {
@@ -463,7 +491,7 @@ func openHere() (*gitx.Repo, string, error) {
 	find := runRoot
 	runRootMu.Unlock()
 	if find != nil {
-		if root, ok, err := find(wd); err == nil && ok {
+		if root, ok, _ := find(wd); ok {
 			if repo, err := gitx.Open(root); err == nil {
 				if !within(repo.Root, wd) {
 					wd = repo.Root
@@ -487,7 +515,7 @@ func within(root, dir string) bool {
 		dir = real
 	}
 	rel, err := filepath.Rel(root, dir)
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	return err == nil && !pathclass.Escapes(rel)
 }
 
 // jobDirs lists the job directories of a repository. The first entry is where
@@ -497,6 +525,12 @@ func within(root, dir string) bool {
 func jobDirs(root string) ([]string, error) {
 	dirs, _, err := jobDirsAndToken(root)
 	return dirs, err
+}
+
+// JobDirs returns the job directories of a repository: new jobs go in the
+// first, and the scratch directory is last.
+func JobDirs(root string) ([]string, error) {
+	return jobDirs(root)
 }
 
 // jobDirsAndToken is jobDirs plus the run token, both derived from one read
