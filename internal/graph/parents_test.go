@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -19,6 +20,15 @@ func parentAt(phase string, rounds int) *state.RunState {
 		Steps: map[string]*state.StepRecord{},
 		Items: map[model.TaskID]*state.ItemState{"0": {Phase: phase, Rounds: rounds}},
 	}
+}
+
+// parentFixRecs puts parent-0/fix-1 .. fix-n done on run, at minutes 10+i.
+func parentFixRecs(run *state.RunState, n int) *state.RunState {
+	for i := 1; i <= n; i++ {
+		id := fmt.Sprintf("parent-0/fix-%d", i)
+		run.Steps[id] = rec(id, model.StatusDone, 10+i)
+	}
+	return run
 }
 
 // applyParentRec finishes r on the parent of run and returns its item state
@@ -63,8 +73,8 @@ func TestParentChartValid(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Errorf("states = %v, want %v", got, want)
 	}
-	if len(ParentChart.Transitions) != 16 {
-		t.Errorf("ParentChart has %d rows, want the 16 of the S17.7 table", len(ParentChart.Transitions))
+	if len(ParentChart.Transitions) != 18 {
+		t.Errorf("ParentChart has %d rows, want the 18 of the S17.7 table", len(ParentChart.Transitions))
 	}
 }
 
@@ -87,13 +97,25 @@ func TestParentCheckPassWithoutFixes(t *testing.T) {
 }
 
 func TestParentCheckPassAfterFix(t *testing.T) {
-	it, _ := applyParentRec(t, parentAt(ParentChecking, 1), rec("parent-0/check", model.StatusPass, 24))
+	it, _ := applyParentRec(t, parentFixRecs(parentAt(ParentChecking, 1), 1), rec("parent-0/check", model.StatusPass, 24))
 	if it.Phase != ParentCommitting {
 		t.Errorf("phase %q", it.Phase)
 	}
-	it, _ = applyParentRec(t, parentAt(ParentCommitting, 1), rec("parent-0/commit", model.StatusDone, 25))
+	it, _ = applyParentRec(t, parentFixRecs(parentAt(ParentCommitting, 1), 1), rec("parent-0/commit", model.StatusDone, 25))
 	if it.Phase != ParentCommitted {
 		t.Errorf("after commit: phase %q", it.Phase)
+	}
+}
+
+// TestParentCheckPassAfterCommit: a re-check that passes after a fix round
+// and a done parent commit needs no new commit, as parentDone() reads
+// isDone(commit).
+func TestParentCheckPassAfterCommit(t *testing.T) {
+	run := parentFixRecs(parentAt(ParentChecking, 1), 1)
+	run.Steps["parent-0/commit"] = rec("parent-0/commit", model.StatusDone, 25)
+	it, _ := applyParentRec(t, run, rec("parent-0/check", model.StatusPass, 30))
+	if it.Phase != ParentCommitted {
+		t.Errorf("phase %q, want committed", it.Phase)
 	}
 }
 
@@ -107,14 +129,14 @@ func TestParentCheckFailRoundsLeft(t *testing.T) {
 		t.Errorf("after the fix: phase %q rounds %d", it.Phase, it.Rounds)
 	}
 	// The last round within the cap still fixes.
-	it, _ = applyParentRec(t, parentAt(ParentChecking, 4), rec("parent-0/check", model.StatusFail, 20))
+	it, _ = applyParentRec(t, parentFixRecs(parentAt(ParentChecking, 4), 4), rec("parent-0/check", model.StatusFail, 20))
 	if it.Phase != ParentFixing || it.Rounds != 5 {
 		t.Errorf("round 5: phase %q rounds %d", it.Phase, it.Rounds)
 	}
 }
 
 func TestParentCheckFailAtCap(t *testing.T) {
-	it, evs := applyParentRec(t, parentAt(ParentChecking, 5), rec("parent-0/check", model.StatusFail, 30))
+	it, evs := applyParentRec(t, parentFixRecs(parentAt(ParentChecking, 5), 5), rec("parent-0/check", model.StatusFail, 30))
 	if it.Phase != ParentNeedsHuman || it.Rounds != 5 || len(evs) != 0 {
 		t.Errorf("phase %q rounds %d events %v", it.Phase, it.Rounds, evs)
 	}
@@ -128,7 +150,7 @@ func TestParentHumanAccept(t *testing.T) {
 }
 
 func TestParentHumanRetry(t *testing.T) {
-	run := parentAt(ParentNeedsHuman, 5)
+	run := parentFixRecs(parentAt(ParentNeedsHuman, 5), 5)
 	it, _ := applyParentRec(t, run, answered("human/parent-0", false, 31))
 	if it.Phase != ParentFixing || it.Rounds != 6 {
 		t.Fatalf("phase %q rounds %d", it.Phase, it.Rounds)
@@ -177,6 +199,13 @@ func TestParentCheckStale(t *testing.T) {
 	c := fireParentAt(parentAt(ParentChecking, 0), ParentChecking, EvCheckStale, parentFacts{})
 	if c.it.Phase != ParentChecking {
 		t.Errorf("checking: phase %q", c.it.Phase)
+	}
+	// Fixing and committing re-run a stale check first.
+	for _, ph := range []string{ParentFixing, ParentCommitting} {
+		c = fireParentAt(parentAt(ph, 1), ph, EvCheckStale, parentFacts{})
+		if c.it.Phase != ParentChecking || c.it.Rounds != 1 {
+			t.Errorf("%s: phase %q rounds %d", ph, c.it.Phase, c.it.Rounds)
+		}
 	}
 	// Before the final stage a stale check re-runs.
 	c = fireParentAt(parentAt(ParentCommitted, 0), ParentCommitted, EvCheckStale, parentFacts{})

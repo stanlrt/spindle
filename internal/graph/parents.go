@@ -81,8 +81,42 @@ func (c *parentCtx) humanAnswered() bool {
 
 func (c *parentCtx) checkStatus(s model.Status) bool { return c.recIs("check") && c.rec.Status == s }
 
-// roundLeft reports that one more fix round fits under the cap.
-func (c *parentCtx) roundLeft() bool { return c.it.Rounds+1 <= c.cfg.Thresholds.MaxFixRounds }
+// commitDone reports a finished parent-<id>/commit record, as parentDone()
+// reads isDone(commit): a pass after a fix needs no new commit once one is
+// done.
+func (c *parentCtx) commitDone() bool {
+	r := c.run.Steps[ParentStep(c.task, "commit")]
+	return r != nil && r.State == state.StepDone
+}
+
+// fixes counts the parent-<id>/fix-<n> records in a row from fix-1, as
+// parentDone() counts nfix, and returns the last of them (nil when none).
+func (c *parentCtx) fixes() (int, *state.StepRecord) {
+	pre := ParentStepPrefix(c.task)
+	n := 0
+	for c.run.Steps[fmt.Sprintf("%sfix-%d", pre, n+1)] != nil {
+		n++
+	}
+	if n == 0 {
+		return 0, nil
+	}
+	return n, c.run.Steps[fmt.Sprintf("%sfix-%d", pre, n)]
+}
+
+// roundLeft reports that one more fix fits under the cap, or that the human
+// answered after the last fix (today's answeredAfter grant).
+func (c *parentCtx) roundLeft() bool {
+	n, last := c.fixes()
+	if n+1 <= c.cfg.Thresholds.MaxFixRounds {
+		return true
+	}
+	after := time.Time{}
+	if last != nil {
+		after = last.Ended
+	}
+	h := c.run.Steps[HumanTaskStep("parent", c.task)]
+	return h != nil && h.State == state.StepDone && h.Status == model.StatusAnswered && h.Ended.After(after)
+}
 
 type parentGuard = chart.Guard[*parentCtx]
 
@@ -90,13 +124,15 @@ type parentGuard = chart.Guard[*parentCtx]
 var (
 	pgIntegrationTest = parentGuard{Name: "integration test", Fn: func(c *parentCtx) bool { return c.parent.IntegrationTest }}
 	pgNoTest          = parentGuard{Name: "no integration test", Fn: func(c *parentCtx) bool { return !c.parent.IntegrationTest }}
-	pgPassNoFix       = parentGuard{Name: "check pass, no fix round ran", Fn: func(c *parentCtx) bool {
-		return c.checkStatus(model.StatusPass) && c.it.Rounds == 0
+	pgPassNoFix       = parentGuard{Name: "check pass, no fix record or the parent commit is done", Fn: func(c *parentCtx) bool {
+		n, _ := c.fixes()
+		return c.checkStatus(model.StatusPass) && (n == 0 || c.commitDone())
 	}}
-	pgPassAfterFix = parentGuard{Name: "check pass, a fix round ran", Fn: func(c *parentCtx) bool {
-		return c.checkStatus(model.StatusPass) && c.it.Rounds > 0
+	pgPassAfterFix = parentGuard{Name: "check pass, a fix record exists, no parent commit done", Fn: func(c *parentCtx) bool {
+		n, _ := c.fixes()
+		return c.checkStatus(model.StatusPass) && n > 0 && !c.commitDone()
 	}}
-	pgFailRoundLeft = parentGuard{Name: "check fail, Rounds + 1 <= max_fix_rounds", Fn: func(c *parentCtx) bool {
+	pgFailRoundLeft = parentGuard{Name: "check fail, fix records + 1 <= max_fix_rounds or human answered after the last fix", Fn: func(c *parentCtx) bool {
 		return c.checkStatus(model.StatusFail) && c.roundLeft()
 	}}
 	pgFailCapSpent = parentGuard{Name: "check fail, cap spent", Fn: func(c *parentCtx) bool {
@@ -114,10 +150,14 @@ var (
 	pgLeafPending     = parentGuard{Name: "a leaf of the subtree is not committed", Fn: func(c *parentCtx) bool { return c.parent.LeafPending }}
 )
 
-// paRound counts one more fix round. A human retry runs it with no cap
-// guard and no reset, so the cap stays spent and the next failure asks the
-// human again, as today's answeredAfter grants exactly one more try.
-var paRound = chart.Action[*parentCtx]{Name: "Rounds + 1", Fn: func(c *parentCtx) { c.it.Rounds++ }}
+// paRound sets Rounds to the fix round now running: the fix records plus
+// one. A stale re-check that fails again before the fix started therefore
+// spends no extra round, and a human retry still gets exactly one more try
+// (roundLeft reads the answer after the last fix).
+var paRound = chart.Action[*parentCtx]{Name: "Rounds = fix records + 1", Fn: func(c *parentCtx) {
+	n, _ := c.fixes()
+	c.it.Rounds = n + 1
+}}
 
 // ParentChart is the parent lifecycle on the kernel (S17.7, D35): the rows of
 // today's parentDone(). committed is atomic, not final: a stale check before
@@ -155,6 +195,9 @@ func buildParentChart() chart.Spec[*parentCtx] {
 	add(ParentNeedsHuman, EvStepDone, pgAccept, ParentCommitted)
 	add(ParentNeedsHuman, EvStepDone, pgRetry, ParentFixing, paRound)
 	add(ParentCommitted, EvCheckStale, pgFinalNotStarted, ParentChecking)
+	// Today re-runs a stale check before the fix or the commit.
+	add(ParentFixing, EvCheckStale, parentGuard{}, ParentChecking)
+	add(ParentCommitting, EvCheckStale, parentGuard{}, ParentChecking)
 	// A replan or an edit added a leaf to the subtree. These rows have no
 	// action: 4.4's parentActivity emits RunEffectArchiveStep for a running
 	// parent-<id>/check when it fires children-pending.
@@ -165,8 +208,8 @@ func buildParentChart() chart.Spec[*parentCtx] {
 
 	s.Ignore(ParentWaiting, EvStepDone, EvChildrenPending, EvCheckStale)
 	s.Ignore(ParentChecking, EvChildrenDone)
-	s.Ignore(ParentFixing, EvChildrenDone, EvCheckStale)
-	s.Ignore(ParentCommitting, EvChildrenDone, EvCheckStale)
+	s.Ignore(ParentFixing, EvChildrenDone)
+	s.Ignore(ParentCommitting, EvChildrenDone)
 	s.Ignore(ParentNeedsHuman, EvChildrenDone, EvChildrenPending, EvCheckStale)
 	s.Ignore(ParentCommitted, EvStepDone, EvChildrenDone)
 	return s
