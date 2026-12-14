@@ -1416,8 +1416,7 @@ shared file as today; `committing` emits `parent-<id>/commit`;
   the same effects in the same order, so it gets the same keys.
 - A rename collision inside `done`'s chart pass loses no result: `done`
   saves the record first, with a save that does not move `Pass`, then runs
-  the pass. On the collision it drops the pass's in-memory chart changes,
-  prints a warning and returns success. The next `next` replays the pass
+  the pass. On the collision it saves nothing more: every in-memory change of the pass (chart, records, archives) is dropped; it prints a warning and returns success. The next `next` replays the pass
   (the crash-replay path) and turns the collision into `human/stuck`.
 - When a pass's effects include an adoption, the engine reloads the
   adopted plan and runs `Decide` again before it marks any step running;
@@ -1441,12 +1440,7 @@ shared file as today; `committing` emits `parent-<id>/commit`;
   parent instances. Run-level actions never repeat an `Apply` counter.
 - `graph.Input.Plan` is the adopted plan (the latest plan copy; when no
   copy exists, the text among the live file, HEAD and `BaseCommit` whose
-  hash is `PlanHash`), so a held or invalid edit never schedules. When no
-  such text exists, the adopted text is unknown: `PlanFacts.AdoptedUnknown`
-  is set, `Input.Plan` is the live file, and `plan-edited` fires as
-  `structural` while the live hash differs from `PlanHash` (today's drift
-  behaviour). The pending items wait for the review, and its adoption
-  writes the copy, so this happens at most once.
+  hash is `PlanHash`), so a held or invalid edit never schedules. When no such text exists, the adopted text is unknown: PlanFacts.AdoptedUnknown is set, Input.Plan is the live file, and plan-edited fires as structural while the live hash differs from PlanHash (today's drift behaviour). Outside a hold this adopts in the same pass, before any step is marked running (I26). While plan.reviewing or plan.editing holds the edit, or while the live file is invalid, Input.Plan is that live text: the one exception to the rule above. The adoption writes the copy, so this happens at most once.
   `graph.Input` gains the plan facts (the live plan parsed, its hash and
   problems; the proposed plan of the latest plan-review attempt, parsed,
   hash, problems), `Input.Head` (HEAD's commit) and `Input.ScopeTrees`
