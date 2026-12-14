@@ -12,7 +12,8 @@ import (
 )
 
 // maxTranscriptLine bounds one transcript line; tool results make lines long.
-const maxTranscriptLine = 64 << 20
+// It is a var so tests can lower it; readTranscript reads it at scan time.
+var maxTranscriptLine = 64 << 20
 
 // AgentStop decodes a Claude Code SubagentStop payload and its transcript.
 // The step is the first line of the first user message; the token counts sum
@@ -58,7 +59,9 @@ type transcriptLine struct {
 // readTranscript scans a JSONL transcript. Lines that do not parse are skipped.
 func readTranscript(r io.Reader) (step string, input, output int, err error) {
 	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64<<10), maxTranscriptLine)
+	// The initial buffer must not exceed the cap: bufio.Scanner accepts tokens
+	// up to the larger of the max and the initial capacity.
+	sc.Buffer(make([]byte, 0, min(64<<10, maxTranscriptLine)), maxTranscriptLine)
 	seenUser := false
 	// Claude Code writes one API message as several lines that all carry the
 	// same usage: the last record of a message id wins.

@@ -94,6 +94,9 @@ func TestAgentStopDedupesMessageID(t *testing.T) {
 }
 
 func TestAgentStopLineOverCap(t *testing.T) {
+	old := maxTranscriptLine
+	maxTranscriptLine = 1 << 10
+	t.Cleanup(func() { maxTranscriptLine = old })
 	huge := `{"type":"user","message":{"role":"user","content":"` + strings.Repeat("a", maxTranscriptLine+1) + `"}}`
 	p := writeTranscript(t, `{"type":"user","message":{"role":"user","content":"plan-review"}}`, huge)
 	if _, _, _, _, ok := AgentStop(stopPayload(t, "a4", p)); ok {
