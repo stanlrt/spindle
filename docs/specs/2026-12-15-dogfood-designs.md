@@ -1309,8 +1309,8 @@ rows; D35). `Rounds` of the parent's `ItemState` counts its fix rounds.
 |---|---|---|---|---|
 | `waiting` | `children-done` | the parent has an integration test | `checking` | – |
 | `waiting` | `children-done` | no integration test | `committed` | – |
-| `checking` | `step-done(parent-<id>/check, pass)` | no fix round ran | `committed` | – |
-| `checking` | `step-done(parent-<id>/check, pass)` | a fix round ran | `committing` | – |
+| `checking` | `step-done(parent-<id>/check, pass)` | no fix round ran, or a `parent-<id>/commit` is already done (today's `parentDone()`) | `committed` | – |
+| `checking` | `step-done(parent-<id>/check, pass)` | a fix round ran and no `parent-<id>/commit` is done | `committing` | – |
 | `checking` | `step-done(parent-<id>/check, fail)` | `Rounds + 1 <= max_fix_rounds` | `fixing` | `Rounds + 1` |
 | `checking` | `step-done(parent-<id>/check, fail)` | the cap is spent | `needs-human` | – |
 | `checking` | `check-stale` | – | `checking` (self-transition) | the activity emits the check again |
@@ -1319,6 +1319,7 @@ rows; D35). `Rounds` of the parent's `ItemState` counts its fix rounds.
 | `needs-human` | `step-done(human/parent-<id>, answered)` | `Accept` | `committed` | – (`applyRunLevel` keeps today's note `accepted the failing integration check of parent-<id>`) |
 | `needs-human` | `step-done(human/parent-<id>, answered)` | not `Accept` | `fixing` | one more round |
 | `committed` | `check-stale` | the final stage has not started | `checking` | – |
+| `fixing`, `committing` | `check-stale` | – | `checking` | – (today re-runs the stale check before the fix or commit) |
 | `checking`, `fixing`, `committing`, `committed` | `children-pending` | a leaf of the subtree is not committed (a replan or an edit added one) | `waiting` | archive a running `parent-<id>/check` |
 
 Ignored: `waiting` ignores every `step-done`; each other state ignores
