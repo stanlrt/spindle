@@ -158,7 +158,7 @@ risk = []
 
 ```spindle-task
 id = "3"
-integration_test = "PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/plan/ ./internal/graph/ ./internal/engine/ ./internal/fuzz/... ./templates/ ./skills/"
+integration_test = "PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/plan/ ./internal/config/ ./internal/graph/ ./internal/engine/ ./internal/fuzz/... ./templates/ ./skills/"
 ```
 
 ### Task 3.1: Prose plan edits adopt without review; scoped plan review; `[review] plan` setting (R10)
@@ -167,15 +167,15 @@ Decisions:
 - `plan.Classify` (`internal/plan/diff.go:43`) returns a new kind `ChangeProse` (`"prose"`) when the only differences are in task body text outside `spindle-task` blocks and outside `##`/`###` heading lines, and outside the preamble (`**Spec:**`, `**Goal:**`, the `spindle-run` block and the symbol table). Any other difference keeps today's kind. Prose together with bookkeeping is `bookkeeping`; prose with files-added is `files-added`.
 - `internal/graph/runplan.go`: `prose` is handled wherever `bookkeeping` is: the live-edit guard and row (`plgEditBookkeeping`, row at `runplan.go:487`), the plan-review `fixed` guards (`plgFixBookkeeping`, `plgFixReReview`, `plgFixCap`, `runplan.go:228-242`, which today send any non-bookkeeping fix to a re-review), the replan guards, and the ruling switches (`plaRulingEdit` at `runplan.go:318`, `plaRulingEditUnrev`, `plaRulingFix`). A prose change is adopted with a ruling and opens no plan review. The "replan guards" are `editGrantable` (`runplan.go:142`), which `plgChangedGrantable` and `plgChangedOther` use. Guard and action names that say "bookkeeping" are printed in the golden `docs/diagrams/run-chart.d2` (`internal/graph/run_test.go:63`); when a name or row changes, regenerate it with `go test ./internal/graph/ -update`.
 - A plan review that is still opened gets the previous adopted plan file as an input: in the plan-reviewer brief (`writeBrief`, `internal/engine/record.go:187-195`), when `PlanVersion >= 2`, add `Previous plan: <path>` with the copy from `planCopyBefore(PlanVersion - 1)` (`internal/engine/inherit.go:112`). `templates/plan-reviewer.md` says: on a re-review, diff the plan against that input and review only the changed tasks and their edges.
-- `[review] plan` (new key in `internal/config/config.go` `Review` and the layering in `internal/config/load.go`): `"always"` (default, today's behaviour), `"initial"` or `"never"`. With `"initial"`, the run-start plan review runs as today, and every later plan edit or `fixed` proposal that plan check accepts is adopted with a ruling and opens no plan review. With `"never"`, the run-start plan review is skipped too, with a ruling. Any other value is a config error. The guards in `runplan.go` read the setting through the config the pass already holds.
+- `[review] plan` (new key in `internal/config/config.go` `Review` and the layering in `internal/config/load.go`, default `plan = "always"` in the `[review]` table of `internal/config/defaults.toml`): `"always"` (default, today's behaviour), `"initial"` or `"never"`. With `"initial"`, the run-start plan review runs as today, and every later plan edit or `fixed` proposal that plan check accepts is adopted with a ruling and opens no plan review. With `"never"`, the run-start plan review is skipped too, with a ruling. Any other value is a config error. The guards in `runplan.go` read the setting through the config the pass already holds.
 Review Focus: `[review] plan = "initial"` with a structural mid-run edit (adopted, no review); `plan = "never"` at run start (no review); an unknown value (config error); a prose-only change inside a leaf's text (adopted, no review); a prose-only `fixed` proposal (adopted, no re-review); a change to a `test` key (structural); a heading text change (structural); prose plus a files-added grant; the first plan review (no previous plan line).
 
 ```spindle-task
 id = "3.1"
-files = ["internal/plan/diff.go", "internal/plan/diff_test.go", "internal/config/config.go", "internal/config/load.go", "internal/config/config_test.go", "internal/graph/runplan.go", "internal/graph/runplan_test.go", "internal/engine/record.go", "internal/engine/plan_brief_test.go", "templates/plan-reviewer.md", "docs/diagrams/run-chart.d2"]
+files = ["internal/plan/diff.go", "internal/plan/diff_test.go", "internal/config/config.go", "internal/config/load.go", "internal/config/defaults.toml", "internal/config/config_test.go", "internal/graph/runplan.go", "internal/graph/runplan_test.go", "internal/engine/record.go", "internal/engine/plan_brief_test.go", "templates/plan-reviewer.md", "docs/diagrams/run-chart.d2"]
 produces = []
 consumes = []
-test = "PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/plan/ ./internal/graph/ ./internal/engine/ ./templates/"
+test = "PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/plan/ ./internal/config/ ./internal/graph/ ./internal/engine/ ./templates/"
 risk = ["parsing-semantics"]
 ```
 
