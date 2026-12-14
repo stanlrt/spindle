@@ -36,10 +36,13 @@ type ReviewEpisode struct {
 }
 
 // Wave is one fix wave: the finding ids and gate/<name>@<scope tree> entries
-// given to it, and the ids reported after it.
+// given to it, and the ids reported after it. Severe lists the input ids that
+// were critical or important when the wave was recorded; convergence judges
+// the inputs by this snapshot, not by the ledger's later severities.
 type Wave struct {
 	N      int      `json:"n"`
 	Inputs []string `json:"inputs,omitempty"`
+	Severe []string `json:"severe,omitempty"`
 	After  []string `json:"after,omitempty"`
 }
 
