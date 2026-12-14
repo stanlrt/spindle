@@ -158,6 +158,11 @@ func TestStatusLineNoBindingUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Chdir(root)
+	// Pin the clock: the spinner frame is derived from it, and both renders
+	// below must see the same frame.
+	savedClock := clock
+	clock = func() time.Time { return time.Unix(6, 0) }
+	t.Cleanup(func() { clock = savedClock })
 	env := LineEnvFor(os.LookupEnv, false)
 	env.Color = false
 	want := RenderLine(&snap, env)
