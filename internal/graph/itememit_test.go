@@ -429,3 +429,45 @@ func TestWriterActivityKeptReplanRunsChecks(t *testing.T) {
 		t.Errorf("phase = %q, want implementing", got)
 	}
 }
+
+// TestReplannedLeafWaitsForPlanReview: a replan archived the leaf's writer
+// records and sent it back to pending with its BaseTree kept (W1-b). Its next
+// implement is a fresh dispatch, so while the plan is under review it waits
+// with the plan-review line (D23, S17.7); a leaf with a live writer record
+// keeps running. Once the plan is approved, the replanned leaf dispatches.
+func TestReplannedLeafWaitsForPlanReview(t *testing.T) {
+	in := baseInput()
+	in.Plan = mkPlan(leaf("1", "a.go"), leaf("2", "b.go"))
+	setItem(&in, "1", state.ItemState{Phase: string(PhasePending), BaseTree: "tree-1"})
+	setItem(&in, "2", state.ItemState{Phase: string(PhasePending)})
+	old := rec("task-1/implement", model.StatusDone, 5)
+	old.ID = "task-1/implement@r1"
+	put(&in, old, rec("task-2/implement", model.StatusBlockedReasoning, 5))
+
+	c := writerCtx(in, stateMainExecuting, statePlanReviewing, statePlanAgent)
+	if c.liveWriter("1") || !c.liveWriter("2") {
+		t.Fatalf("liveWriter(1), liveWriter(2) = %v, %v, want false, true", c.liveWriter("1"), c.liveWriter("2"))
+	}
+	c.schedule()
+	if got, want := rawIDs(c.ready), []string{"task-2/implement"}; !slices.Equal(got, want) {
+		t.Fatalf("ready = %v, want %v (waiting %v)", got, want, c.waiting)
+	}
+	if want := []string{"task-1: waits for the plan review"}; !slices.Equal(c.waiting, want) {
+		t.Errorf("waiting = %v, want %v", c.waiting, want)
+	}
+	if got := storedPhase(in, "1"); got != PhasePending {
+		t.Errorf("phase of 1 = %q, want pending", got)
+	}
+	if got := storedPhase(in, "2"); got != PhaseImplementing {
+		t.Errorf("phase of 2 = %q, want implementing", got)
+	}
+
+	c = writerCtx(in, stateMainExecuting, statePlanApproved)
+	c.schedule()
+	if got, want := rawIDs(c.ready), []string{"task-1/implement", "task-2/implement"}; !slices.Equal(got, want) {
+		t.Fatalf("approved: ready = %v, want %v (waiting %v)", got, want, c.waiting)
+	}
+	if got := storedPhase(in, "1"); got != PhaseImplementing {
+		t.Errorf("approved: phase of 1 = %q, want implementing", got)
+	}
+}

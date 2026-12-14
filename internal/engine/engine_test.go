@@ -2252,23 +2252,20 @@ func TestReplanArchivesConsultantAndContextRecords(t *testing.T) {
 	e.reportFor(s1, "status = \"blocked-reasoning\"\n")
 	e.mustDone("task-1/implement", "", DoneOpts{})
 	d = e.next()
-	e.step(d, "task-1/consultant")
-	// A second replan of the same leaf archives under @r2 and keeps @r1.
-	st, _ = e.rs()
-	if err := st.Update(func(rs *state.RunState) error { rs.Items["1"].Replan = "again"; return nil }); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.Update(func(rs *state.RunState) error { delete(rs.Steps, "task-1/consultant"); return nil }); err != nil {
-		t.Fatal(err)
-	}
+	// A second replan of the same leaf, reached through the consultant's
+	// replan result (S17.7: only Apply moves the stored phase), archives
+	// under @r2 and keeps @r1.
+	e.agentDone(d, "task-1/consultant", "status = \"replan\"\n")
 	d = e.next()
 	e.step(d, "task-1/replan")
 	b, _ = os.ReadFile(plan)
 	os.WriteFile(plan, append(b, []byte("\nreplanned twice\n")...), 0o644)
 	e.mustDone("task-1/replan", model.StatusReplanned, DoneOpts{})
 	_, rs = e.rs()
-	if rs.Steps["task-1/replan@r1"] == nil || rs.Steps["task-1/replan@r2"] == nil || rs.Steps["task-1/implement@r2"] == nil {
-		t.Errorf("keys: %v", sortedKeys(rs.Steps))
+	for _, id := range []string{"task-1/replan@r1", "task-1/replan@r2", "task-1/implement@r2", "task-1/consultant@r2"} {
+		if rs.Steps[id] == nil {
+			t.Errorf("%s missing; keys: %v", id, sortedKeys(rs.Steps))
+		}
 	}
 }
 

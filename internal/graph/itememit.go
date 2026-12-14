@@ -32,8 +32,10 @@ func init() {
 //
 // A leaf that has writer work in the tree (hasWork: a live or archived
 // writer record, or a BaseTree) is started. A started leaf proceeds whatever
-// happens to its producers, the file holds of other leaves, its size verdict
-// or a plan review, as scheduleLeaves lets it today (§3.3, D23). An
+// happens to its producers, the file holds of other leaves or its size
+// verdict, as scheduleLeaves lets it today (§3.3). For the plan review only
+// a live writer record counts as started (D23): a replanned leaf back in
+// pending waits for the review with its wait line (dispatchFacts). An
 // unstarted leaf without a replan flag passes the dispatch gate on every
 // pass, whatever its stored phase: dispatch can move it to implementing in
 // memory while its step is held (a question's Blocks) or before the engine
@@ -67,7 +69,11 @@ func writerActivity(c *runCtx, id model.TaskID, t *plan.Task) {
 	switch ph := c.itemPhase(id); ph {
 	case PhasePending:
 		// Only a started leaf gets here, and dispatch moved it on; a
-		// stored phase the dispatch row could not move emits nothing.
+		// stored phase the dispatch row could not move emits nothing,
+		// except the wait line of a leaf the plan review holds (D23).
+		if c.dispatchFacts(id, t, true).PlanReviewing {
+			c.wait(fmt.Sprintf("task-%s: waits for the plan review", id))
+		}
 	case PhaseReplanning:
 		c.emitItemReplan(id, t)
 	case PhaseImplementing, PhaseFixing, PhaseConsulting, PhaseNeedsHuman:
@@ -109,10 +115,14 @@ func (c *runCtx) fireWriterConditions(id model.TaskID, t *plan.Task) {
 }
 
 // dispatchFacts computes the dispatch guard's facts for a leaf. A started
-// leaf counts as passing every one of them (see writerActivity).
+// leaf counts as passing every one of them (see writerActivity), except the
+// plan review: for it, a leaf is started only while it has a live writer
+// record (liveWriter). A replan archives the leaf's writer records, so its
+// next implement is a fresh dispatch and waits for the review (D23).
 func (c *runCtx) dispatchFacts(id model.TaskID, t *plan.Task, started bool) itemFacts {
 	if started {
-		return itemFacts{ProducersCommitted: true, SizeOK: true}
+		return itemFacts{ProducersCommitted: true, SizeOK: true,
+			PlanReviewing: c.active(statePlanReviewing) && !c.liveWriter(id)}
 	}
 	prod, _ := c.missingProducer(id, t, c.in.Plan.Deps())
 	name, _ := c.sharedFile(id, t.Files, c.held)
@@ -174,6 +184,18 @@ func (c *runCtx) writerLost(id model.TaskID) bool {
 			continue
 		}
 		if r := c.in.Run.Steps[sid]; r.State == state.StepDone && r.Status == model.StatusStopped && c.rec(target) == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// liveWriter reports a live (not archived) implement or fix record of the
+// leaf. Unlike hasWork it ignores archived records and the BaseTree: a leaf
+// whose writer records a replan archived has not started its next attempt.
+func (c *runCtx) liveWriter(id model.TaskID) bool {
+	for sid := range c.in.Run.Steps {
+		if !state.Archived(sid) && IsTaskWriterStep(sid, id) {
 			return true
 		}
 	}

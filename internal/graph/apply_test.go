@@ -342,10 +342,11 @@ func TestApplyStoresPhase(t *testing.T) {
 // final review record, and for no other record.
 func TestApplyFindingsHook(t *testing.T) {
 	var seen []string
+	prev := recordFindingsHook
+	t.Cleanup(func() { recordFindingsHook = prev })
 	recordFindingsHook = func(_ *state.RunState, rec *state.StepRecord, _ *report.Report) {
 		seen = append(seen, rec.ID+":"+string(rec.Status))
 	}
-	t.Cleanup(func() { recordFindingsHook = nil })
 	recs := []struct {
 		rec  *state.StepRecord
 		rep  *report.Report
