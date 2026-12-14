@@ -5,7 +5,7 @@ description: Use when a spindle run is active, after spindle start, or when spin
 
 # Spindle loop
 
-spindle decides order, models, batches, test scope, commits and escalation. Follow it.
+spindle decides order, models, batches, test scope, commits and escalation. Never do these by hand.
 
 ## Start
 
@@ -24,7 +24,7 @@ spindle decides order, models, batches, test scope, commits and escalation. Foll
    - Brief with `## Context (controller search)`: search the code, record `file:line` findings, then dispatch.
 3. `WAIT`: do what the `wake:` line says. Default: run one `spindle wait` as your only background task, then end the turn. When the wait ends, run `spindle next`. Start a new `spindle wait` only after the last one ended. Tell the user what an `(idle: ...)` job waits on. If this job holds the lock, run `spindle stop <job>` and report why.
 4. `HELD`: the step starts when a writer ends. Do nothing.
-5. `DONE`: report the result to the user.
+5. `DONE`: report the result.
 
 ## Agent returns
 
@@ -41,6 +41,5 @@ spindle decides order, models, batches, test scope, commits and escalation. Foll
 - Finish each non-command step with its printed `done` line; `spindle next` reprints it.
 - Stop jobs with `spindle stop`, your own shells by recorded PID; never by name or pattern.
 - Apply the fix a refused `done` names, then run it again.
-- Never apply a plan reviewer's `fixed` by hand: the engine adopts that proposed plan.
+- Never apply a plan reviewer's `fixed` by hand; the engine adopts it.
 - The `plan:` line from `spindle next` means an edit was not adopted.
-- Do not commit, pick models, batch or scope tests by hand.
