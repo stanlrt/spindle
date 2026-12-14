@@ -341,7 +341,11 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
-// stopJobs stops every alive job of the repo, by recorded id only.
+// stopJobs stops every alive job of the repo, by recorded id only. Then it
+// waits until the supervisor of every listed job, ended or not, has exited:
+// jobs.Alive is false as soon as Ended is set, while the supervisor can still
+// write to the jobs dir. newEnv registers this after its t.TempDir, and
+// cleanups run last-in first-out, so the wait ends before the dir removal.
 func (e *env) stopJobs() {
 	st, err := state.Active(e.root)
 	if err != nil {
@@ -352,6 +356,17 @@ func (e *env) stopJobs() {
 		if jobs.Alive(j) {
 			_ = jobs.Stop(st.JobsDir(), j.ID)
 		}
+	}
+	for _, j := range all {
+		if got, err := jobs.Get(st.JobsDir(), j.ID); err == nil {
+			j = got
+		}
+		if j.SupervisorPID == 0 {
+			continue
+		}
+		waitFor(e.t, "supervisor of "+j.ID+" to exit", func() bool {
+			return !jobs.PIDAlive(j.SupervisorPID, j.SupervisorStart)
+		})
 	}
 }
 

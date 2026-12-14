@@ -97,13 +97,14 @@ func TestBindEngineCheckFromOtherCheckout(t *testing.T) {
 	if code := CheckCommand().Run(context.Background(), nil, &out, &errb); code != 2 || !strings.Contains(out.String(), "size-check\n") {
 		t.Fatalf("check from second checkout: %d %q %q", code, out.String(), errb.String())
 	}
-	// Without the owner the second checkout has no run.
+	// Without the owner the second checkout has no run. The bind dir stays
+	// the bindEnv one: the binding there belongs to the fake owner bindEnv
+	// set. With SPINDLE_OWNER cleared, jobs.Owner() resolves to the session
+	// owner or to none, and neither has a binding in this dir, so check
+	// finds no run and exits 0 whatever the host's session owner is.
 	t.Setenv("SPINDLE_OWNER", "")
 	out.Reset()
 	errb.Reset()
-	old := runbind.BindDir
-	runbind.BindDir = func() (string, error) { return "", nil }
-	defer func() { runbind.BindDir = old }()
 	if code := CheckCommand().Run(context.Background(), nil, &out, &errb); code != 0 {
 		t.Fatalf("check with no binding: %d %q %q", code, out.String(), errb.String())
 	}
