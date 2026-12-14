@@ -154,13 +154,13 @@ var (
 	// effNoteRepeatCheck runs before effCheckFail: it reads the round the
 	// previous fix belonged to.
 	effNoteRepeatCheck = Effect{"note repeated check failure", func(c *applyCtx) {
-		prev := c.run.Steps[fmt.Sprintf("task-%s/fix-%d", c.task, c.it.Rounds)]
+		prev := c.run.Steps[TaskFixStep(c.task, c.it.Rounds)]
 		if c.it.Rounds < 1 || prev == nil || prev.Tier != c.it.Tier {
 			return
 		}
 		// A fix from before the latest guidance or human answer belongs to
 		// the old round count.
-		for _, id := range []string{fmt.Sprintf("task-%s/consultant", c.task), "human/consultant-" + string(c.task)} {
+		for _, id := range []string{TaskStep(c.task, "consultant"), HumanTaskStep("consultant", c.task)} {
 			if r := c.run.Steps[id]; r != nil && r.State == state.StepDone && !prev.Ended.After(r.Ended) {
 				return
 			}
@@ -199,7 +199,7 @@ var (
 	}}
 	// effHumanAnswered resets like guidance when the human answered a cap hit.
 	effHumanAnswered = Effect{"answer acts as guidance", func(c *applyCtx) {
-		if strings.HasPrefix(c.rec.ID, "human/consultant-") {
+		if strings.HasPrefix(c.rec.ID, HumanPrefix+"consultant-") {
 			c.resetAfterGuidance()
 		}
 	}}
@@ -389,7 +389,7 @@ var (
 // replan, commit, human-consultant or human-context.
 func stepPart(rec *state.StepRecord) (model.TaskID, string, bool) {
 	id := rec.ID
-	if rest, ok := strings.CutPrefix(id, "task-"); ok && rec.Task != "" {
+	if rest, ok := strings.CutPrefix(id, TaskPrefix); ok && rec.Task != "" {
 		if part, ok := strings.CutPrefix(rest, string(rec.Task)+"/"); ok {
 			if strings.HasPrefix(part, "fix-") {
 				return rec.Task, "fix", true
@@ -398,7 +398,7 @@ func stepPart(rec *state.StepRecord) (model.TaskID, string, bool) {
 		}
 	}
 	for _, kind := range []string{"consultant", "context"} {
-		if strings.HasPrefix(id, "human/"+kind+"-") && rec.Task != "" && id == "human/"+kind+"-"+string(rec.Task) {
+		if strings.HasPrefix(id, HumanPrefix+kind+"-") && rec.Task != "" && id == HumanTaskStep(kind, rec.Task) {
 			return rec.Task, "human-" + kind, true
 		}
 	}
@@ -563,23 +563,23 @@ func applyRunLevel(c *applyCtx) {
 	switch {
 	case id == PlanReviewStep:
 		c.run.PlanReviews++
-	case id == "human/fix-waves" && c.rec.Status == model.StatusAnswered && c.rec.Accept:
+	case id == HumanFixWavesStep && c.rec.Status == model.StatusAnswered && c.rec.Accept:
 		for _, p := range c.run.MinorFindings {
 			c.log(state.KindMinor, "accepted "+p)
 		}
 		c.run.MinorFindings = nil
-	case strings.HasPrefix(id, "human/parent-") && c.rec.Status == model.StatusAnswered && c.rec.Accept:
-		c.log(state.KindNote, "accepted the failing integration check of "+strings.TrimPrefix(id, "human/"))
-	case strings.HasPrefix(id, "human/auto-") && c.rec.Status == model.StatusAnswered:
-		delete(c.run.AutoFailures, strings.TrimPrefix(id, "human/auto-"))
-	case strings.HasPrefix(id, "final/fix-"):
+	case strings.HasPrefix(id, HumanPrefix+"parent-") && c.rec.Status == model.StatusAnswered && c.rec.Accept:
+		c.log(state.KindNote, "accepted the failing integration check of "+strings.TrimPrefix(id, HumanPrefix))
+	case strings.HasPrefix(id, HumanPrefix+"auto-") && c.rec.Status == model.StatusAnswered:
+		delete(c.run.AutoFailures, strings.TrimPrefix(id, HumanPrefix+"auto-"))
+	case strings.HasPrefix(id, FinalPrefix+"fix-"):
 		if c.rec.Status == model.StatusDone || c.rec.Status == model.StatusDoneWithConcerns {
 			c.run.FixWaves++
 			c.run.MinorFindings = slices.DeleteFunc(slices.Clone(c.run.MinorFindings), func(p string) bool {
 				return slices.Contains(c.rec.Inputs, p)
 			})
 		}
-	case id == "final/review" || id == "final/refactor":
+	case IsFinalReview(id):
 		// pass is included so Apply stays total: report.Validate refuses
 		// pass with findings, so done never delivers that case today.
 		switch c.rec.Status {
