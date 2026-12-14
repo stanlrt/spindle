@@ -951,7 +951,11 @@ Package `internal/chart`, pure, no I/O, generic over a context type.
   region selects. Every guard of one microstep is evaluated against the
   configuration and context at the start of that microstep. The selected
   transitions then fire in the document order of their source states; of
-  two selected transitions whose exit sets overlap, the earlier wins.
+  two selected transitions whose exit sets overlap, the one whose source
+  is a descendant of the other's source wins (inner wins, D2); between
+  unrelated sources the earlier in document order wins.
+- Initial: entering the root at a fresh run runs the entry actions of
+  every state entered (`Initial(ctx)`), as any other entry does.
 - Firing: exit the states below the least common compound ancestor of
   source and target (deepest first, running exit actions), run the
   transition actions, enter down to the target and its initial children
