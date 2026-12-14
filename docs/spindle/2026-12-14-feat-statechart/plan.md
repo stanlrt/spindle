@@ -602,7 +602,7 @@ Decisions (new `internal/graph/itemcheck.go`):
 - Before emitting, fire `check-stale` and `review-stale` on the item while the result is stale (level; S17.3).
 - `parentActivity(c *runCtx, p *plan.Task)`: fire `children-done` while every child is done, `children-pending` while a leaf of the subtree is not committed, and `check-stale` while the parent's check is stale, then emit per the parent phase (S17.7 parent activities): `parent-<id>/check` with `ParentCheckCmd`, `parent-<id>/fix-<n>` (scope: leaf files; inputs: the failed check log) or the shared-file wait, `parent-<id>/commit`, `human/parent-<id>` with today's reason.
 - Set the function variables of 4.2 for these phases and for parents.
-- parents.go (added by replan, review F-1/F-2 and spec commit): `commitDone()`; pass-no-fix guard = pass && (Rounds==0 || commitDone()); pass-after-fix = pass && Rounds>0 && !commitDone(); new rows `fixing`/`committing` --check-stale--> `checking`; regenerate parent-lifecycle.d2; emitParentCommit emits while the commit is not done (no time comparison).
+- parents.go (added by replan, review F-1/F-2 and spec commit): `commitDone()`; pass-no-fix guard = pass && (Rounds==0 || commitDone()); pass-after-fix = pass && Rounds>0 && !commitDone(); new rows `fixing`/`committing` --check-stale--> `checking`; regenerate parent-lifecycle.d2; emitParentCommit emits while the commit is not done (no time comparison). Drop EvCheckStale from the Ignore entries of ParentFixing and ParentCommitting. Regenerate the golden with spindle run --step task-4.4/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph -run TestParentLifecycleD2Golden -update'; this parent-lifecycle.d2 change is the one golden change this leaf may make.
 Tests (`itemcheck_test.go`): the same-`Ready`-as-old-`Decide` table for code check, review, fix rounds, commit, stale review at commit (as `TestStaleReviewAtCommitIsReemitted` sets it up), parent check pass, fail, fix, commit, cap and accept (copy today's parent cases from `graph_test.go`); `TestCheckActivityScopedGate`. Expected `Ready` ids (and phases) are literals in the test table, copied from the old `Decide` output when the leaf is written; no test calls `Decide` or `DecideLegacy` as the oracle (the differential fuzz of 5.7 is the live comparison).
 Review Focus: a stale code check during `committing`; a parent fix running while a sibling commits; the parent stays committed once the final stage started.
 
@@ -611,11 +611,11 @@ id = "4.4"
 files = ["internal/graph/itemcheck.go", "internal/graph/itemcheck_test.go", "internal/graph/parents.go", "internal/graph/parents_test.go", "docs/diagrams/parent-lifecycle.d2"]
 produces = ["graph.checkActivity"]
 consumes = ["graph.writerActivity", "graph.CodeCheckCmd", "graph.ParentChart"]
-test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph -run "TestCheckActivity|TestParentActivity" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/graph'
+test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph -run "TestCheckActivity|TestParent" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/graph'
 risk = ["cross-module-invariant"]
 ```
 
-spindle run --step task-4.4/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph -run "TestCheckActivity|TestParentActivity" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/graph'
+spindle run --step task-4.4/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph -run "TestCheckActivity|TestParent" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/graph'
 
 ### Task 4.5: `main.final`: reviews, waves, convergence, finding ledger (F40, F42)
 
