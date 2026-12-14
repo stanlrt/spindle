@@ -192,3 +192,100 @@ func TestW1bKeptFileLeavesKeptWhenAnotherLeafDeclaresIt(t *testing.T) {
 		t.Fatalf("a.txt not pending for task 2.1: %v", rs.PendingBases)
 	}
 }
+
+// quickW1bPlan is a one-task quick plan whose task 1 declares names.
+func quickW1bPlan(names ...string) string {
+	return planText("test", "fuzz-run", tk{"1", "One", files(names...), "test = \"true\"\nrisk = []\n"})
+}
+
+// newQuickEngineBackend starts a quick-mode run of text in a fresh repo:
+// the live plan is the run's plan-1.md.
+func newQuickEngineBackend(t *testing.T, text string) *engineBackend {
+	t.Helper()
+	fuzzAskBudget(t)
+	fuzzPinGitDates(t)
+	e := newEnv(t)
+	e.write("spindle.toml", fuzz.ConfigText)
+	e.git("add", "spindle.toml")
+	e.git("commit", "-q", "-m", "fuzz config")
+	planPath := e.write(".spindle/scratch/quick-test-fuzz-run.md", text)
+	if _, err := e.start(planPath, true, false); err != nil {
+		t.Fatal(err)
+	}
+	return attachEngineBackend(e)
+}
+
+// In quick mode the live plan is plan-1.md, so the first in-place edit is
+// checked against the pristine plan-0.md: the narrowed a.txt holds task
+// 1's work and its commit takes it.
+func TestW1bQuickModeNarrowedOnFirstEdit(t *testing.T) {
+	b := newQuickEngineBackend(t, quickW1bPlan("b.txt", "a.txt"))
+	if !strings.HasSuffix(b.planPath, "plan-1.md") {
+		t.Fatalf("quick live plan %s, want plan-1.md", b.planPath)
+	}
+	driveTo(t, b, map[string]fuzz.Outcome{
+		"task-1/implement": {Status: model.StatusDone, Writes: []string{"b.txt", "a.txt"}},
+	})
+	if err := b.writeFile(b.planPath, quickW1bPlan("b.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Next(); err != nil {
+		t.Fatal(err)
+	}
+	_, rs := b.e.rs()
+	if it := rs.Items["1"]; it == nil || !slices.Equal(it.Kept, []string{"a.txt"}) {
+		t.Fatalf("item 1 = %+v, want a.txt kept after the first quick edit", it)
+	}
+	mustFinishClean(t, b, fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign), "a.txt", "b.txt")
+	_, rs = b.e.rs()
+	got := strings.Fields(b.e.git("show", "--name-only", "--format=", rs.Items["1"].CommitSHA))
+	if !slices.Equal(got, []string{"a.txt", "b.txt"}) {
+		t.Fatalf("task 1 commit holds %v, want [a.txt b.txt]", got)
+	}
+}
+
+// A kept file that a plan edit gives to a leaf that already writes leaves
+// the first leaf's Kept, and the writing leaf keeps its own BaseTree: the
+// file does not go to PendingBases.
+func TestW1bClaimantAlreadyWrites(t *testing.T) {
+	sc := fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: []fuzz.TaskSpec{
+		{ID: "1.1", Files: []string{"b.txt", "a.txt"}}, {ID: "2.1", Files: []string{"c.txt"}}}}
+	b := newEngineBackend(t, sc)
+	driveTo(t, b, map[string]fuzz.Outcome{
+		"task-1.1/implement": {Status: model.StatusDone, Writes: []string{"b.txt", "a.txt"}},
+		"task-2.1/implement": {Status: model.StatusDone, Writes: []string{"c.txt"}},
+	})
+	replanTo(t, b, fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: []fuzz.TaskSpec{
+		{ID: "1.1", Files: []string{"b.txt"}}, {ID: "2.1", Files: []string{"c.txt"}}}})
+	if _, err := b.Next(); err != nil {
+		t.Fatal(err)
+	}
+	_, rs := b.e.rs()
+	if it := rs.Items["1.1"]; it == nil || !slices.Equal(it.Kept, []string{"a.txt"}) {
+		t.Fatalf("item 1.1 = %+v, want a.txt kept", it)
+	}
+	base := ""
+	if it := rs.Items["2.1"]; it == nil || it.Committed || it.BaseTree == "" {
+		t.Fatalf("item 2.1 = %+v, want writing", it)
+	} else {
+		base = it.BaseTree
+	}
+	replanTo(t, b, fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: []fuzz.TaskSpec{
+		{ID: "1.1", Files: []string{"b.txt"}}, {ID: "2.1", Files: []string{"c.txt", "a.txt"}}}})
+	if _, err := b.Next(); err != nil {
+		t.Fatal(err)
+	}
+	_, rs = b.e.rs()
+	if it := rs.Items["1.1"]; it == nil || it.Kept != nil {
+		t.Fatalf("item 1.1 = %+v, want a.txt out of Kept", it)
+	}
+	if it := rs.Items["2.1"]; it == nil || it.BaseTree != base {
+		t.Fatalf("item 2.1 = %+v, want its own BaseTree %s", it, base)
+	}
+	if _, ok := rs.PendingBases["a.txt"]; ok {
+		t.Fatalf("a.txt pending though task 2.1 already writes: %v", rs.PendingBases)
+	}
+	if !b.e.hasLedger(state.KindNote, "task 1.1 no longer keeps a.txt: task 2.1 declares it") {
+		t.Fatal("ledger lacks the leave-Kept note")
+	}
+}

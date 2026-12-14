@@ -105,16 +105,27 @@ func (p *pass) releaseOrphans(pl *plan.Plan) error {
 	return nil
 }
 
+// planCopyBefore is the copy of plan version v as it was before the next
+// version replaced it. In quick mode the live plan is plan-1.md itself, so
+// version 1 is its pristine copy plan-0.md, which Start writes.
+func (p *pass) planCopyBefore(v int) string {
+	if p.rs.Mode == "quick" && v == 1 {
+		return p.store.PlanCopyPath(0)
+	}
+	return p.store.PlanCopyPath(v)
+}
+
 // narrowedFiles maps each writing leaf of the plan being replaced that stays
 // a leaf of pl to the files pl no longer declares for it and it does not
 // keep yet. It is nil when there are none. The replaced plan is the copy of
-// the previous version: p.plan was loaded from the edited file already, and
-// adoptPlan has counted the new version.
+// the previous version (planCopyBefore): p.plan was loaded from the edited
+// file already, and adoptPlan has counted the new version. A quick run
+// started before plan-0.md existed gets the not-checked note.
 func (p *pass) narrowedFiles(pl *plan.Plan) map[model.TaskID][]string {
 	if p.rs.PlanVersion < 2 {
 		return nil
 	}
-	old, err := plan.ParseFile(p.store.PlanCopyPath(p.rs.PlanVersion - 1))
+	old, err := plan.ParseFile(p.planCopyBefore(p.rs.PlanVersion - 1))
 	if err != nil {
 		p.note("", "", "narrowed files not checked: plan copy %d: %v", p.rs.PlanVersion-1, err)
 		return nil

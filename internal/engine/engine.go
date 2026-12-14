@@ -1137,6 +1137,13 @@ func Start(ctx context.Context, repoRoot, planPath string, quick bool, label str
 	if err := os.WriteFile(store.PlanCopyPath(1), b, 0o644); err != nil {
 		return nil, err
 	}
+	// In quick mode plan-1.md is the live plan, edited in place: plan-0.md
+	// keeps version 1 as it started, for the first edit's comparison.
+	if quick {
+		if err := os.WriteFile(store.PlanCopyPath(0), b, 0o644); err != nil {
+			return nil, err
+		}
+	}
 	for _, d := range []string{"questions", "answers"} {
 		if err := os.MkdirAll(filepath.Join(store.Dir, d), 0o755); err != nil {
 			return nil, err
