@@ -412,9 +412,10 @@ func TemplateFor(r model.Role) string {
 		return "refactor-reviewer"
 	case model.RolePlanConsultant:
 		return "plan-consultant"
-	default:
-		return ""
+	case model.RoleUIText, model.RoleUIVision, model.RoleController:
+		// These roles have no prompt template.
 	}
+	return ""
 }
 
 func (w *walker) agent(id string, role model.Role, task model.TaskID, files []string, tier int, statuses []model.Status) Action {

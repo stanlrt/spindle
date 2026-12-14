@@ -585,6 +585,14 @@ func applyRunLevel(c *applyCtx) {
 		switch c.rec.Status {
 		case model.StatusPass, model.StatusPassMinor, model.StatusFail:
 			c.recordMinor()
+		case model.StatusDone, model.StatusDoneWithConcerns,
+			model.StatusBlockedContext, model.StatusBlockedReasoning,
+			model.StatusBlockedDesign, model.StatusNeedsContext,
+			model.StatusFixed, model.StatusNeedsHuman,
+			model.StatusReplan, model.StatusGuidance, model.StatusReplanned,
+			model.StatusAnswered, model.StatusStopped,
+			model.StatusMerged, model.StatusAbandoned:
+			// No action for these statuses.
 		}
 	}
 }
