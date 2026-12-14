@@ -399,8 +399,31 @@ func (w *walker) modelFor(s model.Step, role model.Role, files []string, tier in
 	return s
 }
 
-func (w *walker) agent(id string, role model.Role, template string, task model.TaskID, files []string, tier int, statuses []model.Status) Action {
-	s := model.Step{ID: id, Kind: model.StepKindAgent, Role: role, Task: task, Template: template,
+// TemplateFor names the prompt template of an agent role. The controller and
+// any other role have none.
+func TemplateFor(r model.Role) string {
+	switch r {
+	case model.RoleImplementer:
+		return "implementer"
+	case model.RoleFixer:
+		return "fixer"
+	case model.RolePlanReviewer:
+		return "plan-reviewer"
+	case model.RoleTaskReviewer:
+		return "task-reviewer"
+	case model.RoleFinalReviewer:
+		return "final-reviewer"
+	case model.RoleRefactorReviewer:
+		return "refactor-reviewer"
+	case model.RolePlanConsultant:
+		return "plan-consultant"
+	default:
+		return ""
+	}
+}
+
+func (w *walker) agent(id string, role model.Role, task model.TaskID, files []string, tier int, statuses []model.Status) Action {
+	s := model.Step{ID: id, Kind: model.StepKindAgent, Role: role, Task: task, Template: TemplateFor(role),
 		Statuses: statuses, Deadline: w.deadline()}
 	return Action{Step: w.modelFor(s, role, files, tier)}
 }
@@ -515,7 +538,7 @@ func (w *walker) sizeCheck() bool {
 		return false
 	}
 	replan := func(id model.TaskID, reasons []string) {
-		a := w.agent(fmt.Sprintf("task-%s/replan", id), model.RoleController, "", id, nil, 0, []model.Status{model.StatusReplanned})
+		a := w.agent(fmt.Sprintf("task-%s/replan", id), model.RoleController, id, nil, 0, []model.Status{model.StatusReplanned})
 		a.Step.Reason = strings.Join(reasons, "; ")
 		w.emit(a)
 	}
@@ -547,7 +570,7 @@ func (w *walker) planReview() bool {
 		w.emit(w.humanAction("human/plan-review", "the plan reviewer needs a human decision"))
 		return false
 	}
-	w.emit(w.agent(PlanReviewStep, model.RolePlanReviewer, "plan-reviewer", "", w.files, 0, planReviewStatus))
+	w.emit(w.agent(PlanReviewStep, model.RolePlanReviewer, "", w.files, 0, planReviewStatus))
 	return false
 }
 
@@ -654,7 +677,7 @@ func (w *walker) parentDone(p *plan.Task) bool {
 	}
 	r := w.rec(pre + "check")
 	fixStep := func(n int) Action {
-		a := w.agent(fmt.Sprintf("%sfix-%d", pre, n), model.RoleFixer, "fixer", p.ID, w.leafFiles(p), 0, writerStatuses)
+		a := w.agent(fmt.Sprintf("%sfix-%d", pre, n), model.RoleFixer, p.ID, w.leafFiles(p), 0, writerStatuses)
 		a.Scope = w.leafFiles(p)
 		if r != nil && r.Status == model.StatusFail {
 			a.Inputs = w.logInputs(r)
@@ -717,7 +740,7 @@ func (w *walker) leaf(id model.TaskID, t *plan.Task) {
 	}
 	pre := fmt.Sprintf("task-%s/", id)
 	if it.Replan != "" {
-		a := w.agent(pre+"replan", model.RoleController, "", id, nil, 0, []model.Status{model.StatusReplanned})
+		a := w.agent(pre+"replan", model.RoleController, id, nil, 0, []model.Status{model.StatusReplanned})
 		a.Step.Reason = it.Replan
 		w.emit(a)
 		return
@@ -806,7 +829,7 @@ func (w *walker) consultantResult(id model.TaskID, t *plan.Task, it state.ItemSt
 	case cons.Status == model.StatusReplan:
 		// Apply normally set Replan before this; emit the replan step
 		// even when the flag is gone so the leaf never stalls.
-		a := w.agent(pre+"replan", model.RoleController, "", id, nil, 0, []model.Status{model.StatusReplanned})
+		a := w.agent(pre+"replan", model.RoleController, id, nil, 0, []model.Status{model.StatusReplanned})
 		a.Step.Reason = "consultant"
 		w.emit(a)
 	default:
@@ -865,7 +888,7 @@ func (w *walker) capHit(id model.TaskID, t *plan.Task, inputs []string, again st
 }
 
 func (w *walker) consultant(id model.TaskID, t *plan.Task, inputs []string) {
-	a := w.agent(fmt.Sprintf("task-%s/consultant", id), model.RolePlanConsultant, "plan-consultant", id, t.Files, 0, consultantStatus)
+	a := w.agent(fmt.Sprintf("task-%s/consultant", id), model.RolePlanConsultant, id, t.Files, 0, consultantStatus)
 	a.Inputs = inputs
 	w.emit(a)
 }
@@ -884,11 +907,7 @@ func writerRole(stepID string) model.Role {
 
 // writerStep builds an implement or fix step at the item's tier.
 func (w *walker) writerStep(sid string, id model.TaskID, t *plan.Task, it state.ItemState, resume, reason string, inputs []string) Action {
-	role, template := writerRole(sid), "implementer"
-	if role == model.RoleFixer {
-		template = "fixer"
-	}
-	a := w.agent(sid, role, template, id, t.Files, it.Tier, writerStatuses)
+	a := w.agent(sid, writerRole(sid), id, t.Files, it.Tier, writerStatuses)
 	a.Step.Resume, a.Step.Reason, a.Inputs = resume, reason, inputs
 	return a
 }
@@ -912,7 +931,7 @@ func (w *walker) checks(id model.TaskID, t *plan.Task, it state.ItemState, wr *s
 	}
 	rv := w.rec(pre + "review")
 	if rv == nil || !w.current(rv.ID) || superseded(rv, wr) {
-		w.emit(w.agent(pre+"review", model.RoleTaskReviewer, "task-reviewer", id, t.Files, 0, reviewStatuses))
+		w.emit(w.agent(pre+"review", model.RoleTaskReviewer, id, t.Files, 0, reviewStatuses))
 		return
 	}
 	switch {
@@ -921,7 +940,7 @@ func (w *walker) checks(id model.TaskID, t *plan.Task, it state.ItemState, wr *s
 	case rv.Status == model.StatusPass || rv.Status == model.StatusPassMinor:
 		w.emit(w.auto(pre+"commit", "commit", id))
 	default:
-		w.emit(w.agent(pre+"review", model.RoleTaskReviewer, "task-reviewer", id, t.Files, 0, reviewStatuses))
+		w.emit(w.agent(pre+"review", model.RoleTaskReviewer, id, t.Files, 0, reviewStatuses))
 	}
 }
 
@@ -1046,11 +1065,15 @@ func (w *walker) finalStage() {
 	var inputs []string
 	for _, id := range reviews {
 		if !w.finalCurrent(id, fixEnd) {
-			role, template := model.RoleFinalReviewer, "final-reviewer"
+			role := model.RoleFinalReviewer
 			if id == finalRefactor {
-				role, template = model.RoleRefactorReviewer, "refactor-reviewer"
+				role = model.RoleRefactorReviewer
 			}
-			w.emit(w.agent(id, role, template, "", w.files, 0, reviewStatuses))
+			a := w.agent(id, role, "", w.files, 0, reviewStatuses)
+			if len(run.MinorFindings) > 0 {
+				a.Inputs = slices.Clone(run.MinorFindings)
+			}
+			w.emit(a)
 			pending = true
 		} else if r := w.rec(id); r.Status == model.StatusFail {
 			inputs = append(inputs, r.Report)
@@ -1131,7 +1154,7 @@ func (w *walker) wave(inputs []string, reason string) {
 			return
 		}
 	}
-	a := w.agent(id, model.RoleFixer, "fixer", "", w.files, 0, writerStatuses)
+	a := w.agent(id, model.RoleFixer, "", w.files, 0, writerStatuses)
 	a.Inputs = slices.Clone(inputs)
 	a.Step.Reason = reason
 	w.emit(a)

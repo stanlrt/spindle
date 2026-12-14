@@ -580,7 +580,10 @@ func applyRunLevel(c *applyCtx) {
 			})
 		}
 	case id == "final/review" || id == "final/refactor":
-		if c.rec.Status == model.StatusPassMinor || c.rec.Status == model.StatusFail {
+		// pass is included so Apply stays total: report.Validate refuses
+		// pass with findings, so done never delivers that case today.
+		switch c.rec.Status {
+		case model.StatusPass, model.StatusPassMinor, model.StatusFail:
 			c.recordMinor()
 		}
 	}

@@ -43,6 +43,8 @@ func TestDecideJobLines(t *testing.T) {
 			r := rec("task-1/code-review", model.StatusPass, 110)
 			r.State, r.Status = state.StepRunning, ""
 			put(in, r)
+			in.Jobs = []jobs.Job{jobAt("j1", "task-1/code-review")}
+			in.JobAlive["j1"], in.JobState["j1"] = true, "running"
 		}, nil},
 	}
 	for _, tc := range tests {

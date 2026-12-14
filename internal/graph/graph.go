@@ -68,7 +68,9 @@ type Decision struct {
 	Alert    *Alert
 	Progress Progress
 	// JobLines holds one fact per command step that waits on a live job:
-	// queued, idle or running. It is set beside the Waiting line.
+	// queued, idle or running. It is set wherever a wait line for the job
+	// is built, and stays set when Ready is non-empty and Waiting is
+	// cleared; printers show it only with WAIT.
 	JobLines []JobLine
 	// Held lists steps the engine holds back; the engine fills it, Decide
 	// never sets it.
