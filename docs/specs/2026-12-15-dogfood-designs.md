@@ -1352,7 +1352,7 @@ shared file as today; `committing` emits `parent-<id>/commit`;
   states), `Seen` (`Done`: id and end time of every applied done record;
   `ReplanSteps`: the running replan steps), `Review` (episode, round,
   interrupted), `GatesHead`, `Entered` (entry time of each active `main`
-  state) and `Pass` (a counter of saved passes, for ledger keys).
+  state) and `Pass` (the ledger-key epoch; it moves on as described in S17.8's effect rules).
 - Report-derived facts live outside `Chart`, so no recovery and no test
   helper loses them: `RunState.Findings` (one entry per finding: id,
   severity, report, path, summary, state `open`, `fixed` or `accepted`)
@@ -1401,11 +1401,14 @@ shared file as today; `committing` emits `parent-<id>/commit`;
   exists while the source also exists is an engine error that becomes
   `human/stuck`, never an overwrite): adopting the current hash, archiving an archived step or
   writing the same question changes nothing; a commit that finds nothing to
-  commit succeeds. Every ledger effect carries a key `<Pass>/<n>`, where
-  n counts the ledger effects run in the pass across every `Decide` call
-  of that pass (the auto loop and the re-decide of D34); the ledger
-  writer skips a key it already holds. A replayed pass runs the same
-  effects in the same order, so it gets the same keys.
+  commit succeeds. Every ledger effect carries a key `<Pass>/<n>`; a line
+  that helper code writes during an effect gets `<effect key>.<j>`. n
+  counts the ledger effects since `Pass` last moved on. `Pass` moves on
+  at the pass's last save, and at any earlier save of the pass that
+  follows keyed effects (the auto loop's mid-pass saves); the save before
+  `Decide` leaves it alone. The ledger writer skips a key it already
+  holds. A replay after a crash starts from the last saved `Pass` and runs
+  the same effects in the same order, so it gets the same keys.
 - When a pass's effects include an adoption, the engine reloads the
   adopted plan and runs `Decide` again before it marks any step running;
   only the second decision is printed (I26).
