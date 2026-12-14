@@ -80,6 +80,9 @@ func Ask(ctx context.Context, repoRoot, file string, opts AskOpts, o Options) (s
 		if r := p.rs.Steps[id]; r == nil || r.State != state.StepRunning || !graph.IsHumanStep(id) {
 			return "", fmt.Errorf("--step %s: not a running human step", opts.Step)
 		}
+		if errs := lintActions(q, p.rs.Steps[id].Actions); len(errs) > 0 {
+			return "", &QuestionError{Errs: errs}
+		}
 	} else if p.rs.Steps[id] != nil {
 		return "", fmt.Errorf("step %s exists", id)
 	}
@@ -114,6 +117,33 @@ func Ask(ctx context.Context, repoRoot, file string, opts AskOpts, o Options) (s
 	}
 	p.writeStatus(nil, nil)
 	return rendered, nil
+}
+
+// lintActions checks a question for a step with actions (S17.5): every
+// option has an action from actions, and each action appears on exactly one
+// option. A step with no actions takes any question.
+func lintActions(q *ask.Question, actions []string) []error {
+	if len(actions) == 0 {
+		return nil
+	}
+	var errs []error
+	seen := map[string]int{}
+	for i, act := range q.Actions() {
+		switch {
+		case !slices.Contains(actions, act):
+			errs = append(errs, fmt.Errorf("option %d needs action = one of %s", i+1, strings.Join(actions, ", ")))
+		case seen[act] > 0:
+			errs = append(errs, fmt.Errorf("option %d repeats action = %s of option %d", i+1, act, seen[act]))
+		default:
+			seen[act] = i + 1
+		}
+	}
+	for _, act := range actions {
+		if seen[act] == 0 {
+			errs = append(errs, fmt.Errorf("no option has action = %s", act))
+		}
+	}
+	return errs
 }
 
 var (
@@ -159,7 +189,8 @@ func logQuestion(root string, q *ask.Question, o Options) error {
 	return errors.Join(werr, f.Close())
 }
 
-// AskCommand is `spindle ask <question.toml> [--step S] [--blocks ID,...]`.
+// AskCommand is `spindle ask <question.toml> [--step S] [--blocks ID,...]`;
+// `--file <question.toml>` may replace the positional file.
 func AskCommand() cli.Command {
 	return cli.Command{Name: "ask", Summary: "ask the human a question without blocking", Run: askMain}
 }
@@ -169,12 +200,16 @@ func askMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	step := fs.String("step", "", "attach the question to this running human step")
 	blocks := fs.String("blocks", "", "comma-separated step or task ids the question holds")
+	file := fs.String("file", "", "the question file, in place of the positional one")
 	pos, err := parseInterspersed(fs, args)
 	if err != nil {
 		return 2
 	}
+	if *file != "" {
+		pos = append(pos, *file)
+	}
 	if len(pos) != 1 {
-		fmt.Fprintln(stderr, "usage: spindle ask <question.toml> [--step S] [--blocks ID[,ID...]]")
+		fmt.Fprintln(stderr, "usage: spindle ask (<question.toml> | --file <question.toml>) [--step S] [--blocks ID[,ID...]]")
 		return 2
 	}
 	root, err := cwdRoot()
@@ -249,7 +284,8 @@ func CheckAsk(ctx context.Context, repoRoot string, o Options) ([]string, error)
 		if state.Archived(id) {
 			continue
 		}
-		if r.State == state.StepRunning && (r.Kind == model.StepKindAgent || r.Kind == model.StepKindControl) {
+		// A running finish step is in flight too (S17.6, check-ask-finish).
+		if r.State == state.StepRunning && slices.Contains([]model.StepKind{model.StepKindAgent, model.StepKindControl, model.StepKindFinish}, r.Kind) {
 			ids = append(ids, id)
 		}
 	}
