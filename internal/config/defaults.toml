@@ -47,7 +47,9 @@ max_depth = 3
 max_children = 7
 max_leaves = 40
 max_fix_rounds = 5
-max_fix_waves = 3
+# fix_wave_ceiling is the ceiling on final fix waves while every wave
+# converges; a stalled wave escalates earlier (S17.11).
+fix_wave_ceiling = 5
 max_context_rounds = 2
 
 [machine]

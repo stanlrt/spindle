@@ -88,7 +88,7 @@ func TestDefaultsLoad(t *testing.T) {
 		t.Errorf("implementer = %+v, want %+v", got, wantImpl)
 	}
 	wantThresholds := Thresholds{MaxFiles: 3, MaxModules: 1, MaxBriefLines: 150, MaxDiffLines: 300,
-		MaxDepth: 3, MaxChildren: 7, MaxLeaves: 40, MaxFixRounds: 5, MaxFixWaves: 3, MaxContextRounds: 2}
+		MaxDepth: 3, MaxChildren: 7, MaxLeaves: 40, MaxFixRounds: 5, MaxFixWaves: 5, MaxContextRounds: 2}
 	if cfg.Thresholds != wantThresholds {
 		t.Errorf("Thresholds = %+v, want %+v", cfg.Thresholds, wantThresholds)
 	}
@@ -708,6 +708,52 @@ func writeUser(t *testing.T, body string) string {
 		t.Fatal(err)
 	}
 	return user
+}
+
+// TestFixWaveCeilingDefault: the built-in fix_wave_ceiling is 5, Defaults()
+// prints it, and a layer sets it through the new key (S17.11, D13).
+func TestFixWaveCeilingDefault(t *testing.T) {
+	if got := Defaults().Thresholds.MaxFixWaves; got != 5 {
+		t.Fatalf("Defaults() MaxFixWaves = %d, want 5", got)
+	}
+	setUser(t, "")
+	cfg, _ := mustLoad(t, repoWith(t, "[thresholds]\nfix_wave_ceiling = 2\n"))
+	if cfg.Thresholds.MaxFixWaves != 2 {
+		t.Fatalf("fix_wave_ceiling = 2: MaxFixWaves = %d", cfg.Thresholds.MaxFixWaves)
+	}
+	if len(cfg.Warnings) != 0 {
+		t.Fatalf("Warnings = %v, want none", cfg.Warnings)
+	}
+	if _, _, err := Load(repoWith(t, "[thresholds]\nfix_wave_ceiling = 0\n")); err == nil || !strings.Contains(err.Error(), "thresholds.fix_wave_ceiling must be positive") {
+		t.Fatalf("fix_wave_ceiling = 0: err = %v", err)
+	}
+}
+
+// TestMaxFixWavesIgnoredWithWarning: max_fix_waves in a layer loads, its
+// value does not carry, and one warning per layer names fix_wave_ceiling.
+func TestMaxFixWavesIgnoredWithWarning(t *testing.T) {
+	setUser(t, "[thresholds]\nmax_fix_waves = 9\n")
+	repo := repoWith(t, "[thresholds]\nmax_fix_waves = 7\n")
+	cfg, _ := mustLoad(t, repo)
+	if cfg.Thresholds.MaxFixWaves != 5 {
+		t.Fatalf("MaxFixWaves = %d, want the default 5", cfg.Thresholds.MaxFixWaves)
+	}
+	if len(cfg.Warnings) != 2 {
+		t.Fatalf("Warnings = %v, want one per layer", cfg.Warnings)
+	}
+	for i, file := range []string{"config.toml", filepath.Join(repo, "spindle.toml")} {
+		w := cfg.Warnings[i]
+		if !strings.Contains(w, file+": thresholds.max_fix_waves is ignored") || !strings.Contains(w, "fix_wave_ceiling") {
+			t.Errorf("warning %d = %q, want it to name %s and fix_wave_ceiling", i, w, file)
+		}
+	}
+
+	// The new key in the same file wins; the old one still warns.
+	setUser(t, "")
+	cfg, _ = mustLoad(t, repoWith(t, "[thresholds]\nmax_fix_waves = 7\nfix_wave_ceiling = 4\n"))
+	if cfg.Thresholds.MaxFixWaves != 4 || len(cfg.Warnings) != 1 {
+		t.Fatalf("MaxFixWaves = %d, Warnings = %v", cfg.Thresholds.MaxFixWaves, cfg.Warnings)
+	}
 }
 
 func TestIdleMinutesDefault(t *testing.T) {

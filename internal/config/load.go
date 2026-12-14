@@ -304,14 +304,20 @@ func (ld *loader) applyData(idx int, name string, data []byte) error {
 	if err := ld.apply(idx, name, &l, &md); err != nil {
 		return fmt.Errorf("%s: %w", name, err)
 	}
-	if undecoded := md.Undecoded(); len(undecoded) > 0 {
-		return fmt.Errorf("%s: unknown key %s", name, undecoded[0].String())
+	for _, k := range md.Undecoded() {
+		if !slices.Contains(ignoredKeys, k.String()) {
+			return fmt.Errorf("%s: unknown key %s", name, k.String())
+		}
 	}
 	if err := ld.c.validate(); err != nil {
 		return fmt.Errorf("%s: %w", name, err)
 	}
 	return nil
 }
+
+// ignoredKeys are retired keys whose meaning changed: a layer that sets one
+// loads, the value does not carry, and apply warns once per layer.
+var ignoredKeys = []string{"thresholds.max_fix_waves"}
 
 // pick copies src into dst when the layer set the key path.
 func pick[T any](md *toml.MetaData, dst *T, src T, key ...string) {
@@ -361,6 +367,9 @@ func (ld *loader) apply(idx int, name string, l *layer, md *toml.MetaData) error
 		return err
 	}
 
+	if md.IsDefined("thresholds", "max_fix_waves") {
+		c.Warnings = append(c.Warnings, fmt.Sprintf("%s: thresholds.max_fix_waves is ignored; use thresholds.fix_wave_ceiling (its meaning changed; the value does not carry)", name))
+	}
 	pick(md, &c.Thresholds.MaxFiles, l.Thresholds.MaxFiles, "thresholds", "max_files")
 	pick(md, &c.Thresholds.MaxModules, l.Thresholds.MaxModules, "thresholds", "max_modules")
 	pick(md, &c.Thresholds.MaxBriefLines, l.Thresholds.MaxBriefLines, "thresholds", "max_brief_lines")
@@ -369,7 +378,7 @@ func (ld *loader) apply(idx int, name string, l *layer, md *toml.MetaData) error
 	pick(md, &c.Thresholds.MaxChildren, l.Thresholds.MaxChildren, "thresholds", "max_children")
 	pick(md, &c.Thresholds.MaxLeaves, l.Thresholds.MaxLeaves, "thresholds", "max_leaves")
 	pick(md, &c.Thresholds.MaxFixRounds, l.Thresholds.MaxFixRounds, "thresholds", "max_fix_rounds")
-	pick(md, &c.Thresholds.MaxFixWaves, l.Thresholds.MaxFixWaves, "thresholds", "max_fix_waves")
+	pick(md, &c.Thresholds.MaxFixWaves, l.Thresholds.MaxFixWaves, "thresholds", "fix_wave_ceiling")
 	pick(md, &c.Thresholds.MaxContextRounds, l.Thresholds.MaxContextRounds, "thresholds", "max_context_rounds")
 
 	pick(md, &c.Deadlines.AgentMinutes, l.Deadlines.AgentMinutes, "deadlines", "agent_minutes")
@@ -890,7 +899,7 @@ func (c *Config) validate() error {
 		{"max_children", c.Thresholds.MaxChildren},
 		{"max_leaves", c.Thresholds.MaxLeaves},
 		{"max_fix_rounds", c.Thresholds.MaxFixRounds},
-		{"max_fix_waves", c.Thresholds.MaxFixWaves},
+		{"fix_wave_ceiling", c.Thresholds.MaxFixWaves},
 		{"max_context_rounds", c.Thresholds.MaxContextRounds},
 	}
 	for _, t := range thresholds {

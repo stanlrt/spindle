@@ -105,6 +105,9 @@ type Processes struct {
 }
 
 // Thresholds are the size limits that send work to plan mode or promote it.
+// MaxFixWaves keeps its Go name; its key is fix_wave_ceiling: the ceiling on
+// final fix waves while every wave converges; a stalled wave escalates
+// earlier (S17.11).
 type Thresholds struct {
 	MaxFiles         int `toml:"max_files"`
 	MaxModules       int `toml:"max_modules"`
@@ -114,7 +117,7 @@ type Thresholds struct {
 	MaxChildren      int `toml:"max_children"`
 	MaxLeaves        int `toml:"max_leaves"`
 	MaxFixRounds     int `toml:"max_fix_rounds"`
-	MaxFixWaves      int `toml:"max_fix_waves"`
+	MaxFixWaves      int `toml:"fix_wave_ceiling"`
 	MaxContextRounds int `toml:"max_context_rounds"`
 }
 
