@@ -52,6 +52,12 @@ var ErrNoRun = state.ErrNoRun
 type Options struct {
 	Now  func() time.Time
 	Warn io.Writer
+	// crashAfterEffects is a test hook: a pass returns an error right after
+	// it ran a Decide call's effects, before anything saves them.
+	crashAfterEffects bool
+	// testEffects is a test hook: its effects are appended to those of the
+	// i-th Decide call of a locked pass, since the old Decide emits none.
+	testEffects func(i int) []graph.RunEffect
 }
 
 func (o Options) now() time.Time {
@@ -88,6 +94,27 @@ type pass struct {
 	pendMetrics []*state.StepRecord
 	workers     int
 	workersN    bool
+
+	// keyN counts the ledger keys taken under the current Chart.Pass;
+	// keyUsed is set when one was taken since the last save. passCounted is
+	// set once a save of this pass moved Chart.Pass on; finalSave marks the
+	// pass's last save (markRunning's). adopted is set when an effect
+	// adopted a new plan version.
+	keyN        int
+	keyUsed     bool
+	passCounted bool
+	finalSave   bool
+	adopted     bool
+	// slotBase is the key an effect reserved for the lines of the helpers
+	// it calls; slotJ counts those lines (<slotBase>.<j>).
+	slotBase string
+	slotJ    int
+	// questions maps a human step to the engine question an effect wrote
+	// for an attempt whose record does not run yet; save binds it.
+	questions map[string]questionBind
+	// scopeTrees caches scopeTree results; emptyTree is git's empty tree.
+	scopeTrees map[string]string
+	emptyTree  string
 }
 
 // openPass opens the active run. With mark it takes the engine lock before
@@ -183,6 +210,16 @@ func (p *pass) save() error {
 	if !p.mark {
 		return nil
 	}
+	// Chart.Pass moves on once per pass, at its last save, and also at an
+	// earlier save that follows keyed effects, so no key is used under two
+	// meanings. A save before any effect (the one before Decide) keeps it,
+	// so a pass replayed after a crash reuses the same keys (S17.8).
+	if c := p.rs.Chart; c != nil && (p.keyUsed || (p.finalSave && !p.passCounted)) {
+		c.Pass++
+		p.keyN, p.keyUsed, p.passCounted = 0, false, true
+	}
+	p.bindQuestions()
+	p.rs.Writer = binaryVersion()
 	return p.store.Update(func(cur *state.RunState) error {
 		v := cur.Version
 		*cur = *p.rs
@@ -192,6 +229,13 @@ func (p *pass) save() error {
 }
 
 func (p *pass) ledger(ev state.LedgerEvent) {
+	// A helper an effect calls (orphan notes, commit, chase end) writes its
+	// lines under the key the effect reserved for them, so a replay skips
+	// them.
+	if ev.Key == "" && p.slotBase != "" {
+		p.slotJ++
+		ev.Key = fmt.Sprintf("%s.%d", p.slotBase, p.slotJ)
+	}
 	if ev.Time.IsZero() {
 		ev.Time = p.stamp()
 	}
@@ -550,6 +594,7 @@ func (p *pass) finishRecord(rec *state.StepRecord, rep *report.Report) {
 		}
 	}
 	p.ledgers(graph.Apply(p.rs, rec, rep, p.cfg, files))
+	p.ledgers(graph.ApplyParent(p.rs, rec, p.cfg))
 	p.metric(rec)
 }
 
@@ -670,17 +715,29 @@ func (p *pass) facts() (graph.Input, error) {
 	}
 	in := graph.Input{Run: p.rs, Plan: p.plan, Cfg: p.cfg, Now: p.now, PlanErrors: p.errs,
 		Stale: map[string]bool{}, JobAlive: map[string]bool{}, JobStale: map[string]bool{},
-		JobState: map[string]string{}, InfraExits: map[string]int{}}
+		JobState: map[string]string{}, InfraExits: map[string]int{}, ScopeTrees: map[string]string{},
+		PlanFacts: p.planFacts()}
 	for id, r := range p.rs.Steps {
 		if r.State != state.StepDone || r.Tree == "" || state.Archived(id) || !stampedStep(id) {
 			continue
 		}
-		s, err := stamp.Stale(p.ctx, p.repo, stamp.Stamp{Tree: r.Tree, Scope: p.stampScope(r.Scope)}, tree)
+		scope := p.stampScope(r.Scope)
+		s, err := stamp.Stale(p.ctx, p.repo, stamp.Stamp{Tree: r.Tree, Scope: scope}, tree)
 		if err != nil {
 			return in, err
 		}
 		in.Stale[id] = s
+		st, err := p.scopeTree(r.Tree, scope)
+		if err != nil {
+			return in, err
+		}
+		in.ScopeTrees[id] = st
 	}
+	headCommit, err := p.repo.Git(p.ctx, "rev-parse", "HEAD")
+	if err != nil {
+		return in, err
+	}
+	in.Head = headCommit
 	names, err := p.repo.DiffNames(p.ctx, p.rs.BaseCommit, tree)
 	if err != nil {
 		return in, err
@@ -878,6 +935,33 @@ func runPass(ctx context.Context, root string, o Options, mark bool) (graph.Deci
 		if !p.mark {
 			break
 		}
+		// Effects run before any save (S17.8). After an adoption the plan is
+		// reloaded and Decide runs again, so no step is marked running on
+		// the old plan (D34); only the last decision is printed.
+		if p.o.testEffects != nil {
+			d.Effects = append(d.Effects, p.o.testEffects(i)...)
+		}
+		p.adopted = false
+		if err := p.runEffects(d.Effects); err != nil {
+			// A rename that would replace a file needs a person: the run
+			// asks human/stuck instead of failing every next (S17.8).
+			if !errors.Is(err, errRenameCollision) {
+				return graph.Decision{}, err
+			}
+			if d, err = p.stuckOnEffect(d, err); err != nil {
+				return graph.Decision{}, err
+			}
+			break
+		}
+		if p.o.crashAfterEffects && len(d.Effects) > 0 {
+			return graph.Decision{}, errCrashAfterEffects
+		}
+		if p.adopted {
+			if i >= maxAutoLoops {
+				return graph.Decision{}, fmt.Errorf("engine: auto actions did not settle after %d loops", maxAutoLoops)
+			}
+			continue
+		}
 		var autos []graph.Action
 		for _, a := range d.Ready {
 			if a.Step.Kind == model.StepKindAuto {
@@ -910,6 +994,7 @@ func runPass(ctx context.Context, root string, o Options, mark bool) (graph.Deci
 	// Writer admission runs in check too, so check sees what next marks.
 	graph.HoldWriters(&d, p.rs, p.cfg.WritersCap())
 	if p.mark {
+		p.finalSave = true
 		if err := p.markRunning(&d); err != nil {
 			return graph.Decision{}, err
 		}

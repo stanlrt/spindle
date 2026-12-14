@@ -4,7 +4,7 @@
 //
 //   - NewWorld: Start (the run state a fresh run begins with).
 //   - Next: runPass, with refreshTiers, collect (and collectedIdx), facts
-//     (and stampedStep), runAuto, runCommit and markRunning.
+//     (and stampedStep), runEffects, runAuto, runCommit and markRunning.
 //   - Finish: done, with scopeOf (and citedScope), chased, endMootChase
 //     and archive.
 //   - Ask: the record half of Ask.
@@ -93,6 +93,13 @@ type World struct {
 	questions int
 	// sha is the commit a task commit made in this auto, as pass.sha.
 	sha string
+	// ledger holds the keyed ledger effects (the engine's AppendLedger skips
+	// a key it holds). keyN, keyUsed and passCounted are the engine pass's
+	// key count and Chart.Pass bookkeeping.
+	ledger      []state.LedgerEvent
+	keyN        int
+	keyUsed     bool
+	passCounted bool
 }
 
 var _ Backend = (*World)(nil)
@@ -336,6 +343,7 @@ func (w *World) finishRecord(rec *state.StepRecord, rep *report.Report) {
 		}
 	}
 	w.m.Apply(w.run, rec, rep, w.cfg, files)
+	graph.ApplyParent(w.run, rec, w.cfg)
 }
 
 // Next (runPass).
@@ -349,9 +357,11 @@ func (w *World) Next() (graph.Decision, error) {
 	}
 	w.collect()
 	w.refreshTiers()
+	w.passCounted = false
 	var d graph.Decision
 	for i := 0; ; i++ {
 		d = w.m.Decide(w.facts())
+		w.runEffects(d.Effects)
 		var autos []graph.Action
 		for _, a := range d.Ready {
 			if a.Step.Kind == model.StepKindAuto {
@@ -374,10 +384,71 @@ func (w *World) Next() (graph.Decision, error) {
 				delete(w.run.AutoFailures, a.Step.ID)
 			}
 		}
+		w.save(false) // the engine saves after its auto actions
 	}
 	graph.HoldWriters(&d, w.run, w.cfg.WritersCap())
 	w.markRunning(&d)
+	w.save(true) // markRunning's save, the pass's last
 	return d, nil
+}
+
+// save mirrors the engine's Chart.Pass rule: a save after keyed effects
+// moves Pass on, and so does the pass's last save if none did yet (final).
+func (w *World) save(final bool) {
+	if c := w.run.Chart; c != nil && (w.keyUsed || (final && !w.passCounted)) {
+		c.Pass++
+		w.keyN, w.keyUsed, w.passCounted = 0, false, true
+	}
+}
+
+// runEffects runs a Decide call's run effects on the in-memory run, as the
+// engine's runEffects: archive and remove, StalePlanReview and the moot
+// chase, and keyed ledger lines. Adopt, question and plan-commit effects
+// touch only files and git, which the World does not model; an adoption
+// never happens here, since the graph alphabet never changes the plan.
+func (w *World) runEffects(effs []graph.RunEffect) {
+	for _, e := range effs {
+		switch e.Kind {
+		case graph.RunEffectArchiveStep:
+			w.effectKey() // the engine's chase-end slot
+			if w.run.Steps[e.Step] == nil {
+				continue
+			}
+			if e.Remove {
+				delete(w.run.Steps, e.Step)
+			} else {
+				w.archive(e.Step)
+			}
+			if e.Stale {
+				w.run.StalePlanReview = true
+				w.endMootChase(e.Step)
+			}
+		case graph.RunEffectLedger:
+			ev := e.Event
+			ev.Key = w.effectKey()
+			if ev.Key == "" || !slices.ContainsFunc(w.ledger, func(o state.LedgerEvent) bool { return o.Key == ev.Key }) {
+				w.ledger = append(w.ledger, ev)
+			}
+		case graph.RunEffectAdoptPlan:
+			// The engine's adoption reserves three key slots.
+			w.effectKey()
+			w.effectKey()
+			w.effectKey()
+		case graph.RunEffectRetryPlanCommit:
+			w.effectKey() // the engine's commit slot
+		case graph.RunEffectWriteQuestion:
+		}
+	}
+}
+
+// effectKey is the engine's effectKey over the World's run.
+func (w *World) effectKey() string {
+	if w.run.Chart == nil {
+		return ""
+	}
+	w.keyN++
+	w.keyUsed = true
+	return fmt.Sprintf("%d/%d", w.run.Chart.Pass, w.keyN)
 }
 
 // refreshTiers recomputes the start tier of every leaf that has not started
