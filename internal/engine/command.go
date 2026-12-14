@@ -124,7 +124,7 @@ func NextCommand() cli.Command {
 				fmt.Fprintf(stderr, "spindle next: %v\n", err)
 				return 1
 			}
-			return Reprint(ctx, root, ids, stdout)
+			return Reprint(ctx, root, ids, stdout, stderr)
 		}
 		return decide(ctx, "next", *asJSON, stdout, stderr, Next, false, func(root string, w io.Writer, d graph.Decision) {
 			WriteNext(w, d, nextFormat(root))

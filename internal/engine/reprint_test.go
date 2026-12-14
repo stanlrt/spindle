@@ -11,15 +11,24 @@ import (
 	"time"
 
 	"github.com/stanlrt/spindle/internal/flock"
-	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/state"
 )
 
 func (e *env) reprint(ids ...string) (string, int) {
 	e.t.Helper()
-	var b bytes.Buffer
-	code := Reprint(context.Background(), e.root, ids, &b)
-	return b.String(), code
+	out, errOut, code := e.reprintBoth(ids...)
+	if errOut != "" {
+		e.t.Errorf("reprint stderr: %s", errOut)
+	}
+	return out, code
+}
+
+// reprintBoth returns stdout, stderr and the exit code of Reprint.
+func (e *env) reprintBoth(ids ...string) (string, string, int) {
+	e.t.Helper()
+	var out, errb bytes.Buffer
+	code := Reprint(context.Background(), e.root, ids, &out, &errb)
+	return out.String(), errb.String(), code
 }
 
 func (e *env) stateBytes() []byte {
@@ -166,23 +175,7 @@ func TestReprintIgnoresHeldLockAndWritesNothing(t *testing.T) {
 	}
 }
 
-func TestReprintTemplatePerRoleMatchesGraph(t *testing.T) {
-	graphTemplates := map[model.Role]string{
-		model.RoleImplementer:      "implementer",
-		model.RoleFixer:            "fixer",
-		model.RolePlanReviewer:     "plan-reviewer",
-		model.RoleTaskReviewer:     "task-reviewer",
-		model.RoleFinalReviewer:    "final-reviewer",
-		model.RoleRefactorReviewer: "refactor-reviewer",
-		model.RolePlanConsultant:   "plan-consultant",
-		model.RoleController:       "",
-	}
-	for r, want := range graphTemplates {
-		if got := templateFor(r); got != want {
-			t.Errorf("%s: got %q want %q", r, got, want)
-		}
-	}
-
+func TestReprintTemplateFromGraph(t *testing.T) {
 	// The emitted plan review carries the same template.
 	e := newEnv(t)
 	path := e.write("plan.md", planText("feat", "demo", three("")...))
@@ -195,6 +188,52 @@ func TestReprintTemplatePerRoleMatchesGraph(t *testing.T) {
 	out, _ := e.reprint("plan-review")
 	if s.Template == "" || !strings.Contains(out, "template: "+s.Template+"\n") {
 		t.Errorf("graph template %q, reprint:\n%s", s.Template, out)
+	}
+
+	// A running implementer reprints the template spindle next emitted.
+	e = newEnv(t)
+	e.startPlan(three("")...)
+	impl := e.step(e.next(), "task-1/implement")
+	out, code := e.reprint("task-1/implement")
+	if code != 0 || impl.Template == "" || !strings.Contains(out, "\ntemplate: "+impl.Template+"\n") {
+		t.Errorf("code %d, emitted template %q, reprint:\n%s", code, impl.Template, out)
+	}
+}
+
+func TestReprintErrorsToStderr(t *testing.T) {
+	e := newEnv(t)
+	out, errOut, code := e.reprintBoth("plan-review")
+	if code != 1 {
+		t.Errorf("code %d", code)
+	}
+	if out != "" {
+		t.Errorf("stdout %q", out)
+	}
+	if !strings.Contains(errOut, "spindle next:") {
+		t.Errorf("stderr %q", errOut)
+	}
+}
+
+func TestReprintDispatchFacts(t *testing.T) {
+	e := newEnv(t)
+	e.startPlan(three("")...)
+	e.next()
+	st, _ := e.rs()
+	if err := st.Update(func(r *state.RunState) error {
+		rec := r.Steps["task-1/implement"]
+		rec.Effort, rec.Advisor, rec.Resume = "high", true, "a1"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out, code := e.reprint("task-1/implement")
+	if code != 0 {
+		t.Fatalf("code %d:\n%s", code, out)
+	}
+	for _, l := range []string{"\neffort: high\n", "\nadvisor: true\n", "\nresume: a1\n"} {
+		if !strings.Contains(out, l) {
+			t.Errorf("missing %q in:\n%s", l, out)
+		}
 	}
 }
 

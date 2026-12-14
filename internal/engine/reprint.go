@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/stanlrt/spindle/internal/graph"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/state"
 )
@@ -17,15 +18,16 @@ import (
 // a step Check lists as ready prints a pointer to spindle next (never its
 // prompt), a done or archived step prints its record, and an unknown id
 // prints so. It returns 1 when any id is unknown or the run cannot be read.
-func Reprint(ctx context.Context, root string, ids []string, w io.Writer) int {
+// Step output goes to w; errors go to stderr.
+func Reprint(ctx context.Context, root string, ids []string, w, stderr io.Writer) int {
 	store, err := state.Active(root)
 	if err != nil {
-		fmt.Fprintf(w, "spindle next: %v\n", err)
+		fmt.Fprintf(stderr, "spindle next: %v\n", err)
 		return 1
 	}
 	rs, err := store.Load()
 	if err != nil {
-		fmt.Fprintf(w, "spindle next: %v\n", err)
+		fmt.Fprintf(stderr, "spindle next: %v\n", err)
 		return 1
 	}
 	f := nextFormat(root)
@@ -39,7 +41,7 @@ func Reprint(ctx context.Context, root string, ids []string, w io.Writer) int {
 					ready[a.Step.ID] = true
 				}
 			} else {
-				fmt.Fprintf(w, "spindle next: check: %v\n", err)
+				fmt.Fprintf(stderr, "spindle next: check: %v\n", err)
 			}
 		}
 		return ready[id]
@@ -79,21 +81,13 @@ func Reprint(ctx context.Context, root string, ids []string, w io.Writer) int {
 	return code
 }
 
-// templateFor is the template the graph gives an agent role: the role with
-// underscores replaced by hyphens; the controller has none.
-func templateFor(r model.Role) string {
-	if r == model.RoleController {
-		return ""
-	}
-	return strings.ReplaceAll(string(r), "_", "-")
-}
-
 // recordStep rebuilds the printable step of a running record.
 func recordStep(store *state.Store, id string, rec *state.StepRecord) model.Step {
 	s := model.Step{ID: id, Kind: rec.Kind, Role: rec.Role, Task: rec.Task, Model: rec.Model,
-		Statuses: rec.Statuses, Deadline: rec.Deadline, Reason: rec.Reason}
+		Statuses: rec.Statuses, Deadline: rec.Deadline, Reason: rec.Reason,
+		Effort: rec.Effort, Advisor: rec.Advisor, Resume: rec.Resume}
 	if rec.Kind == model.StepKindAgent {
-		s.Template = templateFor(rec.Role)
+		s.Template = graph.TemplateFor(rec.Role)
 		s.Brief = store.BriefPath(id, rec.Attempt)
 		s.Report = rec.Report
 		if s.Report == "" && rec.Role != model.RoleController {
