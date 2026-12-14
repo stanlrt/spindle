@@ -91,6 +91,9 @@ type RunState struct {
 	// started from. The first leaf that declares the file starts its review
 	// base there; the entry goes when a leaf declaring the file commits.
 	PendingBases map[string]string `json:"pending_bases,omitempty"`
+	// StalePlanReview is true while the latest plan-review was archived as it
+	// ran (D2) and no plan-review has started since.
+	StalePlanReview bool `json:"stale_plan_review,omitempty"`
 	// Version counts successful Update calls. The engine compares it to
 	// detect changes made while it worked unlocked.
 	Version int64 `json:"version"`
@@ -135,6 +138,11 @@ type StepRecord struct {
 	// Accept is set on a finished human step whose answer file said
 	// accept = true.
 	Accept bool `json:"accept,omitempty"`
+	// Effort, Advisor and Resume are the dispatch facts the step was emitted
+	// with. Zero values are omitted, so an older state.json reads back unchanged.
+	Effort  string `json:"effort,omitempty"`
+	Advisor bool   `json:"advisor,omitempty"`
+	Resume  string `json:"resume,omitempty"`
 }
 
 // ItemState tracks one plan task through tiers, rounds and commit.

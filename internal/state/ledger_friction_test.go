@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -66,7 +67,36 @@ func TestLedgerFrictionPrintsOnlyFrictionEvents(t *testing.T) {
 }
 
 func TestLedgerFrictionWithRun(t *testing.T) {
-	frictionRepo(t, "20261213-093000-friction", frictionEvents)
+	testutil.GitEnv(t)
+	repoDir := t.TempDir()
+	if out, err := exec.Command("git", "-C", repoDir, "init", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	repo, err := gitx.Open(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := CreateRun(repo.Root, newRunState("20261213-093000-friction"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range frictionEvents {
+		if err := first.AppendLedger(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The second run becomes the current one, so --run must pick the first.
+	if _, err := NewRun(repo.Root, newRunState("20261213-100000-other")); err != nil {
+		t.Fatal(err)
+	}
+	active, err := Active(repo.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Base(active.Dir) != "20261213-100000-other" {
+		t.Fatalf("active run = %s, want the second run", active.Dir)
+	}
+	t.Chdir(repo.Root)
 
 	var out, errb bytes.Buffer
 	code := LedgerCommand().Run(context.Background(),

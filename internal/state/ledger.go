@@ -28,6 +28,8 @@ const (
 	KindConsultant = "consultant"
 	KindMinor      = "minor"
 	KindReplan     = "replan"
+	// KindReplanKept is the ledger event of a replan that kept the plan.
+	KindReplanKept = "replan-kept"
 	KindPlanDrift  = "plan-drift"
 	KindCommit     = "commit"
 	KindNote       = "note"
@@ -38,7 +40,7 @@ const (
 
 var ledgerKinds = []string{
 	KindEscalation, KindPromotion, KindConsultant, KindMinor,
-	KindReplan, KindPlanDrift, KindCommit, KindNote,
+	KindReplan, KindReplanKept, KindPlanDrift, KindCommit, KindNote,
 	KindQuestion, KindAnswer, KindFriction,
 }
 
@@ -185,12 +187,13 @@ func isKnownKind(k string) bool {
 	return false
 }
 
-// LedgerCommand is `spindle ledger [--md] [--run ID]`: the current run's
-// ledger, or the given run's, as JSON lines or as markdown.
+// LedgerCommand is `spindle ledger [--md] [--friction] [--run ID]`: the current
+// run's ledger, or the given run's, as JSON lines, as markdown, or as the
+// friction lines.
 func LedgerCommand() cli.Command {
 	return cli.Command{
 		Name:    "ledger",
-		Summary: "print the run ledger as JSON lines, or markdown with --md",
+		Summary: "print the run ledger as JSON lines, markdown with --md, or friction lines with --friction",
 		Run:     ledgerMain,
 	}
 }
@@ -252,7 +255,12 @@ func ledgerMain(_ context.Context, args []string, stdout, stderr io.Writer) int 
 			if ev.Kind != KindFriction {
 				continue
 			}
-			fmt.Fprintf(stdout, "%s %s: %s\n", ev.Time.UTC().Format(time.RFC3339), ev.Step, ev.Text)
+			ts := ev.Time.UTC().Format(time.RFC3339)
+			if ev.Step == "" {
+				fmt.Fprintf(stdout, "%s %s\n", ts, ev.Text)
+			} else {
+				fmt.Fprintf(stdout, "%s %s: %s\n", ts, ev.Step, ev.Text)
+			}
 		}
 		return 0
 	}

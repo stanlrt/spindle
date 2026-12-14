@@ -1045,8 +1045,8 @@ only `effort` or `escalate_to`.
 `[roles]`, `[artifacts]`, `[prices]`, `[commit]`, `[branch]`, `[commands]`,
 `[review]`, `[executor]` (except `pass_env`), `[integration]`, `[merge]`, `[[merge.gate]]`
 and `[status]` layer like every other key, so a repo file overrides the
-user file. `harness`, `[notify]`, `[machine] contain`, `[executor]
-pass_env`, `[processes]`, `[statusline] embedded` and
+user file. `harness`, `[notify]`, `[machine] contain`, `[machine] max_writers`,
+`[executor] pass_env`, `[processes]`, `[statusline] embedded` and
 `[[statusline.wrapped]]` are read only from
 the built-in defaults and the user file (and `SPINDLE_WEBHOOK_URL`); a repo
 file that sets them is a config error.
