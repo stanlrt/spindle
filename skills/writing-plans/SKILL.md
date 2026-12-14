@@ -7,11 +7,11 @@ description: Use when a change needs more than one task, or spindle sends a quic
 
 ## Paths
 
-Run `spindle new <type> <slug>`. Write the plan to the plan path it prints. Never pick a path.
+Run `spindle new <type> <slug>`. Write the plan to the path it prints. Never pick a path.
 
 ## Preamble
 
-Before the first task heading, write:
+Before the first task, write:
 
 - `**Spec:**` pointer.
 - `**Goal:**` one line.
@@ -21,12 +21,13 @@ Before the first task heading, write:
 ## Tasks
 
 - Top-level task: `## Task N: <title>`. Child: `### Task N.M: <title>`. Depth at most 3.
-- Every task, parent or leaf, has exactly one `spindle-task` block. Its `id` equals the heading number.
+- Every task, parent or leaf, has exactly one `spindle-task` block whose `id` equals the heading number.
 - Leaf keys: `files` (repo-relative paths), `produces`, `consumes` (symbols), `test` (scoped command), `risk` (`[]` for none).
 - Parent keys: `integration_test` only.
 - Siblings own disjoint files. Keep each leaf to one module.
+- Leaves sharing a Go package keep it compiling at each commit; a rename needs an alias in the producer or an order edge.
 
-Example, in a four-backtick fence so the inner fences stay literal:
+Example (four-backtick fence):
 
 ````markdown
 # Config loader
@@ -67,7 +68,7 @@ risk = []
 
 ## Risk tags
 
-Set `risk` on every leaf. Use a tag only when its test holds:
+Set `risk` on every leaf. Tag only when its test holds:
 
 - `concurrency`: two threads, processes or agents touch the same state, lock or file.
 - `process-control`: the task starts, signals, waits for or kills processes.
@@ -80,14 +81,14 @@ Set `risk` on every leaf. Use a tag only when its test holds:
 
 - Record decisions (files, signatures, values, behaviour) and the tests that pin them.
 - Code only for algorithms that signatures, values and tests do not fix.
-- The implementer sees only the title, `**Goal:**` line and its task section: repeat needed constraints and signatures. No "see Task N" or TBD.
-- Add one `Review Focus:` line with at most 5 edge cases. Each one needs a test.
+- The implementer sees only the title, `**Goal:**` line and task section: repeat needed constraints and signatures. No "see Task N" or TBD.
+- Add one `Review Focus:` line: at most 5 edge cases, each with a test.
 - No commit steps. The engine commits.
 
 ## Splitting
 
-Split a node only when `spindle plan check` reports a leaf size problem. Never split as much as possible. A plan much longer than its spec is a warning: cut code first.
+Split a node only when `spindle plan check` reports a leaf size problem. A plan much longer than its spec is a warning: cut code first.
 
 ## Finish
 
-Map each spec requirement to a task. Run `spindle plan check <plan>` until it prints `ok`. Then run `spindle start <plan>` and follow the `spindle` skill (the loop). Do not stop for plan approval.
+Map each spec requirement to a task. Run `spindle plan check <plan>` until it prints `ok`. Then run `spindle start <plan>` and follow the `spindle` skill. Do not stop for plan approval.
