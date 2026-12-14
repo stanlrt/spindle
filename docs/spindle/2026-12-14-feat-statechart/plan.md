@@ -637,11 +637,11 @@ id = "4.5"
 files = ["internal/graph/runfinal.go", "internal/graph/runfinal_test.go", "internal/state/chart.go"]
 produces = ["graph.finalRegion"]
 consumes = ["graph.checkActivity", "state.RunState.Findings"]
-test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph -run "TestFinalRegion|TestConvergence|TestFindings" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/graph'
+test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph ./internal/state -run "TestFinalRegion|TestConvergence|TestFindings|TestChartState" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/graph'
 risk = ["cross-module-invariant"]
 ```
 
-spindle run --step task-4.5/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph -run "TestFinalRegion|TestConvergence|TestFindings" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/graph'
+spindle run --step task-4.5/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph ./internal/state -run "TestFinalRegion|TestConvergence|TestFindings|TestChartState" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/graph'
 
 ### Task 4.6: Escalation, gates and finishing (F39, F42, F44, D17)
 
