@@ -969,6 +969,28 @@ risk = []
 
 spindle run --step task-7.4/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestStalePlanReviewClearedByNewReview|TestW1b|TestEngineProperty" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/engine'
 
+### Task 7.5: Wire dispatch facts into the pass and `check` (F47, D20)
+
+Constraints: spec `docs/specs/2026-12-15-dogfood-designs.md` S17, S2.3. Task 5.6 built `readDispatch` and `dispatchBlocks` but no leaf owned the call sites (`engine.go` belongs to 5.2, `command.go` had no owner). Read `.spindle/runs/20261214-024710-statechart/reports/task-5.6__implement.md` ("Wiring" lines 31-32). Goldens do not change. Start long commands only with the run line at the end and wait with `spindle wait`.
+
+Decisions:
+- `internal/engine/engine.go` `runPass`: call `p.readDispatch()` right after the `p.rs.Finished` early return and before `p.recoverChart()` (the first `facts()` call); a locked pass persists it at the existing `p.save()`.
+- `dispatchBlocks` never runs in `Check()`: `wait`, `reprint` and check-ask use `Check()` and must never count a block. Add an unexported `Options.dispatchBlock bool`; at the end of `runPass`, `if !mark && o.dispatchBlock { d.Undispatched = p.dispatchBlocks(&d) }`.
+- `internal/engine/command.go`: `CheckCommand` sets `dispatchBlock` and passes `d.Undispatched` to `WriteCheck`; `decide` exits 2 when `exitReady && (len(d.Ready) > 0 || len(d.Undispatched) > 0)`.
+Tests (`internal/engine/dispatch_wire_test.go`, new): `TestDispatchWireCheckExits2` (an issued step with no dispatch fact under a registered harness makes `check` exit 2 and print the dispatch line between the ids and `run spindle next`), `TestDispatchWireWaitNeverCounts` (`wait`'s and `Check()`'s evaluation never write a `.blocks` file), `TestDispatchWirePassReadsFact` (a dispatch fact sets `Dispatched` in the next locked pass). `TestCheckWritesNothing` and the goldens stay green.
+Review Focus: no read-only command increments a block counter; exit 2 only from `check`.
+
+```spindle-task
+id = "7.5"
+files = ["internal/engine/engine.go", "internal/engine/command.go", "internal/engine/dispatch_wire_test.go"]
+produces = ["engine.dispatchWired"]
+consumes = ["engine.readDispatch"]
+test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestDispatchWire|TestCheckWritesNothing|TestDispatch|TestQuickRunGolden|TestPlanRunGolden" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/engine'
+risk = ["cross-module-invariant"]
+```
+
+spindle run --step task-7.5/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestDispatchWire|TestCheckWritesNothing|TestDispatch|TestQuickRunGolden|TestPlanRunGolden" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/engine'
+
 ## Task 6: Done path, differential fuzz, cleanup
 
 ```spindle-task
