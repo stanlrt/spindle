@@ -654,12 +654,13 @@ Decisions (new `internal/graph/runfinish.go`):
 - `finishing`: entry sets `Chart.GatesHead = Input.Head` and logs the phase. Rows: not abandoning and a final review not current → `final.reviewing`, and the re-review's `Action.Base = Chart.GatesHead` (F44; the engine builds the first-parent, remerge package from it, 6.1); not abandoning and a gate not current → `gates`; `ready ⇄ dirty` on `DirtyPaths`; `dirty` exit archives `human/stuck` and logs `stuck cleared` (G66, G69). Activities: `ready` emits `finish` (merged, abandoned); `dirty` emits `human/stuck` with today's dirty-paths text; `abandon` emits `finish` with `abandoned` only.
 - `step-done(finish)` → `finished`.
 - `main.gates` and `main.finishing` entry and exit, and `main.finished` entry, return the `KindPhase` ledger effect and set `Chart.Entered`, with the helper of 4.2.
+- runmain.go (added by replan): the `main.executing` -> `main.final.reviewing` guard `mngTopDone` does not hold in a pass whose effects contain a `RunEffectAdoptPlan` (it checks topDone against `c.adoptingPlan()`), so a leaf adopted during final, gates or finishing goes back to executing and stays there.
 Tests (`runfinish_test.go`, on a test chart composed from the regions of 4.1-4.5): `TestEscalationWritesQuestion`, `TestEscalationGateCauseOffersAbandon`, `TestEscalationWaveAction`, `TestEscalationStopAccepts`, `TestEscalationAcceptWithoutActionIsStop`, `TestEscalationOldRecordEmptyIsWave`, `TestGatesRegionCeiling`, `TestGatesRegionStaleReviewGoesBack`, `TestFinishRegionPostGateBase`, `TestFinishRegionStaleGateGoesBack`, `TestFinishRegionDirtyClears`, `TestFinishRegionAbandonOnly`, `TestFinishRegionNewLeafBackToExecuting`.
 Review Focus: `stop` with pending waves commits first; `Base` only after the gates passed once; the abandon path never re-reviews.
 
 ```spindle-task
 id = "4.6"
-files = ["internal/graph/runfinish.go", "internal/graph/runfinish_test.go"]
+files = ["internal/graph/runfinish.go", "internal/graph/runfinish_test.go", "internal/graph/runmain.go"]
 produces = ["graph.finishRegion"]
 consumes = ["graph.finalRegion", "state.KindAccepted", "graph.FixWavesActions"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph -run "TestEscalation|TestGatesRegion|TestFinishRegion" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/graph'
