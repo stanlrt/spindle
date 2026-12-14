@@ -1,12 +1,6 @@
-STEP final/refactor
-kind: agent
-role: refactor_reviewer
-model: opus
-advisor: false
-resume: -
-template: refactor-reviewer
-brief: <root>/.spindle/runs/20261213-000000-stall/briefs/final__refactor__a2.md
-report: <root>/.spindle/runs/20261213-000000-stall/reports/final__refactor__a2.md
-deadline: 2026-12-13T12:30:00Z
-done: spindle done final/refactor --agent-id <id> --input-tokens <n> --output-tokens <n>
-statuses: pass pass-minor fail
+STEP gate/lint
+kind: command
+run: spindle run --step gate/lint -- sh -c 'true'
+workers: 4
+done: automatic: the engine records the result when the job ends
+statuses: pass fail

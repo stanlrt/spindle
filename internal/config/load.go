@@ -429,6 +429,14 @@ func (ld *loader) apply(idx int, name string, l *layer, md *toml.MetaData) error
 		}
 	}
 	pick(md, &c.Review.InstructionFiles, l.Review.InstructionFiles, "review", "instruction_files")
+	if md.IsDefined("review", "plan") {
+		switch l.Review.Plan {
+		case PlanReviewAlways, PlanReviewInitial, PlanReviewNever:
+		default:
+			return fmt.Errorf("review.plan must be %s, %s or %s, got %q", PlanReviewAlways, PlanReviewInitial, PlanReviewNever, l.Review.Plan)
+		}
+	}
+	pick(md, &c.Review.Plan, l.Review.Plan, "review", "plan")
 
 	pick(md, &c.Commit.Trailers, l.Commit.Trailers, "commit", "trailers")
 	if md.IsDefined("commit", "subject") {

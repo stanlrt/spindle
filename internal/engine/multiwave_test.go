@@ -18,22 +18,39 @@ import (
 
 const finalFail = "status = \"fail\"\n\n[[finding]]\nseverity = \"important\"\npath = \"a.txt\"\nsummary = \"bad\"\n"
 
-// finalReviews records both final reviews from stage at onward: review with
-// body, refactor passing. It returns the next free stage.
+// finalReviews records the ready final reviews from stage at onward: review
+// with body, and refactor passing when it is ready. A refactor that passed
+// is not issued again after a done wave (R11). It returns the next free
+// stage.
 func (e *env) finalReviews(at int, body string) int {
 	e.t.Helper()
 	d, err := Next(context.Background(), e.root, stageAt(at))
 	if err != nil {
 		e.t.Fatal(err)
 	}
+	ids := []string{"final/review"}
 	e.reportFor(e.step(d, "final/review"), body)
-	e.reportFor(e.step(d, "final/refactor"), reviewPass)
-	for i, id := range []string{"final/review", "final/refactor"} {
+	if slices.Contains(e.ids(d), "final/refactor") {
+		e.reportFor(e.step(d, "final/refactor"), reviewPass)
+		ids = append(ids, "final/refactor")
+	}
+	for i, id := range ids {
 		if err := Done(context.Background(), e.root, id, "", DoneOpts{}, stageAt(at+1+i)); err != nil {
 			e.t.Fatal(err)
 		}
 	}
 	return at + 3
+}
+
+// refactorAttempts returns the attempt number of the live final/refactor
+// record, 0 when there is none.
+func (e *env) refactorAttempts() int {
+	e.t.Helper()
+	_, rs := e.rs()
+	if r := rs.Steps["final/refactor"]; r != nil {
+		return r.Attempt
+	}
+	return 0
 }
 
 // fixWave runs the ready fix wave id at stage at: it writes rel and reports
@@ -87,6 +104,10 @@ func TestFinalCommitHoldsEveryFailedWave(t *testing.T) {
 	at = e.finalReviews(at, finalFail)
 	at = e.fixWave(at, "final/fix-2", "b.txt", "fix2\n", writerDone)
 	at = e.finalReviews(at, reviewPass)
+	// The refactor passed in attempt 1: no done wave issues it again (R11).
+	if n := e.refactorAttempts(); n != 1 {
+		t.Errorf("final/refactor attempt %d, want 1", n)
+	}
 	e.assertCommitted(at, "a.txt\nb.txt")
 	if n := strings.Count(e.git("log", "--format=%B"), "Spindle-Wave: "); n != 1 {
 		t.Errorf("%d wave commits, want 1", n)
@@ -98,6 +119,10 @@ func TestFinalCommitHoldsBlockedWaveWrites(t *testing.T) {
 	at := e.finalReviews(1, finalFail)
 	at = e.fixWave(at, "final/fix-1", "a.txt", "partial\n", "status = \"blocked-context\"\n")
 	at = e.finalReviews(at, reviewPass)
+	// A blocked wave keeps today's re-review: the refactor runs again.
+	if n := e.refactorAttempts(); n != 2 {
+		t.Errorf("final/refactor attempt %d, want 2", n)
+	}
 	e.assertCommitted(at, "a.txt")
 }
 
@@ -138,6 +163,10 @@ func TestSecondFinalCommitHoldsOnlyNewWave(t *testing.T) {
 	e.gateResult(at+1, model.StatusFail)
 	at = e.fixWave(at+2, "final/fix-2", "b.txt", "fix2\n", writerDone)
 	at = e.finalReviews(at, reviewPass)
+	// Both waves ended done and the refactor passed in attempt 1 (R11).
+	if n := e.refactorAttempts(); n != 1 {
+		t.Errorf("final/refactor attempt %d, want 1", n)
+	}
 	e.assertCommitted(at, "b.txt")
 	if n := waveCommits(e); n != 2 {
 		t.Errorf("%d wave commits, want 2", n)
@@ -152,6 +181,9 @@ func TestRetriedBlockedWaveCommitsAgain(t *testing.T) {
 	at := e.finalReviews(1, finalFail)
 	at = e.fixWave(at, "final/fix-1", "a.txt", "partial\n", "status = \"blocked-context\"\n")
 	at = e.finalReviews(at, reviewPass)
+	if n := e.refactorAttempts(); n != 2 {
+		t.Errorf("final/refactor attempt %d after the blocked wave, want 2", n)
+	}
 	d := e.assertCommitted(at, "a.txt")
 	e.step(d, "gate/lint")
 	e.gateResult(at+1, model.StatusFail)
@@ -179,6 +211,11 @@ func TestRetriedBlockedWaveCommitsAgain(t *testing.T) {
 	}
 	at = e.fixWave(at+5, "final/fix-1", "b.txt", "retry\n", writerDone)
 	at = e.finalReviews(at, reviewPass)
+	// The retry ended done after the refactor's second attempt passed: the
+	// refactor is not issued a third time (R11).
+	if n := e.refactorAttempts(); n != 2 {
+		t.Errorf("final/refactor attempt %d after the retried wave, want 2", n)
+	}
 	e.assertCommitted(at, "b.txt")
 	if n := waveCommits(e); n != 2 {
 		t.Errorf("%d wave commits, want 2", n)

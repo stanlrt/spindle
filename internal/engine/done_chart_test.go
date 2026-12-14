@@ -128,7 +128,7 @@ func TestDoneChartFixedProposedAdopted(t *testing.T) {
 	if _, err := os.Stat(filepath.Dir(proposed)); err != nil {
 		t.Errorf("proposed plan dir: %v", err)
 	}
-	text := planText("feat", "demo", three("")...) + "\nA note the reviewer added.\n"
+	text := planText("feat", "demo", three("")...) + "\n#### A note the reviewer added.\n"
 	if err := os.WriteFile(proposed, []byte(text), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -419,7 +419,7 @@ func TestDoneChartNewEpisodeFreshProposedPath(t *testing.T) {
 	e, s, path := planReviewRunning(t)
 	st, rs := e.rs()
 	first := st.ProposedPlanPath(graph.PlanReviewStep, rs.Steps[graph.PlanReviewStep].Attempt)
-	fixed := planText("feat", "demo", three("")...) + "\nA note the reviewer added.\n"
+	fixed := planText("feat", "demo", three("")...) + "\n#### A note the reviewer added.\n"
 	if err := os.WriteFile(first, []byte(fixed), 0o644); err != nil {
 		t.Fatal(err)
 	}

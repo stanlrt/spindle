@@ -205,7 +205,7 @@ check. "Gates ran on old code" cannot happen by construction.
 
 - Long commands run through `spindle run`, never as bare background shells.
 - The engine stops jobs only by recorded PID; it never pattern-kills.
-- A job whose tree SHA went stale appears in `next` as "stop job N (stale)".
+- A job whose tree SHA went stale is stopped by the engine in its locked pass, with a ledger note that names the job and the reason; no `job-<id>/stop` control step appears in `next`.
 - Admission: the engine on each host decides only whether a heavy command
   starts now, from measured facts: CPU and memory pressure (PSI where
   available, else load and free memory, within a container's memory

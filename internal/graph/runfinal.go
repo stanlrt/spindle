@@ -361,11 +361,38 @@ func (c *runCtx) waveStartedAndGone() bool {
 	return started
 }
 
+// waveBase returns the re-review base of final review id after done fix
+// waves: the base tree of the earliest done live wave that ended after the
+// review's own last record, so the package holds every wave the review has
+// not seen (R11). It is "" when the review has no record, no done wave ended
+// after it, or a wave ended lost or blocked after it (that re-review keeps
+// the whole branch).
+func (c *runCtx) waveBase(id string) string {
+	r := c.rec(id)
+	if r == nil || c.notDoneWaveAfter(r.Ended) {
+		return ""
+	}
+	var first *state.StepRecord
+	for k, fix := range c.in.Run.Steps {
+		if state.Archived(k) || !IsFinalFix(k) || !fixDone(fix) || !fix.Ended.After(r.Ended) {
+			continue
+		}
+		if first == nil || fix.Ended.Before(first.Ended) {
+			first = fix
+		}
+	}
+	if first == nil {
+		return ""
+	}
+	return first.BaseTree
+}
+
 // The activities of main.final (S17.2).
 var (
 	// fnaActReviewing emits each final review that is not current, with the
-	// reports that hold an open minor as inputs and the
-	// re-review base once the gates passed.
+	// reports that hold an open minor as inputs and the re-review base: the
+	// gates head once the gates passed, else the base tree of the first done
+	// wave since the review's own last record.
 	fnaActReviewing = runAction{Name: "every final review that is not current", Fn: func(c *runCtx) {
 		if !c.mainActive() {
 			return
@@ -385,9 +412,14 @@ var (
 			}
 			// A review emitted once the gates passed carries the commit they
 			// passed on as its base: GatesHead is set only then, so
-			// the first final reviews never get a base.
+			// the first final reviews never get a base. Else a re-review
+			// after done fix waves carries the tree the first wave it has
+			// not seen started on, so it reads those waves' edits only
+			// (R11): final waves are not committed before their re-review.
 			if c.chart != nil && c.chart.GatesHead != "" {
 				a.Base = c.chart.GatesHead
+			} else {
+				a.Base = c.waveBase(id)
 			}
 			c.emit(a)
 		}

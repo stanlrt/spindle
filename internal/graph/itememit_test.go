@@ -154,6 +154,21 @@ func TestWriterActivityPhases(t *testing.T) {
 			reviewed(in, state.ItemState{Rounds: 2, FailedAtTier: 1, LastWriter: "ag1"})
 		}, ready: []string{"task-1/fix-2"}, after: PhaseFixing,
 			step: &want{role: model.RoleFixer, model: "haiku", resume: "ag1", inputN: true, statuses: writer}},
+		{name: "resumed fix prints the writer's model", phase: PhaseFixing, resume: true, mutate: func(in *Input) {
+			reviewed(in, state.ItemState{Rounds: 1, FailedAtTier: 1, LastWriter: "ag1"})
+			in.Run.Steps["task-1/implement"].AgentID, in.Run.Steps["task-1/implement"].Model = "ag1", "opus"
+		}, ready: []string{"task-1/fix-1"}, after: PhaseFixing,
+			step: &want{role: model.RoleFixer, model: "opus", resume: "ag1", inputN: true, statuses: writer}},
+		{name: "resumed fix with no matching writer record keeps the rung model", phase: PhaseFixing, resume: true, mutate: func(in *Input) {
+			reviewed(in, state.ItemState{Rounds: 1, FailedAtTier: 1, LastWriter: "ag1"})
+			in.Run.Steps["task-1/implement"].AgentID, in.Run.Steps["task-1/implement"].Model = "ag2", "opus"
+		}, ready: []string{"task-1/fix-1"}, after: PhaseFixing,
+			step: &want{role: model.RoleFixer, model: "haiku", resume: "ag1", inputN: true, statuses: writer}},
+		{name: "fresh fix ignores the writer's model", phase: PhaseFixing, resume: true, mutate: func(in *Input) {
+			reviewed(in, state.ItemState{Rounds: 3, FailedAtTier: 1, LastWriter: "ag1"})
+			in.Run.Steps["task-1/implement"].AgentID, in.Run.Steps["task-1/implement"].Model = "ag1", "opus"
+		}, ready: []string{"task-1/fix-3"}, after: PhaseFixing,
+			step: &want{role: model.RoleFixer, model: "haiku", inputN: true, statuses: writer}},
 		{name: "round 3 is fresh", phase: PhaseFixing, resume: true, mutate: func(in *Input) {
 			reviewed(in, state.ItemState{Rounds: 3, FailedAtTier: 1, LastWriter: "ag1"})
 		}, ready: []string{"task-1/fix-3"}, after: PhaseFixing,

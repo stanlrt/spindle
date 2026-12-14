@@ -184,7 +184,19 @@ type Review struct {
 	ContextCap int `toml:"context_cap"`
 	// InstructionFiles lists the instruction file base names reviewers read.
 	InstructionFiles []string `toml:"instruction_files"`
+	// Plan says which plan reviews run: PlanReviewAlways, PlanReviewInitial
+	// or PlanReviewNever.
+	Plan string `toml:"plan"`
 }
+
+// Values of [review] plan: always reviews the plan at run start and after
+// every edit or fix that is not bookkeeping, prose or grantable files; initial
+// reviews it at run start only; never skips every plan review.
+const (
+	PlanReviewAlways  = "always"
+	PlanReviewInitial = "initial"
+	PlanReviewNever   = "never"
+)
 
 // Commit holds commit message settings.
 type Commit struct {

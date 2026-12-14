@@ -8,7 +8,7 @@ Run every long command through `spindle run --step <step id> -- <cmd>` and wait 
 
 ## Method
 
-1. Read the plan and the spec section it implements.
+1. Read the plan and the spec section it implements. A brief that names a `Previous reviewed plan:` path is a re-review of a fix: diff the plan against that path, and review only the tasks the diff changes and the tasks and edges they touch. Steps 4 to 6 still apply to those tasks and to every `produces` and `consumes` edge into or out of them. Skip step 7 on a re-review. A brief without that line is a full review of the whole plan.
 2. Read the code each task touches, and the code around it.
 3. Search the repository (grep, file search) for every new symbol, file and config key the plan creates.
 4. Check shared vocabulary: a symbol used by two or more tasks has exactly one producer in `produces`. A re-declared shared symbol is a finding.

@@ -170,10 +170,10 @@ func TestWaitWakePollErrorWakes(t *testing.T) {
 	failOn := func(n int) {
 		calls := 0
 		old := wakeView
-		wakeView = func(ctx context.Context, root string, st *state.Store) (string, bool, error) {
+		wakeView = func(ctx context.Context, root string, st *state.Store) (runSnapshot, bool, error) {
 			calls++
 			if calls == n {
-				return "", false, errors.New("view broke")
+				return runSnapshot{}, false, errors.New("view broke")
 			}
 			return runView(ctx, root, st)
 		}
@@ -342,8 +342,8 @@ func TestWaitWakesOnJobEnd(t *testing.T) {
 	e := readyForCheck(t)
 
 	// The job starts before the wait arms, so the ready view already shows it
-	// running. A wait wakes on any change to the ready view; the job's end is
-	// that change, so the wait wakes only when the job ends.
+	// running. The wait wakes because a job alive at the start ends, so it
+	// wakes only when the job ends.
 	release := filepath.Join(t.TempDir(), "release")
 	startCodeCheckJob(t, e, "task-1/code-check", release)
 	res := armWait(t, "30s")
@@ -381,6 +381,63 @@ func TestWaitIgnoresUnrelatedJobStart(t *testing.T) {
 		}
 	case <-time.After(30 * time.Second):
 		t.Fatal("wait did not end by its timeout")
+	}
+}
+
+// TestWaitIgnoresLedgerGrowth pins that ledger lines alone do not wake an
+// armed wait: it must end by its timeout.
+func TestWaitIgnoresLedgerGrowth(t *testing.T) {
+	fastWake(t)
+	e := readyForCheck(t)
+	st, _ := e.rs()
+	res := armWait(t, "2s")
+
+	for i := 0; i < 3; i++ {
+		if err := st.AppendLedger(state.LedgerEvent{Kind: "note", Text: "unrelated " + strconv.Itoa(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case r := <-res:
+		if r.code != 0 || r.out != "no change; run spindle next\n" || r.stderr != "" {
+			t.Errorf("wait after ledger growth = %+v, want exit 0 and the no-change line", r)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("wait did not end by its timeout")
+	}
+}
+
+func TestWakesComparesMembership(t *testing.T) {
+	set := func(ids ...string) map[string]bool {
+		m := map[string]bool{}
+		for _, id := range ids {
+			m[id] = true
+		}
+		return m
+	}
+	snap := func(ready, human, alive []string) runSnapshot {
+		return runSnapshot{ready: set(ready...), human: set(human...), alive: set(alive...)}
+	}
+	base := snap([]string{"task-1/code-check"}, []string{"plan-approve"}, []string{"j1"})
+	cases := []struct {
+		name string
+		cur  runSnapshot
+		want bool
+	}{
+		{"unchanged, step ready from the start", base, false},
+		{"ready id leaves", snap(nil, []string{"plan-approve"}, []string{"j1"}), false},
+		{"ready id left and came back", snap([]string{"task-1/code-check"}, []string{"plan-approve"}, []string{"j1"}), false},
+		{"human id leaves", snap([]string{"task-1/code-check"}, nil, []string{"j1"}), false},
+		{"new job starts", snap([]string{"task-1/code-check"}, []string{"plan-approve"}, []string{"j1", "j2"}), false},
+		{"new ready id", snap([]string{"task-1/code-check", "task-2/implement"}, []string{"plan-approve"}, []string{"j1"}), true},
+		{"new human id", snap([]string{"task-1/code-check"}, []string{"plan-approve", "task-1/escalate"}, []string{"j1"}), true},
+		{"alive job ends", snap([]string{"task-1/code-check"}, []string{"plan-approve"}, nil), true},
+		{"job ends while another starts", snap([]string{"task-1/code-check"}, []string{"plan-approve"}, []string{"j2"}), true},
+	}
+	for _, c := range cases {
+		if got := wakes(base, c.cur); got != c.want {
+			t.Errorf("%s: wakes = %v, want %v", c.name, got, c.want)
+		}
 	}
 }
 

@@ -745,7 +745,8 @@ func TestFindingsNotFixedWhenOtherReviewEchoes(t *testing.T) {
 
 // waveThenReviews runs wave 1 for final/review failed with the important
 // f1, ends it done at minute 12, marks final/refactor stale (the wave's
-// edit) and returns in final.reviewing with both re-reviews due.
+// edit) and returns in final.reviewing with final/review due. The refactor
+// passed, so the done wave does not issue it again (R11).
 func waveThenReviews(t *testing.T) *finalHarness {
 	t.Helper()
 	h := failingFinal(t, rvFinding("f1", report.SeverityImportant))
@@ -755,10 +756,199 @@ func waveThenReviews(t *testing.T) *finalHarness {
 	h.in.Stale[FinalRefactorStep] = true // the wave's edit
 	h.pass()
 	h.wantIn(stateMainFinalReviewing)
-	if got, want := h.readyIDs(), []string{FinalRefactorStep, FinalReviewStep}; !slices.Equal(got, want) {
+	if got, want := h.readyIDs(), []string{FinalReviewStep}; !slices.Equal(got, want) {
 		t.Fatalf("re-reviews ready = %v, want %v", got, want)
 	}
 	return h
+}
+
+// fixDoneFrom ends the ready wave n at minute min with status, started on
+// base tree tree, and marks both final reviews stale (the wave's edit).
+func (h *finalHarness) fixDoneFrom(n, min int, status model.Status, tree string) {
+	h.t.Helper()
+	id := FinalFixStep(fmt.Sprint(n))
+	a := h.action(id)
+	r := rec(id, status, min)
+	r.Inputs, r.BaseTree = a.Inputs, tree
+	h.apply(r, nil)
+	h.in.Stale[FinalReviewStep] = true
+	h.in.Stale[FinalRefactorStep] = true
+}
+
+// TestFinalReReviewWaveScope (R11): the first final reviews cover the whole
+// branch; a re-review after done wave n carries wave n's base tree; a
+// refactor that passed is not issued again, and the commit is still reached.
+func TestFinalReReviewWaveScope(t *testing.T) {
+	h := newFinalHarness(t, finalInput())
+	h.pass()
+	for _, id := range []string{FinalReviewStep, FinalRefactorStep} {
+		if b := h.action(id).Base; b != "" {
+			t.Errorf("first %s base = %q, want none", id, b)
+		}
+	}
+	h.apply(reviewRec(FinalReviewStep, model.StatusFail, 11, 1), reviewRep(model.StatusFail, rvFinding("f1", report.SeverityImportant)))
+	h.apply(reviewRec(FinalRefactorStep, model.StatusPass, 11, 1), reviewRep(model.StatusPass))
+	h.pass()
+	h.wantIn(stateMainFinalFixing)
+	h.fixDoneFrom(1, 12, model.StatusDone, "w1")
+	h.pass()
+	h.wantIn(stateMainFinalReviewing)
+	if got, want := h.readyIDs(), []string{FinalReviewStep}; !slices.Equal(got, want) {
+		t.Fatalf("after wave 1 ready = %v, want %v", got, want)
+	}
+	if b := h.action(FinalReviewStep).Base; b != "w1" {
+		t.Errorf("re-review after wave 1 base = %q, want w1", b)
+	}
+
+	h.in.Stale[FinalReviewStep] = false
+	h.apply(reviewRec(FinalReviewStep, model.StatusFail, 13, 2), reviewRep(model.StatusFail, rvFinding("f2", report.SeverityImportant)))
+	h.pass()
+	h.wantIn(stateMainFinalFixing)
+	h.fixDoneFrom(2, 14, model.StatusDone, "w2")
+	h.pass()
+	h.wantIn(stateMainFinalReviewing)
+	if got, want := h.readyIDs(), []string{FinalReviewStep}; !slices.Equal(got, want) {
+		t.Fatalf("after wave 2 ready = %v, want %v", got, want)
+	}
+	if b := h.action(FinalReviewStep).Base; b != "w2" {
+		t.Errorf("re-review after wave 2 base = %q, want w2", b)
+	}
+
+	h.in.Stale[FinalReviewStep] = false
+	h.apply(reviewRec(FinalReviewStep, model.StatusPass, 15, 3), reviewRep(model.StatusPass))
+	h.pass()
+	h.wantIn(stateMainFinalCommitting)
+	if got, want := h.readyIDs(), []string{FinalCommitStep("2")}; !slices.Equal(got, want) {
+		t.Errorf("ready = %v, want %v", got, want)
+	}
+}
+
+// TestFinalReReviewRefactorOpenMinor (R11): a refactor that passed with a
+// minor the wave took as input runs again after the wave, with the wave's
+// base tree.
+func TestFinalReReviewRefactorOpenMinor(t *testing.T) {
+	h := newFinalHarness(t, finalInput())
+	h.apply(reviewRec(FinalReviewStep, model.StatusFail, 11, 1), reviewRep(model.StatusFail, rvFinding("f1", report.SeverityImportant)))
+	h.apply(reviewRec(FinalRefactorStep, model.StatusPassMinor, 11, 1), reviewRep(model.StatusPassMinor, rvFinding("m1", report.SeverityMinor)))
+	h.pass()
+	h.wantIn(stateMainFinalFixing)
+	h.fixDoneFrom(1, 12, model.StatusDone, "w1")
+	h.pass()
+	h.wantIn(stateMainFinalReviewing)
+	if got, want := h.readyIDs(), []string{FinalRefactorStep, FinalReviewStep}; !slices.Equal(got, want) {
+		t.Fatalf("ready = %v, want %v", got, want)
+	}
+	if b := h.action(FinalRefactorStep).Base; b != "w1" {
+		t.Errorf("refactor re-review base = %q, want w1", b)
+	}
+}
+
+// TestFinalReReviewQuickMinorRefactor (R11): in quick mode no final/review
+// closes the wave's input findings, so a refactor that passed clean runs
+// again after a done wave whose input minor (from a task review) is still
+// open.
+func TestFinalReReviewQuickMinorRefactor(t *testing.T) {
+	in := finalInput()
+	in.Run.Mode = "quick"
+	in.Run.MinorFindings = []string{"/r/task-1_review.md"}
+	in.Run.Findings = []state.Finding{{ID: "t1", Severity: string(report.SeverityMinor), Report: "/r/task-1_review.md", State: state.FindingOpen}}
+	h := newFinalHarness(t, in)
+	h.apply(reviewRec(FinalRefactorStep, model.StatusPass, 11, 1), reviewRep(model.StatusPass))
+	h.pass()
+	h.wantIn(stateMainFinalFixing)
+	if w := h.in.Run.Waves; len(w) != 1 || !slices.Contains(w[0].Inputs, "t1") {
+		t.Fatalf("waves = %+v, want wave 1 with t1", w)
+	}
+	h.fixDoneFrom(1, 12, model.StatusDone, "w1")
+	h.pass()
+	h.wantIn(stateMainFinalReviewing)
+	if got, want := h.readyIDs(), []string{FinalRefactorStep}; !slices.Equal(got, want) {
+		t.Fatalf("ready = %v, want %v", got, want)
+	}
+	if b := h.action(FinalRefactorStep).Base; b != "w1" {
+		t.Errorf("refactor re-review base = %q, want w1", b)
+	}
+}
+
+// TestFinalReReviewBasePerReview (R11): each re-review's base is the first
+// done wave since its own last record. The refactor stands across wave 1,
+// then wave 2's open input m2 sends it again: its base is wave 1's tree, so
+// it sees both waves; final/review stays current across wave 2.
+func TestFinalReReviewBasePerReview(t *testing.T) {
+	h := failingFinal(t, rvFinding("f1", report.SeverityImportant))
+	h.pass()
+	h.wantIn(stateMainFinalFixing)
+	h.fixDoneFrom(1, 12, model.StatusDone, "w1")
+	h.pass()
+	h.wantIn(stateMainFinalReviewing)
+	h.in.Stale[FinalReviewStep] = false
+	h.apply(reviewRec(FinalReviewStep, model.StatusPassMinor, 13, 2), reviewRep(model.StatusPassMinor, rvFinding("m2", report.SeverityMinor)))
+	h.pass()
+	h.wantIn(stateMainFinalFixing)
+	h.fixDoneFrom(2, 14, model.StatusDone, "w2")
+	h.in.Stale[FinalReviewStep] = false // wave 2 left final/review's cited paths alone
+	h.pass()
+	h.wantIn(stateMainFinalReviewing)
+	if got, want := h.readyIDs(), []string{FinalRefactorStep}; !slices.Equal(got, want) {
+		t.Fatalf("ready = %v, want %v", got, want)
+	}
+	if b := h.action(FinalRefactorStep).Base; b != "w1" {
+		t.Errorf("refactor re-review base = %q, want w1 (first wave it has not seen)", b)
+	}
+}
+
+// TestFinalReReviewAfterGatesBase: once the gates passed, a re-review after
+// a done wave carries the gates head, not the wave's tree.
+func TestFinalReReviewAfterGatesBase(t *testing.T) {
+	h := failingFinal(t, rvFinding("f1", report.SeverityImportant))
+	h.chart.GatesHead = "g1"
+	h.pass()
+	h.wantIn(stateMainFinalFixing)
+	h.fixDoneFrom(1, 12, model.StatusDone, "w1")
+	h.pass()
+	h.wantIn(stateMainFinalReviewing)
+	if b := h.action(FinalReviewStep).Base; b != "g1" {
+		t.Errorf("re-review base = %q, want g1", b)
+	}
+}
+
+// TestFinalReReviewBlockedWaveAfterDone: a wave that ended blocked after a
+// done wave keeps today's re-review: the refactor runs again and the
+// reviews carry no wave base.
+func TestFinalReReviewBlockedWaveAfterDone(t *testing.T) {
+	h := failingFinal(t, rvFinding("f1", report.SeverityImportant))
+	h.pass()
+	h.fixDoneFrom(1, 12, model.StatusDone, "w1")
+	h.pass()
+	h.in.Stale[FinalReviewStep] = false
+	h.apply(reviewRec(FinalReviewStep, model.StatusFail, 13, 2), reviewRep(model.StatusFail, rvFinding("f2", report.SeverityImportant)))
+	h.pass()
+	h.wantIn(stateMainFinalFixing)
+	h.fixDoneFrom(2, 14, model.StatusBlockedContext, "w2")
+	h.pass()
+	h.wantIn(stateMainFinalReviewing)
+	if got, want := h.readyIDs(), []string{FinalRefactorStep, FinalReviewStep}; !slices.Equal(got, want) {
+		t.Fatalf("ready = %v, want %v", got, want)
+	}
+	for _, id := range []string{FinalReviewStep, FinalRefactorStep} {
+		if b := h.action(id).Base; b != "" {
+			t.Errorf("%s base = %q, want none", id, b)
+		}
+	}
+}
+
+// TestFinalRefactorStaleAfterNewTaskWork: task work that ends after the
+// refactor (a replan's new leaf) makes it run again even after a done wave.
+func TestFinalRefactorStaleAfterNewTaskWork(t *testing.T) {
+	h := failingFinal(t, rvFinding("f1", report.SeverityImportant))
+	h.pass()
+	h.fixDoneFrom(1, 12, model.StatusDone, "w1")
+	put(&h.in, rec("task-9/commit", model.StatusPass, 13))
+	h.pass()
+	h.wantIn(stateMainFinalReviewing)
+	if got := h.readyIDs(); !slices.Contains(got, FinalRefactorStep) {
+		t.Fatalf("ready = %v, want final/refactor among them", got)
+	}
 }
 
 // TestFinalRegionLostWaveReReviews: a chase stops the running wave after

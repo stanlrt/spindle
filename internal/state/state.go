@@ -48,6 +48,15 @@ const ArchiveMarker = "@r"
 // Archived reports a Steps key that holds an archived record.
 func Archived(key string) bool { return strings.Contains(key, ArchiveMarker) }
 
+// Unarchived is the step id of a Steps key: the key without its archive
+// suffix, so an archived record of step s has the key s@r<n> and id s.
+func Unarchived(key string) string {
+	if i := strings.Index(key, ArchiveMarker); i >= 0 {
+		return key[:i]
+	}
+	return key
+}
+
 // Schema is the run-state format this binary writes. Load also reads
 // schema 1 (and a missing schema, read as 1).
 const Schema = 2

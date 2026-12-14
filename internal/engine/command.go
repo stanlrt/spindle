@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 
 	"github.com/stanlrt/spindle/internal/cli"
@@ -153,10 +154,37 @@ func CheckCommand() cli.Command {
 			o.dispatchBlock = true
 			return Check(ctx, root, o)
 		}
-		return decide(ctx, "check", *asJSON, stdout, stderr, check, true, func(_ string, w io.Writer, d graph.Decision) {
-			WriteCheck(w, d, d.Undispatched...)
+		return decide(ctx, "check", *asJSON, stdout, stderr, check, true, func(root string, w io.Writer, d graph.Decision) {
+			WriteCheck(w, d, issuedSteps(root), d.Undispatched...)
 		})
 	}}
+}
+
+// issuedSteps lists the ids of the live running records in the run state:
+// the steps spindle next has issued. It reads without the lock; a run state
+// that cannot be read lists none, so check prints only its pointer line.
+func issuedSteps(root string) []string {
+	store, err := state.Active(root)
+	if err != nil {
+		return nil
+	}
+	rs, err := store.Load()
+	if err != nil {
+		return nil
+	}
+	return runningSteps(rs)
+}
+
+// runningSteps lists the sorted ids of the live running records of rs.
+func runningSteps(rs *state.RunState) []string {
+	var ids []string
+	for key, r := range rs.Steps {
+		if !state.Archived(key) && r.State == state.StepRunning {
+			ids = append(ids, key)
+		}
+	}
+	slices.Sort(ids)
+	return ids
 }
 
 // DoneCommand is `spindle done <step> [<status>] [--file F] ...`.

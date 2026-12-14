@@ -170,15 +170,32 @@ func (e *env) startSleeper(step string, budget time.Duration) jobs.Job {
 	return got
 }
 
-// 1. A fix wave finished and the refactor review is stale: the re-review
-// comes before any gate.
+// 1. A fix wave finished and the refactor review is stale. The refactor
+// passed before the wave, so it is not issued again (R11): the wave commits
+// and the gates run, with no refactor re-review.
 func TestStallGatesBeforeRereview(t *testing.T) {
 	e := loadStall(t, "gates-before-rereview")
+	// The fixture's wave record has no base tree; the engine records the tree
+	// a wave starts on at dispatch, here the baseline before the work.
+	st, _ := e.rs()
+	base := e.git("rev-parse", "HEAD~1^{tree}")
+	if err := st.Update(func(rs *state.RunState) error {
+		rs.Steps["final/fix-1"].BaseTree = base
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	d := e.stallNext()
-	idsEqual(t, e, d, "final/refactor")
+	idsEqual(t, e, d, "gate/lint")
 	stallExpected(t, "gates-before-rereview", "expected.txt", e.text(d))
-	if strings.Contains(e.text(d), "gate/") {
-		t.Error("a gate was emitted")
+	if strings.Contains(e.text(d), "final/refactor") {
+		t.Error("the passed refactor was issued again")
+	}
+	// The fixture's wave edits are already in HEAD, so the commit step
+	// records done with nothing new to commit.
+	_, rs := e.rs()
+	if r := rs.Steps["final/commit-1"]; r == nil || r.State != state.StepDone {
+		t.Errorf("final/commit-1 = %+v, want done", r)
 	}
 }
 
@@ -217,7 +234,7 @@ func TestStallIdleWhileReady(t *testing.T) {
 	e := loadStall(t, "idle-while-ready")
 	t.Chdir(e.root)
 	var out, errb bytes.Buffer
-	if code := CheckCommand().Run(context.Background(), nil, &out, &errb); code != 2 || out.String() != "task-1/code-check\nrun spindle next\n" {
+	if code := CheckCommand().Run(context.Background(), nil, &out, &errb); code != 2 || out.String() != "run spindle next\n" {
 		t.Fatalf("ready state: check exit %d %q", code, out.String())
 	}
 	e.startSleeper("task-1/code-check", time.Hour)
@@ -269,7 +286,7 @@ func TestStallPlanDrift(t *testing.T) {
 	if _, err := os.Stat(st.PlanCopyPath(2)); err == nil {
 		t.Fatal("ticking a box counted as drift")
 	}
-	if err := os.WriteFile(plan, append(b, []byte("\nOne more sentence.\n")...), 0o644); err != nil {
+	if err := os.WriteFile(plan, append(b, []byte("\n#### One more sentence.\n")...), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	d = e.stallNext()
@@ -304,7 +321,7 @@ func TestStallPlanReviewFixedBounded(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	edit("\nfix one\n")
+	edit("\n#### fix one\n")
 	report()
 	if err := Done(context.Background(), e.root, "plan-review", "", DoneOpts{}, stallOpts()); err != nil {
 		t.Fatal(err)
@@ -313,7 +330,7 @@ func TestStallPlanReviewFixedBounded(t *testing.T) {
 	idsEqual(t, e, d, "plan-review")
 	stallExpected(t, "plan-review-fixed-bounded", "expected.txt", e.text(d))
 	_, rs = e.rs()
-	edit("\nfix two\n")
+	edit("\n#### fix two\n")
 	report()
 	if err := Done(context.Background(), e.root, "plan-review", "", DoneOpts{}, stallOpts()); err != nil {
 		t.Fatal(err)

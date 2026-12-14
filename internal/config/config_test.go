@@ -101,6 +101,9 @@ func TestDefaultsLoad(t *testing.T) {
 	if cfg.Review.ContextCap != 400 {
 		t.Errorf("ContextCap = %d, want 400", cfg.Review.ContextCap)
 	}
+	if cfg.Review.Plan != PlanReviewAlways {
+		t.Errorf("Review.Plan = %q, want always", cfg.Review.Plan)
+	}
 	if cfg.Artifacts != (workspace.Artifacts{Mode: "commit", Dir: "docs/spindle"}) {
 		t.Errorf("Artifacts = %+v", cfg.Artifacts)
 	}
@@ -353,6 +356,7 @@ func TestValidation(t *testing.T) {
 		{"empty override path", "[[roles.override]]\npaths = [\"\"]\nimplementer = \"strong\"\n", "paths: empty pattern"},
 		{"empty marker", "[modules]\nmarkers = [\"go.mod\", \"\"]\n", "modules.markers: empty pattern"},
 		{"unknown risk tag", "[escalation.start]\nsecrity = \"opus\"\n", `escalation.start: unknown risk tag "secrity" (allowed: concurrency, process-control, security, parsing-semantics, cross-module-invariant, platform-specific, data-migration)`},
+		{"unknown review plan", "[review]\nplan = \"sometimes\"\n", `review.plan must be always, initial or never, got "sometimes"`},
 		{"start value is no tier", "[escalation.start]\nsecurity = \"gpt-6.2-sol\"\n",
 			`escalation.start.security: "gpt-6.2-sol" is not a tier or advisor`},
 	}
@@ -372,6 +376,14 @@ func TestQueueMinutesRepoLayer(t *testing.T) {
 	cfg, _ := mustLoad(t, repoWith(t, "[deadlines]\nqueue_minutes = 45\n"))
 	if want := (Deadlines{AgentMinutes: 30, JobMinutes: 20, QueueMinutes: 45, IdleMinutes: 10}); cfg.Deadlines != want {
 		t.Errorf("Deadlines = %+v, want %+v", cfg.Deadlines, want)
+	}
+}
+
+func TestReviewPlanRepoLayer(t *testing.T) {
+	setUser(t, "[review]\nplan = \"never\"\n")
+	cfg, _ := mustLoad(t, repoWith(t, "[review]\nplan = \"initial\"\n"))
+	if cfg.Review.Plan != PlanReviewInitial {
+		t.Errorf("Review.Plan = %q, want initial from the repo layer", cfg.Review.Plan)
 	}
 }
 

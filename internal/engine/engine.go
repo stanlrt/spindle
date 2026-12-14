@@ -62,6 +62,9 @@ type Options struct {
 	// issued step no agent started (F47): only spindle check sets it, so
 	// wait, reprint and check-ask never write a block counter.
 	dispatchBlock bool
+	// stopJob is a test hook: it replaces jobs.Stop when the engine stops a
+	// stale job.
+	stopJob func(jobsDir, id string) error
 }
 
 func (o Options) now() time.Time {
@@ -341,12 +344,10 @@ func (p *pass) snapshot() (string, error) {
 	return t, nil
 }
 
+// lit gives the :(literal) pathspecs the engine stores in a record's Scope;
+// graph.LiteralPathspecs owns the mapping.
 func lit(paths []string) []string {
-	out := make([]string, len(paths))
-	for i, f := range paths {
-		out[i] = glob.LiteralPathspec(f)
-	}
-	return out
+	return graph.LiteralPathspecs(paths)
 }
 
 // planHash is the hex sha256 of the plan with every checked box unchecked.
@@ -411,13 +412,6 @@ func isCommandStep(id string) bool {
 		return true
 	}
 	return false
-}
-
-func baseKey(key string) string {
-	if i := strings.Index(key, state.ArchiveMarker); i >= 0 {
-		return key[:i]
-	}
-	return key
 }
 
 // scopeOf is the stamp scope of a finished step.
@@ -584,7 +578,7 @@ func (p *pass) collectedIdx(js []jobs.Job, step string) int {
 		if r.JobID == "" {
 			continue
 		}
-		if baseKey(key) == step || key == graph.HumanJobStep(step) {
+		if state.Unarchived(key) == step || key == graph.HumanJobStep(step) {
 			best = max(best, jobIndex(js, r.JobID))
 		}
 	}
@@ -638,6 +632,11 @@ func (p *pass) collect(all []jobs.Job) error {
 		if prev := p.rs.Steps[s]; prev != nil {
 			rec.Attempt = prev.Attempt
 		}
+		// An archived failure of s keeps its attempt number: the next record
+		// of s counts from the highest archived one too.
+		if a := p.lastArchived(s); a != nil && a.Attempt > rec.Attempt {
+			rec.Attempt = a.Attempt
+		}
 		rec.Attempt++
 		if *res.ExitCode == 0 {
 			rec.Status = model.StatusPass
@@ -650,9 +649,50 @@ func (p *pass) collect(all []jobs.Job) error {
 			return err
 		}
 		rec.Scope = sc
+		if rec.Status == model.StatusFail && fixableCheck(s) && rec.Tree != "" {
+			stale, err := p.staleResult(rec)
+			if err != nil {
+				return err
+			}
+			if stale {
+				p.collectStale(rec)
+				continue
+			}
+		}
 		p.finishRecord(rec, nil)
 	}
 	return nil
+}
+
+// fixableCheck reports a check whose failure opens a fix: a leaf code check
+// or a parent check.
+func fixableCheck(id string) bool {
+	return isCommandStep(id) && !strings.HasPrefix(id, graph.GatePrefix)
+}
+
+// staleResult reports whether a path in rec's scope changed since rec's
+// tree, as facts does for done records.
+func (p *pass) staleResult(rec *state.StepRecord) (bool, error) {
+	tree, err := p.snapshot()
+	if err != nil {
+		return false, err
+	}
+	return stamp.Stale(p.ctx, p.repo, stamp.Stamp{Tree: rec.Tree, Scope: p.stampScope(rec.Scope)}, tree)
+}
+
+// collectStale stores a failed check result whose tree is stale as an
+// archived record (R2). collectedIdx counts its job, so it is collected
+// once; neither Apply nor ApplyParent runs, so no fix opens and Rounds and
+// Tier stay. The step keeps no new live record, so the rules re-issue the
+// check on the current tree.
+func (p *pass) collectStale(rec *state.StepRecord) {
+	prev := p.rs.Steps[rec.ID]
+	p.rs.Steps[rec.ID] = rec
+	p.archive(rec.ID)
+	if prev != nil {
+		p.rs.Steps[rec.ID] = prev
+	}
+	p.note(rec.ID, rec.Task, "%s: stale failure, re-check", rec.ID)
 }
 
 // finishRecord stores a finished record, applies it to the item state and
@@ -704,6 +744,9 @@ func (p *pass) metric(rec *state.StepRecord) {
 		Status: rec.Status, InputTokens: rec.InputTokens, OutputTokens: rec.OutputTokens,
 		TotalTokens: rec.Tokens, Started: rec.Started, Ended: rec.Ended,
 	}
+	if rec.Dispatched != nil {
+		e.Dispatched = *rec.Dispatched
+	}
 	if t := p.leaf(rec.Task); t != nil && graph.IsTaskStep(rec.ID) {
 		for _, r := range t.Risk {
 			e.Risk = append(e.Risk, string(r))
@@ -754,7 +797,7 @@ func sparesOf(cfg *config.Config) []jobs.Spare {
 func (p *pass) sweep() {
 	steps := map[string]jobs.StepEnd{}
 	for key, r := range p.rs.Steps {
-		id := baseKey(key)
+		id := state.Unarchived(key)
 		cur, seen := steps[id]
 		switch {
 		case key == id:
@@ -791,7 +834,7 @@ func (p *pass) facts() (graph.Input, error) {
 		return graph.Input{}, err
 	}
 	in := graph.Input{Run: p.rs, Plan: p.plan, Cfg: p.cfg, Now: p.now, PlanErrors: p.errs,
-		Stale: map[string]bool{}, JobAlive: map[string]bool{}, JobStale: map[string]bool{},
+		Stale: map[string]bool{}, JobAlive: map[string]bool{},
 		JobState: map[string]string{}, InfraExits: map[string]int{}, ScopeTrees: map[string]string{},
 		PlanFacts: p.planFacts()}
 	for id, r := range p.rs.Steps {
@@ -842,16 +885,6 @@ func (p *pass) facts() (graph.Input, error) {
 		in.JobState[j.ID] = jobs.State(j, p.now)
 		if jobs.Alive(j) {
 			in.JobAlive[j.ID] = true
-			// A queued job has not started its command: it reads the tree
-			// when it starts, so a change made while it waits is never stale.
-			if j.Tree != "" && in.JobState[j.ID] != jobs.StateQueued {
-				sc, _ := p.scopeOf(&state.StepRecord{ID: j.Step, Task: stepTask(j.Step)}, nil)
-				s, err := stamp.Stale(p.ctx, p.repo, stamp.Stamp{Tree: j.Tree, Scope: p.stampScope(sc)}, tree)
-				if err != nil {
-					return in, err
-				}
-				in.JobStale[j.ID] = s
-			}
 		}
 	}
 	for step, js := range jobsByStep(all) {
@@ -878,6 +911,108 @@ func (p *pass) facts() (graph.Input, error) {
 		}
 	}
 	return in, nil
+}
+
+// jobStale reports an alive job with a path in its step's scope changed
+// since the job's tree. A queued job has not started its command: it reads
+// the tree when it starts, so a change made while it waits is never stale.
+func (p *pass) jobStale(j jobs.Job, tree string) (bool, error) {
+	if j.Tree == "" || jobs.State(j, p.now) == jobs.StateQueued {
+		return false, nil
+	}
+	sc, _ := p.scopeOf(&state.StepRecord{ID: j.Step, Task: stepTask(j.Step)}, nil)
+	return stamp.Stale(p.ctx, p.repo, stamp.Stamp{Tree: j.Tree, Scope: p.stampScope(sc)}, tree)
+}
+
+// staleEndWait bounds how long a stop waits for the job's supervisor to
+// record the end. Until it does, the job still reads as alive in the pass.
+const staleEndWait = 5 * time.Second
+
+// staleEndPoll is how often awaitEnd re-reads the job while it waits for
+// staleEndWait to pass.
+const staleEndPoll = 20 * time.Millisecond
+
+// stopFailedNote is the ledger note for a stop that failed for job id. The
+// once-per-job check searches for the same text the note holds.
+func stopFailedNote(id string) string {
+	return "stop of job " + id + " failed"
+}
+
+// stopStaleJobs stops each alive, non-queued job whose scope changed since
+// its tree (R5), through jobs.Stop, and notes each stop. It waits for the
+// stopped job to end, so the pass that stops it already sees it gone (a
+// stopped job is neither a result nor an infrastructure exit, so the rules
+// re-issue its step). A failed stop is noted with its error, once per job,
+// and the run goes on. It reports whether it stopped or tried to stop a job.
+// Only a locked pass calls it.
+func (p *pass) stopStaleJobs(all []jobs.Job) (bool, error) {
+	tree, err := p.snapshot()
+	if err != nil {
+		return false, err
+	}
+	stop := jobs.Stop
+	if p.o.stopJob != nil {
+		stop = p.o.stopJob
+	}
+	acted := false
+	for _, j := range all {
+		// A job already stopped is still ending: its stop is noted once.
+		if !jobs.Alive(j) || j.Stopped {
+			continue
+		}
+		stale, err := p.jobStale(j, tree)
+		if err != nil {
+			return acted, err
+		}
+		if !stale {
+			continue
+		}
+		acted = true
+		reason := "stale: files in the job's scope changed since its tree " + short(j.Tree)
+		if err := stop(p.store.JobsDir(), j.ID); err != nil {
+			if !p.noted(stopFailedNote(j.ID)) {
+				p.note(j.Step, stepTask(j.Step), "%s (%s): %v", stopFailedNote(j.ID), reason, err)
+			}
+			continue
+		}
+		ended, err := awaitEnd(p.store.JobsDir(), j.ID)
+		if err != nil {
+			return acted, err
+		}
+		// Stop returns nil for a job that ended before it was stopped: note
+		// only a job that shows Stopped.
+		if ended.Stopped {
+			p.note(j.Step, stepTask(j.Step), "stopped job %s: %s", j.ID, reason)
+		}
+	}
+	return acted, nil
+}
+
+// awaitEnd re-reads job id until its supervisor records the end or
+// staleEndWait passes, and returns the last record read.
+func awaitEnd(jobsDir, id string) (jobs.Job, error) {
+	deadline := time.Now().Add(staleEndWait)
+	for {
+		j, err := jobs.Get(jobsDir, id)
+		if err != nil || !jobs.Alive(j) || time.Now().After(deadline) {
+			return j, err
+		}
+		time.Sleep(staleEndPoll)
+	}
+}
+
+// noted reports that the ledger already holds a note containing substr.
+func (p *pass) noted(substr string) bool {
+	evs, err := p.store.ReadLedger()
+	if err != nil {
+		return false
+	}
+	for _, ev := range evs {
+		if ev.Kind == state.KindNote && strings.Contains(ev.Text, substr) {
+			return true
+		}
+	}
+	return false
 }
 
 // stampedStep lists the records whose staleness Decide reads.
@@ -1016,6 +1151,15 @@ func runPass(ctx context.Context, root string, o Options, mark bool) (graph.Deci
 	}
 	if p.mark {
 		p.stopGuardNotes()
+		stopped, err := p.stopStaleJobs(all)
+		if err != nil {
+			return graph.Decision{}, err
+		}
+		if stopped {
+			if all, err = jobs.List(p.store.JobsDir()); err != nil {
+				return graph.Decision{}, err
+			}
+		}
 	}
 	var d graph.Decision
 	for i := 0; ; i++ {
@@ -1084,7 +1228,7 @@ func runPass(ctx context.Context, root string, o Options, mark bool) (graph.Deci
 		}
 	}
 	// Writer admission runs in check too, so check sees what next marks.
-	graph.HoldWriters(&d, p.rs, p.cfg.WritersCap())
+	graph.HoldWriters(&d, p.rs, p.cfg.WritersCap(), p.now)
 	if p.mark {
 		p.finalSave = true
 		if err := p.markRunning(&d); err != nil {

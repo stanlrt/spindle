@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/stanlrt/spindle/internal/chart"
+	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/plan"
 	"github.com/stanlrt/spindle/internal/state"
@@ -218,6 +219,23 @@ func structural(p *plan.Plan) {
 	t := leaf("3", "c/z.go")
 	p.Tasks[t.ID] = t
 	p.Order = append(p.Order, t.ID)
+}
+
+// prose changes leaf 2's body text only. BlockLine past the section keeps
+// the text in the task prose.
+func prose(p *plan.Plan) {
+	t := p.Tasks["2"]
+	t.Section, t.BlockLine = "Do two, now with more words.", 5
+}
+
+// approvedAt starts a harness in plan.approved after episode 1 with main at
+// planning.reviewing and [review] plan set to mode.
+func approvedAt(t *testing.T, in Input, mode string) *planHarness {
+	in.Cfg.Review.Plan = mode
+	h := newHarness(t, in, stateMainPlanningReviewing)
+	h.chart.Review.Episode = 1
+	h.set(statePlan, statePlanApproved)
+	return h
 }
 
 // reviewingAt starts a harness in plan.reviewing.agent with the episode and
@@ -818,4 +836,192 @@ func TestPlanRegionReplanWhitespaceKept(t *testing.T) {
 	if got := h.ledgerTexts(); !slices.Equal(got, []string{"replan-kept: replan kept the plan; done steps stay"}) {
 		t.Errorf("ledger = %v", got)
 	}
+}
+
+func TestPlanRegionProseNoReview(t *testing.T) {
+	t.Run("live edit while approved", func(t *testing.T) {
+		in := planInput()
+		liveWith(&in, prose)
+		h := approvedAt(t, in, "")
+		h.pass()
+		h.wantIn(statePlanApproved)
+		if a := h.effectsOf(RunEffectAdoptPlan); len(a) != 1 || a[0].Hash != "h2" {
+			t.Errorf("adopts = %+v", a)
+		}
+		if got := h.raisedNames(); !slices.Equal(got, []string{"plan-adopted prose"}) {
+			t.Errorf("raised = %v", got)
+		}
+		if got := h.ledgerTexts(); !slices.Equal(got, []string{"ruling: " + editProse}) {
+			t.Errorf("ledger = %v", got)
+		}
+		if h.chart.Review.Episode != 1 {
+			t.Errorf("episode = %d, want 1 (no review opened)", h.chart.Review.Episode)
+		}
+	})
+	t.Run("review fix", func(t *testing.T) {
+		in := planInput()
+		liveWith(&in, prose)
+		put(&in, rec(PlanReviewStep, model.StatusFixed, 5))
+		h := reviewingAt(t, in, 1, 0)
+		delete(h.chart.Seen.Done, PlanReviewStep)
+		h.pass()
+		h.wantIn(statePlanApproved)
+		if got := h.ledgerTexts(); !slices.Equal(got, []string{"ruling: " + reviewFixProse}) {
+			t.Errorf("ledger = %v", got)
+		}
+		if h.chart.Review.Round != 0 {
+			t.Errorf("round = %d, want 0", h.chart.Review.Round)
+		}
+	})
+	t.Run("live edit before the first review", func(t *testing.T) {
+		in := planInput()
+		liveWith(&in, prose)
+		h := newHarness(t, in, stateMainPlanningChecking)
+		h.set(statePlan, statePlanUnrev)
+		h.pass()
+		if got := h.ledgerTexts(); !slices.Equal(got, []string{"ruling: " + editProseUnrev}) {
+			t.Errorf("ledger = %v", got)
+		}
+	})
+	t.Run("replan", func(t *testing.T) {
+		in := planInput()
+		put(&in, rec(PlanReviewStep, model.StatusPass, 5), running("task-2/replan", model.StepKindAgent))
+		h := approvedAt(t, in, "")
+		h.pass()
+		h.wantIn(statePlanEditing)
+		put(&h.in, rec("task-2/replan", model.StatusReplanned, 6))
+		liveWith(&h.in, prose)
+		h.pass()
+		h.wantIn(statePlanApproved)
+		if got := h.ledgerTexts(); !slices.Equal(got, []string{"ruling: " + replanProse}) {
+			t.Errorf("ledger = %v", got)
+		}
+	})
+}
+
+func TestPlanRegionReviewPlanInitial(t *testing.T) {
+	want := `ruling: plan edit adopted without review: [review] plan = "initial"`
+	t.Run("structural live edit", func(t *testing.T) {
+		in := planInput()
+		liveWith(&in, structural)
+		h := approvedAt(t, in, config.PlanReviewInitial)
+		h.pass()
+		h.wantIn(statePlanApproved)
+		if got := h.raisedNames(); !slices.Equal(got, []string{"plan-adopted structural"}) {
+			t.Errorf("raised = %v", got)
+		}
+		if got := h.ledgerTexts(); !slices.Equal(got, []string{want}) {
+			t.Errorf("ledger = %v", got)
+		}
+		if h.chart.Review.Episode != 1 {
+			t.Errorf("episode = %d, want 1", h.chart.Review.Episode)
+		}
+	})
+	t.Run("files-added not grantable", func(t *testing.T) {
+		in := planInput()
+		liveWith(&in, func(p *plan.Plan) { p.Tasks["1"].Files = append(p.Tasks["1"].Files, "c/w.go") })
+		h := approvedAt(t, in, config.PlanReviewInitial)
+		h.pass()
+		h.wantIn(statePlanApproved)
+		got := h.ledgerTexts()
+		if len(got) != 1 || !strings.Contains(got[0], "task 1: c/w.go") || !strings.HasSuffix(got[0], `adopted without review: [review] plan = "initial"`) {
+			t.Errorf("ledger = %v", got)
+		}
+	})
+	// The run-start episode runs as with always: its structural fix gets a
+	// re-review round.
+	t.Run("structural fix in the run-start episode", func(t *testing.T) {
+		in := planInput()
+		in.Cfg.Review.Plan = config.PlanReviewInitial
+		liveWith(&in, structural)
+		put(&in, rec(PlanReviewStep, model.StatusFixed, 5))
+		h := reviewingAt(t, in, 1, 0)
+		delete(h.chart.Seen.Done, PlanReviewStep)
+		h.pass()
+		h.wantIn(statePlanAgent)
+		if h.chart.Review != (state.ReviewEpisode{Episode: 1, Round: 1}) {
+			t.Errorf("review = %+v, want episode 1 round 1", h.chart.Review)
+		}
+		if got := h.readyIDs(); !slices.Equal(got, []string{PlanReviewStep}) {
+			t.Errorf("ready = %v, want the re-review", got)
+		}
+		if len(h.ledgerTexts()) != 0 {
+			t.Errorf("ledger = %v, want no ruling", h.ledgerTexts())
+		}
+	})
+	// A later episode (one opened before the setting changed) adopts its fix
+	// without a re-review.
+	t.Run("structural fix after the run-start episode", func(t *testing.T) {
+		in := planInput()
+		in.Cfg.Review.Plan = config.PlanReviewInitial
+		liveWith(&in, structural)
+		put(&in, rec(PlanReviewStep, model.StatusFixed, 5))
+		h := reviewingAt(t, in, 2, 0)
+		delete(h.chart.Seen.Done, PlanReviewStep)
+		h.pass()
+		h.wantIn(statePlanApproved)
+		if got := h.ledgerTexts(); !slices.Equal(got, []string{`ruling: plan fix adopted without review: [review] plan = "initial"`}) {
+			t.Errorf("ledger = %v", got)
+		}
+		if len(h.effectsOf(RunEffectAdoptPlan)) != 1 || len(h.readyIDs()) != 0 {
+			t.Errorf("adopts = %+v, ready = %v, want one adoption and no re-review", h.effectsOf(RunEffectAdoptPlan), h.readyIDs())
+		}
+	})
+	t.Run("structural replan", func(t *testing.T) {
+		in := planInput()
+		put(&in, rec(PlanReviewStep, model.StatusPass, 5), running("task-1/replan", model.StepKindAgent))
+		h := approvedAt(t, in, config.PlanReviewInitial)
+		h.pass()
+		h.wantIn(statePlanEditing)
+		put(&h.in, rec("task-1/replan", model.StatusReplanned, 6))
+		liveWith(&h.in, structural)
+		h.pass()
+		h.wantIn(statePlanApproved)
+		if got := h.ledgerTexts(); !slices.Equal(got, []string{`ruling: replanned plan adopted without review: [review] plan = "initial"`}) {
+			t.Errorf("ledger = %v", got)
+		}
+	})
+	t.Run("run start reviews", func(t *testing.T) {
+		in := planInput()
+		in.Cfg.Review.Plan = config.PlanReviewInitial
+		h := newHarness(t, in, stateMainPlanningReviewing)
+		h.pass()
+		h.wantIn(statePlanAgent)
+		if got := h.readyIDs(); !slices.Equal(got, []string{PlanReviewStep}) {
+			t.Errorf("ready = %v, want plan-review", got)
+		}
+	})
+}
+
+func TestPlanRegionReviewPlanNever(t *testing.T) {
+	in := planInput()
+	in.Cfg.Review.Plan = config.PlanReviewNever
+	h := newHarness(t, in, stateMainPlanningChecking)
+	h.pass()
+	h.wantIn(statePlanUnrev)
+	h.setMain(stateMainPlanningReviewing)
+	h.pass()
+	h.wantIn(statePlanApproved)
+	if got := h.readyIDs(); len(got) != 0 {
+		t.Errorf("ready = %v, want no plan-review", got)
+	}
+	if got := h.ledgerTexts(); !slices.Equal(got, []string{"ruling: " + reviewSkipped}) {
+		t.Errorf("ledger = %v", got)
+	}
+	if h.chart.Review.Episode != 0 {
+		t.Errorf("episode = %d, want 0", h.chart.Review.Episode)
+	}
+
+	t.Run("edit before the skip", func(t *testing.T) {
+		in := planInput()
+		in.Cfg.Review.Plan = config.PlanReviewNever
+		liveWith(&in, structural)
+		h := newHarness(t, in, stateMainPlanningChecking)
+		h.set(statePlan, statePlanUnrev)
+		h.pass()
+		h.wantIn(statePlanUnrev)
+		if got := h.ledgerTexts(); !slices.Equal(got, []string{`ruling: plan edit adopted without review: [review] plan = "never"`}) {
+			t.Errorf("ledger = %v", got)
+		}
+	})
 }

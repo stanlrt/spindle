@@ -126,9 +126,6 @@ func TestWriteNextControlNextLines(t *testing.T) {
 			"next: answered: the job stays queued and its queue clock restarts\n",
 			"next: stopped: the job stops; its step runs again later as an infrastructure exit\n",
 		}},
-		{model.Step{ID: "job-j1/stop", Kind: model.StepKindControl, Statuses: []model.Status{model.StatusStopped}}, []string{
-			"next: stopped: the job stops; the engine records it\n",
-		}},
 		{model.Step{ID: "chase/task-1/implement", Kind: model.StepKindControl, Statuses: both}, []string{
 			"next: answered: the agent keeps its step and gets a new deadline\n",
 			"next: stopped: the step is archived and emitted again\n",
@@ -219,16 +216,30 @@ func TestWriteNextDone(t *testing.T) {
 
 func TestWriteCheck(t *testing.T) {
 	var b bytes.Buffer
-	WriteCheck(&b, graph.Decision{Waiting: []string{"x: running"}})
+	WriteCheck(&b, graph.Decision{Waiting: []string{"x: running"}}, nil)
 	if b.Len() != 0 {
 		t.Errorf("nothing ready printed %q", b.String())
 	}
-	b.Reset()
-	WriteCheck(&b, graph.Decision{Ready: []graph.Action{
+	ready := graph.Decision{Ready: []graph.Action{
 		{Step: model.Step{ID: "task-1/review"}}, {Step: model.Step{ID: "task-2/implement"}},
-	}})
-	if want := "task-1/review\ntask-2/implement\nrun spindle next\n"; b.String() != want {
-		t.Errorf("got %q, want %q", b.String(), want)
+	}}
+	// Only unissued ready steps: one pointer line, never a step id.
+	b.Reset()
+	WriteCheck(&b, ready, nil)
+	if want := "run spindle next\n"; b.String() != want {
+		t.Errorf("unissued: got %q, want %q", b.String(), want)
+	}
+	// Issued and unissued together: the issued id, then the pointer.
+	b.Reset()
+	WriteCheck(&b, ready, []string{"task-2/implement", "task-9/fix"})
+	if want := "task-2/implement\nrun spindle next\n"; b.String() != want {
+		t.Errorf("issued and unissued: got %q, want %q", b.String(), want)
+	}
+	// Every ready step issued: the ids, no pointer.
+	b.Reset()
+	WriteCheck(&b, ready, []string{"task-1/review", "task-2/implement"})
+	if want := "task-1/review\ntask-2/implement\n"; b.String() != want {
+		t.Errorf("all issued: got %q, want %q", b.String(), want)
 	}
 }
 

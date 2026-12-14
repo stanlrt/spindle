@@ -52,9 +52,12 @@ type Entry struct {
 	// CostEstimated is true when the cost was priced from a total-only count.
 	CostEstimated bool `json:"cost_estimated"`
 
-	Started   time.Time `json:"started"`
-	Ended     time.Time `json:"ended"`
-	DurationS float64   `json:"duration_s"`
+	// Dispatched is when the harness dispatched the step's agent; zero for a
+	// step that was never dispatched.
+	Dispatched time.Time `json:"dispatched,omitzero"`
+	Started    time.Time `json:"started"`
+	Ended      time.Time `json:"ended"`
+	DurationS  float64   `json:"duration_s"`
 	// Unmeasured is true for an agent step that reported no token count.
 	Unmeasured bool `json:"unmeasured"`
 }

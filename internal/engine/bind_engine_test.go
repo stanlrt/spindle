@@ -94,7 +94,7 @@ func TestBindEngineCheckFromOtherCheckout(t *testing.T) {
 	b := newEnv(t)
 	t.Chdir(b.root)
 	var out, errb bytes.Buffer
-	if code := CheckCommand().Run(context.Background(), nil, &out, &errb); code != 2 || !strings.Contains(out.String(), "size-check\n") {
+	if code := CheckCommand().Run(context.Background(), nil, &out, &errb); code != 2 || out.String() != "run spindle next\n" {
 		t.Fatalf("check from second checkout: %d %q %q", code, out.String(), errb.String())
 	}
 	// Without the owner the second checkout has no run. The bind dir stays

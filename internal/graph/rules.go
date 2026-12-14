@@ -2,10 +2,10 @@ package graph
 
 import (
 	"fmt"
-	"maps"
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -329,12 +329,21 @@ func idleWaitsOn(s *jobs.IdleState) string {
 	return s.WaitsOn
 }
 
+// IsControllerHumanStep reports a human step the controller answers in the
+// normal flow: human/fix-waves and human/parent-*. It raises no needs-you
+// alert and shows as controller work (R9).
+func IsControllerHumanStep(id string) bool {
+	return id == HumanFixWavesStep || strings.HasPrefix(id, HumanParentPrefix)
+}
+
 // alertKind classifies a step that is ready or running; "" means it raises
-// no alert.
+// no alert. A controller human step raises none.
 func alertKind(id, reason string) string {
 	_, action, isJob := JobControl(id)
 	_, isChase := ChaseTarget(id)
 	switch {
+	case IsControllerHumanStep(id):
+		return ""
 	case IsHumanStep(id):
 		return AlertNeedsYou
 	case isChase:
@@ -437,14 +446,6 @@ func isPlainShellRune(r rune) bool {
 	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("_./=:-", r)
 }
 
-// shortTree returns the first 8 characters of a tree hash.
-func shortTree(tree string) string {
-	if len(tree) > 8 {
-		return tree[:8]
-	}
-	return tree
-}
-
 func allFiles(p *plan.Plan) []string {
 	var out []string
 	for _, id := range p.Leaves() {
@@ -454,15 +455,13 @@ func allFiles(p *plan.Plan) []string {
 	return slices.Compact(out)
 }
 
-// control lists the jobs and agent steps that need a stop or a chase.
+// control lists the jobs and agent steps that need a chase. The engine
+// stops stale jobs itself, before Decide (R5).
 func (w *walker) control() {
 	in := w.in
 	for _, j := range in.Jobs {
 		id := j.ID
 		switch {
-		case in.JobAlive[id] && in.JobStale[id]:
-			w.emit(Action{Step: model.Step{ID: JobStopStep(id), Kind: model.StepKindControl, Statuses: stoppedStatus,
-				Reason: "stale: files in the job's scope changed since its tree " + shortTree(j.Tree)}})
 		case in.JobState[id] == jobs.StateDeadlineMissed:
 			w.emit(Action{Step: model.Step{ID: JobChaseStep(id), Kind: model.StepKindControl, Statuses: stoppedStatus,
 				Reason: fmt.Sprintf("deadline missed for %s", j.Step)}})
@@ -682,13 +681,93 @@ func runFinalStarted(run *state.RunState) bool {
 }
 
 // finalCurrent reports a finished review or gate that still stands: not
-// stale, and a failure is not already answered by a later fix wave.
+// stale, and a failure is not already answered by a later fix wave. A
+// final/refactor made stale only by later done fix waves also stands when
+// refactorStands holds (R11).
 func (w *walker) finalCurrent(id string, fixEnd time.Time) bool {
 	r := w.rec(id)
-	if r == nil || !w.current(id) {
+	if r == nil {
 		return false
 	}
+	if !w.current(id) {
+		return id == FinalRefactorStep && w.isDone(id) && w.refactorStands(r, fixEnd)
+	}
 	return !(r.Status == model.StatusFail && fixEnd.After(r.Ended))
+}
+
+// refactorStands reports a done final/refactor that later fix waves made
+// stale and that needs no re-review (R11): a done wave ended after it, it
+// passed with no finding still open (refactorClean), no wave ended lost or
+// blocked after it, no task or parent step ended after it (a replan's new
+// work), and every open input finding of a done wave after it is left to
+// final/review, which runs again or already ran after that wave. Only a
+// refactor that failed or left an open finding runs again after a wave.
+func (w *walker) refactorStands(r *state.StepRecord, fixEnd time.Time) bool {
+	if !fixEnd.After(r.Ended) || !w.refactorClean(r) || w.notDoneWaveAfter(r.Ended) {
+		return false
+	}
+	for k, o := range w.in.Run.Steps {
+		id := state.Unarchived(k)
+		if (IsTaskStep(id) || strings.HasPrefix(id, ParentPrefix)) && o.Ended.After(r.Ended) {
+			return false
+		}
+	}
+	open := map[string]bool{}
+	for _, f := range w.in.Run.Findings {
+		if f.State == state.FindingOpen {
+			open[f.ID] = true
+		}
+	}
+	for _, wv := range w.in.Run.Waves {
+		fix := w.rec(FinalFixStep(strconv.Itoa(wv.N)))
+		if fix == nil || !fixDone(fix) || !fix.Ended.After(r.Ended) {
+			continue
+		}
+		if !slices.ContainsFunc(wv.Inputs, func(id string) bool { return open[id] }) {
+			continue
+		}
+		// recordFindings closes a wave's inputs only through a final review
+		// that ends after it: final/review, when the run has it, must be that
+		// review.
+		if !w.quick {
+			rv := w.rec(FinalReviewStep)
+			if !w.finalCurrent(FinalReviewStep, fixEnd) || (rv != nil && rv.Ended.After(fix.Ended)) {
+				continue
+			}
+		}
+		return false
+	}
+	return true
+}
+
+// refactorClean reports a refactor review that passed, or passed with minors
+// none of which is still open: no open ledger entry of its report and its
+// report not in MinorFindings.
+func (w *walker) refactorClean(r *state.StepRecord) bool {
+	if r.Status != model.StatusPass && r.Status != model.StatusPassMinor {
+		return false
+	}
+	key := findingKey(r)
+	if slices.Contains(w.in.Run.MinorFindings, key) {
+		return false
+	}
+	for _, f := range w.in.Run.Findings {
+		if f.Report == key && f.State == state.FindingOpen {
+			return false
+		}
+	}
+	return true
+}
+
+// notDoneWaveAfter reports a final fix wave record, live or archived, that
+// ended after t neither done nor done-with-concerns: a lost or blocked wave.
+func (w *walker) notDoneWaveAfter(t time.Time) bool {
+	for k, r := range w.in.Run.Steps {
+		if IsFinalFix(state.Unarchived(k)) && r.State != state.StepRunning && !fixDone(r) && r.Ended.After(t) {
+			return true
+		}
+	}
+	return false
 }
 
 type gate struct{ Name, Cmd string }
@@ -697,7 +776,7 @@ type gate struct{ Name, Cmd string }
 // diff, once per name.
 func (w *walker) gates() []gate {
 	var out []gate
-	for _, g := range classGates(w.in.Cfg, slices.Collect(maps.Keys(w.in.BranchClasses))) {
+	for _, g := range BranchGates(w.in.Cfg, w.in.BranchClasses) {
 		out = append(out, gate{g.Name, g.Cmd})
 	}
 	return out

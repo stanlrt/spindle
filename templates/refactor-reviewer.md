@@ -65,6 +65,8 @@ Status rules:
 - `pass-minor`: minor findings only.
 - `fail`: at least one important finding.
 
+A wrong or ambiguous instruction in a skill, template, prompt or hook message in a file this branch changed is important, because agents follow it.
+
 A clean branch is a valid result. Say what is well shaped, so no one changes good code.
 
 ## Report

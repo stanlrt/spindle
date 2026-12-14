@@ -413,7 +413,7 @@ func phaseOf(cfg []string, w *walker) RunPhase {
 // nor a resumed step. The engine applies the harness scope and the block
 // cap.
 func undispatched(run *state.RunState) []string {
-	if !slices.ContainsFunc(sortedIDs(run.Steps), func(id string) bool { return run.Steps[id].Dispatched != nil }) {
+	if !hasDispatchFact(run) {
 		return nil
 	}
 	var out []string

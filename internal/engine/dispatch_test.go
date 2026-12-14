@@ -179,7 +179,7 @@ func TestUndispatchedBlocksCheck(t *testing.T) {
 		t.Fatalf("check wrote more than the block counter:\nbefore %v\nafter  %v", before, after)
 	}
 	var b bytes.Buffer
-	WriteCheck(&b, d, kept...)
+	WriteCheck(&b, d, nil, kept...)
 	want := "dispatch task-2/implement: issued, no agent started (spindle next task-2/implement reprints it)\n"
 	if len(d.Ready) > 0 {
 		t.Fatalf("unexpected ready steps %v", e.ids(d))
@@ -313,18 +313,23 @@ func TestWriteCheckDispatchLines(t *testing.T) {
 	}
 	var b bytes.Buffer
 	d := graph.Decision{Ready: []graph.Action{{Step: model.Step{ID: "task-1/review"}}}, Undispatched: []string{"task-3/implement"}}
-	WriteCheck(&b, d, "task-2/implement")
-	if want := "task-1/review\n" + line("task-2/implement") + "run spindle next\n"; b.String() != want {
-		t.Errorf("ready and undispatched: got %q, want %q", b.String(), want)
+	WriteCheck(&b, d, nil, "task-2/implement")
+	if want := line("task-2/implement") + "run spindle next\n"; b.String() != want {
+		t.Errorf("unissued ready and undispatched: got %q, want %q", b.String(), want)
 	}
 	b.Reset()
-	WriteCheck(&b, graph.Decision{Waiting: []string{"x: running"}}, "task-2/implement", "task-4/review")
+	WriteCheck(&b, d, []string{"task-1/review"}, "task-2/implement")
+	if want := "task-1/review\n" + line("task-2/implement"); b.String() != want {
+		t.Errorf("issued ready and undispatched: got %q, want %q", b.String(), want)
+	}
+	b.Reset()
+	WriteCheck(&b, graph.Decision{Waiting: []string{"x: running"}}, nil, "task-2/implement", "task-4/review")
 	if want := line("task-2/implement") + line("task-4/review"); b.String() != want {
 		t.Errorf("undispatched only: got %q, want %q", b.String(), want)
 	}
 	// The candidates of the decision alone print nothing: only the kept ids do.
 	b.Reset()
-	WriteCheck(&b, graph.Decision{Undispatched: []string{"task-2/implement"}})
+	WriteCheck(&b, graph.Decision{Undispatched: []string{"task-2/implement"}}, nil)
 	if b.Len() != 0 {
 		t.Errorf("candidates printed %q", b.String())
 	}

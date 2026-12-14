@@ -18,10 +18,26 @@ func TestBriefBaseDefault(t *testing.T) {
 }
 
 func TestBriefBaseAfterGates(t *testing.T) {
-	rs := &state.RunState{BaseCommit: "base0"}
+	rs := &state.RunState{BaseCommit: "base0", Chart: &state.ChartState{GatesHead: "gates1"}}
 	base, fp := briefBase(graph.Action{Base: "gates1"}, rs)
 	if base != "gates1" || !fp {
 		t.Fatalf("briefBase = %q, %v; want gates1, true", base, fp)
+	}
+}
+
+// TestBriefBaseWaveTree: a final re-review after a done fix wave carries the
+// wave's base tree; the package is one tree diff from it, not first-parent
+// commits (R11).
+func TestBriefBaseWaveTree(t *testing.T) {
+	rs := &state.RunState{BaseCommit: "base0"}
+	base, fp := briefBase(graph.Action{Base: "wavetree1"}, rs)
+	if base != "wavetree1" || fp {
+		t.Fatalf("briefBase = %q, %v; want wavetree1, false", base, fp)
+	}
+	rs.Chart = &state.ChartState{GatesHead: "gates1"}
+	base, fp = briefBase(graph.Action{Base: "wavetree1"}, rs)
+	if base != "wavetree1" || fp {
+		t.Fatalf("briefBase with GatesHead = %q, %v; want wavetree1, false", base, fp)
 	}
 }
 

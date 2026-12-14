@@ -137,11 +137,6 @@ func JobStep(jobID string) string {
 	return JobPrefix + jobID
 }
 
-// JobStopStep gives "job-<id>/stop".
-func JobStopStep(jobID string) string {
-	return JobStep(jobID) + "/stop"
-}
-
 // JobChaseStep gives "job-<id>/chase".
 func JobChaseStep(jobID string) string {
 	return JobStep(jobID) + "/chase"
@@ -192,29 +187,22 @@ func ChaseTarget(id string) (string, bool) {
 	return strings.CutPrefix(id, ChasePrefix)
 }
 
-// JobControl reads a job's control step, "job-<id>/stop" or
-// "job-<id>/chase". It gives the action, "stop" or "chase", and the job id,
-// and false for any other id.
+// JobControl reads a job's control step, "job-<id>/chase". It gives the
+// action, "chase", and the job id, and false for any other id.
 //
-// The job id is the id with "job-" removed, then "/stop" cut once, then
-// "/chase" cut once. Those are the cuts the engine always made, so an id that
-// holds "/stop" or "/chase" in the middle gives the same job id.
-// An empty job id ("job-/stop") gives ok with an empty job id.
+// The job id is the id with "job-" removed, then "/chase" cut once. That is
+// the cut the engine always made, so an id that holds "/chase" in the middle
+// gives the same job id. An empty job id ("job-/chase") gives ok with an
+// empty job id.
 func JobControl(id string) (jobID, action string, ok bool) {
 	rest, found := strings.CutPrefix(id, JobPrefix)
 	if !found {
 		return "", "", false
 	}
-	switch {
-	case strings.HasSuffix(rest, "/stop"):
-		action = "stop"
-	case strings.HasSuffix(rest, "/chase"):
-		action = "chase"
-	default:
+	if !strings.HasSuffix(rest, "/chase") {
 		return "", "", false
 	}
-	jobID = strings.TrimSuffix(strings.TrimSuffix(rest, "/stop"), "/chase")
-	return jobID, action, true
+	return strings.TrimSuffix(rest, "/chase"), "chase", true
 }
 
 // FinalFixRound gives n for an id equal to FinalFixStep(strconv.Itoa(n))

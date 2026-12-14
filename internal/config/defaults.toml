@@ -84,6 +84,7 @@ tests = []
 [review]
 context_cap = 400
 instruction_files = ["AGENTS.md", "CLAUDE.md"]
+plan = "always"
 
 [commit]
 trailers = []

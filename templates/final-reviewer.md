@@ -46,6 +46,8 @@ A finding you verify as fixed is not a finding. Do not list it. Name it in the b
 - Important: the branch cannot ship until it is fixed. Examples: a broken contract between tasks, a dropped error, a race.
 - Minor: polish and small gaps.
 
+A wrong or ambiguous instruction in a skill, template, prompt or hook message is important, because agents follow it.
+
 Status rules:
 
 - `pass`: no findings.

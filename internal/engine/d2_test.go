@@ -40,7 +40,7 @@ func editPlan(t *testing.T, e *env) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(plan, append(b, []byte("\nSplit later.\n")...), 0o644); err != nil {
+	if err := os.WriteFile(plan, append(b, []byte("\n#### Split later.\n")...), 0o644); err != nil {
 		t.Fatal(err)
 	}
 }

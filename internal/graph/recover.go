@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/stanlrt/spindle/internal/chart"
+	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/plan"
 	"github.com/stanlrt/spindle/internal/report"
@@ -273,7 +274,14 @@ func recoverPlanPassed(c *runCtx) bool {
 	case r.Status == model.StatusPass:
 		return true
 	case r.Status == model.StatusFixed:
-		return c.in.Run.PlanReviews >= planReviewCap
+		// A fixed review counts as passed under [review] plan = never, at the
+		// round cap, or while a bookkeeping or prose fix is pending (plgSkipReview,
+		// plgFixCap, plgFixNoReReview). Once that fix is adopted, reviewFix reads
+		// ChangeNone, so recovery runs one more plan review: state keeps no change kind.
+		if c.in.Run.PlanReviews >= planReviewCap || c.planReviewMode() == config.PlanReviewNever {
+			return true
+		}
+		return c.adoptsWithoutReview(c.reviewFix())
 	case r.Status == model.StatusNeedsHuman:
 		h := c.rec(HumanPlanReviewStep)
 		return h != nil && h.State == state.StepDone && !r.Ended.After(h.Ended)

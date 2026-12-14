@@ -27,10 +27,9 @@ type Input struct {
 	// BranchClasses is pathclass.Classify of the branch diff.
 	BranchClasses map[string][]string
 	Jobs          []jobs.Job
-	// JobAlive, JobStale and JobState are keyed by job id. JobState is
+	// JobAlive and JobState are keyed by job id. JobState is
 	// jobs.State(job, Now).
 	JobAlive map[string]bool
-	JobStale map[string]bool
 	JobState map[string]string
 	// InfraExits maps a step id to the infrastructure exits of its jobs since
 	// the step's last result (reading 5).

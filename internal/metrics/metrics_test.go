@@ -562,3 +562,30 @@ func TestRecordWithoutRiskOmitsKey(t *testing.T) {
 		t.Errorf("risk key present for entry without tags: %s", raw)
 	}
 }
+
+// R14: dispatched is written only for a step that was dispatched.
+func TestEntryDispatchedOmitZero(t *testing.T) {
+	b, err := json.Marshal(Entry{Step: "task-1/code-check"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m["dispatched"]; ok {
+		t.Errorf("zero dispatch time written: %s", b)
+	}
+	at := time.Date(2026, 12, 14, 1, 2, 3, 0, time.UTC)
+	b, err = json.Marshal(Entry{Step: "task-1/implement", Dispatched: at})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got Entry
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !got.Dispatched.Equal(at) {
+		t.Errorf("dispatched = %v, want %v", got.Dispatched, at)
+	}
+}

@@ -210,11 +210,12 @@ func carriedAlert(a *Alert, rs *state.RunState) *Alert {
 }
 
 // humanAlert is a needs-you alert for the first running human step by id,
-// or nil. needs-you outranks a carried late or queued alert.
+// or nil. needs-you outranks a carried late or queued alert. A controller
+// human step (human/fix-waves, human/parent-*) raises none.
 func humanAlert(rs *state.RunState) *Alert {
 	var ids []string
 	for id, r := range rs.Steps {
-		if r.State == state.StepRunning && r.Kind == kindHuman && !state.Archived(id) {
+		if r.State == state.StepRunning && r.Kind == kindHuman && !state.Archived(id) && !graph.IsControllerHumanStep(id) {
 			ids = append(ids, id)
 		}
 	}
