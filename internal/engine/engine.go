@@ -238,14 +238,12 @@ func lit(paths []string) []string {
 }
 
 // planHash is the hex sha256 of the plan with every checked box unchecked.
-var checkboxRE = regexp.MustCompile(`(?m)^(\s*[-*+] )\[[xX]\]`)
-
 func planHash(path string) (string, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
 	}
-	b = checkboxRE.ReplaceAll(b, []byte("${1}[ ]"))
+	b = []byte(plan.UncheckBoxes(string(b)))
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:]), nil
 }
