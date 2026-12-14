@@ -1248,9 +1248,9 @@ answer with only a `note` (G66). `spindle ask` accepts `--file
 
 ### S17.6 Rows: `liveness` region
 
-"In flight" counts a running agent, control, command, finish or human
-step other than `human/stuck` itself, and an alive job; it never counts
-the `human/stuck` record, so the region does not flap.
+"In flight" is today's `anyInFlight` (rules.go) minus the `human/stuck`
+record itself; "waiting" likewise skips `human/stuck`'s own wait line.
+Neither ever counts `human/stuck`, so the region does not flap (I5).
 
 | From | Event | Guard | To | Actions |
 |---|---|---|---|---|
