@@ -1060,7 +1060,7 @@ macrostep, before the next fact event. A plan change classified `none`
 
 Item and parent instances (S17.7) receive condition events from `Decide`
 on every pass while their condition holds (`dispatch`, `check-stale`,
-`review-stale`, `context-cap`, `cap-again`, `step-lost`,
+`review-stale`, `context-cap`, `cap-again`, `answered`, `step-lost`,
 `children-done`, `children-pending`); a state with no row for one
 ignores it.
 
@@ -1285,12 +1285,19 @@ reads of `checks()` become condition rows:
 | `pending` | `dispatch` | producers committed, no file held, not `In(plan.reviewing)`, this leaf passes its size check | `implementing` | set `BaseTree` as today |
 | `implementing` | `context-cap` | context rounds over the cap | `needs-human` | `human/context-<id>` |
 | `fixing` | `cap-again` | cap hit again after guidance | `needs-human` | `human/consultant-<id>` |
+| `needs-human` | `answered` | the human answered `human/consultant-<id>` or `human/context-<id>` after the cap hit, so the activity emits a fresh writer (today's `leaf()`) | `implementing` | – |
 | `reviewing`, `committing` | `check-stale` | – | `checking` | – |
 | `committing` | `review-stale` | – | `reviewing` | – |
 | `implementing`, `fixing`, `checking`, `reviewing`, `consulting` | `step-lost` (a chase stopped the step and archived it) | – | same state (self-transition) | the activity emits the step again |
 
 Ignored: every state ignores the condition events it has no row for;
 `committed` ignores every event.
+
+Human task steps carry no task, so `Apply` never routes their records and
+the lifecycle row `needs-human` to `pending` on `human-answered` does not
+fire; `answered` moves the stored phase with the writer the activity emits
+(decision 2026-12-14, task 5.7 consult: recommended option, taken under the
+standing rule; the PR body lists it).
 
 `dispatch` fires per item in scheduling order (critical path, then plan
 order), and each guard sees the file holds of items dispatched earlier in
@@ -1366,7 +1373,10 @@ shared file as today; `committing` emits `parent-<id>/commit`;
   answer actions of a human step; `StepRecord.Action` the chosen one.
 - Recovery (`graph.Recover`) runs right after `Load`, before job
   collection, and only when `Chart` is nil: item phases from the old
-  `PhaseOf`; parent phases from the old `parentDone` rules; the `main`
+  `PhaseOf`, except that a leaf whose last result spent its ladder or fix
+  rounds (a writer blocked for reasoning with no rung left, a failed code
+  check or review with no fix round left) recovers to `consulting`, as the
+  cap rows send it; parent phases from the old `parentDone` rules; the `main`
   state from the old rule chain (size check, plan review, batches, tasks,
   final stage); `plan` from the plan-review record; `planfile`,
   `plancommit` and `liveness` by their guards; `Seen.Done` = every done
@@ -1616,10 +1626,13 @@ and adoption holds happen in every phase; one region gives one rule. S14's
 `planning.reviewing` becomes a wait on `In(plan.approved)`.
 
 D5. Decision: `ItemState.Phase` is stored; `PhaseOf` survives only in
-recovery. The fuzz property test checks the stored phase against `PhaseOf`
-after each `Apply`, for items that no `Decide`-fired row (`dispatch`,
-`check-stale`, `review-stale`, `step-lost`, `context-cap`, `cap-again`)
-moved since their last `Apply`; the check stays in `TestGraphProperty`
+recovery. The fuzz property test checks the stored phase against the phase
+`Recover` stores on a copy of the run with no chart (`PhaseOf` plus the
+cap-spent rows, S17.8) after each `Apply`, for items that no `Decide`-fired
+row (`dispatch`, `check-stale`, `review-stale`, `step-lost`, `context-cap`,
+`cap-again`, `answered`) moved since their last `Apply`; an item whose step a
+chase stopped is exempt until its next `Apply` (the archive lands between
+passes; `step-lost` fires at the next `Decide`); the check stays in `TestGraphProperty`
 after the differential test is deleted (recommended). Alternative: keep
 deriving the phase. Reason: derivation is the K1 root cause.
 
