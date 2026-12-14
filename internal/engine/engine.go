@@ -58,6 +58,10 @@ type Options struct {
 	// testEffects is a test hook: its effects are appended to those of the
 	// i-th Decide call of a locked pass, after the chart's own effects.
 	testEffects func(i int) []graph.RunEffect
+	// dispatchBlock makes a read-only pass count the dispatch block of each
+	// issued step no agent started (F47): only spindle check sets it, so
+	// wait, reprint and check-ask never write a block counter.
+	dispatchBlock bool
 }
 
 func (o Options) now() time.Time {
@@ -986,6 +990,9 @@ func runPass(ctx context.Context, root string, o Options, mark bool) (graph.Deci
 	if p.rs.Finished != nil {
 		return graph.Decision{Done: true, Phase: graph.RunFinished}, nil
 	}
+	// Dispatch facts land before the first facts() call; a locked pass
+	// persists them at the save after collect.
+	p.readDispatch()
 	if err := p.recoverChart(); err != nil {
 		return graph.Decision{}, err
 	}
@@ -1080,6 +1087,9 @@ func runPass(ctx context.Context, root string, o Options, mark bool) (graph.Deci
 			return graph.Decision{}, err
 		}
 		p.writeStatus(&d, p.liveSteps(all))
+	}
+	if !mark && o.dispatchBlock {
+		d.Undispatched = p.dispatchBlocks(&d)
 	}
 	return d, nil
 }

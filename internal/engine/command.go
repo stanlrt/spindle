@@ -64,7 +64,8 @@ func StartCommand() cli.Command {
 var agentStopStdin io.Reader = os.Stdin
 
 // decide runs f and prints its decision: JSON with asJSON, else text.
-// With exitReady it returns 2 while a step is ready and 0 with no run.
+// With exitReady it returns 2 while a step is ready or check blocks an
+// undispatched step (F47), and 0 with no run.
 func decide(ctx context.Context, name string, asJSON bool, stdout, stderr io.Writer, f func(context.Context, string, Options) (graph.Decision, error), exitReady bool, text func(root string, w io.Writer, d graph.Decision)) int {
 	root, err := cwdRoot()
 	if err != nil {
@@ -88,7 +89,7 @@ func decide(ctx context.Context, name string, asJSON bool, stdout, stderr io.Wri
 	} else {
 		text(root, stdout, d)
 	}
-	if exitReady && len(d.Ready) > 0 {
+	if exitReady && (len(d.Ready) > 0 || len(d.Undispatched) > 0) {
 		return 2
 	}
 	return 0
@@ -132,10 +133,12 @@ func NextCommand() cli.Command {
 	}}
 }
 
-// CheckCommand is `spindle check`: exit 2 with the ready steps, else 0.
+// CheckCommand is `spindle check`: exit 2 with the ready steps or an issued
+// step no agent started (the dispatch block, F47), else 0. It writes only
+// the .blocks counter of a step it blocks (S17.8).
 // `spindle check --agent-stop` is the agent-stop guard (AgentStopMain).
 func CheckCommand() cli.Command {
-	return cli.Command{Name: "check", Summary: "stop hook: exit 2 while a step is ready (writes nothing)", Run: func(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	return cli.Command{Name: "check", Summary: "stop hook: exit 2 while a step is ready or undispatched (writes only block counters)", Run: func(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fs := flag.NewFlagSet("check", flag.ContinueOnError)
 		fs.SetOutput(stderr)
 		asJSON := fs.Bool("json", false, "print JSON")
@@ -146,8 +149,12 @@ func CheckCommand() cli.Command {
 		if *agentStop {
 			return AgentStopMain(ctx, agentStopStdin, stderr)
 		}
-		return decide(ctx, "check", *asJSON, stdout, stderr, Check, true, func(_ string, w io.Writer, d graph.Decision) {
-			WriteCheck(w, d)
+		check := func(ctx context.Context, root string, o Options) (graph.Decision, error) {
+			o.dispatchBlock = true
+			return Check(ctx, root, o)
+		}
+		return decide(ctx, "check", *asJSON, stdout, stderr, check, true, func(_ string, w io.Writer, d graph.Decision) {
+			WriteCheck(w, d, d.Undispatched...)
 		})
 	}}
 }
