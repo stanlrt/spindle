@@ -19,6 +19,10 @@ const agentDoneFlags = "--agent-id <id> --tokens <n>"
 // wakeLine tells the controller how to wait after a WAIT section.
 const wakeLine = "start spindle wait in the background, then end the turn"
 
+// promptNone fills an empty template, brief or report line in a subagent
+// prompt, so the prompt never names a controller command.
+const promptNone = "none"
+
 // NextFormat tunes the harness-specific lines WriteNext prints.
 type NextFormat struct {
 	// AgentType is the subagent type printed for non-controller agent steps;
@@ -124,10 +128,18 @@ func writeNextStep(w io.Writer, s model.Step, f NextFormat) {
 		fmt.Fprintln(w, s.ID)
 		if s.Template != "" {
 			fmt.Fprintf(w, "Run spindle template %s and follow it.\n", s.Template)
+		} else {
+			fmt.Fprintf(w, "Template: %s\n", promptNone)
 		}
-		fmt.Fprintf(w, "Brief: %s\n", brief)
+		promptBrief := s.Brief
+		if promptBrief == "" {
+			promptBrief = promptNone
+		}
+		fmt.Fprintf(w, "Brief: %s\n", promptBrief)
 		if s.Report != "" {
 			fmt.Fprintf(w, "Report: %s (write this file before you hand back)\n", s.Report)
+		} else {
+			fmt.Fprintf(w, "Report: %s\n", promptNone)
 		}
 		fmt.Fprintln(w, "--- end prompt ---")
 	}

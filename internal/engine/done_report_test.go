@@ -145,6 +145,29 @@ func TestBriefRunLine(t *testing.T) {
 	}
 }
 
+// TestBriefRunLineFixer checks that a fixer brief emitted after a failed
+// review ends with the run line of its own step id.
+func TestBriefRunLineFixer(t *testing.T) {
+	e := newEnv(t)
+	e.startPlan(tk{"1", "One", files("a.txt"), "test = \"echo fixed\"\nrisk = []\n"})
+	d := e.next()
+	e.write("a.txt", "1\n")
+	e.agentDone(d, "task-1/implement", writerDone)
+	e.next()
+	e.runCmd("task-1/code-check", "true")
+	d = e.next()
+	e.reportFor(e.step(d, "task-1/review"), finalFail)
+	e.mustDone("task-1/review", "", DoneOpts{})
+	b, err := os.ReadFile(e.step(e.next(), "task-1/fix-1").Brief)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "\n\n## Run\n\nspindle run --step task-1/fix-1 -- sh -c 'echo fixed'\n\nCopy this line; never type a step id.\n"
+	if !strings.HasSuffix(string(b), want) {
+		t.Errorf("fix brief does not end with the run line:\n%s", b)
+	}
+}
+
 // TestBriefNotBuiltNote checks that a brief that cannot be written leaves a
 // ledger note before Next fails.
 func TestBriefNotBuiltNote(t *testing.T) {

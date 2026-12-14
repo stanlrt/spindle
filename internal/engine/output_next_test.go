@@ -231,3 +231,35 @@ func TestWriteCheck(t *testing.T) {
 		t.Errorf("got %q, want %q", b.String(), want)
 	}
 }
+
+func TestWriteNextEmptyPromptFields(t *testing.T) {
+	s := implementStep()
+	s.Brief, s.Template, s.Report = "", "", ""
+	got := nextText(graph.Decision{Ready: []graph.Action{{Step: s}}}, NextFormat{})
+	want := "--- prompt (pass verbatim) ---\ntask-1/implement\nTemplate: none\nBrief: none\nReport: none\n--- end prompt ---\n"
+	if !strings.Contains(got, want) {
+		t.Errorf("prompt with empty fields:\n%s\nwant block:\n%s", got, want)
+	}
+	start := strings.Index(got, "--- prompt")
+	end := strings.Index(got, "--- end prompt ---")
+	if start < 0 || end < start {
+		t.Fatalf("no prompt block:\n%s", got)
+	}
+	if prompt := got[start:end]; strings.Contains(prompt, "run spindle next") || strings.Contains(prompt, "Run spindle template") {
+		t.Errorf("prompt names a controller command:\n%s", prompt)
+	}
+}
+
+func TestWriteNextHeldOnly(t *testing.T) {
+	d := graph.Decision{Held: []string{"task-3/implement: writer cap 2"}}
+	got := nextText(d, NextFormat{})
+	want := `HELD
+task-3/implement: writer cap 2
+
+WAIT
+wake: start spindle wait in the background, then end the turn
+`
+	if got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
