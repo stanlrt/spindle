@@ -8,7 +8,7 @@ type = "feat"
 slug = "statechart"
 ```
 
-Required repo config for this run: `[thresholds] max_files = 5, max_diff_lines = 2000`. No leaf declares more than 5 files.
+Required repo config for this run: `[thresholds] max_files = 6, max_diff_lines = 2000`. No leaf declares more than 6 files.
 
 Rules for every leaf (each leaf repeats the short form in its `Constraints:` line):
 - Base: main at `f7b45c3` or later. Engine goldens (`internal/engine/testdata/golden`) and stall expectation files (`internal/engine/testdata/stalls/*/expected.txt`, `plan-drift` included) must not change, and no stall `state.json` is edited. Only the test and diagram changes named in S17.10 are allowed.
@@ -89,6 +89,11 @@ Rules for every leaf (each leaf repeats the short form in its `Constraints:` lin
 | `claudecode.AgentCall` | 5.5 |
 | `engine.readDispatch` | 5.6 |
 | `fuzz.legacyMachine` | 5.7 |
+| `graph.fngWaveLost` | 7.1 |
+| `graph.RunEffect.Suffix` | 7.2 |
+| `graph.PlanFacts.AdoptedUnknown` | 7.2 |
+| `graph.runCtx.liveWriter` | 7.3 |
+| `engine.engineSeeds` | 7.4 |
 | `engine.briefBase` | 6.1 |
 | `engine.phaseSummary` | 6.1 |
 | `engine.answerAction` | 6.2 |
@@ -733,7 +738,7 @@ Decisions:
 - `internal/graph/rules.go`: rename the old `Decide` to `DecideLegacy` (doc: kept for the differential fuzz, deleted in 6.4) and add `func Decide(in Input) Decision { return decideChart(in) }`. No other edit.
 - `internal/engine/engine.go`: recovery (`graph.Recover`) runs right after `Load`, before job collection, when `Chart` is nil (S17.8); `runPass` drops `drift()`; `p.plan` (and so `Input.Plan`) is the adopted plan from the latest plan copy; when the copy is missing, the text among the live file, HEAD and `BaseCommit` whose hash is `PlanHash`; when none matches, the live file with `PlanFacts.AdoptedUnknown` (set by 7.2 in chart.go) (S17.8); `p.errs` (`Input.PlanErrors`) holds only problems of that adopted copy, and the live file's problems go to `PlanFacts.LiveErrs` (S17.8, D24). `func (p *pass) chartPass() error` builds the same `Input` as `next` (`facts()`), calls `graph.ChartPass`, runs `runEffects`, and saves (incrementing `Chart.Pass`).
 - `internal/engine/record.go`: when `Chart` is nil, `done` runs `graph.Recover` before it writes the record; after it records the result, `done` calls `chartPass()`, so a replan's and a plan-review fix's adoption, archiving and ledger lines land within `done` as today (`TestReplanArchivesRecords` and `TestQuickReplanNeedsPlanAndSwitchesMode` read state right after `done`; the replan fires `edit-step-started`, the held `plan-edited` and `edit-step-done` in that one pass, S17.3); `done plan-review fixed` no longer calls `planReviewFixed`; `replanned` keeps its validation and today's early return for an unchanged plan (G56), but that early return writes no ledger line (the chart row writes the one `replan-kept` line, 4.1), and it leaves adoption, archiving and the `replanned task <id>` line (written by the adopt effect) to the `edit-step-done` rows; the "result dropped: the plan changed its task" check drops a result only when the task's files no longer cover `rec.Scope` (F48, D12).
-- Round 2 (after 7.1-7.4, triage `/tmp/claude-1000/s/320547470578/scratchpad/triage-5.2.md`): `done` saves the record before its chart pass with a save that does not move `Pass`; on `errRenameCollision` it drops the pass's chart changes, prints a warning and returns success, so the next `next` turns the collision into `human/stuck` (S17.8). `markRunning` drops `Seen.Done[id]` when a new record of `id` opens, replacing `endStamp` (one site for every writer). A new plan-review record starts at attempt 1 only when the plain brief and report paths are free; otherwise numbering continues (D33). Fix the stale engine.go comment "since the old Decide emits none". Your earlier edits are in the tree uncommitted; a copy is at `/tmp/claude-1000/s/320547470578/scratchpad/5.2.patch`.
+- Round 2 (after 7.1-7.4, triage `/tmp/claude-1000/s/320547470578/scratchpad/triage-5.2.md`): `done` saves the record before its chart pass with a save that does not move `Pass`; on `errRenameCollision` it saves nothing more (every in-memory change of the pass, chart and records alike, is dropped), prints a warning and returns success, so the next `next` turns the collision into `human/stuck` (S17.8). `markRunning` drops `Seen.Done[id]` when a new record of `id` opens, replacing `endStamp` (one site for every writer). A new plan-review record starts at attempt 1 only when the plain brief and report paths are free; otherwise numbering continues (D33). Fix the stale engine.go comment "since the old Decide emits none". These changes can alter engine trajectories after 7.4 measured `engineSeeds`. If `TestEngineProperty` then fails with `no seed hit feature`, do not work around it: report done-with-concerns with the fewest seeds that hit drop, narrow and undeclared, because `internal/engine/fuzz_test.go` is 7.4's file. Your earlier edits are in the tree uncommitted; a copy is at `/tmp/claude-1000/s/320547470578/scratchpad/5.2.patch`.
 - Delete `drift`, `planReviewFixed`, `archiveRunningPlanReview` and every helper only they used; keep `adoptPlan` (the adopt effect calls it).
 - `internal/engine/d2_test.go` `TestReplanArchivesRunningPlanReview/running` (S17.10): first assert that an edit made during the replan emits no `plan-review` and logs no `plan-drift` before the replan's `done`; then set up the D2 case with a plan review that runs when the replan step starts; its late result is still `ErrResultDropped`; after the replan the review is a new record at attempt 1 and the archived record's files carry the `__e<episode>` names. The `finished` and `seed 41` subtests stay as they are.
 - `internal/engine/pass_gaps_test.go` `TestPassGapsParentCheckCollectedWithBrokenPlan` (S17.10): for the broken live plan it expects the `plan:` note (`Decision.PlanNote`), and `human/plan-errors` only when no other step is ready; keep its parent-check collection, gap-57 scope and no-re-issue assertions.
@@ -745,7 +750,7 @@ Review Focus: adoption happens once per change; a replan that kept the plan arch
 id = "5.2"
 files = ["internal/graph/rules.go", "internal/engine/engine.go", "internal/engine/record.go", "internal/engine/d2_test.go", "internal/engine/pass_gaps_test.go"]
 produces = ["graph.DecideLegacy", "engine.chartPass"]
-consumes = ["graph.Recover", "engine.runEffects", "graph.ChartPass", "engine.SwitchTests"]
+consumes = ["graph.Recover", "engine.runEffects", "graph.ChartPass", "graph.PlanFacts.AdoptedUnknown", "engine.engineSeeds"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph ./internal/engine ./internal/fuzz/... && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/graph ./internal/engine ./internal/fuzz/...'
 risk = ["cross-module-invariant", "concurrency"]
 ```
@@ -869,7 +874,7 @@ The chart switch (5.2) exposed defects in reviewed leaves and tests that S17.10 
 
 ```spindle-task
 id = "7"
-integration_test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph ./internal/fuzz/... && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestRunEffects|TestReplan|TestStall|TestW1b|TestStalePlanReview|TestEngineProperty"'
+integration_test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph ./internal/fuzz/... && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestRunEffects|TestReplan|TestStall|TestW1b|TestStalePlanReview|TestEngineProperty|TestReEmittedFixWaveKeepsBaseTree"'
 ```
 
 ### Task 7.1: Final region: echoed findings, lost wave, oracle stop path (F40, S17.5)
@@ -878,9 +883,9 @@ Constraints: spec `docs/specs/2026-12-15-dogfood-designs.md` S17 (rulings commit
 
 Decisions:
 - `internal/graph/runfinal.go` `recordFindings` (around line 486): a wave input stays open when any final re-review reports its id (`slices.Contains(w.After, f.ID)`), not only the review being recorded (S17.5 "unless a re-review reports their id again"). Prototyped.
-- `internal/graph/runfinal.go`: add the S17.5 lost-wave completion row `final.fixing -> final.reviewing`, guard: no `final/fix-<FixWaves+1>` record runs and a final review is not current. Prototyped after line 427.
+- `internal/graph/runfinal.go`: add the S17.5 lost-wave completion row `final.fixing -> final.reviewing`, guard `fngWaveLost`: no `final/fix-<FixWaves+1>` record runs and a final review is not current. Prototyped after line 427.
 - `docs/diagrams/run-chart.d2`: regenerate with the golden's `-update` flag.
-- `internal/fuzz/oracle/oracle.go` `finalBlockers`: accept a current failed final review once a `human/fix-waves` `stop` answer (or `accept` with no action) ended after it and no critical or important finding is open; never accept a red gate (S17.10).
+- `internal/fuzz/oracle/oracle.go` `finalBlockers`: a new helper `acceptedFail` accepts a current failed final review once a `human/fix-waves` `stop` answer (or `accept` with no action) ended after it and no critical or important finding is open; never accept a red gate (S17.10).
 - `internal/graph/w1_test.go` `TestFixWaveCapIsMaxFixWaves`: set `in.Run.Chart = nil` after it sets `FixWaves` by hand (S17.10, D29); the expectation stays.
 Tests: `TestFindingsNotFixedWhenOtherReviewEchoes` and `TestFinalRegionLostWaveReReviews` in runfinal_test.go; an oracle_test case for the stop path and one proving a red gate stays a blocker. `TestGraphProperty` (800 seeds) and `FuzzGraph` pass.
 Review Focus: the lost-wave row never fires on entry or while a wave runs; the oracle relaxation admits nothing but the S17.5 stop path.
@@ -888,7 +893,7 @@ Review Focus: the lost-wave row never fires on entry or while a wave runs; the o
 ```spindle-task
 id = "7.1"
 files = ["internal/graph/runfinal.go", "internal/graph/runfinal_test.go", "docs/diagrams/run-chart.d2", "internal/fuzz/oracle/oracle.go", "internal/fuzz/oracle/oracle_test.go", "internal/graph/w1_test.go"]
-produces = ["graph.LostWaveRow", "oracle.StopAccepted"]
+produces = ["graph.fngWaveLost", "oracle.acceptedFail"]
 consumes = ["graph.ChartPass"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph -run "TestFinalRegion|TestFindings|TestConvergence|TestFixWave|TestRunChartD2" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/fuzz/... && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/graph ./internal/fuzz/...'
 risk = ["cross-module-invariant"]
@@ -904,21 +909,21 @@ Decisions:
 - `internal/graph/effects.go`: `RunEffect` gains `Suffix` (the rename suffix, computed when the effect is emitted); `PlanFacts` gains `AdoptedUnknown`.
 - `internal/graph/runplan.go`: `plaReviewingEntry` captures `__e<episode>` before `Episode++`; `plaInterrupt` captures `__e<ep>i<k>` after `Interruptions++`; `liveChange` gives `structural` when `AdoptedUnknown` is set and the live hash differs from `PlanHash` (S17.8).
 - `internal/graph/events.go`: `plan-edited` fires as `structural` under `AdoptedUnknown`.
-- `internal/engine/chart.go`: `effArchive` uses `e.Suffix` and no longer reads `Chart.Review`; `parsePlan` calls `derive(pl, p.cfg)` (F5, prototyped); `planFacts` sets `AdoptedUnknown` when no text with hash `PlanHash` exists among the plan copy, the live file, HEAD and `BaseCommit` (compare `hashText`), so engine.go needs no edit.
+- `internal/engine/chart.go`: `effArchive` uses `e.Suffix` and no longer reads `Chart.Review`; `parsePlan` calls `derive(pl, p.cfg)` (F5, prototyped); `planFacts` sets `AdoptedUnknown` when `hashText` of the text `p.adoptedPlan()` returns (engine.go:195) differs from `PlanHash`; reuse that function and do not repeat its search, so engine.go needs no edit.
 - `internal/engine/chart_test.go` (S17.10): `newEffFx` keeps the stored chart and its `Pass`; keys are relative to it; `keysOf` filters the test's own texts; `TestRunEffectsRenameEveryAttempt` and `TestRunEffectsRenameCollisionStuck` pass an explicit `Suffix`; add an assertion that episode 1's files end as `__e1` after a second episode starts.
-Tests: runplan_test.go cases for the suffix captured before `Episode++` and for `AdoptedUnknown` giving `structural`; engine `TestRunEffects*`, `TestW1bQuickModeWithoutPlanZeroNotesOnly` (unchanged expectation), `TestStall*`, `TestReplanRecomputesStartTierOfKeptLeaf` pass.
-Review Focus: no effect reads chart fields at run time that an action changed in the same pass; an unknown adopted text never schedules an unadopted edit.
+Tests: runplan_test.go cases for the suffix captured before `Episode++` and for `AdoptedUnknown` giving `structural`; engine `TestRunEffects*`, `TestW1bQuickModeWithoutPlanZeroNotesOnly` (unchanged expectation), `TestStall*` pass. `TestReplanRecomputesStartTierOfKeptLeaf` also needs 7.3's dispatch gate, so Task 7's integration test runs it, not this leaf.
+Review Focus: no effect reads chart fields at run time that an action changed in the same pass; outside a hold, an unknown adopted text fires `plan-edited` as `structural` and is adopted in the same pass, before any step is marked running (I26); only while `plan.reviewing` or `plan.editing` holds the edit, or the live text is invalid, is `Input.Plan` that live text.
 
 ```spindle-task
 id = "7.2"
 files = ["internal/graph/effects.go", "internal/graph/runplan.go", "internal/graph/events.go", "internal/graph/runplan_test.go", "internal/engine/chart.go", "internal/engine/chart_test.go"]
 produces = ["graph.RunEffect.Suffix", "graph.PlanFacts.AdoptedUnknown"]
 consumes = ["graph.ChartPass"]
-test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph -run "TestPlanRegion|TestPlanfile|TestPlancommit|TestFactEvents" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestRunEffects|TestW1bQuickModeWithoutPlanZeroNotesOnly|TestStall|TestReplanRecomputesStartTierOfKeptLeaf" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/graph ./internal/engine'
+test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph -run "TestPlanRegion|TestPlanfile|TestPlancommit|TestFactEvents" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestRunEffects|TestW1bQuickModeWithoutPlanZeroNotesOnly|TestStall" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/graph ./internal/engine'
 risk = ["cross-module-invariant"]
 ```
 
-spindle run --step task-7.2/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph -run "TestPlanRegion|TestPlanfile|TestPlancommit|TestFactEvents" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestRunEffects|TestW1bQuickModeWithoutPlanZeroNotesOnly|TestStall|TestReplanRecomputesStartTierOfKeptLeaf" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/graph ./internal/engine'
+spindle run --step task-7.2/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph -run "TestPlanRegion|TestPlanfile|TestPlancommit|TestFactEvents" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestRunEffects|TestW1bQuickModeWithoutPlanZeroNotesOnly|TestStall" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/graph ./internal/engine'
 
 ### Task 7.3: D23 dispatch gate counts live writers; consultant-path test (D23, S17.7)
 
@@ -934,7 +939,7 @@ Review Focus: a replanned leaf whose records are archived waits for the plan rev
 ```spindle-task
 id = "7.3"
 files = ["internal/graph/itememit.go", "internal/graph/itememit_test.go", "internal/graph/apply_test.go", "internal/engine/engine_test.go"]
-produces = ["graph.LiveWriterGate"]
+produces = ["graph.runCtx.liveWriter"]
 consumes = ["graph.ChartPass"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph -run "TestWriterActivity|TestDispatch|TestApply|TestReplannedLeaf" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestReplanArchivesConsultantAndContextRecords" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/graph'
 risk = ["cross-module-invariant"]
@@ -956,10 +961,10 @@ Review Focus: each changed expectation is the one S17.10 names, nothing wider.
 ```spindle-task
 id = "7.4"
 files = ["internal/engine/record_minors_test.go", "internal/engine/w1b_test.go", "internal/engine/fuzz_test.go"]
-produces = ["engine.SwitchTests"]
-consumes = ["graph.LostWaveRow", "graph.RunEffect.Suffix", "graph.LiveWriterGate"]
+produces = ["engine.engineSeeds"]
+consumes = ["graph.fngWaveLost", "graph.RunEffect.Suffix", "graph.runCtx.liveWriter"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestStalePlanReviewClearedByNewReview|TestW1b|TestEngineProperty" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/engine'
-risk = ["cross-module-invariant"]
+risk = []
 ```
 
 spindle run --step task-7.4/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestStalePlanReviewClearedByNewReview|TestW1b|TestEngineProperty" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/engine'
