@@ -12,6 +12,7 @@ import (
 	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/graph"
 	"github.com/stanlrt/spindle/internal/model"
+	"github.com/stanlrt/spindle/internal/pathclass"
 	"github.com/stanlrt/spindle/internal/plan"
 	"github.com/stanlrt/spindle/internal/sizecheck"
 	"github.com/stanlrt/spindle/internal/state"
@@ -108,7 +109,7 @@ func (p *pass) planFile() (string, bool, error) {
 		return "", false, nil
 	}
 	rel, err := filepath.Rel(p.root, p.rs.PlanPath)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	if err != nil || rel == "." || pathclass.Escapes(rel) {
 		return "", false, nil
 	}
 	rel = filepath.ToSlash(rel)
@@ -381,6 +382,25 @@ func (p *pass) afterCommit(rec *state.StepRecord, id string, tid model.TaskID, s
 	p.ledger(state.LedgerEvent{Kind: state.KindCommit, Step: id, Task: tid, Text: short(sha) + " " + subject})
 }
 
+// otherLeafFiles lists the files other leaves own while they write: the
+// declared files and the kept files of every other leaf that is uncommitted
+// and has a BaseTree. This leaf's own kept files are not in the list.
+func (p *pass) otherLeafFiles(tid model.TaskID) []string {
+	var other []string
+	for _, id := range p.plan.Leaves() {
+		if id == tid {
+			continue
+		}
+		o := p.rs.Items[id]
+		if o == nil || o.Committed || o.BaseTree == "" {
+			continue
+		}
+		other = append(other, p.plan.Tasks[id].Files...)
+		other = append(other, o.Kept...)
+	}
+	return other
+}
+
 // promotion runs the promote check after an implement step is done.
 func (p *pass) promotion(rec *state.StepRecord) error {
 	tid := rec.Task
@@ -408,16 +428,7 @@ func (p *pass) promotion(rec *state.StepRecord) error {
 			changed = append(changed, f)
 		}
 	}
-	var other []string
-	for _, id := range p.plan.Leaves() {
-		if id == tid {
-			continue
-		}
-		if o := p.rs.Items[id]; o == nil || o.Committed || o.BaseTree == "" {
-			continue
-		}
-		other = append(other, p.plan.Tasks[id].Files...)
-	}
+	other := p.otherLeafFiles(tid)
 	// Pending work of a dropped or split task belongs to the leaves that
 	// will declare its files, never to this one.
 	other = append(other, p.pendingOutside(t.Files)...)
