@@ -130,7 +130,7 @@ Review Focus: check with only unissued ready steps (one line); issued and unissu
 
 ```spindle-task
 id = "2.3"
-files = ["internal/engine/output.go", "internal/engine/command.go", "internal/engine/output_next_test.go", "internal/engine/dispatch_test.go", "internal/engine/stall_test.go"]
+files = ["internal/engine/output.go", "internal/engine/command.go", "internal/engine/output_next_test.go", "internal/engine/dispatch_test.go", "internal/engine/stall_test.go", "internal/engine/bind_engine_test.go", "internal/engine/engine_test.go"]
 produces = []
 consumes = []
 test = "PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine/"
