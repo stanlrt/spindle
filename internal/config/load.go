@@ -940,6 +940,9 @@ func (c *Config) validate() error {
 			if g.Cmd == "" {
 				return fmt.Errorf("gates.%s: gate %q needs a cmd", class, g.Name)
 			}
+			if g.Scoped != "" && !strings.Contains(g.Scoped, "{dirs}") {
+				return fmt.Errorf("gates.%s: gate %q: scoped must contain {dirs}", class, g.Name)
+			}
 			if seen[g.Name] {
 				return fmt.Errorf("gate name %q is not unique", g.Name)
 			}

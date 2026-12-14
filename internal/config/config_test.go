@@ -498,6 +498,56 @@ func TestArtifactsRepoOverridesUser(t *testing.T) {
 	}
 }
 
+func TestGateScopedLoads(t *testing.T) {
+	setUser(t, "[[gates.ui]]\nname = \"lint\"\ncmd = \"make lint\"\nscoped = \"golint {dirs}\"\n")
+	cfg, _ := mustLoad(t, repoWith(t, ""))
+	want := []Gate{{Name: "lint", Cmd: "make lint", Scoped: "golint {dirs}"}}
+	if got := cfg.Gates["ui"]; !reflect.DeepEqual(got, want) {
+		t.Errorf("user gates.ui = %+v, want %+v", got, want)
+	}
+
+	// A repo layer replaces the user's gate list for the class and keeps the
+	// scoped template of the gate it names.
+	setUser(t, "[[gates.ui]]\nname = \"lint\"\ncmd = \"make lint\"\n")
+	cfg, _ = mustLoad(t, repoWith(t, "[[gates.ui]]\nname = \"lint\"\ncmd = \"make lint --fast\"\nscoped = \"golint {dirs}\"\n"))
+	want = []Gate{{Name: "lint", Cmd: "make lint --fast", Scoped: "golint {dirs}"}}
+	if got := cfg.Gates["ui"]; !reflect.DeepEqual(got, want) {
+		t.Errorf("repo over user gates.ui = %+v, want %+v", got, want)
+	}
+
+	// An empty scoped is no template: the gate stays unscoped.
+	setUser(t, "")
+	cfg, _ = mustLoad(t, repoWith(t, "[[gates.ui]]\nname = \"lint\"\ncmd = \"make lint\"\nscoped = \"\"\n"))
+	if got := cfg.Gates["ui"]; !reflect.DeepEqual(got, []Gate{{Name: "lint", Cmd: "make lint"}}) {
+		t.Errorf("empty scoped gates.ui = %+v, want unscoped gate", got)
+	}
+}
+
+func TestGateScopedNeedsDirs(t *testing.T) {
+	cases := []struct {
+		name, repo, wantErr string
+	}{
+		{"scoped without dirs", "[[gates.ui]]\nname = \"lint\"\ncmd = \"make lint\"\nscoped = \"golint ./...\"\n",
+			`gates.ui: gate "lint": scoped must contain {dirs}`},
+		{"scoped with dirs passes", "[[gates.ui]]\nname = \"lint\"\ncmd = \"make lint\"\nscoped = \"golint {dirs}\"\n", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setUser(t, "")
+			_, _, err := Load(repoWith(t, tc.repo))
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Errorf("Load: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("error = %v, want it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestPricesAndGates(t *testing.T) {
 	setUser(t, "")
 	cfg, _ := mustLoad(t, repoWith(t, "[prices]\n\"gpt-6.1-terra\" = { input = 1.25, output = 10.0 }\n"+

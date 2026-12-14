@@ -201,6 +201,11 @@ func (c Commit) Render(typ, slug, title string) string {
 type Gate struct {
 	Name string `toml:"name"`
 	Cmd  string `toml:"cmd"`
+	// Scoped is an optional command template for a leaf's changed directories.
+	// {dirs} expands to the shell-quoted, ./-prefixed directories of the
+	// leaf's files. Empty means the gate is not scoped. A non-empty template
+	// must contain {dirs}.
+	Scoped string `toml:"scoped"`
 }
 
 // Source records the config layer that last set roles.<role>.
