@@ -41,6 +41,7 @@ Rules for every leaf (each leaf repeats the short form in its `Constraints:` lin
 | `report.ParseFileFor` | 1.3 |
 | `plan.Classify` | 1.4 |
 | `plan.ChangeKind` | 1.4 |
+| `plan.UncheckBoxes` | 1.4 |
 | `config.Gate.Scoped` | 1.5 |
 | `ask.Option.Action` | 1.6 |
 | `chart.Spec` | 2.1 |
@@ -194,8 +195,8 @@ Review Focus: a reordered `files` list; a task added under a parent; the symbol 
 
 ```spindle-task
 id = "1.4"
-files = ["internal/plan/diff.go", "internal/plan/diff_test.go"]
-produces = ["plan.Classify", "plan.ChangeKind"]
+files = ["internal/plan/diff.go", "internal/plan/diff_test.go", "internal/engine/engine.go"]
+produces = ["plan.Classify", "plan.ChangeKind", "plan.UncheckBoxes"]
 consumes = []
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/plan -run "TestClassify" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/plan'
 risk = ["parsing-semantics"]
@@ -502,7 +503,7 @@ Review Focus: nothing changes while the old `Decide` runs; a rename replayed aft
 id = "3.6"
 files = ["internal/engine/chart.go", "internal/engine/chart_test.go", "internal/engine/engine.go", "internal/fuzz/world.go"]
 produces = ["engine.runEffects", "engine.Options.crashAfterEffects", "engine.RegisterDispatchHarness"]
-consumes = ["graph.FactEvents", "graph.RunEffect", "graph.ParentChart", "state.LedgerEvent.Key", "state.RunState.Writer", "state.Store.ProposedPlanPath"]
+consumes = ["graph.FactEvents", "graph.RunEffect", "graph.ParentChart", "state.LedgerEvent.Key", "state.RunState.Writer", "state.Store.ProposedPlanPath", "plan.UncheckBoxes"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine ./internal/fuzz/... -run "TestRunEffects|TestQuickRunGolden|TestPlanRunGolden|TestStall|TestWorldTracksEngine|TestKnownFailing|TestGraphProperty" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/engine ./internal/fuzz/...'
 risk = ["cross-module-invariant", "concurrency"]
 ```
