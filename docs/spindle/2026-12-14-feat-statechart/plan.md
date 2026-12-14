@@ -95,6 +95,7 @@ Rules for every leaf (each leaf repeats the short form in its `Constraints:` lin
 | `graph.runCtx.liveWriter` | 7.3 |
 | `engine.engineSeeds` | 7.4 |
 | `engine.Options.dispatchBlock` | 7.5 |
+| `graph.EvAnswered` | 5.7 |
 | `engine.briefBase` | 6.1 |
 | `engine.phaseSummary` | 6.1 |
 | `engine.answerAction` | 6.2 |
@@ -847,27 +848,33 @@ risk = ["concurrency"]
 
 spindle run --step task-5.6/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine ./internal/graph ./internal/harness -run "TestDispatch|TestUndispatched|TestWriteCheck|TestWriteNext|TestHumanActionsLine|TestCheckWritesNothing|TestQuickRunGolden|TestPlanRunGolden" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/engine ./internal/graph'
 
-### Task 5.7: Differential fuzz, old against new (roadmap §6.2 stage 6, D5)
+### Task 5.7: Differential fuzz, old against new; the item phase follows the human answer (roadmap §6.2 stage 6, D5, S17.7)
 
-Constraints: spec `docs/specs/2026-12-15-dogfood-designs.md` S17. Goldens, stall expectations and stall fixtures do not change (only S17.10 changes are allowed). Keep your Go package compiling; add no rule to `internal/graph/rules.go`. Start long commands only with the run line at the end and wait with `spindle wait`.
+Constraints: spec `docs/specs/2026-12-15-dogfood-designs.md` S17 (the `answered` row, D5 and S17.8 as ruled 2026-12-14). Goldens, stall expectations and stall fixtures do not change (only S17.10 changes are allowed). Keep your Go package compiling; add no rule to `internal/graph/rules.go`. Start long commands only with the run line at the end and wait with `spindle wait`. Your first attempt's `diff_test.go` passes; keep it. Read `.spindle/runs/20261214-024710-statechart/reports/task-5.7__consultant.md`.
 
 Decisions:
 - The S17.5 `stop` path is an intended divergence (S17.10): legacy blocks gates after a failed final review that a `stop` answer accepted; the chart runs them. Exclude it from the equivalence check and assert it separately.
-- New `internal/fuzz/diff_test.go`: `legacyMachine` wraps `graph.DecideLegacy` and `graph.Apply`; the chart machine is `GraphMachine`. `TestDifferential` runs the committed seed corpus and 200 generated scripts at graph level on both and compares, per pass, the ready ids, the waiting lines and the violations. Accepted divergences are listed in the test with the S17 row that causes each: a stalled wave escalates earlier (F40), minors-only waves are granted past the old cap and the ceiling is 5, started items continue during a plan review (D23), `human/stuck` clears (G66), bookkeeping and grantable files-added adoptions skip review (F48, F50), an oversize new leaf is replanned during `executing` (I6), final waits for plan approval (I24). Any other mismatch fails with the script and the first differing pass.
-- `internal/fuzz/graph_fuzz_test.go` `TestGraphProperty` (permanent, D5): after each `Apply`, the stored `ItemState.Phase` equals `PhaseOf` for every item that no `Decide`-fired condition row moved since its last `Apply` (track per item which pass moved it).
-Tests: `TestDifferential`, `TestGraphProperty`.
-Review Focus: a divergence allowed too broadly (match the step id and the rule); runtime: `-run TestDifferential` under 60 s on this host.
+- New `internal/fuzz/diff_test.go`: `legacyMachine` wraps `graph.DecideLegacy` and `graph.Apply`; the chart machine is `GraphMachine`. `TestDifferential` runs the committed seed corpus and 200 generated scripts at graph level on both and compares, per pass, the ready ids, the waiting lines and the violations. Accepted divergences are listed in the test with the S17 row that causes each: a stalled wave escalates earlier (F40), minors-only waves are granted past the old cap and the ceiling is 5, started items continue during a plan review (D23), `human/stuck` clears (G66), bookkeeping and grantable files-added adoptions skip review (F48, F50), an oversize new leaf is replanned during `executing` (I6), final waits for plan approval (I24), a gate-cause `human/fix-waves` answered with accept waves on the chart where legacy accepts (D17; the World derives the action from the step's actions, 6.2). Any other mismatch fails with the script and the first differing pass.
+- `internal/fuzz/graph_fuzz_test.go` `TestGraphProperty` (permanent, D5): after each `Apply`, the stored `ItemState.Phase` of every item equals the phase `graph.Recover` stores for it on a copy of the run (a JSON round trip of `state.RunState` with `Chart` set to nil and every `ItemState.Phase` blanked, so an item `Recover` does not set cannot compare its stored phase with itself; the same plan and config); skip an item the copy holds no phase for, and log the checked and skipped counts. Do not compare with bare `PhaseOf`: the four cap-spent rows send a leaf to `consulting`, which `PhaseOf` cannot see (it has no config) and `Recover` maps (S17.8).
+- Exempt an item until its own next `Apply` (the record's `Task`) when a `Decide` moved its stored phase (the S17.7 condition rows, `answered` included), or when a `chase/<step>` record of one of its steps is applied with status `stopped`: the engine archives the stopped step between passes and `step-lost` (a self-transition, invisible to a phase diff) fires at the next `Decide`. A chase that ends `answered` exempts nothing.
+- `internal/graph/items.go`: add `EvAnswered = "answered"` and append it to `itemConditionEvents`; `itemFacts` gains `Answered bool`; add `guardAnswered` ("the human answered; the activity emits a fresh writer", reads `c.facts.Answered`); add the condition row `add(PhaseNeedsHuman, EvAnswered, guardAnswered, PhaseImplementing)` right after the `cap-again` row; every other phase ignores `EvAnswered` in `ItemChart.Ignored`.
+- `internal/graph/itememit.go` `fireWriterConditions`: after the `step-lost` check, `if c.itemPhase(id) == PhaseNeedsHuman && mv.writer != "" { c.fireItemEvent(id, t, EvAnswered, itemFacts{Answered: true}) }`, with the `nextWriterMove` result already computed there. It returns a writer in `needs-human` only once `human/consultant-<id>` or `human/context-<id>` is answered after the cap hit. The emission is unchanged: `emitWriterPhase` handles `implementing` and `needs-human` alike.
+- Keep the lifecycle row `needs-human` to `pending` on `human-answered`, `effHumanAnswered` and `stepPart`'s human branch unchanged (S17.7 moves the table unchanged). Do not set `Task` on human steps and do not make `stepPart` parse the id: the answer would then reset `Rounds`, `FailedAtTier` and `Tier` for the first time (a behaviour change that `TestDifferential` cannot see, since both machines share `graph.Apply`), and `Apply` takes its from-phase from the record's part, so an answer to a repeated question while `consulting` would store `pending` (seed 21).
+- Regenerate `docs/diagrams/item-lifecycle.d2` with `spindle run --step task-5.7/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph -run TestItemLifecycleD2Golden -update'` (S17.10: the new item rows).
+- `consumes` drops `engine.readDispatch`: the graph-level World models no dispatch facts.
+Tests: `TestDifferential`, `TestStopPathDiverges`, `TestGraphProperty` (800 seeds; without the `answered` row it fails on seeds 54, 125, 230, 268 and 773). In `items_test.go`: `TestItemChartAnswered` (with the fact `needs-human` goes to `implementing`; without it, it stays; every other phase ignores the event) and `TestWriterActivityAnswered` (a consultant `needs-human` result, then `human/consultant-<id>` answered: one pass stores `implementing` and `Ready` is `task-<id>/implement` with the answer as input, literal ids; the same after `context-cap` and an answered `human/context-<id>`); `TestItemChartValid`, `TestItemLifecycleD2Golden`, the engine goldens and stall tests unchanged.
+Review Focus: a divergence allowed too broadly (match the step id and the rule); an exemption wider than the two named; `Ready` and waiting lines identical with and without the `answered` row; the diagram diff adds one edge and changes none; runtime: `-run TestDifferential` under 60 s on this host.
 
 ```spindle-task
 id = "5.7"
-files = ["internal/fuzz/diff_test.go", "internal/fuzz/graph_fuzz_test.go"]
-produces = ["fuzz.legacyMachine"]
-consumes = ["graph.DecideLegacy", "engine.readDispatch"]
-test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/fuzz -run "TestDifferential|TestGraphProperty"'
-risk = []
+files = ["internal/fuzz/diff_test.go", "internal/fuzz/graph_fuzz_test.go", "internal/graph/items.go", "internal/graph/itememit.go", "internal/graph/items_test.go", "docs/diagrams/item-lifecycle.d2"]
+produces = ["fuzz.legacyMachine", "graph.EvAnswered"]
+consumes = ["graph.DecideLegacy", "graph.Recover", "graph.runCtx.liveWriter"]
+test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph -run "TestItemChart|TestWriterActivity|TestItemLifecycleD2Golden|TestApply|TestRecover" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/fuzz -run "TestDifferential|TestStopPathDiverges|TestGraphProperty" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestQuickRunGolden|TestPlanRunGolden|TestStall|TestEngineProperty"'
+risk = ["cross-module-invariant"]
 ```
 
-spindle run --step task-5.7/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/fuzz -run "TestDifferential|TestGraphProperty"'
+spindle run --step task-5.7/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph -run "TestItemChart|TestWriterActivity|TestItemLifecycleD2Golden|TestApply|TestRecover" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/fuzz -run "TestDifferential|TestStopPathDiverges|TestGraphProperty" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestQuickRunGolden|TestPlanRunGolden|TestStall|TestEngineProperty"'
 
 ## Task 7: Fixes the switch exposed (task 5.2 triage)
 
@@ -1029,25 +1036,25 @@ Decisions (`internal/engine/record.go`):
 - Reports parse with `report.ParseFileFor(path, rec.Role, rec.Statuses)` (F53).
 - Human answers: `func answerAction(rec *state.StepRecord, q *ask.Question, choice int, accept bool) (string, error)` returns the chosen option's action for a step with `Actions`; `accept = true` with no action gives `stop`; neither is refused when `rec.Actions` is non-empty (`answer needs an option with an action: <list>`). `done` stores it in `rec.Action` and sets `rec.Accept` for `stop`. Only a question recorded during the step's current attempt counts (F39). A step with no question and no actions accepts an answer with only `note` (G66).
 - `internal/engine/multiwave_test.go` `TestRetriedBlockedWaveCommitsAgain`: the question's options get `action = "wave"` (first) and `action = "abandon"` (a red gate is among the causes, D17); the flow is unchanged.
-- `internal/engine/fuzz_backend_test.go` `Ask`: for a step with `Actions`, write a question whose options carry them in order (the first is chosen by the backend's `choice = 1`).
+- `internal/engine/fuzz_backend_test.go` `Ask`: for a step with `Actions`, write a question whose options carry them in order; `Finish` chooses the `stop` option when the outcome accepts and the step offers `stop`, else `choice = 1`.
 - `recordDispatch` also copies `Step.Actions` into `rec.Actions`, so a human step's record carries the actions it accepts.
 - `done finish merged` is refused while `RunState.Findings` has an `open` minor, naming each id and report; `abandoned` is always accepted (F42, I10).
 - `writeBrief`: the plan-review brief names the proposed-plan path (`Store.ProposedPlanPath`; create its directory); re-review briefs list open finding ids; a review package uses `briefBase` (6.1) for its base and first-parent mode; `writeSummary` appends `phaseSummary`.
 Tests (new `done_chart_test.go`): `TestDoneChartFixedWithoutChangeRefused`, `TestDoneChartFixedProposedAdopted`, `TestDoneChartOldAttemptQuestionIgnored`, `TestDoneChartStopAction`, `TestDoneChartAcceptMeansStop`, `TestDoneChartNoActionRefused`, `TestDoneChartNoteOnlyAnswer`, `TestDoneChartMergedRefusesOpenMinors`, `TestDoneChartAbandonedAllowed`, `TestDoneChartSkeletonError`, `TestDoneChartRecordCarriesActions`; plus `TestStallPlanReviewFixedBounded`.
 Review Focus: a refusal writes nothing (state, ledger); accepted minors do not block merged; the brief of a new episode names a new proposed path.
 
-- Review round 1 (plan defects F-1, F-2, files granted by replan): `internal/metrics/summary.go`: `RunSummary` gains the per-phase times from `phaseSummary` (spec S17.8 "the run summary prints time per phase"); the finish path fills it and a test asserts it. `internal/fuzz/world.go`: World records carry the answer's action (`wave`, `stop`, `abandon`), so a gate-cause escalation that offers only wave and abandon makes the World wave like the engine; the fuzz backend then answers choice = 1 as the brief says.
+- Review round 1 (plan defects F-1, F-2, files granted by replan): `internal/metrics/summary.go`: `RunSummary` gains `Phases []string` (`json:"phases,omitempty"`), the lines of `phaseSummary` (spec S17.8: the run summary prints the time spent per phase; D26); `writeSummary` fills it in place of the `phases:` ledger note. `internal/fuzz/world.go`: the World's dispatch copies `Step.Actions` into the record, as `recordDispatch` does; its answer sets `rec.Action` by the backend's rule (`stop` when the outcome accepts and the step offers `stop`, else the first action) and `rec.Accept = rec.Action == stop`; a step with no actions keeps `rec.Accept = o.Accept`. So a gate-cause escalation (wave, abandon) answered with accept waves in both the World and the engine, and the stop path stays reachable (`TestStopPathDiverges`, 5.7). Tests: `TestDoneChartSummaryPhases` (the summary file carries the phase lines); the `internal/fuzz` World, run, graph-property and stop-path tests.
 
 ```spindle-task
 id = "6.2"
 files = ["internal/engine/record.go", "internal/engine/done_chart_test.go", "internal/engine/multiwave_test.go", "internal/engine/fuzz_backend_test.go", "internal/fuzz/world.go", "internal/metrics/summary.go"]
 produces = ["engine.answerAction"]
 consumes = ["engine.runEffects", "engine.readDispatch", "engine.briefBase", "engine.phaseSummary", "ask.Option.Action", "report.Skeleton"]
-test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestDoneChart|TestStallPlanReviewFixedBounded|TestDone|TestQuickRunGolden|TestPlanRunGolden|TestRetriedBlockedWaveCommitsAgain|TestSecondFinalCommit|TestEngineProperty|TestWorldTracksEngine"'
+test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestDoneChart|TestStallPlanReviewFixedBounded|TestDone|TestQuickRunGolden|TestPlanRunGolden|TestRetriedBlockedWaveCommitsAgain|TestSecondFinalCommit|TestEngineProperty|TestWorldTracksEngine" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/fuzz -run "TestWorld|TestRun|TestGraphProperty|TestStopPathDiverges"'
 risk = ["cross-module-invariant"]
 ```
 
-spindle run --step task-6.2/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestDoneChart|TestStallPlanReviewFixedBounded|TestDone|TestQuickRunGolden|TestPlanRunGolden|TestRetriedBlockedWaveCommitsAgain|TestSecondFinalCommit|TestEngineProperty|TestWorldTracksEngine"'
+spindle run --step task-6.2/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestDoneChart|TestStallPlanReviewFixedBounded|TestDone|TestQuickRunGolden|TestPlanRunGolden|TestRetriedBlockedWaveCommitsAgain|TestSecondFinalCommit|TestEngineProperty|TestWorldTracksEngine" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/fuzz -run "TestWorld|TestRun|TestGraphProperty|TestStopPathDiverges"'
 
 ### Task 6.3: `ask` lint, `--file`, check-ask during finish (F39, check-ask-finish)
 
@@ -1078,6 +1085,7 @@ Decisions:
 - `internal/graph/rules.go`: delete `DecideLegacy`, `walker.main`, `sizeCheck`, `planReview`, `batchesStep`, `tasks`, `scheduleLeaves`, `leaf`, `consultantResult`, `checks`, `fixRound`, `capHit`, `consultant`, `finalStage`, `wave`, `parentDone`, and then every helper that no kept code calls. Kept code is `progress()` and its helpers (`planReviewPassed` and `parentCheckPassed` stay), the chart activities, `Recover` and `parentPhaseOf`. The file may shrink to helpers only; do not move kept code.
 - `internal/graph/apply.go`: drop what only the deleted rules used. `PhaseOf` and `phaseAfter` stay for `Recover`.
 - `internal/fuzz/diff_test.go`: delete (its legacy side is gone).
+- `internal/graph/apply.go`: the lifecycle row `needs-human` to `pending` on `human-answered`, `effHumanAnswered` and `stepPart`'s human-consultant and human-context branch never fire, because human task steps carry no `Task`. Keep them (S17.7 pins the table, and `PhaseOf` keeps `partPhase` for recovery); say so in the comment above the row. This is the one kept dead path; the S17.7 `answered` row (5.7) moves the item.
 - Behaviour unchanged: every test of the test line passes as at 5.7.
 Tests: the test line (graph, fuzz, engine suites, goldens, stall, World).
 Review Focus: no dead code left (`go vet` and the linter clean); recovery still compiles its chain; nothing exported is removed that another package uses.
