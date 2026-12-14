@@ -163,11 +163,12 @@ func (p *pass) effAdopt(e graph.RunEffect) error {
 // effArchive archives a step's live record (or removes it with Remove).
 // With Rename it first renames the brief and report files of every attempt
 // 1..n of the step, and each attempt's plan.proposed.md (D33), that carry no
-// suffix to <name>__e<episode>, or to <name>__e<episode>i<k> with Stale (k =
-// Review.Interruptions). With Stale it also sets StalePlanReview and ends the
-// step's moot chase. A step with no live record is already archived:
-// nothing happens. The effect reserves one key, the base of the chase-end
-// note.
+// suffix to <name><e.Suffix>: __e<episode>, or __e<episode>i<k> for an
+// interrupted episode. The emitting action computed the suffix, so the
+// effect reads no chart field. With Stale it also sets StalePlanReview and
+// ends the step's moot chase. A step with no live record is already
+// archived: nothing happens. The effect reserves one key, the base of the
+// chase-end note.
 func (p *pass) effArchive(e graph.RunEffect) error {
 	chaseKey := p.effectKey()
 	r := p.rs.Steps[e.Step]
@@ -175,17 +176,12 @@ func (p *pass) effArchive(e graph.RunEffect) error {
 		return nil
 	}
 	if e.Rename {
-		var ep, k int
-		if c := p.rs.Chart; c != nil {
-			ep, k = c.Review.Episode, c.Review.Interruptions
-		}
-		suffix := fmt.Sprintf("__e%d", ep)
-		if e.Stale {
-			suffix += fmt.Sprintf("i%d", k)
+		if e.Suffix == "" {
+			return fmt.Errorf("archive %s: rename without a suffix", e.Step)
 		}
 		for n := 1; n <= r.Attempt; n++ {
 			for _, src := range []string{p.store.BriefPath(e.Step, n), p.store.ReportPath(e.Step, n), p.store.ProposedPlanPath(e.Step, n)} {
-				if err := renameOnce(src, strings.TrimSuffix(src, ".md")+suffix+".md"); err != nil {
+				if err := renameOnce(src, strings.TrimSuffix(src, ".md")+e.Suffix+".md"); err != nil {
 					return err
 				}
 			}
@@ -364,12 +360,16 @@ func (p *pass) effRetryPlanCommit() error {
 }
 
 // planFacts returns the live plan (parsed, hashed, its problems) and the
-// proposed plan of the latest plan-review attempt.
+// proposed plan of the latest plan-review attempt. AdoptedUnknown is set when
+// the text adoptedPlan finds does not have the adopted hash (S17.8).
 func (p *pass) planFacts() graph.PlanFacts {
 	var pf graph.PlanFacts
 	if h, err := planHash(p.rs.PlanPath); err == nil {
 		pf.LiveHash = h
 		pf.Live, pf.LiveErrs = p.parsePlan(p.rs.PlanPath)
+	}
+	if _, b, err := p.adoptedPlan(); err == nil && p.rs.PlanHash != "" && hashText(b) != p.rs.PlanHash {
+		pf.AdoptedUnknown = true
 	}
 	r := p.rs.Steps[graph.PlanReviewStep]
 	if r == nil {
@@ -388,13 +388,14 @@ func (p *pass) planFacts() graph.PlanFacts {
 	return pf
 }
 
-// parsePlan parses and validates the plan at path. A parse error gives a nil
-// plan.
+// parsePlan parses, derives (as the adopted plan is) and validates the plan
+// at path. A parse error gives a nil plan.
 func (p *pass) parsePlan(path string) (*plan.Plan, []error) {
 	pl, err := plan.ParseFile(path)
 	if err != nil {
 		return nil, []error{err}
 	}
+	derive(pl, p.cfg)
 	var errs []error
 	for _, e := range pl.Validate(p.cfg.PlanLimits()) {
 		errs = append(errs, e)

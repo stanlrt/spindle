@@ -24,16 +24,20 @@ const (
 // not append the same event twice.
 //
 // Step names the step the effect concerns; Hash and Proposed name the plan
-// to adopt. Rename also renames the record's brief and report files; Remove
-// deletes the record instead of archiving it; Stale sets StalePlanReview and
-// ends its moot chase. Question lists the option actions of the question to
-// write. Event is the ledger event of a RunEffectLedger.
+// to adopt. Rename also renames the record's brief and report files to
+// Suffix (D33): __e<episode>, or __e<episode>i<k> for an interrupted episode.
+// The action that emits the effect computes Suffix, so the effect never reads
+// chart fields a later action of the same pass changed. Remove deletes the
+// record instead of archiving it; Stale sets StalePlanReview and ends its
+// moot chase. Question lists the option actions of the question to write.
+// Event is the ledger event of a RunEffectLedger.
 type RunEffect struct {
 	Kind                  RunEffectKind
 	Step                  string
 	Hash                  string
 	Proposed              string
 	Rename, Remove, Stale bool
+	Suffix                string
 	Question              []string
 	Event                 state.LedgerEvent
 }
@@ -78,14 +82,21 @@ type RunEvent struct {
 // validation errors. Proposed is a plan proposed at ProposedPath, with its
 // hash and errors. An empty LiveHash or a nil Live means the live plan is
 // unknown, and no plan-edited event fires.
+//
+// AdoptedUnknown is set when the adopted text the engine finds (the copy of
+// the plan version, else the live file, HEAD or BaseCommit) does not have
+// hash Run.PlanHash, so Input.Plan is not the adopted plan. A live or
+// proposed plan whose hash differs from Run.PlanHash is then a structural
+// change (S17.8).
 type PlanFacts struct {
-	LiveHash     string
-	Live         *plan.Plan
-	LiveErrs     []error
-	ProposedPath string
-	ProposedHash string
-	Proposed     *plan.Plan
-	ProposedErrs []error
+	LiveHash       string
+	Live           *plan.Plan
+	LiveErrs       []error
+	ProposedPath   string
+	ProposedHash   string
+	Proposed       *plan.Plan
+	ProposedErrs   []error
+	AdoptedUnknown bool
 }
 
 // The option actions of human/fix-waves (D17).

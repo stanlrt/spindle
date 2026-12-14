@@ -20,7 +20,9 @@ import (
 )
 
 // effFx is a started plan run with a stored chart, opened as locked passes
-// that share one clock, so two passes stamp the same times.
+// that share one clock, so two passes stamp the same times. The fixture keeps
+// the chart and its Pass that startPlan's passes stored, since Decide writes
+// keyed phase lines (S17.8): tests expect keys and Pass relative to it.
 type effFx struct {
 	e *env
 	o Options
@@ -31,7 +33,11 @@ func newEffFx(t *testing.T) *effFx {
 	e := newEnv(t)
 	e.startPlan(three("")...)
 	f := &effFx{e: e, o: e.opts()}
-	f.edit(func(p *pass) { p.rs.Chart = &state.ChartState{} })
+	f.edit(func(p *pass) {
+		if p.rs.Chart == nil {
+			p.rs.Chart = &state.ChartState{}
+		}
+	})
 	return f
 }
 
@@ -43,6 +49,14 @@ func (f *effFx) open() *pass {
 	}
 	f.e.t.Cleanup(p.close)
 	return p
+}
+
+// pass0 is the stored chart's Pass: the base of the keys the next pass
+// writes.
+func (f *effFx) pass0() int64 {
+	f.e.t.Helper()
+	_, rs := f.e.rs()
+	return rs.Chart.Pass
 }
 
 // edit changes the saved run.
@@ -184,11 +198,12 @@ func TestRunEffectsIdempotent(t *testing.T) {
 	pr := graph.PlanReviewStep
 	t.Run("ledger", func(t *testing.T) {
 		f := newEffFx(t)
+		want := fmt.Sprintf("%d/1", f.pass0())
 		_, after := f.runIdempotent(t, []graph.RunEffect{{Kind: graph.RunEffectLedger, Step: "x",
 			Event: state.LedgerEvent{Kind: state.KindNote, Step: "x", Text: "keyed line"}}}, false)
 		ev := after.Ledger[len(after.Ledger)-1]
-		if ev.Text != "keyed line" || ev.Key != "0/1" {
-			t.Fatalf("ledger line = %+v, want key 0/1", ev)
+		if ev.Text != "keyed line" || ev.Key != want {
+			t.Fatalf("ledger line = %+v, want key %s", ev, want)
 		}
 	})
 	t.Run("archive-rename-stale", func(t *testing.T) {
@@ -197,13 +212,12 @@ func TestRunEffectsIdempotent(t *testing.T) {
 			p.rs.Steps[pr] = &state.StepRecord{ID: pr, Kind: model.StepKindAgent, State: state.StepRunning, Attempt: 2}
 			ch := graph.ChaseStep(pr)
 			p.rs.Steps[ch] = &state.StepRecord{ID: ch, Kind: model.StepKindAgent, State: state.StepRunning, Attempt: 1}
-			p.rs.Chart.Review = state.ReviewEpisode{Episode: 1, Interruptions: 1, Interrupted: true}
 			f.writeFile(p.store.BriefPath(pr, 1), "brief 1")
 			f.writeFile(p.store.BriefPath(pr, 2), "brief 2")
 			f.writeFile(p.store.ReportPath(pr, 1), "report 1")
 			f.writeFile(p.store.ProposedPlanPath(pr, 2), "proposal 2")
 		})
-		_, after := f.runIdempotent(t, []graph.RunEffect{{Kind: graph.RunEffectArchiveStep, Step: pr, Rename: true, Stale: true}}, true)
+		_, after := f.runIdempotent(t, []graph.RunEffect{{Kind: graph.RunEffectArchiveStep, Step: pr, Rename: true, Stale: true, Suffix: "__e1i1"}}, true)
 		want := map[string]string{
 			"briefs/plan-review__e1i1.md":     "brief 1",
 			"briefs/plan-review__a2__e1i1.md": "brief 2",
@@ -345,9 +359,10 @@ func TestRunEffectsLedgerKeysAcrossDecides(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// Only the test's own lines: the chart's passes key theirs too.
 		out := map[string]string{}
 		for _, ev := range evs {
-			if ev.Key != "" {
+			if ev.Key != "" && slices.Contains([]string{"a", "b", "c", "d"}, ev.Text) {
 				out[ev.Text] = ev.Key
 			}
 		}
@@ -403,7 +418,7 @@ func TestRunEffectsRenameEveryAttempt(t *testing.T) {
 	pr := graph.PlanReviewStep
 	// attempts writes the brief and report of attempts 1..n and leaves a
 	// live plan-review record of attempt n in state st.
-	attempts := func(tag string, n int, st state.StepState, review state.ReviewEpisode) {
+	attempts := func(tag string, n int, st state.StepState) {
 		f.edit(func(p *pass) {
 			for a := 1; a <= n; a++ {
 				f.writeFile(p.store.BriefPath(pr, a), fmt.Sprintf("brief %s a%d", tag, a))
@@ -411,12 +426,12 @@ func TestRunEffectsRenameEveryAttempt(t *testing.T) {
 				f.writeFile(p.store.ProposedPlanPath(pr, a), fmt.Sprintf("proposal %s a%d", tag, a))
 			}
 			p.rs.Steps[pr] = &state.StepRecord{ID: pr, Kind: model.StepKindAgent, State: st, Attempt: n}
-			p.rs.Chart.Review = review
 		})
 	}
-	archive := func(stale bool) {
+	// archive renames to the suffix the emitting action computed (D33).
+	archive := func(suffix string, stale bool) {
 		p := f.open()
-		if err := p.runEffects([]graph.RunEffect{{Kind: graph.RunEffectArchiveStep, Step: pr, Rename: true, Stale: stale}}); err != nil {
+		if err := p.runEffects([]graph.RunEffect{{Kind: graph.RunEffectArchiveStep, Step: pr, Rename: true, Stale: stale, Suffix: suffix}}); err != nil {
 			t.Fatal(err)
 		}
 		if err := p.save(); err != nil {
@@ -425,16 +440,16 @@ func TestRunEffectsRenameEveryAttempt(t *testing.T) {
 		p.close()
 	}
 	// Two episodes, each a fixed review and its re-review.
-	attempts("e1", 2, state.StepDone, state.ReviewEpisode{Episode: 1, Round: 1})
-	archive(false)
-	attempts("e2", 2, state.StepDone, state.ReviewEpisode{Episode: 2, Round: 1})
-	archive(false)
+	attempts("e1", 2, state.StepDone)
+	archive("__e1", false)
+	attempts("e2", 2, state.StepDone)
+	archive("__e2", false)
 	// Episode 3 is interrupted by a replan, resumes with a new attempt 1,
 	// and a new episode follows.
-	attempts("e3", 1, state.StepRunning, state.ReviewEpisode{Episode: 3, Interruptions: 1, Interrupted: true})
-	archive(true)
-	attempts("e3 resumed", 1, state.StepDone, state.ReviewEpisode{Episode: 3, Interruptions: 1})
-	archive(false)
+	attempts("e3", 1, state.StepRunning)
+	archive("__e3i1", true)
+	attempts("e3 resumed", 1, state.StepDone)
+	archive("__e3", false)
 
 	want := map[string]string{
 		"plan-review__e1.md":     "report e1 a1",
@@ -485,9 +500,9 @@ func TestRunEffectsRenameEveryAttempt(t *testing.T) {
 
 	// A rename never replaces a file: a target that exists while its source
 	// exists too is an error, and both files stay.
-	attempts("e3 again", 1, state.StepDone, state.ReviewEpisode{Episode: 3, Interruptions: 1})
+	attempts("e3 again", 1, state.StepDone)
 	p := f.open()
-	if err := p.runEffects([]graph.RunEffect{{Kind: graph.RunEffectArchiveStep, Step: pr, Rename: true}}); err == nil {
+	if err := p.runEffects([]graph.RunEffect{{Kind: graph.RunEffectArchiveStep, Step: pr, Rename: true, Suffix: "__e3"}}); err == nil {
 		t.Fatal("rename over an existing file succeeded")
 	}
 	p.close()
@@ -524,10 +539,15 @@ func TestRunEffectsReplayThroughRunPass(t *testing.T) {
 		{Kind: graph.RunEffectLedger, Event: state.LedgerEvent{Kind: state.KindNote, Text: "line y"}},
 	}
 	ctx := context.Background()
+	// Settle the run first: the pass that leaves main.planning keys its
+	// phase lines after the effects' save, which moves Pass a second time
+	// (S17.8).
+	f.e.next()
+	base := f.pass0()
 	if _, err := Next(ctx, f.e.root, f.effOpts(effs, true)); !errors.Is(err, errCrashAfterEffects) {
 		t.Fatalf("crashed pass: %v", err)
 	}
-	if _, rs := f.e.rs(); rs.Chart.Pass != 0 || rs.Steps["size-check"] == nil {
+	if _, rs := f.e.rs(); rs.Chart.Pass != base || rs.Steps["size-check"] == nil {
 		t.Fatalf("crashed pass saved: pass %d, size-check %v", rs.Chart.Pass, rs.Steps["size-check"])
 	}
 	if _, err := Next(ctx, f.e.root, f.effOpts(effs, false)); err != nil {
@@ -547,21 +567,21 @@ func TestRunEffectsReplayThroughRunPass(t *testing.T) {
 			t.Fatalf("%q written %d times, keys %v", text, n, keys)
 		}
 	}
-	if _, keys := count("line x"); keys[0] != "0/1" {
-		t.Fatalf("line x key = %s, want 0/1", keys[0])
+	if _, keys := count("line x"); keys[0] != fmt.Sprintf("%d/1", base) {
+		t.Fatalf("line x key = %s, want %d/1", keys[0], base)
 	}
-	if _, rs := f.e.rs(); rs.Chart.Pass != 1 {
-		t.Fatalf("pass after one replayed pass = %d, want 1", rs.Chart.Pass)
+	if _, rs := f.e.rs(); rs.Chart.Pass != base+1 {
+		t.Fatalf("pass after one replayed pass = %d, want %d", rs.Chart.Pass, base+1)
 	}
 	// The next pass keys under the new Pass.
 	if _, err := Next(ctx, f.e.root, f.effOpts(effs[:1], false)); err != nil {
 		t.Fatal(err)
 	}
-	if n, keys := count("line x"); n != 2 || keys[1] != "1/1" {
+	if n, keys := count("line x"); n != 2 || keys[1] != fmt.Sprintf("%d/1", base+1) {
 		t.Fatalf("line x after a new pass: %d lines, keys %v", n, keys)
 	}
-	if _, rs := f.e.rs(); rs.Chart.Pass != 2 {
-		t.Fatalf("pass = %d, want 2", rs.Chart.Pass)
+	if _, rs := f.e.rs(); rs.Chart.Pass != base+2 {
+		t.Fatalf("pass = %d, want %d", rs.Chart.Pass, base+2)
 	}
 }
 
@@ -602,13 +622,14 @@ func TestRunEffectsRenameCollisionStuck(t *testing.T) {
 	pr := graph.PlanReviewStep
 	st := f.e.rsStore()
 	f.writeFile(st.ReportPath(pr, 1), "the review")
-	target := strings.TrimSuffix(st.ReportPath(pr, 1), ".md") + "__e0.md"
+	target := strings.TrimSuffix(st.ReportPath(pr, 1), ".md") + "__e1.md"
 	f.writeFile(target, "an older file")
 	effs := []graph.RunEffect{
 		{Kind: graph.RunEffectLedger, Event: state.LedgerEvent{Kind: state.KindNote, Text: "before the rename"}},
-		{Kind: graph.RunEffectArchiveStep, Step: pr, Rename: true},
+		{Kind: graph.RunEffectArchiveStep, Step: pr, Rename: true, Suffix: "__e1"},
 	}
 	ctx := context.Background()
+	base := f.pass0()
 	d, err := Next(ctx, f.e.root, f.effOpts(effs, false))
 	if err != nil {
 		t.Fatalf("next failed: %v", err)
@@ -620,7 +641,7 @@ func TestRunEffectsRenameCollisionStuck(t *testing.T) {
 	if r := rs.Steps[graph.HumanStuckStep]; r == nil || r.State != state.StepRunning {
 		t.Fatalf("human/stuck record = %+v", r)
 	}
-	if rs.Steps[pr] == nil || rs.Chart.Pass != 0 {
+	if rs.Steps[pr] == nil || rs.Chart.Pass != base {
 		t.Fatalf("effects saved: plan-review %v, pass %d", rs.Steps[pr], rs.Chart.Pass)
 	}
 	for file, text := range map[string]string{st.ReportPath(pr, 1): "the review", target: "an older file"} {
@@ -729,5 +750,55 @@ func TestRunEffectsAdoptNotesKeyed(t *testing.T) {
 	}
 	if len(keys) != 2 {
 		t.Fatalf("keyed narrowing notes = %v, want 2", keys)
+	}
+}
+
+// TestRunEffectsRenameKeepsEpisodeNumber: a plan edit that starts a new
+// review episode renames the finished episode's files to that episode's own
+// number (D33), not to the number of the episode that starts.
+func TestRunEffectsRenameKeepsEpisodeNumber(t *testing.T) {
+	e := newEnv(t)
+	e.startPlan(three("")...)
+	st := e.rsStore()
+	pr := graph.PlanReviewStep
+	renamed := func(path string, ep int) string {
+		return strings.TrimSuffix(path, ".md") + fmt.Sprintf("__e%d.md", ep)
+	}
+	report1, err := os.ReadFile(st.ReportPath(pr, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// edit adds a task, a structural change that starts a new episode.
+	edit := func(id string) {
+		tasks := append(three(""), tk{id, "More", files(id + ".txt"), "test = \"true\"\nrisk = []\n"})
+		e.write("plan.md", planText("feat", "demo", tasks...))
+	}
+
+	edit("3")
+	d := e.next()
+	e.step(d, pr)
+	for _, path := range []string{st.BriefPath(pr, 1), st.ReportPath(pr, 1)} {
+		if _, err := os.Stat(renamed(path, 1)); err != nil {
+			t.Errorf("episode 1 file not renamed to __e1: %v", err)
+		}
+		if _, err := os.Stat(renamed(path, 2)); err == nil {
+			t.Errorf("episode 1 file renamed to __e2: %s", renamed(path, 2))
+		}
+	}
+	if b, _ := os.ReadFile(renamed(st.ReportPath(pr, 1), 1)); string(b) != string(report1) {
+		t.Errorf("__e1 report = %q, want episode 1's report", b)
+	}
+
+	// Episode 2 passes; a third episode renames its files to __e2.
+	e.agentDone(d, pr, reviewPass)
+	e.next()
+	edit("4")
+	d = e.next()
+	e.step(d, pr)
+	if _, err := os.Stat(renamed(st.ReportPath(pr, 1), 2)); err != nil {
+		t.Errorf("episode 2 report not renamed to __e2: %v", err)
+	}
+	if b, _ := os.ReadFile(renamed(st.ReportPath(pr, 1), 1)); string(b) != string(report1) {
+		t.Errorf("__e1 report changed: %q", b)
 	}
 }

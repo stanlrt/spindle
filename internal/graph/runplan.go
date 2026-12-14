@@ -78,13 +78,14 @@ func (c *runCtx) stepDone(step string, status model.Status) bool {
 }
 
 // liveChange classifies the live plan against the adopted plan. An unknown
-// or unparsed live plan is no change.
+// or unparsed live plan is no change; a live plan whose hash differs from an
+// adopted text that cannot be found is structural (S17.8).
 func (c *runCtx) liveChange() plan.Change {
 	pf := c.in.PlanFacts
 	if pf.LiveHash == "" || pf.Live == nil || pf.LiveHash == c.in.Run.PlanHash {
 		return plan.Change{Kind: plan.ChangeNone}
 	}
-	return plan.Classify(c.in.Plan, pf.Live)
+	return classifyAdopted(c.in, pf.Live)
 }
 
 // liveKnownInvalid reports a known live plan that does not parse or fails
@@ -114,12 +115,12 @@ func (c *runCtx) reviewFix() reviewFix {
 	if pf.ProposedHash != "" && pf.ProposedHash != adopted {
 		f := reviewFix{hash: pf.ProposedHash, proposed: pf.ProposedPath, ok: true,
 			valid: len(pf.ProposedErrs) == 0 && pf.Proposed != nil}
-		f.change = plan.Classify(c.in.Plan, pf.Proposed)
+		f.change = classifyAdopted(c.in, pf.Proposed)
 		return f
 	}
 	if pf.LiveHash != "" && pf.LiveHash != adopted {
 		f := reviewFix{hash: pf.LiveHash, ok: true, valid: !c.liveKnownInvalid()}
-		f.change = plan.Classify(c.in.Plan, pf.Live)
+		f.change = classifyAdopted(c.in, pf.Live)
 		return f
 	}
 	return reviewFix{change: plan.Change{Kind: plan.ChangeNone}, valid: true}
@@ -297,11 +298,14 @@ var (
 			return
 		}
 		prev := c.in.Run.Steps[PlanReviewStep]
+		// D33: the finished episode's files take its own number, so the
+		// suffix is captured before the new episode starts.
+		suffix := fmt.Sprintf("__e%d", r.Episode)
 		r.Episode++
 		r.Round = 0
 		r.Interruptions = 0
 		if prev != nil && prev.State == state.StepDone {
-			c.effect(RunEffect{Kind: RunEffectArchiveStep, Step: PlanReviewStep, Rename: true, Remove: true})
+			c.effect(RunEffect{Kind: RunEffectArchiveStep, Step: PlanReviewStep, Rename: true, Remove: true, Suffix: suffix})
 		}
 	}}
 	plaAdoptEdit  = runAction{Name: "adopt", Fn: func(c *runCtx) { c.adopt("", c.in.PlanFacts.LiveHash, "", c.ev.Kind) }}
@@ -330,7 +334,8 @@ var (
 		r.Interrupted = true
 		r.Interruptions++
 		if p := c.in.Run.Steps[PlanReviewStep]; p != nil && p.State == state.StepRunning {
-			c.effect(RunEffect{Kind: RunEffectArchiveStep, Step: PlanReviewStep, Rename: true, Stale: true})
+			c.effect(RunEffect{Kind: RunEffectArchiveStep, Step: PlanReviewStep, Rename: true, Stale: true,
+				Suffix: fmt.Sprintf("__e%di%d", r.Episode, r.Interruptions)})
 		}
 	}}
 	plaReplanKept = runAction{Name: "ledger: " + replanKeptText, Fn: func(c *runCtx) {

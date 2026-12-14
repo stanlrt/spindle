@@ -404,6 +404,56 @@ func TestPlanRegionStructuralReviews(t *testing.T) {
 	}
 }
 
+// TestPlanRegionAdoptedUnknownStructural: when the adopted text cannot be
+// found, Input.Plan is the live text, so Classify sees no change; a live
+// hash that differs from Run.PlanHash still fires plan-edited as structural
+// and is adopted in the same pass (S17.8).
+func TestPlanRegionAdoptedUnknownStructural(t *testing.T) {
+	in := planInput()
+	liveWith(&in, func(*plan.Plan) {})
+	in.Plan = in.PlanFacts.Live
+	in.PlanFacts.AdoptedUnknown = true
+	h := newHarness(t, in, stateMainPlanningReviewing)
+	h.chart.Review.Episode = 1
+	h.set(statePlan, statePlanApproved)
+	evs := h.pass()
+	if len(evs) != 1 || evs[0].Name != EvPlanEdited || evs[0].Kind != plan.ChangeStructural {
+		t.Fatalf("events = %+v, want plan-edited structural", evs)
+	}
+	if got := h.c.liveChange().Kind; got != plan.ChangeStructural {
+		t.Errorf("liveChange = %s, want structural", got)
+	}
+	h.wantIn(statePlanAgent)
+	if a := h.effectsOf(RunEffectAdoptPlan); len(a) != 1 || a[0].Hash != "h2" {
+		t.Errorf("adopts = %+v", a)
+	}
+
+	// Once adopted, the live hash is the adopted hash: nothing fires.
+	h.engine()
+	if evs, _ := FactEvents(h.in, h.chart.Seen); len(evs) != 0 {
+		t.Errorf("events after adoption = %+v", evs)
+	}
+}
+
+// TestPlanRegionAdoptedUnknownSameHash: an unknown adopted text alone is no
+// edit; only a live hash that differs from Run.PlanHash is.
+func TestPlanRegionAdoptedUnknownSameHash(t *testing.T) {
+	in := planInput()
+	liveWith(&in, structural)
+	in.PlanFacts.LiveHash = in.Run.PlanHash
+	in.PlanFacts.AdoptedUnknown = true
+	h := newHarness(t, in, stateMainPlanningReviewing)
+	h.chart.Review.Episode = 1
+	h.set(statePlan, statePlanApproved)
+	if evs := h.pass(); len(evs) != 0 {
+		t.Errorf("events = %+v, want none", evs)
+	}
+	h.wantIn(statePlanApproved)
+	if got := h.c.liveChange().Kind; got != plan.ChangeNone {
+		t.Errorf("liveChange = %s, want none", got)
+	}
+}
+
 func TestPlanRegionHeldEditAdoptedAfterPass(t *testing.T) {
 	in := planInput()
 	liveWith(&in, structural)
@@ -497,7 +547,7 @@ func TestPlanRegionReplanInterruptsReview(t *testing.T) {
 		t.Errorf("review = %+v", h.chart.Review)
 	}
 	arch := h.effectsOf(RunEffectArchiveStep)
-	if len(arch) != 1 || !reflect.DeepEqual(arch[0], RunEffect{Kind: RunEffectArchiveStep, Step: PlanReviewStep, Rename: true, Stale: true}) {
+	if len(arch) != 1 || !reflect.DeepEqual(arch[0], RunEffect{Kind: RunEffectArchiveStep, Step: PlanReviewStep, Rename: true, Stale: true, Suffix: "__e1i1"}) {
 		t.Errorf("archive = %+v", arch)
 	}
 	h.engine()
@@ -536,7 +586,7 @@ func TestPlanRegionNewEpisodeRemovesRenamed(t *testing.T) {
 		t.Errorf("review = %+v, want episode 2, round 0, no interruptions", h.chart.Review)
 	}
 	arch := h.effectsOf(RunEffectArchiveStep)
-	if len(arch) != 1 || !reflect.DeepEqual(arch[0], RunEffect{Kind: RunEffectArchiveStep, Step: PlanReviewStep, Rename: true, Remove: true}) {
+	if len(arch) != 1 || !reflect.DeepEqual(arch[0], RunEffect{Kind: RunEffectArchiveStep, Step: PlanReviewStep, Rename: true, Remove: true, Suffix: "__e1"}) {
 		t.Errorf("archive = %+v", arch)
 	}
 

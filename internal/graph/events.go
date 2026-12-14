@@ -32,9 +32,11 @@ const traitTests = "tests"
 //   - plan-edited: level-triggered, so it fires on every call while the live
 //     plan is known (PlanFacts.LiveHash set and PlanFacts.Live parsed), has no
 //     problems, differs from the adopted hash Run.PlanHash, and
-//     plan.Classify(in.Plan, Live) is not none. Kind is the change kind;
-//     Grantable is set for files-added when every added file meets the S11.4
-//     grant cases. It never changes next.
+//     plan.Classify(in.Plan, Live) is not none, or the adopted text is
+//     unknown (PlanFacts.AdoptedUnknown), which makes the change structural
+//     (S17.8). Kind is the change kind; Grantable is set for files-added
+//     when every added file meets the S11.4 grant cases. It never changes
+//     next.
 //   - edit-step-done: a step of next.ReplanSteps (one added in this call
 //     included) whose live record is no longer running. Changed is set when
 //     the live hash is known and differs from Run.PlanHash; Valid when the live
@@ -77,7 +79,7 @@ func FactEvents(in Input, seen state.ChartSeen) (evs []RunEvent, next state.Char
 	// plan-edited.
 	pf := in.PlanFacts
 	if pf.LiveHash != "" && pf.Live != nil && len(pf.LiveErrs) == 0 && pf.LiveHash != in.Run.PlanHash {
-		if ch := plan.Classify(in.Plan, pf.Live); ch.Kind != plan.ChangeNone {
+		if ch := classifyAdopted(in, pf.Live); ch.Kind != plan.ChangeNone {
 			ev := RunEvent{Name: EvPlanEdited, Kind: ch.Kind}
 			if ch.Kind == plan.ChangeFilesAdded {
 				ev.Grantable = grantable(in, ch.Added)
@@ -200,4 +202,15 @@ func adoptedTask(p *plan.Plan, task model.TaskID) *plan.Task {
 		return nil
 	}
 	return p.Tasks[task]
+}
+
+// classifyAdopted classifies p against the adopted plan in.Plan. When the
+// adopted text cannot be found (PlanFacts.AdoptedUnknown), in.Plan is not the
+// adopted plan, so any plan whose hash differs from Run.PlanHash counts as a
+// structural change (S17.8). Callers check that hash first.
+func classifyAdopted(in Input, p *plan.Plan) plan.Change {
+	if in.PlanFacts.AdoptedUnknown {
+		return plan.Change{Kind: plan.ChangeStructural}
+	}
+	return plan.Classify(in.Plan, p)
 }
