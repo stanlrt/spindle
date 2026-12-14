@@ -708,3 +708,136 @@ func TestConvergenceGateNoLogThenLogStalls(t *testing.T) {
 		t.Errorf("stalled = %v %v, want true [gate/lint]", s, got)
 	}
 }
+
+// TestFindingsNotFixedWhenOtherReviewEchoes: after a done wave, an input id
+// becomes fixed only when no re-review reports it again (S17.5), whatever
+// order the re-reviews end in.
+func TestFindingsNotFixedWhenOtherReviewEchoes(t *testing.T) {
+	for _, echoFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("echo first %v", echoFirst), func(t *testing.T) {
+			h := waveThenReviews(t)
+			echo := func(min int) {
+				h.in.Stale[FinalRefactorStep] = false
+				h.apply(reviewRec(FinalRefactorStep, model.StatusFail, min, 2),
+					reviewRep(model.StatusFail, rvFinding("f1", report.SeverityImportant)))
+			}
+			clean := func(min int) {
+				h.apply(reviewRec(FinalReviewStep, model.StatusPass, min, 2), reviewRep(model.StatusPass))
+			}
+			if echoFirst {
+				echo(13)
+				clean(14)
+			} else {
+				clean(13)
+				echo(14)
+			}
+			if got := findingStates(h.in.Run)["f1"]; got != state.FindingOpen {
+				t.Fatalf("f1 = %q, want open", got)
+			}
+			if s, got := h.stalled(); !s || !slices.Equal(got, []string{"f1"}) {
+				t.Errorf("stalled = %v %v, want true [f1]", s, got)
+			}
+			h.pass()
+			h.wantIn(stateMainFinalEscalated)
+		})
+	}
+}
+
+// waveThenReviews runs wave 1 for final/review failed with the important
+// f1, ends it done at minute 12, marks final/refactor stale (the wave's
+// edit) and returns in final.reviewing with both re-reviews due.
+func waveThenReviews(t *testing.T) *finalHarness {
+	t.Helper()
+	h := failingFinal(t, rvFinding("f1", report.SeverityImportant))
+	h.pass()
+	h.wantIn(stateMainFinalFixing)
+	h.fixDoneAt(1, 12, model.StatusDone)
+	h.in.Stale[FinalRefactorStep] = true // the wave's edit
+	h.pass()
+	h.wantIn(stateMainFinalReviewing)
+	if got, want := h.readyIDs(), []string{FinalRefactorStep, FinalReviewStep}; !slices.Equal(got, want) {
+		t.Fatalf("re-reviews ready = %v, want %v", got, want)
+	}
+	return h
+}
+
+// TestFinalRegionLostWaveReReviews: a chase stops the running wave after
+// it edited, and the engine archives its record. The stale reviews run
+// again, then the same wave runs again with its entry replaced (S17.5).
+func TestFinalRegionLostWaveReReviews(t *testing.T) {
+	h := failingFinal(t, rvFinding("f1", report.SeverityImportant))
+	h.pass()
+	h.wantIn(stateMainFinalFixing)
+	fix := FinalFixStep("1")
+	r := running(fix, model.StepKindAgent)
+	r.Started = at(12)
+	put(&h.in, r)
+	h.in.Stale[FinalReviewStep] = true
+	h.in.Stale[FinalRefactorStep] = true
+	h.pass()
+	h.wantIn(stateMainFinalFixing)
+	if len(h.c.ready) != 0 || !slices.Contains(h.c.waiting, fix+": running") {
+		t.Fatalf("running wave with stale reviews: ready %v waiting %v", h.readyIDs(), h.c.waiting)
+	}
+
+	archived := h.in.Run.Steps[fix]
+	delete(h.in.Run.Steps, fix)
+	archived.ID, archived.State, archived.Ended = fix+"@r1", state.StepStale, at(13) // as the engine archives a running record
+	h.in.Run.Steps[archived.ID] = archived
+	h.pass()
+	h.wantIn(stateMainFinalReviewing)
+	if got, want := h.readyIDs(), []string{FinalRefactorStep, FinalReviewStep}; !slices.Equal(got, want) {
+		t.Fatalf("re-reviews ready = %v, want %v", got, want)
+	}
+
+	h.in.Stale = map[string]bool{}
+	h.apply(reviewRec(FinalReviewStep, model.StatusFail, 13, 2), reviewRep(model.StatusFail, rvFinding("f1", report.SeverityImportant)))
+	h.apply(reviewRec(FinalRefactorStep, model.StatusPass, 13, 2), reviewRep(model.StatusPass))
+	h.pass()
+	h.wantIn(stateMainFinalFixing)
+	if a := h.action(fix); !slices.Equal(a.Inputs, []string{"/r/final_review-a2.md"}) {
+		t.Errorf("wave inputs = %v", a.Inputs)
+	}
+	if w := h.in.Run.Waves; len(w) != 1 || w[0].N != 1 || !slices.Equal(w[0].Inputs, []string{"f1"}) {
+		t.Errorf("waves = %+v, want wave 1 replaced in place", w)
+	}
+}
+
+// TestFinalRegionEscalatedWaveWithStaleReview: the human answers wave while
+// a final review went stale in final.escalated, whose wave row does not
+// check the reviews. The lost-wave row does not fire on entry: the wave runs
+// (nothing of it started after the answer), and only a wave that started
+// and is gone sends the run back to re-review. An attempt that ended before
+// the answer (a not-done wave the human answered) does not count.
+func TestFinalRegionEscalatedWaveWithStaleReview(t *testing.T) {
+	h := ceilingInput(t, false)
+	h.pass()
+	h.wantIn(stateMainFinalEscalated)
+	h.in.Stale[FinalRefactorStep] = true
+	fix := FinalFixStep("4")
+	old := rec(fix, model.StatusBlockedContext, 15)
+	old.Started = at(14)
+	put(&h.in, old)
+	h.seeAll()
+	h.answer(20, FixWavesActions(false), ActionWave, false)
+	h.pass()
+	h.wantIn(stateMainFinalFixing)
+	h.pass()
+	h.wantIn(stateMainFinalFixing)
+	h.action(fix)
+
+	r := running(fix, model.StepKindAgent)
+	r.Started = at(21)
+	put(&h.in, r)
+	h.pass()
+	h.wantIn(stateMainFinalFixing)
+
+	delete(h.in.Run.Steps, fix)
+	r.ID, r.State, r.Ended = fix+"@r1", state.StepStale, at(22) // as the engine archives a running record
+	h.in.Run.Steps[r.ID] = r
+	h.pass()
+	h.wantIn(stateMainFinalReviewing)
+	if got, want := ids(h.c.ready), []string{FinalRefactorStep}; !slices.Equal(got, want) {
+		t.Errorf("re-reviews ready = %v, want %v", got, want)
+	}
+}

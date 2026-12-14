@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/stanlrt/spindle/internal/chart"
 	"github.com/stanlrt/spindle/internal/model"
@@ -320,10 +321,45 @@ var (
 		return c.ev.Name == EvStepDone && IsFinalFix(c.ev.Step) &&
 			c.ev.Status != model.StatusDone && c.ev.Status != model.StatusDoneWithConcerns
 	}}
+	// fngWaveLost: a chase stopped the wave after it edited, so its record
+	// is archived and the edit made a final review stale (S17.5 lost wave).
+	// It needs a record of wave FixWaves+1 (live or archived) that started
+	// after the last human/fix-waves answer, and none running: the wave
+	// started in this visit of final.fixing and is gone. So it never fires on
+	// entry, not even from final.escalated, whose wave row does not check
+	// the reviews, and never while the wave runs.
+	fngWaveLost = runGuard{Name: "final/fix-<FixWaves+1> started and none runs; a final review is not current", Fn: func(c *runCtx) bool {
+		return c.waveStartedAndGone() && !c.reviewsCurrent()
+	}}
 	fngCommitDone = runGuard{Name: "step-done(final/commit-<n>)", Fn: func(c *runCtx) bool {
 		return c.ev.Name == EvStepDone && strings.HasPrefix(c.ev.Step, FinalCommitPrefix)
 	}}
 )
+
+// waveStartedAndGone reports that a final/fix-<FixWaves+1> record, live or
+// archived, started after the last human/fix-waves answer ended, and that no
+// such record runs. An ended attempt from before that answer (a not-done
+// wave the human answered) does not count.
+func (c *runCtx) waveStartedAndGone() bool {
+	id := FinalFixStep(strconv.Itoa(c.in.Run.FixWaves + 1))
+	var answered time.Time
+	if h := c.rec(HumanFixWavesStep); h != nil && h.State == state.StepDone {
+		answered = h.Ended
+	}
+	started := false
+	for k, r := range c.in.Run.Steps {
+		if k != id && !strings.HasPrefix(k, id+state.ArchiveMarker) {
+			continue
+		}
+		if r.State == state.StepRunning {
+			return false
+		}
+		if r.Started.After(answered) {
+			started = true
+		}
+	}
+	return started
+}
 
 // The activities of main.final (S17.2).
 var (
@@ -425,6 +461,9 @@ func finalRegion(b *chart.Spec[*runCtx]) {
 	row(stateMainFinalFixing, EvStepDone, stateMainFinalReviewing, fngWaveDone)
 	row(stateMainFinalFixing, EvStepDone, stateMainFinalReviewing, fngWaveNotDone)
 	row(stateMainFinalCommitting, EvStepDone, stateMainGates, fngCommitDone)
+	// The re-reviews run, then fngWave enters fixing again and its entry
+	// replaces wave FixWaves+1 in place.
+	row(stateMainFinalFixing, "", stateMainFinalReviewing, fngWaveLost)
 
 	// final.reviewing's guards read records; fixing and committing have
 	// guarded step-done rows that ignore every other step.
@@ -441,7 +480,9 @@ func finalRegion(b *chart.Spec[*runCtx]) {
 //     report, path and summary and is open again;
 //   - for a final review that ended after the latest wave's record, adds the
 //     reported ids to the wave's After, and, when the wave ended done, marks
-//     its input ids that the review does not report again fixed;
+//     its input ids fixed that no re-review after the wave reported again
+//     (the wave's After, so a review that echoes an id keeps it open for
+//     the reviews after it; S17.5);
 //   - keeps MinorFindings equal to the reports with an open minor: a report
 //     whose entries hold no open minor leaves it, the record's report joins
 //     it when it has one, and the order is kept. A report with no entry (a
@@ -483,7 +524,7 @@ func recordFindings(run *state.RunState, rec *state.StepRecord, rep *report.Repo
 			if fixDone(fix) {
 				for j := range run.Findings {
 					f := &run.Findings[j]
-					if f.State == state.FindingOpen && slices.Contains(w.Inputs, f.ID) && !slices.Contains(reported, f.ID) {
+					if f.State == state.FindingOpen && slices.Contains(w.Inputs, f.ID) && !slices.Contains(w.After, f.ID) {
 						f.State = state.FindingFixed
 					}
 				}

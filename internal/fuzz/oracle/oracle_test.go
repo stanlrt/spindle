@@ -1,7 +1,10 @@
 package oracle
 
 import (
+	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/graph"
@@ -181,5 +184,89 @@ func TestCheckSortedAndFormat(t *testing.T) {
 	}
 	if n := len(Invariants()); n != 19 {
 		t.Errorf("Invariants() has %d ids, want 19", n)
+	}
+}
+
+// TestCheckAcceptedFailStopPath: a failed final review stops blocking the
+// gates once a human/fix-waves stop answer (or accept with no action) ended
+// after it and no critical or important finding is open (S17.5); nothing
+// else relaxes, and a red gate stays a blocker (D17).
+func TestCheckAcceptedFailStopPath(t *testing.T) {
+	committed := map[model.TaskID]*state.ItemState{"1.1": {Committed: true}, "2.1": {Committed: true}}
+	t0 := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	failed := func() *state.StepRecord {
+		r := rec("final/review", state.StepDone, model.StatusFail)
+		r.Ended = t0
+		return r
+	}
+	answer := func(action string, accept bool, after time.Duration) *state.StepRecord {
+		r := rec(graph.HumanFixWavesStep, state.StepDone, model.StatusAnswered)
+		r.Action, r.Accept, r.Ended = action, accept, t0.Add(after)
+		return r
+	}
+	build := func(next string, recs ...*state.StepRecord) Observation {
+		o := obs(ready(next), committed, recs...)
+		o.Run.Mode = "plan"
+		o.Run.Findings = []state.Finding{{ID: "f1", Severity: "important", State: state.FindingAccepted},
+			{ID: "f2", Severity: "minor", State: state.FindingFixed}}
+		return o
+	}
+	// withOpen adds an open finding keyed to report: final/review is the
+	// key of failed() (it has no report path).
+	withOpen := func(sev, report string, o Observation) Observation {
+		o.Run.Findings = append(o.Run.Findings, state.Finding{ID: "f3", Severity: sev, Report: report, State: state.FindingOpen})
+		return o
+	}
+	redGate := func(o Observation) Observation {
+		o.Cfg.Gates = map[string][]config.Gate{"always": {{Name: "lint", Cmd: "make lint"}}}
+		o.Run.Steps["gate/lint"] = rec("gate/lint", state.StepDone, model.StatusFail)
+		return o
+	}
+	cases := []struct {
+		name string
+		o    Observation
+		want string // "" means no violation
+	}{
+		{"stop after the review", build("gate/lint", failed(), answer(graph.ActionStop, false, time.Minute)), ""},
+		{"accept with no action", build("finish", failed(), answer("", true, time.Minute)), ""},
+		{"stop with an open minor", withOpen("minor", "final/review", build("gate/lint", failed(), answer(graph.ActionStop, false, time.Minute))), ""},
+		{"accept with wave action", build("gate/lint", failed(), answer(graph.ActionWave, true, time.Minute)), GatesAfterReviews},
+		{"no answer", build("gate/lint", failed()), GatesAfterReviews},
+		{"answer before the review", build("gate/lint", failed(), answer(graph.ActionStop, false, -time.Minute)), GatesAfterReviews},
+		{"running answer", build("gate/lint", failed(), func() *state.StepRecord {
+			r := answer(graph.ActionStop, false, time.Minute)
+			r.State = state.StepRunning
+			return r
+		}()), GatesAfterReviews},
+		{"open important", withOpen("important", "final/review", build("gate/lint", failed(), answer(graph.ActionStop, false, time.Minute))), GatesAfterReviews},
+		{"open critical", withOpen("critical", "final/review", build("finish", failed(), answer(graph.ActionStop, false, time.Minute))), FinishClean},
+		// An entry of a superseded attempt is not the stop answer's to accept.
+		{"open important of an old attempt", withOpen("important", "/r/old-a1.md", build("gate/lint", failed(), answer(graph.ActionStop, false, time.Minute))), ""},
+		// An id echoed by the other failed review moves its entry there.
+		{"open important of the failed refactor", func() Observation {
+			ref := rec("final/refactor", state.StepDone, model.StatusFail)
+			ref.Report, ref.Ended = "/r/refactor-a2.md", t0
+			return withOpen("important", "/r/refactor-a2.md", build("gate/lint", failed(), ref, answer(graph.ActionStop, false, time.Minute)))
+		}(), GatesAfterReviews},
+		{"stale review", func() Observation {
+			o := build("gate/lint", failed(), answer(graph.ActionStop, false, time.Minute))
+			o.Stale["final/review"] = true
+			return o
+		}(), GatesAfterReviews},
+		{"red gate stays a blocker", redGate(build("finish", failed(), answer(graph.ActionStop, false, time.Minute))), FinishClean},
+	}
+	for _, c := range cases {
+		got := CheckDecision(c.o)
+		switch {
+		case c.want == "" && len(got) != 0:
+			t.Errorf("%s: got %v, want none", c.name, got)
+		case c.want != "" && !has(got, c.want):
+			t.Errorf("%s: got %v, want %s", c.name, got, c.want)
+		}
+	}
+	// The red gate blocks finish on its own; the accepted review does not.
+	got := CheckDecision(redGate(build("finish", failed(), answer(graph.ActionStop, false, time.Minute))))
+	if s := fmt.Sprint(got); !strings.Contains(s, "gate/lint is not a current pass") || strings.Contains(s, "final/review") {
+		t.Errorf("red gate after stop: %v", got)
 	}
 }

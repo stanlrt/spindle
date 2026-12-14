@@ -14,6 +14,7 @@ import (
 	"github.com/stanlrt/spindle/internal/graph"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/plan"
+	"github.com/stanlrt/spindle/internal/report"
 	"github.com/stanlrt/spindle/internal/state"
 )
 
@@ -202,11 +203,67 @@ func finalBlockers(o Observation) []string {
 		reviews = append(reviews, finalRefactor)
 	}
 	for _, id := range reviews {
+		if acceptedFail(o, id) {
+			continue
+		}
 		if !currentPass(o, id, model.StatusPass, model.StatusPassMinor) {
 			out = append(out, id+" is not a current pass")
 		}
 	}
 	return out
+}
+
+// acceptedFail reports a current failed final review that the S17.5 stop
+// path accepted: a human/fix-waves answer of stop (or accept with no action)
+// ended after the review, and no critical or important finding of a current
+// failed final review is open. It reads the entries of every such review,
+// not only this one's: an echoed id moves its entry to the latest report.
+// Gates never take this path (D17).
+func acceptedFail(o Observation, id string) bool {
+	r := liveRec(o.Run, id)
+	if r == nil || r.State != state.StepDone || r.Status != model.StatusFail {
+		return false
+	}
+	if stale, known := o.Stale[id]; known && stale {
+		return false
+	}
+	h := liveRec(o.Run, graph.HumanFixWavesStep)
+	if h == nil || h.State != state.StepDone || h.Status != model.StatusAnswered || !h.Ended.After(r.Ended) {
+		return false
+	}
+	if h.Action != graph.ActionStop && (h.Action != "" || !h.Accept) {
+		return false
+	}
+	keys := failedReviewKeys(o)
+	for _, f := range o.Run.Findings {
+		if f.State == state.FindingOpen && keys[f.Report] &&
+			(f.Severity == string(report.SeverityCritical) || f.Severity == string(report.SeverityImportant)) {
+			return false
+		}
+	}
+	return true
+}
+
+// failedReviewKeys returns the ledger keys (report path, else step id) of
+// the current failed final reviews: the entries the stop answer accepts
+// (S17.5). An entry of a superseded review attempt is not among them.
+func failedReviewKeys(o Observation) map[string]bool {
+	keys := map[string]bool{}
+	for _, id := range []string{finalReview, finalRefactor} {
+		r := liveRec(o.Run, id)
+		if r == nil || r.State != state.StepDone || r.Status != model.StatusFail {
+			continue
+		}
+		if stale, known := o.Stale[id]; known && stale {
+			continue
+		}
+		if r.Report != "" {
+			keys[r.Report] = true
+		} else {
+			keys[r.ID] = true
+		}
+	}
+	return keys
 }
 
 // gateBlockers lists every always-gate without a current pass.

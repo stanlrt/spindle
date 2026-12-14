@@ -71,6 +71,7 @@ direction: right
 "run"."main"."final"."fixing" -> "run"."main"."final"."reviewing": "step-done\n[step-done(final/fix-<n>, done or done-with-concerns)]"
 "run"."main"."final"."fixing" -> "run"."main"."final"."reviewing": "step-done\n[step-done(final/fix-<n>, any other status)]"
 "run"."main"."final"."committing" -> "run"."main"."gates": "step-done\n[step-done(final/commit-<n>)]"
+"run"."main"."final"."fixing" -> "run"."main"."final"."reviewing": "[final/fix-<FixWaves+1> started and none runs; a final review is not current]"
 "run"."main"."final"."escalated" -> "run"."main"."final"."fixing": "step-done\n[step-done(human/fix-waves, answered); action wave]"
 "run"."main"."final"."escalated" -> "run"."main"."final"."committing": "step-done\n[step-done(human/fix-waves, answered); action stop; waves not committed]\n/ every open finding and open minor becomes accepted"
 "run"."main"."final"."escalated" -> "run"."main"."gates": "step-done\n[step-done(human/fix-waves, answered); action stop; nothing to commit]\n/ every open finding and open minor becomes accepted"
