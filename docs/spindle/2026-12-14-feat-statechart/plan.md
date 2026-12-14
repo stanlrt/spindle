@@ -1036,9 +1036,11 @@ Decisions (`internal/engine/record.go`):
 Tests (new `done_chart_test.go`): `TestDoneChartFixedWithoutChangeRefused`, `TestDoneChartFixedProposedAdopted`, `TestDoneChartOldAttemptQuestionIgnored`, `TestDoneChartStopAction`, `TestDoneChartAcceptMeansStop`, `TestDoneChartNoActionRefused`, `TestDoneChartNoteOnlyAnswer`, `TestDoneChartMergedRefusesOpenMinors`, `TestDoneChartAbandonedAllowed`, `TestDoneChartSkeletonError`, `TestDoneChartRecordCarriesActions`; plus `TestStallPlanReviewFixedBounded`.
 Review Focus: a refusal writes nothing (state, ledger); accepted minors do not block merged; the brief of a new episode names a new proposed path.
 
+- Review round 1 (plan defects F-1, F-2, files granted by replan): `internal/metrics/summary.go`: `RunSummary` gains the per-phase times from `phaseSummary` (spec S17.8 "the run summary prints time per phase"); the finish path fills it and a test asserts it. `internal/fuzz/world.go`: World records carry the answer's action (`wave`, `stop`, `abandon`), so a gate-cause escalation that offers only wave and abandon makes the World wave like the engine; the fuzz backend then answers choice = 1 as the brief says.
+
 ```spindle-task
 id = "6.2"
-files = ["internal/engine/record.go", "internal/engine/done_chart_test.go", "internal/engine/multiwave_test.go", "internal/engine/fuzz_backend_test.go"]
+files = ["internal/engine/record.go", "internal/engine/done_chart_test.go", "internal/engine/multiwave_test.go", "internal/engine/fuzz_backend_test.go", "internal/fuzz/world.go", "internal/metrics/summary.go"]
 produces = ["engine.answerAction"]
 consumes = ["engine.runEffects", "engine.readDispatch", "engine.briefBase", "engine.phaseSummary", "ask.Option.Action", "report.Skeleton"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestDoneChart|TestStallPlanReviewFixedBounded|TestDone|TestQuickRunGolden|TestPlanRunGolden|TestRetriedBlockedWaveCommitsAgain|TestSecondFinalCommit|TestEngineProperty|TestWorldTracksEngine"'
