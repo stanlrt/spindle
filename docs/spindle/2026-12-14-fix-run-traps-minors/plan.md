@@ -1,6 +1,6 @@
 # Open review minors (B0+ follow-up)
 
-**Spec:** open review minors of the B0+ run (`fix/run-traps`, audited at `37d7595`, re-checked on the merge with main `d06480b`): engine groups E-A to E-I, graph, jobs J-A and J-B, state, runbind, shellcheck, harness, refactors R-1 (`templateFor`), R-2 (path-within helper, plus the `waitJobDirs`/`jobDirsAndToken` duplicate), R-3 (typed step ids), and the CI flake in `TestStallAskDoesNotBlock/alive_job`.
+**Spec:** open review minors of the B0+ run (`fix/run-traps`, audited at `37d7595`, re-checked on the merge with main `d06480b`): engine groups E-A to E-I, graph, jobs J-A and J-B, state, runbind, shellcheck, harness, refactors R-1 (`templateFor`), R-2 (path-within helper, plus the `waitJobDirs`/`jobDirsAndToken` duplicate), R-3 (typed step ids), and the CI flake in `TestStallAskDoesNotBlock/alive_job`, and the spec's user-only key list (`machine.max_writers`).
 **Goal:** Every minor raised during the B0+ run is fixed in the same PR.
 
 ```spindle-run
@@ -38,7 +38,6 @@ Folded items: E-F (`cwdRoot` versus `openHere`) is fixed in 5.1 only: `openHere`
 | `engine.wakeFail` | 4.1 |
 | `engine.otherLeafFiles` | 4.2 |
 | `engine.planCopyBefore` | 4.3 |
-| `engine.stopSleeper` | 4.4 |
 | `jobs.JobDirs` | 5.1 |
 | `shellcheck.DecodeCall` | 5.3 |
 
@@ -58,11 +57,12 @@ Decisions:
 - `internal/state/state.go`: `RunState.StalePlanReview bool` with tag `json:"stale_plan_review,omitempty"`. Doc: true while the latest plan-review was archived as it ran (D2) and no plan-review has started since. `StepRecord` gets `Effort string` (`json:"effort,omitempty"`), `Advisor bool` (`json:"advisor,omitempty"`) and `Resume string` (`json:"resume,omitempty"`). Doc: the dispatch facts the step was emitted with. All are `omitempty`, so an existing state.json reads and writes back the same.
 - `TestLedgerFrictionWithRun` (ledger_friction_test.go:68): create two runs in one repo with `NewRun`. Only the first gets `frictionEvents`. `NewRun` makes the second current. Pass `--run <first id>` and expect the 2 friction lines. Assert first that `Active` returns the second run.
 Tests (`internal/state/minors_test.go`): `TestLedgerFrictionEmptyStep`, `TestKindReplanKeptKnown` (the kind is in the known list), `TestRecordDispatchFieldsOmitEmpty` (a zero record marshals with no `effort`, `advisor`, `resume` or `stale_plan_review` key, and set values round-trip). Also the updated `TestLedgerFrictionWithRun`.
+- `docs/specs/2026-12-13-spindle-design.md` (the user-only list near line 1048): the text `[machine] contain`, `[executor] pass_env` (wrapped across lines 1048-1049) becomes `[machine] contain`, `[machine] max_writers`, `[executor] pass_env`, so the list matches the user-only keys in internal/config/load.go:340. Docs only.
 Review Focus: an empty step with `--run`; the known-kind list order; omitempty on `Advisor=false`; the second run really is the active one.
 
 ```spindle-task
 id = "1.1"
-files = ["internal/state/ledger.go", "internal/state/state.go", "internal/state/ledger_friction_test.go", "internal/state/minors_test.go"]
+files = ["internal/state/ledger.go", "internal/state/state.go", "internal/state/ledger_friction_test.go", "internal/state/minors_test.go", "docs/specs/2026-12-13-spindle-design.md"]
 produces = ["state.KindReplanKept", "state.RunState.StalePlanReview", "state.StepRecord.Effort", "state.StepRecord.Advisor", "state.StepRecord.Resume"]
 consumes = []
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/state -run "TestLedger|TestKindReplanKept|TestRecordDispatch"'
@@ -288,8 +288,8 @@ spindle run --step task-4.1/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$P
 Decisions (`internal/engine/auto.go`):
 - `func (p *pass) otherLeafFiles(tid model.TaskID) []string` returns the declared `Files` plus `ItemState.Kept` of every other leaf that is uncommitted and writing (`BaseTree != ""`), the same filter as auto.go:411-418. The promotion check uses it in place of the inline loop, then appends `p.pendingOutside(t.Files)` as today.
 - R-2: `planFile` (auto.go:111) uses `err != nil || rel == "." || pathclass.Escapes(rel)`.
-Tests (`internal/engine/promote_kept_test.go`): `TestPromoteFlagsOtherLeafKept`: leaf 2 keeps `b.txt` (after a narrowing, as in w1b_test.go), and leaf 1 writes `b.txt`. Leaf 1's size check promotes it and names `b.txt`. Also `TestOtherLeafFilesSkipsCommitted`.
-Review Focus: a committed leaf's kept file is not counted; this leaf's own kept files are not in `other`; duplicates are harmless.
+Tests (`internal/engine/promote_kept_test.go`): `TestPromoteIgnoresOtherLeafKept`: leaf 2 keeps `b.txt` with an uncommitted edit (after a narrowing, as in w1b_test.go), and leaf 1 changes only its own files. Leaf 1's size check does not promote it, and no reason names `b.txt` (without the Kept append it would promote with `undeclared files: b.txt`). Also `TestOtherLeafFilesSkipsCommitted`.
+Review Focus: a committed leaf's kept file is not counted; this leaf's own kept files are not in `other`; a file kept by a committed leaf is still blamed on this leaf; duplicates are harmless.
 
 ```spindle-task
 id = "4.2"
@@ -326,14 +326,14 @@ spindle run --step task-4.3/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$P
 
 Decisions:
 - bind-test-no-owner (`internal/engine/bind_engine_test.go:100-106`): the "without the owner" half only sets `SPINDLE_OWNER` to `""`. It keeps the real `bindEnv` bind dir and no longer replaces `runbind.BindDir`. The binding belongs to the fake owner that `bindEnv` set. With the variable cleared, `jobs.Owner()` resolves to the session owner or to none, and neither has a binding, so `check` exits 0. Comment that reasoning.
-- stall flake (`TestStallAskDoesNotBlock/alive_job`, `TempDir RemoveAll cleanup: ... jobs: directory not empty`): add the test helper `func stopSleeper(t *testing.T, jobsDir, id string)` in stall_test.go. `startSleeper` (stall_test.go:154) registers `e.t.Cleanup(func() { stopSleeper(e.t, st.JobsDir(), j.ID) })` after the job starts. `stopSleeper` calls `jobs.Stop(jobsDir, id)` and ignores its error. Then it re-reads the record with `jobs.Get` and calls `waitFor` until `!jobs.PIDAlive(rec.SupervisorPID, rec.SupervisorStart)`. Use the supervisor pid, not `jobs.Alive`: `Alive` is false as soon as `Ended` is set, while the supervisor can still write in the jobs dir. It times out like other `waitFor` calls. `t.TempDir` was registered earlier in `loadStall`, and cleanups run last-in first-out, so the stop runs before the directory removal. This fixes every `startSleeper` caller.
+- stall flake (`TestStallAskDoesNotBlock/alive_job`, `TempDir RemoveAll cleanup: ... jobs: directory not empty`): `env.stopJobs` (engine_test.go:345) still stops each `jobs.Alive` job. Then, for every job in the list (ended or not), it calls `waitFor` until `!jobs.PIDAlive(j.SupervisorPID, j.SupervisorStart)`, re-reading the record with `jobs.Get` first. Use the supervisor pid, not `jobs.Alive`: `Alive` is false as soon as `Ended` is set, while the supervisor can still write. A record with `SupervisorPID == 0` is skipped. newEnv registers this cleanup after its `t.TempDir`, and cleanups run last-in first-out, so it runs before the directory removal. This covers every newEnv test that starts a job.
 Tests: the updated `TestBindEngineCheckFromOtherCheckout`. `TestStallAskDoesNotBlock` passes `-count=5` with no cleanup error.
-Review Focus: a sleeper already ended before cleanup (Stop error ignored); no new sleep loops beyond `waitFor`; the bind test does not depend on the host's session owner.
+Review Focus: an ended job whose supervisor still runs is waited for; a job with no supervisor pid is skipped; no new sleep loops beyond `waitFor`; the bind test does not depend on the host's session owner.
 
 ```spindle-task
 id = "4.4"
-files = ["internal/engine/bind_engine_test.go", "internal/engine/stall_test.go"]
-produces = ["engine.stopSleeper"]
+files = ["internal/engine/bind_engine_test.go", "internal/engine/engine_test.go"]
+produces = []
 consumes = []
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -count=5 -run "TestBindEngine|TestStallAskDoesNotBlock"'
 risk = ["process-control"]
@@ -509,7 +509,7 @@ Review Focus: `chase/` handling in `done` and `endMootChase`; the job-control tr
 id = "6.3"
 files = ["internal/engine/record.go", "internal/engine/ask.go", "internal/engine/jobcmd.go"]
 produces = []
-consumes = ["graph.TaskStep", "graph.HumanStep", "graph.ChaseStep", "graph.ChaseTarget", "graph.IsHumanStep", "engine.recordDispatch", "engine.wakeFail", "engine.stopSleeper"]
+consumes = ["graph.TaskStep", "graph.HumanStep", "graph.ChaseStep", "graph.ChaseTarget", "graph.IsHumanStep", "engine.recordDispatch", "engine.wakeFail"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestQuickRunGolden|TestPlanRunGolden|TestStall|TestD2|TestWorldTracksEngine|TestWait|TestAsk|TestDone"'
 risk = []
 ```
@@ -533,7 +533,7 @@ Review Focus: `final/commit-<n>` to `final/fix-<n>` lookup in auto.go; the `next
 id = "6.4"
 files = ["internal/engine/engine.go", "internal/engine/inherit.go", "internal/engine/output.go", "internal/engine/auto.go"]
 produces = []
-consumes = ["graph.TaskStep", "graph.IsTaskStep", "graph.FinalReviewStep", "graph.JobStopStep", "graph.ChaseTarget", "engine.planCopyBefore", "engine.promptNone", "engine.otherLeafFiles", "engine.stopSleeper"]
+consumes = ["graph.TaskStep", "graph.IsTaskStep", "graph.FinalReviewStep", "graph.JobStopStep", "graph.ChaseTarget", "engine.planCopyBefore", "engine.promptNone", "engine.otherLeafFiles"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestQuickRunGolden|TestPlanRunGolden|TestStall|TestWorldTracksEngine|TestW1b|TestWriteNext|TestPromote"'
 risk = []
 ```
