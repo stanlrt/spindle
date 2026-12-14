@@ -15,6 +15,7 @@ import (
 	"github.com/stanlrt/spindle/internal/cli"
 	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/gitx"
+	"github.com/stanlrt/spindle/internal/pathclass"
 	"github.com/stanlrt/spindle/internal/workspace"
 )
 
@@ -249,7 +250,7 @@ func rootRelativePathspecs(root, wd string, paths []string) []string {
 		return paths
 	}
 	rel, err := filepath.Rel(realRoot, realWd)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	if err != nil || rel == "." || pathclass.Escapes(rel) {
 		return paths
 	}
 	out := make([]string, len(paths))
