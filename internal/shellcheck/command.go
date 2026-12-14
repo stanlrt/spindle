@@ -55,6 +55,12 @@ func decodeCall(payload []byte) Call {
 	return Call{Command: string(payload)}
 }
 
+// DecodeCall returns the call that the registered decoders read from payload,
+// or the payload as a bare command.
+func DecodeCall(payload []byte) Call {
+	return decodeCall(payload)
+}
+
 // refusal returns the message that refuses call while a run is active, or ""
 // when the call is allowed. A command that cannot be parsed is allowed.
 func refusal(call Call) string {
@@ -70,9 +76,10 @@ func refusal(call Call) string {
 	return ""
 }
 
-// runActive reports whether the run bound to the caller, or else the run of
-// the working directory's repo, has not finished. runbind.Find returns only a
-// run that exists and is unfinished. No binding and no repo mean no active run.
+// runActive reports whether the run of the working directory's repo, or else
+// the run bound to the caller, has not finished, in the order runbind.Find
+// checks them. Find returns only a run that exists and is unfinished. No repo
+// run and no binding mean no active run.
 func runActive() bool {
 	_, ok, _ := runbind.Find(".")
 	return ok

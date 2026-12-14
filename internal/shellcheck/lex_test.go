@@ -85,3 +85,17 @@ func TestLexDepthLimit(t *testing.T) {
 		t.Fatalf("lex past depth = %v, %v; want nil, nil", got, err)
 	}
 }
+
+func TestLexPipeTo(t *testing.T) {
+	cmds, err := lexCommands("a | b |& c; d", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []int
+	for _, c := range cmds {
+		got = append(got, c.pipeTo)
+	}
+	if want := []int{1, 2, -1, -1}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("pipeTo = %v, want %v", got, want)
+	}
+}

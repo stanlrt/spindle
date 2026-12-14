@@ -23,11 +23,76 @@ type heredoc struct {
 	strip bool // <<- : leading tabs are ignored on the delimiter line
 }
 
-// command is one simple command. pipeNext holds the words of the command that
-// reads its output through a pipe ("|" or "|&"), nil when it is not piped.
+// command is one simple command. pipeTo is the index in the command list of
+// the command that reads its output through a pipe ("|" or "|&"), -1 when it
+// is not piped.
+// group lists the ids of the "{ }" and "( )" groups that enclose the command,
+// innermost last. A command lexed from a process substitution carries its
+// opener in procSub ("<" or ">") and the index of the command the
+// substitution belongs to in outer, -1 when unknown. nested marks a command
+// that came from a substitution body, as seen by the lexer that read it.
 type command struct {
-	words    []string
-	pipeNext []string
+	words   []string
+	pipeTo  int
+	group   []int
+	procSub byte
+	outer   int
+	nested  bool
+}
+
+// scope is an open construct. kind is '{' for a "{ ... }" list, '(' for a
+// "( ... )" subshell (both are groups, with an id), 'c' for a "case ... esac"
+// whose ")" ends a pattern, and 'p' for a "(" that is not a group, such as
+// an array "a=(1 2)" or a function "f()".
+type scope struct {
+	id   int
+	kind byte
+}
+
+// controlWords may precede a group opener or closer in a command.
+var controlWords = map[string]bool{"if": true, "then": true, "else": true, "elif": true, "do": true, "while": true, "until": true, "!": true}
+
+// groupWord returns the first word of a command past control keywords: "{"
+// and "}" there open and close a group.
+func groupWord(words []string) string {
+	for _, w := range words {
+		if !controlWords[w] {
+			return w
+		}
+	}
+	return ""
+}
+
+func hasGroup(ids []int, id int) bool {
+	for _, g := range ids {
+		if g == id {
+			return true
+		}
+	}
+	return false
+}
+
+// procOpSplit reports whether the word w, which a "(" follows, ends in a
+// "<" or ">" that opens a process substitution. It returns the word before
+// the operator, "" when the word is only the operator and its file descriptor.
+// A "<<(", ">>(", ">&(" or "&>(" is not one.
+func isProcSub(w string) bool {
+	_, ok := procOpSplit(w)
+	return ok
+}
+
+func procOpSplit(w string) (before string, ok bool) {
+	if w == "" || (w[len(w)-1] != '<' && w[len(w)-1] != '>') {
+		return "", false
+	}
+	before = w[:len(w)-1]
+	if strings.TrimLeft(before, "0123456789") == "" {
+		return "", true
+	}
+	if strings.ContainsAny(before[len(before)-1:], "<>&") {
+		return "", false
+	}
+	return before, true
 }
 
 // lex splits s into simple commands, each a list of words. Command and
@@ -46,14 +111,24 @@ func lex(s string, depth int) ([][]string, error) {
 }
 
 // lexCommands is lex with pipe boundaries: a command that feeds a pipe
-// carries the words of its reader in pipeNext.
+// carries its reader in pipeTo, and a pipe after a group feeds
+// every command of the group.
 func lexCommands(s string, depth int) ([]command, error) {
+	return lexBody(s, depth, new(int))
+}
+
+// lexBody is lexCommands with the group id counter shared by the nested
+// substitutions, so ids are unique across one parse.
+func lexBody(s string, depth int, gid *int) ([]command, error) {
 	if depth > maxDepth {
 		return nil, nil
 	}
 	var (
 		cmds     []command
-		pipeSrc  = -1 // index in cmds of the command whose pipe is open
+		pipeSrcs []int // indices in cmds of the commands whose pipe is open
+		procWait []int // indices of process substitution commands waiting for their outer command
+		stack    []scope
+		closed   = -1 // id of the group just closed, -1 when the last command did not close one
 		cur      []string
 		word     strings.Builder
 		inWord   bool
@@ -98,28 +173,87 @@ func lexCommands(s string, depth int) ([]command, error) {
 	}
 	endCmd := func() {
 		endWord()
-		if len(cur) > 0 {
-			if pipeSrc >= 0 {
-				cmds[pipeSrc].pipeNext = cur
-				pipeSrc = -1
-			}
-			cmds = append(cmds, command{words: cur})
-			cur = nil
+		if len(cur) == 0 {
+			return
 		}
+		idx := len(cmds)
+		if skipPrefix(cur, 0) < len(cur) {
+			// Redirections after a group close, as in "( a ) 2>&1 | b", keep
+			// the group as the pipe source.
+			closed = -1
+		}
+		w := groupWord(cur)
+		for _, x := range cur {
+			// Each leading "{" opens a group, as in "{ { a; }; }".
+			if controlWords[x] {
+				continue
+			}
+			if x != "{" {
+				break
+			}
+			*gid++
+			stack = append(stack, scope{id: *gid, kind: '{'})
+		}
+		if w == "case" {
+			stack = append(stack, scope{kind: 'c'})
+		}
+		c := command{words: cur, pipeTo: -1, outer: -1}
+		for _, sc := range stack {
+			if sc.kind == '{' || sc.kind == '(' {
+				c.group = append(c.group, sc.id)
+			}
+		}
+		if top := len(stack) - 1; top >= 0 {
+			switch {
+			case w == "}" && stack[top].kind == '{':
+				closed = stack[top].id
+				stack = stack[:top]
+			case w == "esac" && stack[top].kind == 'c':
+				stack = stack[:top]
+			}
+		}
+		for _, j := range pipeSrcs {
+			cmds[j].pipeTo = idx
+		}
+		pipeSrcs = nil
+		for _, j := range procWait {
+			cmds[j].outer = idx
+		}
+		procWait = nil
+		cmds = append(cmds, c)
+		cur = nil
 	}
-	// subst lexes the substitution body and records its commands.
-	subst := func(body string) error {
-		sub, err := lexCommands(body, depth+1)
+	// subst lexes the substitution body and records its commands, shifting
+	// their command indices to their place in cmds.
+	// A non-zero kind marks the commands at the body's top level as process
+	// substitution commands; commands from nested substitutions are not.
+	substKind := func(body string, kind byte) error {
+		sub, err := lexBody(body, depth+1, gid)
 		if err != nil {
 			return err
+		}
+		off := len(cmds)
+		for i := range sub {
+			if kind != 0 && !sub[i].nested && sub[i].procSub == 0 {
+				sub[i].procSub = kind
+				procWait = append(procWait, off+i)
+			}
+			sub[i].nested = true
+			if sub[i].pipeTo >= 0 {
+				sub[i].pipeTo += off
+			}
+			if sub[i].procSub != 0 && sub[i].outer >= 0 {
+				sub[i].outer += off
+			}
 		}
 		cmds = append(cmds, sub...)
 		word.WriteByte('$')
 		inWord = true
 		return nil
 	}
+	subst := func(body string) error { return substKind(body, 0) }
 	for i := 0; i < len(s); i++ {
-		if inArith && i > arithEnd {
+		if inArith && i > arithEnd+1 {
 			inArith = false
 		}
 		c := s[i]
@@ -140,10 +274,60 @@ func lexCommands(s string, depth int) ([]command, error) {
 				if i+1 < len(s) && s[i+1] == '&' { // "|&" pipes stderr too
 					i++
 				}
-				pipeSrc = len(cmds) - 1
+				pipeSrcs = nil
+				if closed >= 0 {
+					// A pipe after a group reads the output of the whole group.
+					for j := range cmds {
+						if hasGroup(cmds[j].group, closed) && cmds[j].pipeTo < 0 {
+							pipeSrcs = append(pipeSrcs, j)
+						}
+					}
+				} else {
+					pipeSrcs = []int{len(cmds) - 1}
+				}
 			}
+			closed = -1
+		case c == '(' && inWord && quoteAt < 0 && isProcSub(word.String()):
+			// "<(" and ">(" are process substitutions: the body is lexed like
+			// "$(", and the word goes on. The operator is a word of its own,
+			// as in "head<(x)".
+			end, err := matchParen(s, i)
+			if err != nil {
+				return nil, err
+			}
+			w := word.String()
+			kind := w[len(w)-1]
+			if before, _ := procOpSplit(w); before != "" {
+				word.Reset()
+				word.WriteString(before)
+				endWord()
+				word.WriteString(w[len(before):])
+				inWord = true
+			}
+			if err := substKind(s[i+1:end], kind); err != nil {
+				return nil, err
+			}
+			i = end
 		case c == '\n' || c == ';' || c == '(' || c == ')':
+			atStart := !inWord && len(cur) == 0
 			endCmd()
+			switch {
+			case c == '(' && atStart && !inArith:
+				*gid++
+				stack = append(stack, scope{id: *gid, kind: '('})
+			case c == '(' && !inArith:
+				// An array "a=(1 2)" or a function "f()": no group.
+				stack = append(stack, scope{kind: 'p'})
+			case c == ')' && !inArith && len(stack) > 0:
+				// A case pattern's ")" closes nothing.
+				switch top := stack[len(stack)-1]; top.kind {
+				case '(':
+					closed = top.id
+					stack = stack[:len(stack)-1]
+				case 'p':
+					stack = stack[:len(stack)-1]
+				}
+			}
 			if c == '\n' && len(heredocs) > 0 {
 				i = skipHeredocs(s, i, heredocs)
 				heredocs = nil

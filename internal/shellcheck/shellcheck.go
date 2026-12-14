@@ -156,8 +156,18 @@ func pipesSpindleOutput(cmd string, depth int) (bool, error) {
 		return false, err
 	}
 	for _, c := range cmds {
-		if c.pipeNext != nil && isSpindleOutput(c.words) && truncators[baseOf(c.pipeNext)] {
+		if isSpindleOutput(c.words) && readerTruncates(cmds, c) {
 			return true, nil
+		}
+		if c.procSub != 0 && c.outer >= 0 && c.outer < len(cmds) {
+			outer := cmds[c.outer]
+			// "head <(spindle next)" reads the output, and so does a
+			// truncator after "cat <(spindle next) |"; "spindle next >
+			// >(head)" feeds it.
+			if c.procSub == '<' && isSpindleOutput(c.words) && (truncators[baseOf(outer.words)] || passThrough[baseOf(outer.words)] && readerTruncates(cmds, outer)) ||
+				c.procSub == '>' && (truncators[baseOf(c.words)] || readerTruncates(cmds, c)) && isSpindleOutput(outer.words) {
+				return true, nil
+			}
 		}
 		if inner, ok := shellString(c.words); ok {
 			hit, err := pipesSpindleOutput(inner, depth+1)
@@ -171,6 +181,22 @@ func pipesSpindleOutput(cmd string, depth int) (bool, error) {
 	}
 	return false, nil
 }
+
+// readerTruncates reports whether a truncator reads the output of c through
+// its pipe chain, past readers that pass it on such as cat and tee.
+func readerTruncates(cmds []command, c command) bool {
+	for n := 0; c.pipeTo >= 0 && c.pipeTo < len(cmds) && n < len(cmds); n++ {
+		c = cmds[c.pipeTo]
+		if truncators[baseOf(c.words)] {
+			return true
+		}
+	}
+	return false
+}
+
+// passThrough lists the readers that write what they read, so a truncator
+// after them still cuts the spindle output.
+var passThrough = map[string]bool{"cat": true, "tee": true, "tac": true, "nl": true, "sort": true}
 
 // IsSpindleWait reports whether every command of cmd is `spindle wait`.
 func IsSpindleWait(cmd string) bool {
