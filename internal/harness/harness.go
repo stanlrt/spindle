@@ -22,12 +22,17 @@ func OwnerEnv() []string {
 
 // Install registers OwnerEnv with the job layer (jobs.RegisterOwnerEnv), the
 // Claude Code shell call decoder with the shell check
-// (shellcheck.RegisterCallDecoder) and the Claude Code agent-stop decoder
-// with the engine (engine.RegisterStopDecoder). cmd/spindle calls it at init.
+// (shellcheck.RegisterCallDecoder), the Claude Code agent-stop decoder with
+// the engine (engine.RegisterStopDecoder), the Claude Code agent-call decoder
+// with the shell check (shellcheck.RegisterAgentDecoder) and the Claude Code
+// dispatch feature with the engine (engine.RegisterDispatchHarness). cmd/spindle
+// calls it at init.
 // It loads no config: the kill guard must not depend on a config file that
 // may be broken.
 func Install() {
 	jobs.RegisterOwnerEnv(OwnerEnv()...)
 	shellcheck.RegisterCallDecoder(claudecode.ShellCall)
 	engine.RegisterStopDecoder(claudecode.AgentStop)
+	shellcheck.RegisterAgentDecoder(claudecode.Name, claudecode.AgentCall)
+	engine.RegisterDispatchHarness(claudecode.Name)
 }

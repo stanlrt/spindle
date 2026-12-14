@@ -2,9 +2,31 @@ package claudecode
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/stanlrt/spindle/internal/shellcheck"
 )
+
+// Name is this harness adapter's name in the engine and shellcheck registries.
+const Name = "claude-code"
+
+// AgentCall decodes a Claude Code PreToolUse payload for an Agent tool call.
+// step is the first line of tool_input.prompt, trimmed (the step id the
+// dispatch names). ok is false for any other tool or an empty first line.
+func AgentCall(payload []byte) (step string, ok bool) {
+	var in struct {
+		ToolName  string `json:"tool_name"`
+		ToolInput struct {
+			Prompt string `json:"prompt"`
+		} `json:"tool_input"`
+	}
+	if json.Unmarshal(payload, &in) != nil || in.ToolName != "Agent" {
+		return "", false
+	}
+	first, _, _ := strings.Cut(in.ToolInput.Prompt, "\n")
+	step = strings.TrimSpace(first)
+	return step, step != ""
+}
 
 // ShellCall decodes a Claude Code PreToolUse payload for a shell tool call:
 // Bash (command, run_in_background) or Monitor (a watcher). Subagent is set

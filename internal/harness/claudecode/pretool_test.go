@@ -35,3 +35,26 @@ func TestShellCall(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentCall(t *testing.T) {
+	tests := []struct {
+		name, payload, step string
+		ok                  bool
+	}{
+		{"agent", `{"tool_name":"Agent","tool_input":{"prompt":"task-5.5/implement\nbrief: /x"}}`,
+			"task-5.5/implement", true},
+		{"bash", `{"tool_name":"Bash","tool_input":{"command":"ls"}}`, "", false},
+		{"empty prompt", `{"tool_name":"Agent","tool_input":{"prompt":""}}`, "", false},
+		{"no prompt", `{"tool_name":"Agent","tool_input":{}}`, "", false},
+		{"blank first line", `{"tool_name":"Agent","tool_input":{"prompt":"\ntask-5.5/implement"}}`, "", false},
+		{"leading spaces", `{"tool_name":"Agent","tool_input":{"prompt":"   task-5.5/implement  \nbrief: /x"}}`,
+			"task-5.5/implement", true},
+		{"not json", `not json`, "", false},
+	}
+	for _, tc := range tests {
+		step, ok := AgentCall([]byte(tc.payload))
+		if step != tc.step || ok != tc.ok {
+			t.Errorf("%s: got %q %v, want %q %v", tc.name, step, ok, tc.step, tc.ok)
+		}
+	}
+}
