@@ -2,14 +2,19 @@ package shellcheck
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/stanlrt/spindle/internal/cli"
+	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/runbind"
+	"github.com/stanlrt/spindle/internal/state"
 )
 
 const (
@@ -26,7 +31,88 @@ var (
 	budget              = 200 * time.Millisecond
 	activeRun           = runActive
 	decoders  []CallDecoder
+
+	agentDecoders []agentDecoder
 )
+
+// AgentDecoder extracts the step id of an agent call (the first line of the
+// subagent prompt) from a harness hook payload; ok is false when the payload
+// is not its harness's agent-call shape.
+type AgentDecoder func(payload []byte) (step string, ok bool)
+
+type agentDecoder struct {
+	harness string
+	decode  AgentDecoder
+}
+
+// RegisterAgentDecoder adds a harness adapter's agent-call decoder, as
+// RegisterCallDecoder does for shell calls. A decoder whose function is
+// already registered is not added again.
+func RegisterAgentDecoder(harness string, d func(payload []byte) (step string, ok bool)) {
+	p := reflect.ValueOf(d).Pointer()
+	for _, e := range agentDecoders {
+		if reflect.ValueOf(e.decode).Pointer() == p {
+			return
+		}
+	}
+	agentDecoders = append(agentDecoders, agentDecoder{harness: harness, decode: d})
+}
+
+// decodeAgent returns the first accepting agent decoder's step and harness.
+func decodeAgent(payload []byte) (step, harness string, ok bool) {
+	for _, d := range agentDecoders {
+		if step, ok := d.decode(payload); ok {
+			return step, d.harness, true
+		}
+	}
+	return "", "", false
+}
+
+// writeDispatch records that the harness dispatched step's agent, when step
+// is a running agent step of the bound run. The first fact of an attempt
+// stays. Every error is ignored: the hook fails open.
+func writeDispatch(step, harness string) {
+	step = strings.TrimSpace(step)
+	root, ok, _ := runbind.Find(".")
+	if !ok || step == "" {
+		return
+	}
+	st, err := state.Active(root)
+	if err != nil {
+		return
+	}
+	rs, err := st.Load()
+	if err != nil {
+		return
+	}
+	rec := rs.Steps[step]
+	if rec == nil || rec.Kind != model.StepKindAgent || rec.State != state.StepRunning {
+		return
+	}
+	path := st.DispatchPath(step, rec.Attempt)
+	data, err := json.Marshal(map[string]string{
+		"dispatched": time.Now().UTC().Format(time.RFC3339),
+		"harness":    harness,
+	})
+	if err != nil {
+		return
+	}
+	dir := filepath.Dir(path)
+	if os.MkdirAll(dir, 0o755) != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, ".dispatch-*")
+	if err != nil {
+		return
+	}
+	defer os.Remove(tmp.Name())
+	_, werr := tmp.Write(data)
+	if cerr := tmp.Close(); werr != nil || cerr != nil {
+		return
+	}
+	// Link fails when the fact exists, so the first dispatch time stays.
+	_ = os.Link(tmp.Name(), path)
+}
 
 // Call is one shell tool call of the agent: the command text and what the
 // harness says about how and by whom it runs. AgentKnown is false when the
@@ -112,9 +198,18 @@ func checkShellMain(ctx context.Context, _ []string, _, stderr io.Writer) int {
 	if err != nil || len(payload) > maxInput {
 		return 0
 	}
-	call := decodeCall(payload)
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
+	if step, harness, ok := decodeAgent(payload); ok {
+		done := make(chan struct{})
+		go func() { defer close(done); writeDispatch(step, harness) }()
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+		return 0
+	}
+	call := decodeCall(payload)
 	probe := activeRun
 	refuse := make(chan string, 1)
 	go func() {
