@@ -1175,6 +1175,7 @@ code changed) is done and not stale.
 | `final.reviewing` | – | all final reviews current; no open finding; nothing to commit | `gates` | – |
 | `final.fixing` | `step-done(final/fix-<n>, done or done-with-concerns)` | – | `final.reviewing` | fill the wave's `After` ids (`Apply` already counted `FixWaves`); the input minors become `fixed` unless a re-review reports their id again |
 | `final.fixing` | `step-done(final/fix-<n>, any other status)` | – | `final.reviewing` | the wave is recorded as ended not done; the re-reviews and the commit of its partial edits run as today, and the next wave asks the human first (I9) |
+| `final.fixing` | – | no `final/fix-<n>` record runs; a final review is not current (a chase stopped the wave after it edited) | `final.reviewing` | – (after the re-reviews the wave runs again and replaces wave `n` in place; it keeps its `BaseTree`) |
 | `final.committing` | `step-done(final/commit-<n>)` | – | `gates` | – |
 | `final.escalated` | `step-done(human/fix-waves, answered)` | action `wave` | `final.fixing` | – |
 | `final.escalated` | `step-done(human/fix-waves, answered)` | action `stop`; waves not committed | `final.committing` | every open finding and open minor becomes `accepted` (ledger `accepted`, PR body); `rec.Accept` is set, so `Apply` keeps today's accept path |
@@ -1413,6 +1414,11 @@ shared file as today; `committing` emits `parent-<id>/commit`;
   `Decide` leaves it alone. The ledger writer skips a key it already
   holds. A replay after a crash starts from the last saved `Pass` and runs
   the same effects in the same order, so it gets the same keys.
+- A rename collision inside `done`'s chart pass loses no result: `done`
+  saves the record first, with a save that does not move `Pass`, then runs
+  the pass. On the collision it drops the pass's in-memory chart changes,
+  prints a warning and returns success. The next `next` replays the pass
+  (the crash-replay path) and turns the collision into `human/stuck`.
 - When a pass's effects include an adoption, the engine reloads the
   adopted plan and runs `Decide` again before it marks any step running;
   only the second decision is printed (I26).
@@ -1433,8 +1439,14 @@ shared file as today; `committing` emits `parent-<id>/commit`;
   run-level `step-done` rows for every done record not yet in `Seen.Done`,
   then adds it there, and fires the condition events of S17.3 on item and
   parent instances. Run-level actions never repeat an `Apply` counter.
-- `graph.Input.Plan` is the adopted plan (the latest plan copy; the live
-  file when no copy exists), so a held or invalid edit never schedules.
+- `graph.Input.Plan` is the adopted plan (the latest plan copy; when no
+  copy exists, the text among the live file, HEAD and `BaseCommit` whose
+  hash is `PlanHash`), so a held or invalid edit never schedules. When no
+  such text exists, the adopted text is unknown: `PlanFacts.AdoptedUnknown`
+  is set, `Input.Plan` is the live file, and `plan-edited` fires as
+  `structural` while the live hash differs from `PlanHash` (today's drift
+  behaviour). The pending items wait for the review, and its adoption
+  writes the copy, so this happens at most once.
   `graph.Input` gains the plan facts (the live plan parsed, its hash and
   problems; the proposed plan of the latest plan-review attempt, parsed,
   hash, problems), `Input.Head` (HEAD's commit) and `Input.ScopeTrees`
@@ -1543,6 +1555,30 @@ shared file as today; `committing` emits `parent-<id>/commit`;
   `internal/graph/helpers_test.go`) clear `in.Run.Chart`, so the next
   `Decide` recovers (D29). `Findings` and `Waves` live outside `Chart`, so
   the minor tests keep their data.
+- Test changes ruled after the switch (task 5.2 triage, 2026-12-14):
+  `internal/graph/w1_test.go` `TestFixWaveCapIsMaxFixWaves` clears
+  `in.Run.Chart` after it sets `FixWaves` by hand (D29);
+  `internal/fuzz/oracle` `finalBlockers` accepts a current failed final
+  review once a `human/fix-waves` `stop` answer (or `accept` with no
+  action) ended after it and no critical or important finding is open
+  (S17.5); a red gate is never accepted; `internal/engine/chart_test.go`
+  `TestRunEffects*` keep the stored chart and its `Pass` and expect keys
+  relative to it, since `Decide` now writes keyed phase lines (S17.8);
+  `internal/engine/engine_test.go`
+  `TestReplanArchivesConsultantAndContextRecords` reaches its second
+  replan through the consultant's `replan` result, not by setting
+  `Items.Replan` by hand (S17.7); `internal/engine/record_minors_test.go`
+  `TestStalePlanReviewClearedByNewReview` sets up the D2 case as
+  d2_test's `running` subtest does (S8.7) and keeps its `StalePlanReview`
+  and stray-result assertions; `internal/engine/w1b_test.go`
+  `TestW1bKeptFileLeavesKeptWhenAnotherLeafDeclaresIt` and
+  `TestW1bClaimantAlreadyWrites` finish the plan review that their first
+  edit starts before they make the second edit (S17.4 holds it);
+  `internal/engine/fuzz_test.go` `engineSeeds` is re-measured (the fewest
+  seeds that hit drop, narrow and undeclared on the chart).
+- The differential fuzz (5.7) treats the S17.5 `stop` path as an intended
+  divergence: legacy blocks gates after a failed final review that a
+  `stop` answer accepted; the chart runs them.
 
 ### S17.11 Config and formats
 
