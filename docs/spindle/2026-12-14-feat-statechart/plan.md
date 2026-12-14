@@ -1066,9 +1066,11 @@ Decisions:
 Tests (new `ask_chart_test.go`): `TestAskActionsLint`, `TestAskActionsDuplicate`, `TestAskFileFlag`, `TestCheckAskFinishRunning`; plus `TestKnownFailingStillFail`, `TestRetriedBlockedWaveCommitsAgain`, `TestEngineProperty`, `TestWorldTracksEngine`.
 Review Focus: a step without actions keeps today's ask rules; the positional and flag forms together; check-ask still allows when only human steps wait.
 
+- Attempt 2 (file granted): `internal/engine/knownfail_test.go` drops the pinned `check-ask-finish` scenario (lines 129-134) together with its `known-failing.txt` line, since the defect is fixed.
+
 ```spindle-task
 id = "6.3"
-files = ["internal/engine/ask.go", "internal/engine/ask_chart_test.go", "internal/engine/testdata/known-failing.txt"]
+files = ["internal/engine/ask.go", "internal/engine/ask_chart_test.go", "internal/engine/testdata/known-failing.txt", "internal/engine/knownfail_test.go"]
 produces = ["engine.actionLint"]
 consumes = ["engine.answerAction"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestAsk|TestCheckAsk|TestKnownFailing|TestRetriedBlockedWaveCommitsAgain|TestSecondFinalCommit|TestEngineProperty|TestWorldTracksEngine" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/engine'
