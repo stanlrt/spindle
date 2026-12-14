@@ -650,9 +650,51 @@ func (p *pass) collect(all []jobs.Job) error {
 			return err
 		}
 		rec.Scope = sc
+		if rec.Status == model.StatusFail && fixableCheck(s) && rec.Tree != "" {
+			stale, err := p.staleResult(rec)
+			if err != nil {
+				return err
+			}
+			if stale {
+				p.collectStale(rec)
+				continue
+			}
+		}
 		p.finishRecord(rec, nil)
 	}
 	return nil
+}
+
+// fixableCheck reports a check whose failure opens a fix: a leaf code check
+// or a parent check.
+func fixableCheck(id string) bool {
+	return (graph.IsTaskStep(id) && strings.HasSuffix(id, "/code-check")) ||
+		(strings.HasPrefix(id, graph.ParentPrefix) && strings.HasSuffix(id, "/check"))
+}
+
+// staleResult reports whether a path in rec's scope changed since rec's
+// tree, as facts does for done records.
+func (p *pass) staleResult(rec *state.StepRecord) (bool, error) {
+	tree, err := p.snapshot()
+	if err != nil {
+		return false, err
+	}
+	return stamp.Stale(p.ctx, p.repo, stamp.Stamp{Tree: rec.Tree, Scope: p.stampScope(rec.Scope)}, tree)
+}
+
+// collectStale stores a failed check result whose tree is stale as an
+// archived record (R2). collectedIdx counts its job, so it is collected
+// once; neither Apply nor ApplyParent runs, so no fix opens and Rounds and
+// Tier stay. The step keeps no new live record, so the rules re-issue the
+// check on the current tree.
+func (p *pass) collectStale(rec *state.StepRecord) {
+	prev := p.rs.Steps[rec.ID]
+	p.rs.Steps[rec.ID] = rec
+	p.archive(rec.ID)
+	if prev != nil {
+		p.rs.Steps[rec.ID] = prev
+	}
+	p.note(rec.ID, rec.Task, "%s: stale failure, re-check", rec.ID)
 }
 
 // finishRecord stores a finished record, applies it to the item state and
@@ -1084,7 +1126,7 @@ func runPass(ctx context.Context, root string, o Options, mark bool) (graph.Deci
 		}
 	}
 	// Writer admission runs in check too, so check sees what next marks.
-	graph.HoldWriters(&d, p.rs, p.cfg.WritersCap())
+	graph.HoldWriters(&d, p.rs, p.cfg.WritersCap(), p.now)
 	if p.mark {
 		p.finalSave = true
 		if err := p.markRunning(&d); err != nil {

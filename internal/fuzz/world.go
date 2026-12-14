@@ -386,7 +386,7 @@ func (w *World) Next() (graph.Decision, error) {
 		}
 		w.save(false) // the engine saves after its auto actions
 	}
-	graph.HoldWriters(&d, w.run, w.cfg.WritersCap())
+	graph.HoldWriters(&d, w.run, w.cfg.WritersCap(), w.now)
 	w.markRunning(&d)
 	w.save(true) // markRunning's save, the pass's last
 	return d, nil
@@ -532,8 +532,32 @@ func (w *World) collect() {
 			rec.Inputs = []string{res.Log}
 		}
 		rec.Scope = w.scopeOf(rec, nil)
+		// A failed check whose tree is stale is stored archived (R2): its
+		// job counts as collected, no fix opens, and the rules re-check.
+		if rec.Status == model.StatusFail && worldFixableCheck(s) && w.staleAt(rec, w.tree()) {
+			prev := w.run.Steps[s]
+			w.run.Steps[s] = rec
+			w.archive(s)
+			if prev != nil {
+				w.run.Steps[s] = prev
+			}
+			continue
+		}
 		w.finishRecord(rec, nil)
 	}
+}
+
+// worldFixableCheck mirrors the engine's fixableCheck: a leaf code check or
+// a parent check.
+func worldFixableCheck(id string) bool {
+	return (strings.HasPrefix(id, "task-") && strings.HasSuffix(id, "/code-check")) ||
+		(strings.HasPrefix(id, "parent-") && strings.HasSuffix(id, "/check"))
+}
+
+// staleAt reports whether a path in r's scope changed between r's tree and
+// cur.
+func (w *World) staleAt(r *state.StepRecord, cur string) bool {
+	return r.Tree != "" && r.Tree != cur && len(w.diff(r.Tree, cur, r.Scope)) > 0
 }
 
 // stale maps each done, live, stamped record to whether a path in its scope
@@ -545,7 +569,7 @@ func (w *World) stale() map[string]bool {
 		if r.State != state.StepDone || r.Tree == "" || state.Archived(id) || !worldStampedStep(id) {
 			continue
 		}
-		out[id] = r.Tree != cur && len(w.diff(r.Tree, cur, r.Scope)) > 0
+		out[id] = w.staleAt(r, cur)
 	}
 	return out
 }
