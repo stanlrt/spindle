@@ -710,12 +710,13 @@ Decisions:
 - Set `decideChart`'s recovery variable to `Recover`.
 - `Recover` and `parentPhaseOf` (3.3) read records with their own predicates. They call no walker method that 6.4 deletes (`sizeCheck`, `planReview`, `batchesStep`, `tasks`, `finalStage`, `parentDone`, `leaf`, `checks`).
 - `internal/graph/helpers_test.go`: `put` and `setItem` set `in.Run.Chart = nil` (S17.10, D29); `Findings` and `Waves` are untouched.
+- Review fixes (added by replan): apply.go: in Apply's done branch for a final fix, mark a `#legacy` finding fixed when the fix's Inputs contain its report (Waves stays as stored). recover.go: a replan running while the plan review has not passed is left out of `Seen.ReplanSteps` and `plan` recovers to its review state (spec commit after 9226c21), so the first pass fires edit-step-started and the interrupt archives the running review; Recover returns nil for a run with no records and no run-level state so begin falls through to Initial (enter main.planning logged, Entered set); recovered charts set `Chart.Entered` for the active states. runmain.go: an activity on main.planning.reviewing waits on each running replan step while the plan is in editing (no human/stuck while the replan runs).
 Tests (`recover_test.go`): `TestRecoverStallFixtures` (each `../engine/testdata/stalls/*/state.json` with its plan gives the state the old `Decide` phase implies), `TestRecoverItemPhases`, `TestRecoverParentPhases`, `TestRecoverPlanRegion`, `TestRecoverStuck`, `TestRecoverFinalSubstates`, `TestRecoverLegacyMinors`, `TestRecoverStaleResultStillActs` (an item in `committing` with a stale review: the next `Decide` emits the review again, C7); existing `TestDecide*` green. Expected `Ready` ids (and phases) are literals in the test table, copied from the old `Decide` output when the leaf is written; no test calls `Decide` or `DecideLegacy` as the oracle (the differential fuzz of 5.7 is the live comparison).
 Review Focus: a run with a running plan review; a final stage with a gate failure and a running wave; recovery is pure (no effect).
 
 ```spindle-task
 id = "5.1"
-files = ["internal/graph/recover.go", "internal/graph/recover_test.go", "internal/graph/helpers_test.go"]
+files = ["internal/graph/recover.go", "internal/graph/recover_test.go", "internal/graph/helpers_test.go", "internal/graph/apply.go", "internal/graph/runmain.go"]
 produces = ["graph.Recover"]
 consumes = ["graph.RunChart"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph -run "TestRecover|TestDecide" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/graph'
@@ -952,7 +953,7 @@ Review Focus: no dead code left (`go vet` and the linter clean); recovery still 
 id = "6.4"
 files = ["internal/graph/rules.go", "internal/graph/apply.go", "internal/fuzz/diff_test.go"]
 produces = []
-consumes = ["fuzz.legacyMachine", "engine.actionLint"]
+consumes = ["fuzz.legacyMachine", "engine.actionLint", "graph.Recover"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph ./internal/fuzz/... ./internal/engine -run "TestDecide|TestRecover|TestWorldTracksEngine|TestGraphProperty|TestQuickRunGolden|TestPlanRunGolden|TestStall" && PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./internal/graph ./internal/engine ./internal/fuzz/...'
 risk = ["cross-module-invariant"]
 ```
