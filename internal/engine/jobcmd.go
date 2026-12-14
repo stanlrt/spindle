@@ -81,8 +81,9 @@ func WaitCommand() cli.Command {
 	}}
 }
 
-// wakeWait waits until the run changes: its ready ids, its human ids or its
-// ledger length, or it finishes. One wake wait runs per run; it holds
+// wakeWait waits until the run has new work: a step id enters the ready or
+// the human set, a job alive at the start of the wait ends, or the run
+// finishes or stops being current. One wake wait runs per run; it holds
 // <run dir>/wait.lock with its pid inside.
 func wakeWait(ctx context.Context, root string, timeout time.Duration, stdout, stderr io.Writer) int {
 	st, err := state.Active(root)
@@ -142,7 +143,7 @@ func wakeWait(ctx context.Context, root string, timeout time.Duration, stdout, s
 		if err != nil {
 			return wakeFail(stdout, stderr, err)
 		}
-		if done || view != base {
+		if done || wakes(base, view) {
 			fmt.Fprintln(stdout, "run spindle next")
 			return 0
 		}
@@ -158,62 +159,90 @@ func wakeFail(stdout, stderr io.Writer, err error) int {
 	return 1
 }
 
-// runView summarizes what a wake wait watches: the ready ids, the human ids
-// (ready, or running in state) and the ledger length. done is true when the
-// run has finished or is no longer the current run. It reads only: Check
-// takes no lock and writes nothing.
-func runView(ctx context.Context, root string, st *state.Store) (string, bool, error) {
+// runSnapshot is what a wake wait watches, as sets compared by membership:
+// the ready step ids, the human step ids (ready, or running in state) and
+// the ids of the run's alive jobs.
+type runSnapshot struct {
+	ready, human, alive map[string]bool
+}
+
+// wakes reports whether cur holds new work against base, the snapshot at the
+// start of the wait: a step id that entered the ready or the human set, or a
+// job alive in base that is no longer alive. Ids that leave a set and jobs
+// that start do not wake.
+func wakes(base, cur runSnapshot) bool {
+	for id := range cur.ready {
+		if !base.ready[id] {
+			return true
+		}
+	}
+	for id := range cur.human {
+		if !base.human[id] {
+			return true
+		}
+	}
+	for id := range base.alive {
+		if !cur.alive[id] {
+			return true
+		}
+	}
+	return false
+}
+
+// runView takes the snapshot a wake wait compares. done is true when the run
+// has finished or is no longer the current run. It reads only: Check takes
+// no lock and writes nothing.
+func runView(ctx context.Context, root string, st *state.Store) (runSnapshot, bool, error) {
+	var snap runSnapshot
 	cur, err := state.Active(root)
 	if errors.Is(err, state.ErrNoRun) {
-		return "", true, nil
+		return snap, true, nil
 	}
 	if err != nil {
-		return "", false, err
+		return snap, false, err
 	}
 	if cur.Dir != st.Dir {
-		return "", true, nil
+		return snap, true, nil
 	}
 	d, err := Check(ctx, root, Options{})
 	if errors.Is(err, state.ErrNoRun) {
-		return "", true, nil
+		return snap, true, nil
 	}
 	if err != nil {
-		return "", false, err
+		return snap, false, err
 	}
 	if d.Done {
-		return "", true, nil
+		return snap, true, nil
 	}
 	rs, err := st.Load()
 	if err != nil {
-		return "", false, err
+		return snap, false, err
 	}
 	if rs.Finished != nil {
-		return "", true, nil
+		return snap, true, nil
 	}
-	var ready []string
-	human := map[string]bool{}
+	snap = runSnapshot{ready: map[string]bool{}, human: map[string]bool{}, alive: map[string]bool{}}
 	for _, a := range d.Ready {
-		ready = append(ready, a.Step.ID)
+		snap.ready[a.Step.ID] = true
 		if graph.IsHumanStep(a.Step.ID) {
-			human[a.Step.ID] = true
+			snap.human[a.Step.ID] = true
 		}
 	}
 	for key, r := range rs.Steps {
 		if !state.Archived(key) && graph.IsHumanStep(key) && r.State == state.StepRunning {
-			human[key] = true
+			snap.human[key] = true
 		}
 	}
-	evs, _, err := st.ReadLedgerTorn()
+	all, err := jobs.List(st.JobsDir())
 	if err != nil {
-		return "", false, err
+		return runSnapshot{}, false, err
 	}
-	slices.Sort(ready)
-	humans := make([]string, 0, len(human))
-	for id := range human {
-		humans = append(humans, id)
+	for _, j := range all {
+		if jobs.Alive(j) {
+			snap.alive[j.ID] = true
+		}
 	}
-	slices.Sort(humans)
-	return fmt.Sprintf("ready %s; human %s; ledger %d", strings.Join(ready, " "), strings.Join(humans, " "), len(evs)), false, nil
+	return snap, false, nil
 }
 
 // stepGuard admits `spindle run --step <step>` only for a step the run
