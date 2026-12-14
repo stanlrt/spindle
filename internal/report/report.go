@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -54,7 +55,7 @@ type Declined struct {
 type Report struct {
 	Status       model.Status `toml:"status"`
 	FilesChanged []string     `toml:"files_changed"`
-	Tests        string       `toml:"tests"`
+	Tests        string       `toml:"-"` // decoded from a string or a list; see Parse
 	Concerns     []string     `toml:"concerns"`
 	Findings     []Finding    `toml:"finding"`
 	Declined     []Declined   `toml:"declined"`
@@ -62,24 +63,101 @@ type Report struct {
 	Body         string       `toml:"-"`
 }
 
-// ParseFile reads and parses the report at path.
+// ParseFile reads and parses the report at path. Errors print the writer
+// skeleton; use ParseFileFor for a reviewer role.
 func ParseFile(path string) (*Report, error) {
+	return ParseFileFor(path, model.RoleImplementer, writerStatuses)
+}
+
+// ParseFileFor reads and parses the report at path. Front matter errors end
+// with the skeleton for role.
+func ParseFileFor(path string, role model.Role, statuses []model.Status) (*Report, error) {
 	src, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	return Parse(path, src)
+	return ParseFor(path, src, role, statuses)
 }
 
 // Parse parses a report. name prefixes every error as "<name>:<line>: ".
+// Front matter errors end with the writer skeleton.
 func Parse(name string, src []byte) (*Report, error) {
+	return ParseFor(name, src, model.RoleImplementer, writerStatuses)
+}
+
+var writerStatuses = []model.Status{
+	model.StatusDone, model.StatusDoneWithConcerns, model.StatusBlockedContext,
+	model.StatusBlockedReasoning, model.StatusBlockedDesign, model.StatusNeedsContext,
+}
+
+// isWriter reports whether role writes a writer report (files_changed, tests).
+func isWriter(role model.Role) bool {
+	switch role {
+	case model.RoleImplementer, model.RoleFixer:
+		return true
+	case model.RolePlanReviewer, model.RoleTaskReviewer, model.RoleFinalReviewer,
+		model.RoleRefactorReviewer, model.RolePlanConsultant:
+		return false
+	case model.RoleUIText, model.RoleUIVision, model.RoleController:
+		return true
+	}
+	return true
+}
+
+// Skeleton returns the front matter a report for role must give. status lists
+// the allowed statuses joined with " | ".
+func Skeleton(role model.Role, statuses []model.Status) string {
+	names := make([]string, len(statuses))
+	for i, s := range statuses {
+		names[i] = string(s)
+	}
+	var b strings.Builder
+	b.WriteString("+++\nstatus = " + strconv.Quote(strings.Join(names, " | ")) + "\n")
+	if isWriter(role) {
+		b.WriteString("files_changed = [\"\"]\ntests = \"\"\nconcerns = []\n")
+	} else {
+		b.WriteString("[[finding]]\nseverity = \"critical | important | minor\"\npath = \"\"\nline = 1\nsummary = \"\"\nid = \"\"\n")
+	}
+	b.WriteString("+++")
+	return b.String()
+}
+
+// wire decodes the front matter; tests may be a string or a list of strings.
+type wire struct {
+	Report
+	Tests any `toml:"tests"`
+}
+
+// ParseFor parses a report. name prefixes every error as "<name>:<line>: ".
+// Front matter errors end with the skeleton for role and statuses.
+func ParseFor(name string, src []byte, role model.Role, statuses []model.Status) (*Report, error) {
+	r, err := parse(name, src)
+	if err != nil {
+		var fm *fmError
+		if errors.As(err, &fm) {
+			return nil, fmt.Errorf("%s\nexpected front matter:\n%s", fm.msg, Skeleton(role, statuses))
+		}
+		return nil, err
+	}
+	return r, nil
+}
+
+// fmError marks an error that the skeleton helps fix.
+type fmError struct{ msg string }
+
+func (e *fmError) Error() string { return e.msg }
+
+func parse(name string, src []byte) (*Report, error) {
 	lines := strings.Split(string(src), "\n")
+	if trimCR(lines[0]) == "---" {
+		return nil, &fmError{fmt.Sprintf("%s:1: front matter is YAML; use TOML between +++ lines", name)}
+	}
 	end, err := tomlpos.SplitFrontMatter(lines)
 	switch {
 	case errors.Is(err, tomlpos.ErrMissing):
-		return nil, fmt.Errorf("%s:1: missing front matter (first line must be +++)", name)
+		return nil, &fmError{fmt.Sprintf("%s:1: missing front matter (first line must be +++)", name)}
 	case err != nil:
-		return nil, fmt.Errorf("%s:1: unterminated front matter (no closing +++)", name)
+		return nil, &fmError{fmt.Sprintf("%s:1: unterminated front matter (no closing +++)", name)}
 	}
 
 	fmLines := make([]string, 0, end-1)
@@ -87,10 +165,10 @@ func Parse(name string, src []byte) (*Report, error) {
 		fmLines = append(fmLines, trimCR(l))
 	}
 	fm := strings.Join(fmLines, "\n")
-	var r Report
-	md, err := toml.Decode(fm, &r)
+	var w wire
+	md, err := toml.Decode(fm, &w)
 	if err != nil {
-		return nil, frontMatterError(name, err)
+		return nil, &fmError{frontMatterError(name, err).Error()}
 	}
 	if undecoded := md.Undecoded(); len(undecoded) > 0 {
 		k := undecoded[0]
@@ -100,12 +178,42 @@ func Parse(name string, src []byte) (*Report, error) {
 		}
 		return nil, fmt.Errorf("%s:%d: unknown key %s", name, line, k.String())
 	}
+	r := w.Report
+	if r.Tests, err = joinTests(w.Tests); err != nil {
+		line := 1
+		if n := tomlpos.KeyLine(lines[1:end], "tests"); n > 0 {
+			line = n + 1
+		}
+		return nil, fmt.Errorf("%s:%d: %w", name, line, err)
+	}
 	if r.Status == "" {
 		return nil, fmt.Errorf("%s:1: missing status", name)
 	}
 
 	r.Body = strings.Join(lines[end+1:], "\n")
 	return &r, nil
+}
+
+// joinTests turns a decoded tests value into one string; a list joins with "; ".
+func joinTests(v any) (string, error) {
+	errType := errors.New("tests must be a string or a list of strings")
+	switch t := v.(type) {
+	case nil:
+		return "", nil
+	case string:
+		return t, nil
+	case []any:
+		parts := make([]string, len(t))
+		for i, e := range t {
+			s, ok := e.(string)
+			if !ok {
+				return "", errType
+			}
+			parts[i] = s
+		}
+		return strings.Join(parts, "; "), nil
+	}
+	return "", errType
 }
 
 // frontMatterError locates a decode error in the file. Front matter line 1 is
