@@ -44,6 +44,12 @@ type Input struct {
 	PlanErrors []error
 	// DirtyPaths lists uncommitted paths outside Run.StartDirty.
 	DirtyPaths []string
+	// PlanFacts describes the plan file as it is now and any proposed plan.
+	PlanFacts PlanFacts
+	// Head is HEAD's commit.
+	Head string
+	// ScopeTrees maps a step id to the tree of its stamp scope.
+	ScopeTrees map[string]string
 }
 
 // Action is one ready step. Auto names the engine routine for auto steps
@@ -54,6 +60,8 @@ type Action struct {
 	Auto   string
 	Inputs []string
 	Scope  []string
+	// Base is the review base of a final re-review after the gates (F44).
+	Base string `json:",omitempty"`
 }
 
 // Decision is the result of Decide. Waiting is non-empty only when Ready is
@@ -75,6 +83,12 @@ type Decision struct {
 	// Held lists steps the engine holds back; the engine fills it, Decide
 	// never sets it.
 	Held []string
+	// Effects lists the run effects the engine performs for this pass.
+	Effects []RunEffect `json:",omitempty"`
+	// PlanNote is the plan: line of planfile.invalid.
+	PlanNote string `json:",omitempty"`
+	// Undispatched lists the candidates for the dispatch block (F47).
+	Undispatched []string `json:",omitempty"`
 }
 
 // JobLine is the fact behind a command step's wait line: the step, its live
