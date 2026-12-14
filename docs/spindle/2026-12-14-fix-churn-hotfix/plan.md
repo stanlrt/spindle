@@ -172,7 +172,7 @@ Review Focus: `[review] plan = "initial"` with a structural mid-run edit (adopte
 
 ```spindle-task
 id = "3.1"
-files = ["internal/plan/diff.go", "internal/plan/diff_test.go", "internal/config/config.go", "internal/config/load.go", "internal/config/defaults.toml", "internal/config/config_test.go", "internal/graph/runplan.go", "internal/graph/runplan_test.go", "internal/engine/record.go", "internal/engine/plan_brief_test.go", "templates/plan-reviewer.md", "docs/diagrams/run-chart.d2"]
+files = ["internal/plan/diff.go", "internal/plan/diff_test.go", "internal/config/config.go", "internal/config/load.go", "internal/config/defaults.toml", "internal/config/config_test.go", "internal/graph/runplan.go", "internal/graph/runplan_test.go", "internal/engine/record.go", "internal/engine/plan_brief_test.go", "templates/plan-reviewer.md", "docs/diagrams/run-chart.d2", "internal/engine/d2_test.go", "internal/engine/done_chart_test.go", "internal/engine/record_minors_test.go", "internal/engine/engine_test.go", "internal/engine/stall_test.go"]
 produces = []
 consumes = []
 test = "PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/plan/ ./internal/config/ ./internal/graph/ ./internal/engine/ ./templates/"
@@ -191,7 +191,7 @@ Review Focus: the first final review (whole branch); a re-review after wave 1 (w
 
 ```spindle-task
 id = "3.2"
-files = ["internal/graph/runfinal.go", "internal/graph/rules.go", "internal/graph/runfinal_test.go", "internal/graph/recover_test.go", "internal/engine/brief.go", "internal/engine/brief_test.go", "internal/engine/multiwave_test.go", "internal/engine/engine_test.go", "internal/engine/stall_test.go", "internal/engine/testdata/stalls/gates-before-rereview/expected.txt", "internal/fuzz/oracle/oracle.go"]
+files = ["internal/graph/runfinal.go", "internal/graph/rules.go", "internal/graph/runfinal_test.go", "internal/graph/recover_test.go", "internal/engine/brief.go", "internal/engine/brief_test.go", "internal/engine/multiwave_test.go", "internal/engine/testdata/stalls/gates-before-rereview/expected.txt", "internal/fuzz/oracle/oracle.go"]
 produces = []
 consumes = []
 test = "PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph/ ./internal/engine/ ./internal/fuzz/..."
