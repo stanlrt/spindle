@@ -195,13 +195,14 @@ spindle run --step task-3.1/implement -- sh -c 'PATH=/home/stan/.local/go/bin:$P
 Decisions (`internal/engine/record.go`):
 - replan-kept-by-text: the kept replan (record.go:585) logs `Kind: state.KindReplanKept` with the same text. `planAdoptedSince` (record.go:684) tests `ev.Kind == state.KindPlanDrift || ev.Kind == state.KindReplan`, with no text compare. Keep the `replanKept` const as the text only. `d2_test.go:61` asserts that no `replan` event carries that text, which still holds.
 - archived-planreview-stale: `archiveRunningPlanReview` sets `p.rs.StalePlanReview = true` when it archives. `markRunning` sets it to false when it starts a step whose id is `graph.PlanReviewStep`. `archivedRunningPlanReview` returns `p.rs.StalePlanReview && <the current lastArchived stale check>`. A stray `done plan-review` after a later replan then reaches the unknown-step error, not `ErrResultDropped`. A run written before this change has the flag false, so a late result there gets "unknown step". Accept that.
+- `d2_test.go:126`: the keep check reads `e.hasLedger(state.KindReplanKept, replanKept)`, since the kept replan now logs that kind.
 - reprint-dispatch-facts, writer side: `func recordDispatch(rec *state.StepRecord, s model.Step)` copies `s.Effort`, `s.Advisor` and `s.Resume` onto the record. `markRunning` calls it on every new record (record.go:58).
 Tests (`internal/engine/record_minors_test.go`): `TestReplanKeptLoggedByKind` (the kept replan's ledger event has kind `replan-kept`, and `planAdoptedSince` ignores it), `TestStalePlanReviewClearedByNewReview` (archive while running, new plan-review starts and finishes, a replan deletes it, then `done plan-review` returns an error that is not `ErrResultDropped`), `TestRecordDispatchFacts` (a started step with effort `high`, advisor true and a resume id keeps them in state.json).
 Review Focus: the original D2 case still drops the result (`TestReplanArchivesRunningPlanReview` passes); a plan-review drift path keeps the flag; attempt numbering unchanged; facts on an attempt-2 record.
 
 ```spindle-task
 id = "3.2"
-files = ["internal/engine/record.go", "internal/engine/record_minors_test.go"]
+files = ["internal/engine/record.go", "internal/engine/record_minors_test.go", "internal/engine/d2_test.go"]
 produces = ["engine.recordDispatch"]
 consumes = ["state.KindReplanKept", "state.RunState.StalePlanReview", "state.StepRecord.Effort", "state.StepRecord.Advisor", "state.StepRecord.Resume"]
 test = 'PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine -run "TestReplanKept|TestStalePlanReview|TestRecordDispatch|TestReplanArchivesRunningPlanReview|TestReplanSamePlanKeepsDone|TestWorldTracksEngine|TestQuickRunGolden|TestPlanRunGolden"'
