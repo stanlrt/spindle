@@ -91,10 +91,11 @@ func writerActivity(c *runCtx, id model.TaskID, t *plan.Task) {
 // fireWriterConditions fires the condition events of a leaf past the
 // dispatch gate, in order, each while its condition holds: dispatch (a
 // started leaf back in pending passes every gate fact), then context-cap,
-// cap-again and step-lost, so a leaf dispatched in this pass can still hit a
-// cap in it. A phase without a row for an event ignores it. While a step of
-// the task runs, only dispatch can fire: the caps and the lost step read
-// finished records, as leaf() does only once nothing of the task runs.
+// cap-again, step-lost and answered, so a leaf dispatched in this pass can
+// still hit a cap in it. A phase without a row for an event ignores it.
+// While a step of the task runs, only dispatch can fire: the caps, the lost
+// step and the answer read finished records, as leaf() does only once
+// nothing of the task runs.
 func (c *runCtx) fireWriterConditions(id model.TaskID, t *plan.Task) {
 	if c.itemPhase(id) == PhasePending {
 		c.fireItemEvent(id, t, EvDispatch, c.dispatchFacts(id, t, c.hasWork(id)))
@@ -111,6 +112,11 @@ func (c *runCtx) fireWriterConditions(id model.TaskID, t *plan.Task) {
 	}
 	if c.writerLost(id) {
 		c.fireItemEvent(id, t, EvStepLost, itemFacts{})
+	}
+	// nextWriterMove returns a writer in needs-human only once the human
+	// answered human/consultant-<id> or human/context-<id> after the cap hit.
+	if c.itemPhase(id) == PhaseNeedsHuman && mv.writer != "" {
+		c.fireItemEvent(id, t, EvAnswered, itemFacts{Answered: true})
 	}
 }
 

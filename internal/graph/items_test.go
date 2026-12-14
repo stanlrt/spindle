@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/stanlrt/spindle/internal/chart"
+	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/state"
 )
 
@@ -151,6 +152,86 @@ func TestItemChartStepLost(t *testing.T) {
 	if c := fireItem(PhaseCommitting, EvStepLost, itemFacts{}); c.it.Phase != string(PhaseCommitting) || len(c.events) != 0 {
 		t.Errorf("committing must ignore step-lost: phase %q events %v", c.it.Phase, c.events)
 	}
+}
+
+func TestItemChartAnswered(t *testing.T) {
+	c := fireItem(PhaseNeedsHuman, EvAnswered, itemFacts{Answered: true})
+	if c.it.Phase != string(PhaseImplementing) || len(c.events) != 0 {
+		t.Errorf("answered: phase %q events %v", c.it.Phase, c.events)
+	}
+	c = fireItem(PhaseNeedsHuman, EvAnswered, itemFacts{})
+	if c.it.Phase != string(PhaseNeedsHuman) || len(c.events) != 0 {
+		t.Errorf("not answered: phase %q events %v", c.it.Phase, c.events)
+	}
+	for _, p := range ItemPhases() {
+		if p == PhaseNeedsHuman {
+			continue
+		}
+		if !slices.Contains(ItemChart.Ignored[string(p)], EvAnswered) {
+			t.Errorf("%s does not ignore answered", p)
+		}
+		if c := fireItem(p, EvAnswered, itemFacts{Answered: true}); c.it.Phase != string(p) || len(c.events) != 0 {
+			t.Errorf("%s must ignore answered: phase %q events %v", p, c.it.Phase, c.events)
+		}
+	}
+}
+
+// TestWriterActivityAnswered: a needs-human leaf whose question the human
+// answered moves to implementing in the pass that emits its fresh writer.
+func TestWriterActivityAnswered(t *testing.T) {
+	t.Run("consultant", func(t *testing.T) {
+		in := baseInput()
+		designConsultant(&in, model.StatusNeedsHuman)
+		in.Run.Items["1"].Phase = string(PhaseNeedsHuman)
+		c := writerCtx(in, stateMainExecuting)
+		c.schedule()
+		if got, want := rawIDs(c.ready), []string{"human/consultant-1"}; !slices.Equal(got, want) {
+			t.Fatalf("asked: ready = %v, want %v (waiting %v)", got, want, c.waiting)
+		}
+		if got := storedPhase(in, "1"); got != PhaseNeedsHuman {
+			t.Fatalf("asked: phase = %q, want needs-human", got)
+		}
+
+		h := rec("human/consultant-1", model.StatusAnswered, 8)
+		h.Report = "/reports/h.md"
+		put(&in, h)
+		c = writerCtx(in, stateMainExecuting)
+		c.schedule()
+		if got, want := rawIDs(c.ready), []string{"task-1/implement"}; !slices.Equal(got, want) {
+			t.Fatalf("answered: ready = %v, want %v (waiting %v)", got, want, c.waiting)
+		}
+		if got, want := c.ready[0].Inputs, []string{"/reports/c.md", "/reports/h.md"}; !slices.Equal(got, want) {
+			t.Errorf("answered: inputs = %v, want %v", got, want)
+		}
+		if got := storedPhase(in, "1"); got != PhaseImplementing {
+			t.Errorf("answered: phase = %q, want implementing", got)
+		}
+	})
+	t.Run("context", func(t *testing.T) {
+		in := baseInput()
+		blockedWriter(&in, model.StatusBlockedContext, state.ItemState{Phase: string(PhaseImplementing), ContextRounds: 3})
+		c := writerCtx(in, stateMainExecuting)
+		c.schedule()
+		if got, want := rawIDs(c.ready), []string{"human/context-1"}; !slices.Equal(got, want) {
+			t.Fatalf("context-cap: ready = %v, want %v (waiting %v)", got, want, c.waiting)
+		}
+		if got := storedPhase(in, "1"); got != PhaseNeedsHuman {
+			t.Fatalf("context-cap: phase = %q, want needs-human", got)
+		}
+
+		put(&in, rec("human/context-1", model.StatusAnswered, 6))
+		c = writerCtx(in, stateMainExecuting)
+		c.schedule()
+		if got, want := rawIDs(c.ready), []string{"task-1/implement"}; !slices.Equal(got, want) {
+			t.Fatalf("answered: ready = %v, want %v (waiting %v)", got, want, c.waiting)
+		}
+		if got := c.ready[0].Step.Reason; got != "add context to brief" {
+			t.Errorf("answered: reason = %q", got)
+		}
+		if got := storedPhase(in, "1"); got != PhaseImplementing {
+			t.Errorf("answered: phase = %q, want implementing", got)
+		}
+	})
 }
 
 func TestItemChartCommittedFinal(t *testing.T) {

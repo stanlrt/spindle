@@ -29,7 +29,18 @@ type itemFacts struct {
 	ContextOverCap bool
 	// CapAgain: the cap was hit again after guidance.
 	CapAgain bool
+	// Answered: the human answered human/consultant-<id> or
+	// human/context-<id> after the cap hit, so the activity emits a fresh
+	// writer.
+	Answered bool
 }
+
+// EvAnswered is the S17.7 condition event of a needs-human item whose
+// question the human answered. Human task steps carry no task, so Apply
+// never routes their records and the lifecycle row needs-human to pending
+// on human-answered does not fire; answered moves the stored phase with the
+// writer the activity emits.
+const EvAnswered = "answered"
 
 // The guards of the S17.7 condition rows.
 var (
@@ -39,6 +50,7 @@ var (
 	}}
 	guardContextCap = Guard{"context rounds over the cap", func(c *applyCtx) bool { return c.facts.ContextOverCap }}
 	guardCapAgain   = Guard{"cap hit again after guidance", func(c *applyCtx) bool { return c.facts.CapAgain }}
+	guardAnswered   = Guard{"the human answered; the activity emits a fresh writer", func(c *applyCtx) bool { return c.facts.Answered }}
 )
 
 // conditionRows are the S17.7 item rows the run chart fires from Decide.
@@ -53,6 +65,7 @@ func conditionRows() []Transition {
 	add(PhasePending, EvDispatch, guardDispatch, PhaseImplementing)
 	add(PhaseImplementing, EvContextCap, guardContextCap, PhaseNeedsHuman)
 	add(PhaseFixing, EvCapAgain, guardCapAgain, PhaseNeedsHuman)
+	add(PhaseNeedsHuman, EvAnswered, guardAnswered, PhaseImplementing)
 	add(PhaseReviewing, EvCheckStale, Guard{}, PhaseChecking)
 	add(PhaseCommitting, EvCheckStale, Guard{}, PhaseChecking)
 	add(PhaseCommitting, EvReviewStale, Guard{}, PhaseReviewing)
@@ -63,7 +76,7 @@ func conditionRows() []Transition {
 }
 
 // itemConditionEvents are the condition events of the item chart.
-var itemConditionEvents = []string{EvDispatch, EvContextCap, EvCapAgain, EvCheckStale, EvReviewStale, EvStepLost}
+var itemConditionEvents = []string{EvDispatch, EvContextCap, EvCapAgain, EvCheckStale, EvReviewStale, EvStepLost, EvAnswered}
 
 // ItemChart is the item lifecycle on the kernel (S17.7): one flat state per
 // ItemPhase under the root, committed final, the lifecycle rows in table
@@ -145,6 +158,8 @@ func buildItemChart() chart.Spec[*applyCtx] {
 	ignore(Event(EvReviewStale), []ItemPhase{PhasePending, PhaseImplementing, PhaseChecking, PhaseReviewing,
 		PhaseFixing, PhaseConsulting, PhaseReplanning, PhaseNeedsHuman, PhaseCommitted})
 	ignore(Event(EvStepLost), []ItemPhase{PhasePending, PhaseCommitting, PhaseReplanning, PhaseNeedsHuman, PhaseCommitted})
+	ignore(Event(EvAnswered), []ItemPhase{PhasePending, PhaseImplementing, PhaseChecking, PhaseReviewing,
+		PhaseCommitting, PhaseFixing, PhaseConsulting, PhaseReplanning, PhaseCommitted})
 	return s
 }
 

@@ -47,6 +47,7 @@ direction: right
 "pending" -> "implementing": "dispatch\n[producers committed, no file held, not In(plan.reviewing), size check passed]"
 "implementing" -> "needs-human": "context-cap\n[context rounds over the cap]"
 "fixing" -> "needs-human": "cap-again\n[cap hit again after guidance]"
+"needs-human" -> "implementing": "answered\n[the human answered; the activity emits a fresh writer]"
 "reviewing" -> "checking": "check-stale"
 "committing" -> "checking": "check-stale"
 "committing" -> "reviewing": "review-stale"
