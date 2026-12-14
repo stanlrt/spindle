@@ -44,6 +44,16 @@ func currentStopDecoder() StopDecoder {
 	return stopDecoder
 }
 
+// DecodeStop decodes payload with the registered stop decoder. ok is false
+// when no decoder is registered.
+func DecodeStop(payload []byte) (step, agentID string, f state.StepFacts, background []string, ok bool) {
+	dec := currentStopDecoder()
+	if dec == nil {
+		return "", "", state.StepFacts{}, nil, false
+	}
+	return dec(payload)
+}
+
 const (
 	// maxStopPayload bounds the agent-stop payload read from stdin.
 	maxStopPayload = 1 << 20
@@ -67,7 +77,6 @@ const (
 // not a running agent step, and on the third stop of a step. It takes no
 // engine lock.
 func AgentStopMain(ctx context.Context, stdin io.Reader, stderr io.Writer) int {
-	_ = ctx
 	dec := currentStopDecoder()
 	if dec == nil || stdin == nil {
 		return 0
@@ -112,8 +121,10 @@ func AgentStopMain(ctx context.Context, stdin io.Reader, stderr io.Writer) int {
 		if path == "" {
 			path = store.ReportPath(rec.ID, rec.Attempt)
 		}
-		if _, err := report.ParseFile(path); err != nil {
+		if rep, err := report.ParseFile(path); err != nil {
 			reasons = append(reasons, fmt.Sprintf("report: %v; write %s as your template says, front matter first", err, path))
+		} else if err := report.Validate(rep, rec.Role, rec.Statuses); err != nil {
+			reasons = append(reasons, fmt.Sprintf("report: %v; fix %s as your template says", err, path))
 		}
 	}
 	cfg, _, err := config.Load(root)
@@ -130,7 +141,7 @@ func AgentStopMain(ctx context.Context, stdin io.Reader, stderr io.Writer) int {
 	if len(background) > 0 {
 		reasons = append(reasons, fmt.Sprintf("background work still runs: %s; stop it or wait for it before you stop", strings.Join(background, ", ")))
 	}
-	return stopVerdict(store, step, rec.Attempt, reasons, stderr)
+	return stopVerdict(ctx, store, step, rec.Attempt, reasons, stderr)
 }
 
 // liveWorkReason names the alive jobs and processes of step and how to end
@@ -156,8 +167,9 @@ func liveWorkReason(step string, jobIDs []string, pids []int) string {
 
 // stopVerdict counts a blocked stop under a per-step file lock, so two stops
 // at once count twice. With no reasons the count is cleared. The stop after
-// stopGuardBlocks blocks is allowed and leaves a .gaveup marker.
-func stopVerdict(store *state.Store, step string, attempt int, reasons []string, stderr io.Writer) int {
+// stopGuardBlocks blocks is allowed and leaves a .gaveup marker. A done ctx
+// allows the stop; the lock wait is stopCountLock, cut to ctx's deadline.
+func stopVerdict(ctx context.Context, store *state.Store, step string, attempt int, reasons []string, stderr io.Writer) int {
 	dir := filepath.Join(store.Dir, stopGuardDir)
 	count := filepath.Join(dir, state.FileName(step, attempt))
 	if len(reasons) == 0 {
@@ -167,7 +179,17 @@ func stopVerdict(store *state.Store, step string, attempt int, reasons []string,
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return 0
 	}
-	unlock, err := flock.Lock(count+".lock", stopCountLock)
+	if ctx.Err() != nil {
+		return 0
+	}
+	wait := stopCountLock
+	if dl, ok := ctx.Deadline(); ok {
+		wait = min(wait, time.Until(dl))
+	}
+	if wait <= 0 {
+		return 0
+	}
+	unlock, err := flock.Lock(count+".lock", wait)
 	if err != nil {
 		return 0
 	}
@@ -246,8 +268,8 @@ func stepLiveWork(store *state.Store, root, runID string, cfg *config.Config, st
 }
 
 // stopGuardNotes turns each .gaveup and no-step marker under
-// <run dir>/stop-guard/ into one ledger note and removes it. It runs only
-// in a marking pass.
+// <run dir>/stop-guard/ into one ledger note and removes it, and removes the
+// count lock files whose count file is gone. It runs only in a marking pass.
 func (p *pass) stopGuardNotes() {
 	if !p.mark {
 		return
@@ -268,17 +290,38 @@ func (p *pass) stopGuardNotes() {
 		path := filepath.Join(dir, name)
 		switch {
 		case strings.HasSuffix(name, gaveUpSuffix):
-			step := strings.ReplaceAll(strings.TrimSuffix(name, gaveUpSuffix), "__", "/")
+			step, subject := "", name
 			if b, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(b)) != "" {
 				step = strings.TrimSpace(string(b))
+				subject = step
 			}
 			if os.Remove(path) == nil {
-				p.note(step, stepTask(step), "stop guard gave up on %s after %d blocks", step, stopGuardBlocks)
+				p.note(step, stepTask(step), "stop guard gave up on %s after %d blocks", subject, stopGuardBlocks)
 			}
+		case strings.HasSuffix(name, ".lock"):
+			reapCountLock(dir, name)
 		case strings.HasPrefix(name, noStepPrefix):
 			if os.Remove(path) == nil {
 				p.note("", "", "an agent stopped with no step id while agent steps ran")
 			}
 		}
 	}
+}
+
+// reapCountLock removes the count lock file name in dir when its count file
+// is gone and no stop holds the lock; a held lock is left alone. Trade-off:
+// a stop that opened the old inode just before the removal locks it while
+// the next stop locks a fresh file, so it can count once against that fresh
+// count file. That costs one extra count, never a lost block.
+func reapCountLock(dir, name string) {
+	if _, err := os.Stat(filepath.Join(dir, strings.TrimSuffix(name, ".lock"))); !errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	path := filepath.Join(dir, name)
+	unlock, ok, err := flock.TryLock(path)
+	if err != nil || !ok {
+		return
+	}
+	_ = os.Remove(path)
+	unlock()
 }

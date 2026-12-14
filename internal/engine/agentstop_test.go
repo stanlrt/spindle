@@ -12,7 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stanlrt/spindle/internal/flock"
 	"github.com/stanlrt/spindle/internal/jobs"
+	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/state"
 )
 
@@ -331,4 +333,155 @@ func TestAgentStopFailsOpen(t *testing.T) {
 			t.Errorf("oversize = %d %s", code, errb.String())
 		}
 	})
+}
+
+// setStopRec changes the task-1/implement record.
+func (e *env) setStopRec(change func(r *state.StepRecord)) {
+	e.t.Helper()
+	st, _ := e.rs()
+	if err := st.Update(func(cur *state.RunState) error {
+		change(cur.Steps[stopStep])
+		return nil
+	}); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func TestAgentStopBlocksInvalidReport(t *testing.T) {
+	e := stopEnv(t)
+	path := e.stopReport("+++\nstatus = \"pass\"\n\n[[finding]]\nseverity = \"minor\"\npath = \"a.go\"\nsummary = \"s\"\n+++\n")
+	r := agentStop(stopPayload{Step: stopStep})
+	if r.code != 2 || !strings.Contains(r.stderr, "report: ") || !strings.Contains(r.stderr, "; fix "+path+" as your template says") ||
+		strings.Contains(r.stderr, "front matter first") {
+		t.Fatalf("invalid report = %+v", r)
+	}
+}
+
+func TestAgentStopSkipsReportForController(t *testing.T) {
+	for _, role := range []model.Role{model.RoleController, ""} {
+		t.Run(string(role)+"role", func(t *testing.T) {
+			e := stopEnv(t)
+			e.setStopRec(func(r *state.StepRecord) { r.Role = role })
+			if r := agentStop(stopPayload{Step: stopStep}); r.code != 0 || strings.Contains(r.stderr, "report:") {
+				t.Fatalf("role %q stop = %+v, want 0 and no report reason", role, r)
+			}
+		})
+	}
+}
+
+func TestAgentStopCountKeyedByAttempt(t *testing.T) {
+	e := stopEnv(t)
+	e.setStopRec(func(r *state.StepRecord) { r.Attempt = 2 })
+	if r := agentStop(stopPayload{Step: stopStep}); r.code != 2 {
+		t.Fatalf("stop = %+v, want block", r)
+	}
+	b, err := os.ReadFile(filepath.Join(e.guardDir(), state.FileName(stopStep, 2)))
+	if err != nil || strings.TrimSpace(string(b)) != "1" {
+		t.Fatalf("attempt-2 count = %q err=%v, want 1", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(e.guardDir(), state.FileName(stopStep, 1))); err == nil {
+		t.Error("attempt-1 count file written")
+	}
+}
+
+func TestStopGuardGaveUpEmptyMarker(t *testing.T) {
+	e := stopEnv(t)
+	if err := os.MkdirAll(e.guardDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	name := state.FileName(stopStep, 2) + gaveUpSuffix
+	if err := os.WriteFile(filepath.Join(e.guardDir(), name), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e.markingPass()
+	want := "stop guard gave up on " + name + " after " + strconv.Itoa(stopGuardBlocks) + " blocks"
+	found := false
+	for _, ev := range e.ledger() {
+		if ev.Kind == state.KindNote && ev.Text == want {
+			found = true
+			if ev.Step != "" || ev.Task != "" {
+				t.Errorf("note step=%q task=%q, want empty", ev.Step, ev.Task)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("no note %q", want)
+	}
+	if left := e.guardFiles(func(n string) bool { return n == name }); len(left) != 0 {
+		t.Errorf("marker not removed: %v", left)
+	}
+}
+
+func TestStopGuardReapsLockFiles(t *testing.T) {
+	e := stopEnv(t)
+	dir := e.guardDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"orphan.lock", "counted", "counted.lock"} {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte("1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unlock, err := flock.Lock(filepath.Join(dir, "held.lock"), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	e.markingPass()
+	got := e.guardFiles(func(n string) bool { return strings.HasSuffix(n, ".lock") })
+	if strings.Join(got, ",") != "counted.lock,held.lock" {
+		t.Fatalf("lock files after pass = %v, want counted.lock and held.lock", got)
+	}
+}
+
+func TestAgentStopCancelledCtx(t *testing.T) {
+	e := stopEnv(t)
+	_, rs := e.rs()
+	count := filepath.Join(e.guardDir(), state.FileName(stopStep, rs.Steps[stopStep].Attempt))
+	if err := os.MkdirAll(e.guardDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := flock.Lock(count+".lock", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	run := func(ctx context.Context) (int, time.Duration) {
+		b, _ := json.Marshal(stopPayload{Step: stopStep})
+		start := time.Now()
+		code := AgentStopMain(ctx, bytes.NewReader(b), &bytes.Buffer{})
+		return code, time.Since(start)
+	}
+	t.Run("cancelled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if code, took := run(ctx); code != 0 || took > time.Second {
+			t.Fatalf("cancelled stop = %d after %v, want 0 at once", code, took)
+		}
+	})
+	t.Run("deadline shorter than the lock wait", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		if code, took := run(ctx); code != 0 || took > stopCountLock/2 {
+			t.Fatalf("deadline stop = %d after %v, want 0 well before %v", code, took, stopCountLock)
+		}
+	})
+	if _, err := os.Stat(count); err == nil {
+		t.Error("count written under a done ctx")
+	}
+}
+
+func TestDecodeStop(t *testing.T) {
+	old := currentStopDecoder()
+	t.Cleanup(func() { RegisterStopDecoder(old) })
+	RegisterStopDecoder(nil)
+	if _, _, _, _, ok := DecodeStop([]byte(`{"step":"x"}`)); ok {
+		t.Error("ok with no decoder")
+	}
+	RegisterStopDecoder(testStopDecoder)
+	step, agent, f, bg, ok := DecodeStop([]byte(`{"step":"task-1/implement","agent":"a1","background":["b"]}`))
+	if !ok || step != "task-1/implement" || agent != "a1" || f.InputTokens == nil || *f.InputTokens != 100 || len(bg) != 1 || bg[0] != "b" {
+		t.Fatalf("DecodeStop = %q %q %+v %v %v", step, agent, f, bg, ok)
+	}
 }
