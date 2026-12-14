@@ -1,0 +1,27 @@
+vars: {d2-config: {layout-engine: tala; pad: 10}}
+
+direction: right
+
+"waiting"
+"checking"
+"fixing"
+"committing"
+"needs-human"
+"committed"
+
+"waiting" -> "checking": "children-done\n[integration test]"
+"waiting" -> "committed": "children-done\n[no integration test]"
+"checking" -> "committed": "step-done\n[check pass, no fix round ran]"
+"checking" -> "committing": "step-done\n[check pass, a fix round ran]"
+"checking" -> "fixing": "step-done\n[check fail, Rounds + 1 <= max_fix_rounds]\n/ Rounds + 1"
+"checking" -> "needs-human": "step-done\n[check fail, cap spent]"
+"checking" -> "checking": "check-stale"
+"fixing" -> "checking": "step-done\n[fix-<n>]"
+"committing" -> "committed": "step-done\n[commit]"
+"needs-human" -> "committed": "step-done\n[human answered, Accept]"
+"needs-human" -> "fixing": "step-done\n[human answered, not Accept]\n/ Rounds + 1"
+"committed" -> "checking": "check-stale\n[final stage not started]"
+"checking" -> "waiting": "children-pending\n[a leaf of the subtree is not committed]"
+"fixing" -> "waiting": "children-pending\n[a leaf of the subtree is not committed]"
+"committing" -> "waiting": "children-pending\n[a leaf of the subtree is not committed]"
+"committed" -> "waiting": "children-pending\n[a leaf of the subtree is not committed]"
