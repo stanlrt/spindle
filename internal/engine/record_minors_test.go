@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -40,17 +41,29 @@ func TestReplanKeptLoggedByKind(t *testing.T) {
 }
 
 func TestStalePlanReviewClearedByNewReview(t *testing.T) {
-	e := replanReady(t)
-	// D2: drift starts a plan review while the replan runs; the replan
-	// archives it.
+	// D2: a plan review runs when the replan starts. A structural edit
+	// before the replan is emitted starts a review episode in the same
+	// pass; the next pass sees the replan running and archives the review.
+	// An edit made while the replan runs is held (S8.7).
+	e := newEnv(t)
+	e.write("spindle.toml", "[thresholds]\nmax_diff_lines = 2\n")
+	e.startPlan(three("")...)
+	s1 := e.step(e.next(), "task-1/implement")
+	e.write("a.txt", "1\n2\n3\n4\n")
+	e.reportFor(s1, writerDone)
+	e.mustDone("task-1/implement", "", DoneOpts{})
 	editPlan(t, e)
-	e.step(e.next(), "plan-review")
-	e.mustDone("task-1/replan", model.StatusReplanned, DoneOpts{})
+	d := e.next()
+	e.step(d, "task-1/replan")
+	e.step(d, "plan-review")
+	e.next()
 	if _, rs := e.rs(); !rs.StalePlanReview {
 		t.Fatal("archiving a running plan-review does not set StalePlanReview")
 	}
+	appendTo(t, filepath.Join(e.root, "plan.md"), "\nMore.\n")
+	e.mustDone("task-1/replan", model.StatusReplanned, DoneOpts{})
 	// A new plan review starts and finishes.
-	d := e.next()
+	d = e.next()
 	pr := e.step(d, "plan-review")
 	if _, rs := e.rs(); rs.StalePlanReview {
 		t.Fatal("a new plan-review start does not clear StalePlanReview")
@@ -60,7 +73,7 @@ func TestStalePlanReviewClearedByNewReview(t *testing.T) {
 	// Leaf 1 goes over the diff limit again, and a second replan edits the
 	// plan: the finished plan-review is deleted, not archived.
 	d = e.next()
-	s1 := e.step(d, "task-1/implement")
+	s1 = e.step(d, "task-1/implement")
 	e.write("a.txt", "5\n6\n7\n8\n9\n")
 	e.reportFor(s1, writerDone)
 	e.mustDone("task-1/implement", "", DoneOpts{})

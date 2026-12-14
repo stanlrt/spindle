@@ -8,6 +8,7 @@ import (
 
 	"github.com/stanlrt/spindle/internal/fuzz"
 	"github.com/stanlrt/spindle/internal/fuzz/oracle"
+	"github.com/stanlrt/spindle/internal/graph"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/state"
 )
@@ -75,6 +76,22 @@ func replanTo(t *testing.T, b *engineBackend, sc fuzz.Scenario) {
 		t.Fatal(err)
 	}
 	b.sc = sc
+}
+
+// finishPlanReview finishes with pass the plan review that d emits. A plan
+// edit is held while the review runs (S17.4), so a test that edits the plan
+// twice finishes the review the first edit starts before the second edit.
+func finishPlanReview(t *testing.T, b *engineBackend, d graph.Decision) {
+	t.Helper()
+	for _, a := range d.Ready {
+		if a.Step.ID == graph.PlanReviewStep {
+			if err := b.Finish(a.Step, fuzz.Outcome{Status: model.StatusPass}); err != nil {
+				t.Fatalf("finish %s: %v", a.Step.ID, err)
+			}
+			return
+		}
+	}
+	t.Fatalf("no %s after the first edit: ready %v", graph.PlanReviewStep, d.Ready)
 }
 
 // mustFinishClean runs b benignly to the end with d and fails t unless it
@@ -177,9 +194,11 @@ func TestW1bNarrowDuringARunningImplement(t *testing.T) {
 // goes to that leaf.
 func TestW1bKeptFileLeavesKeptWhenAnotherLeafDeclaresIt(t *testing.T) {
 	b, _ := narrowAfterImplement(t, []string{"b.txt", "a.txt"})
-	if _, err := b.Next(); err != nil {
+	d, err := b.Next()
+	if err != nil {
 		t.Fatal(err)
 	}
+	finishPlanReview(t, b, d)
 	replanTo(t, b, fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: []fuzz.TaskSpec{
 		{ID: "1.1", Files: []string{"b.txt"}}, {ID: "2.1", Files: []string{"a.txt"}}}})
 	if _, err := b.Next(); err != nil {
@@ -312,7 +331,8 @@ func TestW1bClaimantAlreadyWrites(t *testing.T) {
 	})
 	replanTo(t, b, fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: []fuzz.TaskSpec{
 		{ID: "1.1", Files: []string{"b.txt"}}, {ID: "2.1", Files: []string{"c.txt"}}}})
-	if _, err := b.Next(); err != nil {
+	d, err := b.Next()
+	if err != nil {
 		t.Fatal(err)
 	}
 	_, rs := b.e.rs()
@@ -325,6 +345,7 @@ func TestW1bClaimantAlreadyWrites(t *testing.T) {
 	} else {
 		base = it.BaseTree
 	}
+	finishPlanReview(t, b, d)
 	replanTo(t, b, fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: []fuzz.TaskSpec{
 		{ID: "1.1", Files: []string{"b.txt"}}, {ID: "2.1", Files: []string{"c.txt", "a.txt"}}}})
 	if _, err := b.Next(); err != nil {

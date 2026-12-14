@@ -8,9 +8,9 @@ import (
 	"github.com/stanlrt/spindle/internal/fuzz"
 )
 
-// engineSeeds is fixed per PR: seeds 1..3 are the fewest that hit drop,
-// narrow and undeclared.
-const engineSeeds = 3
+// engineSeeds is fixed per PR: seeds 1..9 are the fewest that hit drop,
+// narrow and undeclared on the chart (seeds 1..8 miss narrow).
+const engineSeeds = 9
 
 // TestEngineProperty judges engine episodes. Per PR it also cross-checks
 // every Snapshot's Stale against the engine's own gate staleness; the
