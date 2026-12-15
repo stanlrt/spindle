@@ -112,7 +112,7 @@ func openQuestion(src string) int {
 			}
 		}
 		if strings.HasPrefix(line, "# ") || strings.HasPrefix(line, "## ") {
-			open = strings.EqualFold(strings.TrimSpace(line), "## Open questions")
+			open = openQuestionsHeading(line)
 			continue
 		}
 		if open && listItemPattern.MatchString(line) {
@@ -120,4 +120,22 @@ func openQuestion(src string) int {
 		}
 	}
 	return 0
+}
+
+// openQuestionsHeading reports whether a level-two heading opens the Open
+// questions section. The heading text is "Open questions", which may carry a
+// count or a colon after it, as in "## Open questions (2)" or "## Open
+// questions:". A level-one heading never opens it.
+func openQuestionsHeading(line string) bool {
+	t := strings.TrimSpace(line)
+	if !strings.HasPrefix(t, "## ") {
+		return false
+	}
+	text := strings.TrimSpace(t[len("## "):])
+	const name = "open questions"
+	if len(text) < len(name) || !strings.EqualFold(text[:len(name)], name) {
+		return false
+	}
+	rest := text[len(name):]
+	return rest == "" || strings.ContainsAny(rest[:1], " (:")
 }

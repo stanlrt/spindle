@@ -589,14 +589,20 @@ func TestAgentStopMalformedFacts(t *testing.T) {
 	if err := os.WriteFile(st.FactsPath(stopStep), []byte("{not json"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	err := e.done(stopStep, "", DoneOpts{})
-	if err == nil || !strings.Contains(err.Error(), st.FactsPath(stopStep)) {
-		t.Fatalf("malformed facts err = %v", err)
+	if err := e.done(stopStep, "", DoneOpts{}); err != nil {
+		t.Fatalf("malformed facts refused done: %v", err)
+	}
+	if !e.hasLedger("note", st.FactsPath(stopStep)) {
+		t.Errorf("no ledger note names the malformed facts file %s", st.FactsPath(stopStep))
 	}
 	entries, _, _ := metrics.ReadAll(e.root)
 	for _, en := range entries {
 		if en.Step == stopStep {
-			t.Fatalf("metrics entry written: %+v", en)
+			if en.TotalTokens != nil || en.InputTokens != nil || en.OutputTokens != nil {
+				t.Errorf("tokens recorded from malformed facts: %+v", en)
+			}
+			return
 		}
 	}
+	t.Fatalf("no metrics entry for %s after done", stopStep)
 }

@@ -9,7 +9,7 @@ spindle decides order, models, batches, test scope, commits and escalation. Neve
 
 ## Start
 
-Run `spindle plan check <plan>` until it prints `ok`, then `spindle start <plan>` (add `--quick` for a one-task plan).
+Run `spindle plan check [--quick] <plan>` until it prints `ok`, then `spindle start [--quick] <plan>` (one-task plan: `--quick`).
 
 ## Loop
 

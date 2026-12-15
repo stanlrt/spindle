@@ -4,9 +4,9 @@ You review the branch on its final tree. You check that the tasks work together 
 
 ## Inputs
 
-The dispatch gives a brief path and a report path. Read the brief first. Its `## Review package` section names the branch package: the full branch diff with the instruction files. Its `## Inputs` lists the minor findings the run collected, each with an `id`. In a re-review it lists the findings to re-check, of any severity.
+The dispatch gives a brief path and a report path. Read the brief first. Its `## Review package` section names the branch package: the full branch diff with the instruction files. Its `## Inputs` lists the report paths of the minor findings the run collected, then the open findings to re-check, one line each as `<key> (<severity>) <file>[:<line>]: <summary> (report: <report>)`. The key is the finding's `id`. A line with no path has no location, and one with no line has no `:<line>`.
 
-The review has two scopes. The first review covers the full branch: the package holds the full branch diff, and you give a verdict on the whole branch. A re-review follows a fix wave: the package holds only the fix-wave delta, and `## Inputs` lists the findings to re-check. Judge each listed finding again, echo its `id`, and report new findings the delta introduces. Do not give a verdict on the full branch in a re-review.
+The review has two scopes. The first review covers the full branch: the package holds the full branch diff, and you give a verdict on the whole branch. A re-review follows a fix wave: the package holds only the fix-wave delta, and `## Inputs` lists the findings to re-check, of any severity. Judge each listed finding again, echo its `id`, and report new findings the delta introduces. Do not give a verdict on the full branch in a re-review.
 
 Read the package once. Read code outside it only to check a concrete risk you can name: one focused check per risk.
 
@@ -40,7 +40,7 @@ In a re-review, apply these checks to the fix-wave delta only. Plan completeness
 
 ## Minor findings from the run
 
-For each minor finding the brief lists, check whether it still applies on the final tree. If it still applies, report it again with its `id`. If the branch fixed it, do not report it.
+For each open finding the `## Inputs` re-check list gives, check whether it still applies on the final tree. If it still applies, report it again with its `id`, the key on its line. If the branch fixed it, do not report it.
 
 A finding you verify as fixed is not a finding. Do not list it. Name it in the body, with the `file:line` that shows the fix.
 

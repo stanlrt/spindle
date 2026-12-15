@@ -228,7 +228,9 @@ func (p *pass) writeBrief(a *graph.Action, rec *state.StepRecord, tree string) e
 	}
 	var recheck []string
 	if reviewer {
-		if delta {
+		// A final or refactor review, first or re-review, checks every open
+		// finding of the run (R9); a task review checks its own step's.
+		if delta || s.Role == model.RoleFinalReviewer || s.Role == model.RoleRefactorReviewer {
 			recheck = p.allOpenFindingLines()
 		} else {
 			recheck = p.openFindingLines(s.ID)
@@ -435,97 +437,17 @@ func (p *pass) implementerReport(task model.TaskID) string {
 	return p.store.ReportPath(rec.ID, rec.Attempt)
 }
 
-// runLineFor is the run line of cmd for step. A cmd that rewriteFlockChain
-// accepts takes its lock through spindle run --exclusive, so no brief tells
-// an agent to run a raw flock (R11). The line is built here, not spliced
-// into graph.RunLine's text; TestRunLineFor pins that both quote the shell
-// and the command the same way.
+// runLineFor is the run line of cmd for step. A cmd that
+// shellcheck.RewriteFlockChain accepts takes its lock through
+// spindle run --exclusive, so no brief tells an agent to run a raw
+// flock (R11). Both forms come from graph's run-line builders, so they
+// quote the shell and the command the same way.
 func runLineFor(step string, shell []string, cmd string) string {
-	rewritten, lockPath, ok := rewriteFlockChain(cmd)
+	rewritten, lockPath, ok := shellcheck.RewriteFlockChain(cmd)
 	if !ok {
 		return graph.RunLine(step, shell, cmd)
 	}
-	words := make([]string, 0, len(shell)+1)
-	for _, s := range shell {
-		words = append(words, shellWord(s))
-	}
-	words = append(words, "'"+strings.ReplaceAll(rewritten, "'", `'\''`)+"'")
-	return "spindle run --step " + step + " --exclusive " + shellWord(lockPath) + " -- " + strings.Join(words, " ")
-}
-
-// rewriteFlockChain applies shellcheck.RewriteFlock to each segment of a
-// top-level `&&` chain, such as a parent check's `<integration test> &&
-// <scoped gate>`. A segment that cannot call flock (shellcheck.CallsFlock,
-// which sees wrappers, subshells and `sh -c` strings) stays as is. ok is true
-// only when at least one segment takes a lock, every segment that calls flock
-// is one RewriteFlock accepts, and all of them take the same lock path; the
-// rewritten chain then holds no flock. A chain with two lock paths or a
-// flock RewriteFlock refuses (a relative path, say) stays raw.
-func rewriteFlockChain(cmd string) (rewritten string, lockPath string, ok bool) {
-	segs := splitAndChain(cmd)
-	out := make([]string, len(segs))
-	for i, seg := range segs {
-		calls, err := shellcheck.CallsFlock(seg)
-		if err != nil {
-			return "", "", false
-		}
-		if !calls {
-			out[i] = seg
-			continue
-		}
-		r, p, segOK := shellcheck.RewriteFlock(seg)
-		if !segOK || (lockPath != "" && p != lockPath) {
-			return "", "", false
-		}
-		out[i], lockPath = r, p
-	}
-	if lockPath == "" {
-		return "", "", false
-	}
-	return strings.Join(out, " && "), lockPath, true
-}
-
-// splitAndChain splits cmd at each `&&` outside quotes, backslash escapes
-// and parentheses, and trims the space around each segment.
-func splitAndChain(cmd string) []string {
-	var segs []string
-	start, depth := 0, 0
-	var quote byte
-	for i := 0; i < len(cmd); i++ {
-		c := cmd[i]
-		switch {
-		case quote == '\'':
-			if c == '\'' {
-				quote = 0
-			}
-		case c == '\\':
-			i++
-		case quote == '"':
-			if c == '"' {
-				quote = 0
-			}
-		case c == '\'' || c == '"':
-			quote = c
-		case c == '(':
-			depth++
-		case c == ')':
-			depth--
-		case c == '&' && depth == 0 && i+1 < len(cmd) && cmd[i+1] == '&':
-			segs = append(segs, strings.TrimSpace(cmd[start:i]))
-			start = i + 2
-			i++
-		}
-	}
-	return append(segs, strings.TrimSpace(cmd[start:]))
-}
-
-// shellWord returns s as one shell word: as is when it holds only
-// [A-Za-z0-9_./=:-], else single-quoted.
-func shellWord(s string) string {
-	if s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./=:-") == "" {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	return graph.ExclusiveRunLine(step, shell, lockPath, rewritten)
 }
 
 // searchSection is the brief section that tells an agent whether it may start
@@ -781,11 +703,17 @@ func (p *pass) unbindRun() {
 // facts the harness stored for step (S0.2). A given flag that differs from a
 // stored fact is refused. Each count is compared with the fact of the same
 // name only: a total and a split are not compared, since a harness total may
-// count tokens the split does not.
+// count tokens the split does not. A facts file that cannot be read is not a
+// refusal: the step is recorded with the counts it has, the tokens null, and
+// a ledger note names the file.
 func (p *pass) withFacts(step string, opts DoneOpts) (DoneOpts, error) {
 	f, ok, err := p.store.ReadFacts(step)
-	if err != nil || !ok {
-		return opts, err
+	if err != nil {
+		p.note(step, "", "facts ignored, tokens left null: %v", err)
+		return opts, nil
+	}
+	if !ok {
+		return opts, nil
 	}
 	switch {
 	case opts.AgentID == "":
@@ -1031,7 +959,7 @@ func (p *pass) adoptedKnown() bool {
 func (p *pass) checkOpenMinors() error {
 	var open []string
 	for _, f := range p.rs.Findings {
-		if f.State == state.FindingOpen && f.Severity == string(report.SeverityMinor) {
+		if graph.OpenMinor(f) {
 			open = append(open, f.ID+" ("+f.Report+")")
 		}
 	}
@@ -1056,7 +984,7 @@ func (p *pass) checkReplanPlan(planPath string) error {
 	if err != nil {
 		return err
 	}
-	if errs := pl.Validate(p.cfg.PlanLimits()); len(errs) > 0 {
+	if errs := planProblems(pl, p.runLimits()); len(errs) > 0 {
 		return errJoin(errs)
 	}
 	return nil
@@ -1080,7 +1008,7 @@ func (p *pass) replanned(planPath string) error {
 	if err != nil {
 		return err
 	}
-	return errJoin(pl.Validate(p.cfg.PlanLimits()))
+	return errJoin(planProblems(pl, p.runLimits()))
 }
 
 // covers reports whether every entry of scope is in files.

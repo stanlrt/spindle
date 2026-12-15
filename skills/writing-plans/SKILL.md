@@ -90,4 +90,4 @@ Split only when `spindle plan check` reports a leaf size problem. Never split as
 
 ## Finish
 
-Map each requirement to a task. Run `spindle plan check <plan>` until it prints `ok`. Then `spindle start <plan>` and follow the `spindle` skill. Do not stop for plan approval.
+Map each requirement to a task. Run `spindle plan check [--quick] <plan>` until `ok`. Then `spindle start [--quick] <plan>` and follow the `spindle` skill. Do not stop for plan approval.

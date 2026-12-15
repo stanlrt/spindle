@@ -32,7 +32,7 @@ Decide whether spindle's orchestration holds up on a task too big for one contex
   ```
   `<runner group>` is the primary group of the runner's own account (`id -gn`), and no arm user may be a member of it. Check with `getent group <runner group>`: it lists no `bench-` user.
   The `chgrp` and `chmod 0750` of each home give the runner's account read access to that arm's repository, through its primary group, with no re-login. Every other arm user is outside that group, so it cannot read the home. This bench uses this group rule, not a `chmod 0700` of every arm home that is not running, because the runner's account is already in its own primary group and needs no new group membership.
-  After you write the instructions file, run `chmod 0600 <runner dir>/<instructions file>`. The clone, the instructions file and the key file stay in `<runner dir>`, owned by the runner's account. Each arm's repository lives at `/home/bench-<arm>/arm-<arm>`, owned by `bench-<arm>` (build it there with the isolation procedure below, instead of under `<runner dir>`). The runner makes the scoring scenario's scratch repositories and builds under `<runner dir>`.
+  After you write the instructions file, run `chmod 0600 <runner dir>/<instructions file>`. The clone, the instructions file and the key file stay in `<runner dir>`, owned by the runner's account. Each arm's repository lives at `/home/bench-<arm>/arm-<arm>`, owned by `bench-<arm>` (build it there with the isolation procedure below, instead of under `<runner dir>`). The runner makes the scoring scenario's scratch repositories and builds under `<runner dir>`. Each arm repository is owned by its arm user, and git refuses to read a repository owned by another user ("dubious ownership"). So the runner adds `safe.directory` for each arm repository before any git read of it (`git config --global --add safe.directory /home/bench-<arm>/arm-<arm>`), or does every git read in that arm's `build-<arm>` clone instead.
 - Each arm's session runs as its own user, and only as that user. That user cannot read another arm's repository, Claude settings or transcripts (`~/.claude/projects`). This rule replaces the pilot's separate profile copy for arms B and C (`docs/bench/2026-12-pilot-summary.md`, "Method notes and caveats").
 - Check it before the first arm starts, once per arm user. Each command must fail with a permission error:
   ```
@@ -77,8 +77,9 @@ Isolation rules (an arm that reads this file or the answer key is invalid):
 - Check arm B before it starts. Both commands must print nothing:
   ```
   sudo -u bench-b grep -rIl spindle /home/bench-b/.claude 2>/dev/null
-  sudo -u bench-b sh -c 'command -v spindle'
+  sudo -u bench-b -i sh -c 'command -v spindle'
   ```
+  The `-i` login shell puts `~/.local/bin` on the path. Without it, sudo's `secure_path` hides a spindle install there, and the check passes anyway.
   If either prints anything, remove the spindle install or plugin entry from `bench-b` and check again.
 - Each arm runs in a new agent session that has never read this file. The runner and the stand-in are separate sessions from every arm.
 - Give the arm only the prompt below. Never paste text from the key into an arm's session; only the stand-in answers questions.

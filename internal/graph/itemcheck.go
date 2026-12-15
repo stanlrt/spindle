@@ -277,7 +277,7 @@ func (c *runCtx) emitParentCheck(p *plan.Task) {
 	files := c.leafFiles(p)
 	if r == nil || r.State != state.StepRunning {
 		if step, path := c.runningWriterOn(checkScope(p.IntegrationTest, files)); step != "" {
-			c.wait(fmt.Sprintf("parent-%s: check waits for %s (shared file %s)", p.ID, step, path))
+			c.wait(fmt.Sprintf("parent-%s: check waits for %s (file %s in scope)", p.ID, step, path))
 			return
 		}
 	}
@@ -376,7 +376,7 @@ func (c *runCtx) emitParentFix(p *plan.Task) {
 		return
 	}
 	if name, path := c.sharedFile(p.ID, c.leafFiles(p), c.held); name != "" {
-		c.wait(fmt.Sprintf("parent-%s: waits for %s (shared file %s)", p.ID, name, path))
+		c.wait(fmt.Sprintf("parent-%s: waits for %s (file %s in scope)", p.ID, name, path))
 		return
 	}
 	c.emit(c.parentFixStep(p, nfix+1))

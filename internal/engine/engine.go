@@ -199,9 +199,7 @@ func (p *pass) loadPlan() {
 		p.errs = []error{err}
 		return
 	}
-	for _, e := range pl.Validate(p.cfg.PlanLimits()) {
-		p.errs = append(p.errs, e)
-	}
+	p.errs = append(p.errs, planProblems(pl, p.runLimits())...)
 	derive(pl, p.cfg)
 	p.plan = pl
 }
@@ -1308,7 +1306,7 @@ func Start(ctx context.Context, repoRoot, planPath string, quick bool, label str
 	if err != nil {
 		return nil, err
 	}
-	if errs := pl.Validate(cfg.PlanLimits()); len(errs) > 0 {
+	if errs := planProblems(pl, cfg.PlanLimits()); len(errs) > 0 {
 		return nil, errJoin(errs)
 	}
 	if errs := plan.CheckSpec(root, pl, quick); len(errs) > 0 {

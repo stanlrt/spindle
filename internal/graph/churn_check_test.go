@@ -37,10 +37,10 @@ func parentOffRoot(in *Input) {
 
 // TestParentCheckWaitsForWriters: a parent check is not issued while a
 // running writer has a file in the parent's scope; it prints a wait line
-// naming the writer step and the shared file, and the check is issued on the
+// naming the writer step and the file in scope, and the check is issued on the
 // first pass after the writer ends (R1).
 func TestParentCheckWaitsForWriters(t *testing.T) {
-	const held = "parent-0: check waits for task-3/implement (shared file a.go)"
+	const held = "parent-0: check waits for task-3/implement (file a.go in scope)"
 	tests := []struct {
 		name      string
 		phase     string
@@ -54,7 +54,7 @@ func TestParentCheckWaitsForWriters(t *testing.T) {
 		{name: "running fixer's scope beats its task files", phase: ParentChecking, mutate: func(in *Input) {
 			r := writerOn(in, "task-3/fix-1", model.RoleFixer, true, "c.go")
 			r.Scope = []string{glob.LiteralPathspec("b.go")}
-		}, wait: "parent-0: check waits for task-3/fix-1 (shared file b.go)"},
+		}, wait: "parent-0: check waits for task-3/fix-1 (file b.go in scope)"},
 		{name: "writer scope stored lit-ed, as the engine records it, holds the check", phase: ParentChecking, mutate: func(in *Input) {
 			r := writerOn(in, "task-3/implement", model.RoleImplementer, true, "c.go")
 			r.Scope = []string{glob.LiteralPathspec("a.go")}

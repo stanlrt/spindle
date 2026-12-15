@@ -348,3 +348,50 @@ func TestDoctorPluginNoInstallRecordSilent(t *testing.T) {
 		t.Fatalf("hook finding without an install record:\n%s", s)
 	}
 }
+
+// Each warn branch of pluginHookFindings: an unreadable or unparsable install
+// record, and an installed hooks file that cannot be read or parsed.
+func TestDoctorPluginHookWarnBranches(t *testing.T) {
+	check := func(home string) string {
+		return texts(DoctorChecks(func(string) string { return "" }, home, "/opt/spindle", nil, nil)(""))
+	}
+	t.Run("install record unreadable", func(t *testing.T) {
+		home := t.TempDir()
+		writeFile(t, filepath.Join(home, ".claude", "settings.json"), `{"enabledPlugins":{"`+PluginKey+`":true}}`)
+		// A directory where the record file belongs: reading it fails.
+		if err := os.MkdirAll(filepath.Join(home, ".claude", "plugins", "installed_plugins.json"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if s := check(home); !strings.Contains(s, "warn: cannot read the installed plugins:") {
+			t.Fatalf("unreadable record:\n%s", s)
+		}
+	})
+	t.Run("install record unparsable", func(t *testing.T) {
+		home := t.TempDir()
+		writeFile(t, filepath.Join(home, ".claude", "settings.json"), `{"enabledPlugins":{"`+PluginKey+`":true}}`)
+		writeFile(t, filepath.Join(home, ".claude", "plugins", "installed_plugins.json"), "{not json")
+		if s := check(home); !strings.Contains(s, "warn: cannot parse the installed plugins:") {
+			t.Fatalf("unparsable record:\n%s", s)
+		}
+	})
+	t.Run("installed hooks unreadable", func(t *testing.T) {
+		home := t.TempDir()
+		inst := filepath.Join(home, "cache", "spindle", "0.1.0")
+		if err := os.MkdirAll(inst, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		rec, _ := json.Marshal(map[string]any{"plugins": map[string]any{PluginKey: []map[string]string{{"installPath": inst, "version": "0.1.0"}}}})
+		writeFile(t, filepath.Join(home, ".claude", "plugins", "installed_plugins.json"), string(rec))
+		writeFile(t, filepath.Join(home, ".claude", "settings.json"), `{"enabledPlugins":{"`+PluginKey+`":true}}`)
+		if s := check(home); !strings.Contains(s, "warn: cannot read the installed plugin hooks "+filepath.Join(inst, "hooks", "hooks.json")) {
+			t.Fatalf("missing hooks file:\n%s", s)
+		}
+	})
+	t.Run("installed hooks unparsable", func(t *testing.T) {
+		home := t.TempDir()
+		inst := installPlugin(t, home, "{not json")
+		if s := check(home); !strings.Contains(s, "warn: cannot parse the installed plugin hooks "+filepath.Join(inst, "hooks", "hooks.json")) {
+			t.Fatalf("unparsable hooks:\n%s", s)
+		}
+	})
+}

@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/stanlrt/spindle/internal/flock"
 )
 
 // setUserConfig points the user config at a temporary file holding content;
@@ -144,4 +146,38 @@ func TestRunRefusesBadDiskConfig(t *testing.T) {
 	if code := runMain(context.Background(), []string{"--", "true"}, &out, &errb); code != 1 || !strings.Contains(errb.String(), "machine.min_free_disk_mb must be positive, got -1") {
 		t.Fatalf("exit %d stderr %q", code, errb.String())
 	}
+	if !strings.Contains(errb.String(), "fix machine.min_free_disk_mb in the user config, then rerun") {
+		t.Errorf("config refusal has no next step: %q", errb.String())
+	}
+}
+
+// A --step run refused by the disk floor starts no job and releases the start
+// lock, so the next run of the step can take it.
+func TestRunStepRefusalReleasesStartLock(t *testing.T) {
+	skipUnsupportedDisk(t)
+	withHostDir(t)
+	repo := newRepoHere(t)
+	RegisterRunRoot(nil)
+	RegisterStepGuard(nil)
+	setUserConfig(t, "[machine]\nmin_free_disk_mb = 1073741824\n") // 1 PiB
+	dirs, err := JobDirs(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errb bytes.Buffer
+	if code := runMain(context.Background(), []string{"--step", "s", "--", "true"}, &out, &errb); code != 1 {
+		t.Fatalf("exit %d, want 1 (stdout %q stderr %q)", code, out.String(), errb.String())
+	}
+	if !strings.Contains(errb.String(), "below the floor") {
+		t.Errorf("stderr %q lacks the refusal", errb.String())
+	}
+	if js, _ := List(dirs[0]); len(js) != 0 {
+		t.Errorf("refused step left %d job records", len(js))
+	}
+	unlock, err := flock.Lock(filepath.Join(dirs[0], ".start.lock"), 0)
+	if err != nil {
+		t.Fatalf("start lock still held after refusal: %v", err)
+	}
+	unlock()
 }

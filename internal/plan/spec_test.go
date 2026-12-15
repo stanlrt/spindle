@@ -87,3 +87,26 @@ func TestCheckSpec(t *testing.T) {
 		})
 	}
 }
+
+// The Open questions heading may carry a count or a colon; a level-one
+// heading or a longer word does not open the section.
+func TestOpenQuestionHeadingVariants(t *testing.T) {
+	for _, tc := range []struct {
+		name, src string
+		want      int
+	}{
+		{"plain", "## Open questions\n- q\n", 2},
+		{"count", "## Open questions (2)\n- q\n", 2},
+		{"colon", "## Open questions:\n- q\n", 2},
+		{"case", "## open QUESTIONS\n- q\n", 2},
+		{"longer word", "## Open questionsX\n- q\n", 0},
+		{"level one", "# Open questions\n- q\n", 0},
+		{"closed by next heading", "## Open questions\n## Decisions\n- q\n", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := openQuestion(tc.src); got != tc.want {
+				t.Errorf("openQuestion(%q) = %d, want %d", tc.src, got, tc.want)
+			}
+		})
+	}
+}

@@ -565,16 +565,16 @@ func TestStartRefusesUnsettledSpec(t *testing.T) {
 func TestPlanCheckSpec(t *testing.T) {
 	e := newEnv(t)
 	t.Chdir(e.root)
-	check := func(path string) (int, string) {
+	check := func(args ...string) (int, string) {
 		var out bytes.Buffer
-		code := PlanCommand().Run(context.Background(), []string{"check", path}, &out, &out)
+		code := PlanCommand().Run(context.Background(), append([]string{"check"}, args...), &out, &out)
 		return code, out.String()
 	}
 	one := tk{"1", "A", files("a.txt"), "test = \"true\"\nrisk = []\n"}
 	two := tk{"2", "B", files("b.txt"), "test = \"true\"\nrisk = []\n"}
 	e.write("docs/open.md", "## Open questions\n* q\n")
 	open := e.write("open.md", strings.Replace(planText("feat", "demo", one, two), "`spec.md`", "`docs/open.md`", 1))
-	if code, out := check(open); code != 3 || !strings.Contains(out, open+":4: docs/open.md:2: open question") {
+	if code, out := check(open); code != 3 || !strings.Contains(out, "docs/open.md:2: open question") || strings.Contains(out, open+":4: docs/open.md") {
 		t.Errorf("open questions: %d %q", code, out)
 	}
 	nospec := strings.Replace(planText("feat", "demo", one, two), "**Spec:** `spec.md`\n", "", 1)
@@ -582,9 +582,16 @@ func TestPlanCheckSpec(t *testing.T) {
 	if code, out := check(plain); code != 3 || !strings.Contains(out, "brainstorming") {
 		t.Errorf("no spec: %d %q", code, out)
 	}
+	// A one-task plan with no spec is a full plan unless --quick says otherwise.
 	quick := e.write("quick.md", strings.Replace(planText("feat", "demo", one), "**Spec:** `spec.md`\n", "", 1))
-	if code, out := check(quick); code != 0 || out != "ok: 1 tasks, 1 leaves\n" {
+	if code, out := check(quick); code != 3 || !strings.Contains(out, "brainstorming") {
+		t.Errorf("one-task full plan with no spec: %d %q", code, out)
+	}
+	if code, out := check("--quick", quick); code != 0 || out != "ok: 1 tasks, 1 leaves\n" {
 		t.Errorf("quick: %d %q", code, out)
+	}
+	if code, out := check("--quick", plain); code != 3 || !strings.Contains(out, "quick mode needs a one-task plan; this plan has 2 tasks") {
+		t.Errorf("quick with two tasks: %d %q", code, out)
 	}
 }
 
@@ -2739,4 +2746,33 @@ func TestParentFixFilesWithoutTrees(t *testing.T) {
 			t.Errorf("fix %+v: files %v, %v; want the leaf files", fix, got, err)
 		}
 	}
+}
+
+// R18: a fix report that does not parse falls back to the leaf files and
+// writes a ledger note that says so, so the fallback is visible in the run.
+func TestParentFixFilesUnreadableReportNote(t *testing.T) {
+	pl := &plan.Plan{Order: []model.TaskID{"1", "1.1"}, Tasks: map[model.TaskID]*plan.Task{
+		"1":   {ID: "1", Children: []model.TaskID{"1.1"}},
+		"1.1": {ID: "1.1", Parent: "1", Files: []string{"src/a.go"}},
+	}}
+	store, err := state.NewRun(t.TempDir(), &state.RunState{ID: "fix-note"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &pass{plan: pl, rs: &state.RunState{}, store: store, mark: true}
+	fix := &state.StepRecord{ID: "parent-1/fix-1", BaseTree: "base", Tree: "tree", Report: "/nonexistent/report.md"}
+	got, err := p.parentFixFiles(pl.Tasks["1"], fix)
+	if err != nil || !slices.Equal(got, []string{"src/a.go"}) {
+		t.Fatalf("files %v, %v; want the leaf files", got, err)
+	}
+	evs, err := store.ReadLedger()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range evs {
+		if ev.Kind == state.KindNote && strings.Contains(ev.Text, "parent fix report unreadable, committing leaf files only") {
+			return
+		}
+	}
+	t.Errorf("no fallback note in the ledger: %+v", evs)
 }

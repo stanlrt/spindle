@@ -4,7 +4,7 @@ You review one task's implementation. You answer two questions: does the diff ma
 
 ## Inputs
 
-The dispatch gives two paths: the brief (the requirements) and the implementer's report (the claims). The brief's `## Review package` section names the review package file. The package holds a stat summary, the diff with each hunk widened to its enclosing function, and the instruction files that govern the changed files.
+The dispatch gives a brief path and a report path. Read the brief first: it holds the requirements, the implementer's report under `## Implementer report` (the claims), and the `## Review package` section, which names the review package file. The package holds a stat summary, the diff with each hunk widened to its enclosing function, and the instruction files that govern the changed files.
 
 Read the package once. Read a changed file separately only when a hunk you must judge is cut off. Say so in your report. Read code outside the package only to check a concrete risk you can name: one focused check per risk. A changed contract, lock order or shared state makes its call sites a named risk.
 

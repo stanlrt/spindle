@@ -1131,3 +1131,55 @@ func TestPlanRegionGap90SharedTestFile(t *testing.T) {
 		})
 	}
 }
+
+// The replan row (plgChangedOther) notes why a files-added replan is not
+// granted, as the plan-edited row does: an unfinished leaf's declared test
+// file opens a plan review with the note, a finished leaf's is granted with
+// no note.
+func TestPlanRegionReplanRefusalNote(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		committed bool
+		review    bool
+		note      string
+	}{
+		{name: "declared by an unfinished leaf opens a review", review: true,
+			note: "note: files added (task 1: a/x_test.go) need a plan review: a/x_test.go is declared by unfinished task 2"},
+		{name: "declared by a committed leaf is granted", committed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := planInput()
+			in.Cfg.Classes = map[string][]string{}
+			in.Plan.Tasks["2"].Files = append(in.Plan.Tasks["2"].Files, "a/x_test.go")
+			put(&in, rec(PlanReviewStep, model.StatusPass, 5), running("task-1/replan", model.StepKindAgent))
+			setItem(&in, "1", state.ItemState{Phase: string(PhaseImplementing)})
+			if tc.committed {
+				setItem(&in, "2", state.ItemState{Committed: true, Phase: string(PhaseCommitted)})
+			}
+			h := newHarness(t, in, stateMainPlanningReviewing)
+			h.chart.Review.Episode = 1
+			h.set(statePlan, statePlanApproved)
+			h.pass()
+			h.wantIn(statePlanEditing)
+
+			put(&h.in, rec("task-1/replan", model.StatusReplanned, 6))
+			liveWith(&h.in, func(p *plan.Plan) {
+				p.Tasks["2"].Files = append(p.Tasks["2"].Files, "a/x_test.go")
+				p.Tasks["1"].Files = append(p.Tasks["1"].Files, "a/x_test.go")
+			})
+			h.pass()
+			got := h.ledgerTexts()
+			if tc.review {
+				h.wantIn(statePlanAgent)
+				if !slices.Contains(got, tc.note) {
+					t.Errorf("ledger = %q, want the note %q", got, tc.note)
+				}
+				return
+			}
+			h.wantIn(statePlanApproved)
+			if slices.ContainsFunc(got, func(s string) bool { return strings.HasPrefix(s, "note: files added") }) {
+				t.Errorf("granted replan left a refusal note: %q", got)
+			}
+		})
+	}
+}

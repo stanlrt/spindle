@@ -127,7 +127,9 @@ func TestRunExclusivePathWaitsForRawFlock(t *testing.T) {
 	withHostDir(t)
 	repo := newRepoHere(t)
 	path := filepath.Join(t.TempDir(), "x.lock")
-	holder := exec.Command(bin, path, "sleep", "3")
+	// The holder sleeps until the test kills it, so the job is queued for as
+	// long as the test needs; no fixed delay races the queueing.
+	holder := exec.Command(bin, path, "sleep", "3600")
 	holder.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := holder.Start(); err != nil {
 		t.Fatal(err)
@@ -166,9 +168,13 @@ func TestRunExclusivePathWaitsForRawFlock(t *testing.T) {
 	if j, _ := Get(dirs[0], id); j.PID != 0 || j.Ended != nil {
 		t.Errorf("job pid %d ended %v while flock(1) holds the lock, want waiting", j.PID, j.Ended)
 	}
-	if err := holder.Wait(); err != nil {
-		t.Fatalf("flock(1): %v", err)
+	// Kill the holder's group by its pid: flock(1) and its sleep go, the lock
+	// is freed, and the queued job starts. The kill ends the holder, so its
+	// exit status is not checked.
+	if err := syscall.Kill(-pgid, syscall.SIGKILL); err != nil {
+		t.Fatalf("kill flock(1) holder: %v", err)
 	}
+	_ = holder.Wait()
 	if j := waitEnded(t, dirs[0], id); j.ExitCode == nil || *j.ExitCode != 0 {
 		t.Errorf("job exit %v after the lock was freed, want 0", j.ExitCode)
 	}

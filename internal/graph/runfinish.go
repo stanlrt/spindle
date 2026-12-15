@@ -9,7 +9,6 @@ import (
 	"github.com/stanlrt/spindle/internal/chart"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/plan"
-	"github.com/stanlrt/spindle/internal/report"
 	"github.com/stanlrt/spindle/internal/state"
 )
 
@@ -175,7 +174,7 @@ func pruneMinors(run *state.RunState) {
 				continue
 			}
 			known = true
-			if f.State == state.FindingOpen && f.Severity == string(report.SeverityMinor) {
+			if OpenMinor(f) {
 				return false
 			}
 		}

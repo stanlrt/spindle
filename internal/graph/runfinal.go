@@ -106,6 +106,13 @@ func (c *runCtx) openFindings() bool {
 	return len(c.openReviews()) > 0 || len(minorReports(c.in.Run)) > 0
 }
 
+// OpenMinor reports whether f is an open minor finding. minorReports,
+// pruneMinors and the engine's open-minor check all use this one predicate,
+// so the report view and the ledger view cannot drift.
+func OpenMinor(f state.Finding) bool {
+	return f.State == state.FindingOpen && f.Severity == string(report.SeverityMinor)
+}
+
 // minorReports returns the reports that hold an open minor: MinorFindings,
 // then the report of each open minor ledger entry it does not list, in
 // ledger order. The two differ after a done wave that no re-review followed
@@ -115,7 +122,7 @@ func (c *runCtx) openFindings() bool {
 func minorReports(run *state.RunState) []string {
 	out := slices.Clone(run.MinorFindings)
 	for _, f := range run.Findings {
-		if f.State == state.FindingOpen && f.Severity == string(report.SeverityMinor) && !slices.Contains(out, f.Report) {
+		if OpenMinor(f) && !slices.Contains(out, f.Report) {
 			out = append(out, f.Report)
 		}
 	}
@@ -676,7 +683,7 @@ func recordFindings(run *state.RunState, rec *state.StepRecord, rep *report.Repo
 				continue
 			}
 			known = true
-			if f.State == state.FindingOpen && f.Severity == string(report.SeverityMinor) {
+			if OpenMinor(f) {
 				return true, true
 			}
 		}

@@ -21,16 +21,17 @@ func FreeDisk(dir string) (mount string, free uint64, err error) {
 }
 
 // mountPoint walks up from dir while the parent sits on the same device. The
-// last directory on dir's device is its mount point. It returns dir itself
-// when the walk cannot start.
+// last directory on dir's device is its mount point. It returns dir itself,
+// resolved when it can be, when the walk cannot start.
 func mountPoint(dir string) string {
-	if real, err := filepath.EvalSymlinks(dir); err == nil {
-		dir = real
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = resolved
 	}
-	dir, err := filepath.Abs(dir)
+	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return dir
 	}
+	dir = abs
 	dev, ok := device(dir)
 	if !ok {
 		return dir

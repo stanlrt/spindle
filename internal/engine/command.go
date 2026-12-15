@@ -129,7 +129,7 @@ func idle(root string, d graph.Decision) bool {
 	if err != nil || rs.Finished != nil {
 		return false
 	}
-	human, work := false, false
+	work := false
 	for key, r := range rs.Steps {
 		if state.Archived(key) || r.State != state.StepRunning {
 			continue
@@ -138,7 +138,7 @@ func idle(root string, d graph.Decision) bool {
 		case r.Kind == model.StepKindAgent:
 			return false
 		case r.Kind == model.StepKindHuman || graph.IsHumanStep(key):
-			human = true
+			// A running human step is not open work by itself.
 		default:
 			work = true
 		}
@@ -152,7 +152,9 @@ func idle(root string, d graph.Decision) bool {
 			work = true
 		}
 	}
-	if human && !work {
+	// Only open work holds the turn: a human step alone, or nothing open,
+	// lets the turn end (the answer arrives on resume).
+	if !work {
 		return false
 	}
 	return !waitArmed(store.Dir)

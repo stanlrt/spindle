@@ -352,7 +352,7 @@ func TestDispatchOrderSeesEarlierHolds(t *testing.T) {
 		if got, want := rawIDs(c.ready), []string{"task-2/implement"}; !slices.Equal(got, want) {
 			t.Fatalf("pass %d: ready = %v, want %v (waiting %v)", pass, got, want, c.waiting)
 		}
-		want := []string{"task-1: waits for task-2 (shared file a.go)", "task-3: waits for task-2 (consumes X)"}
+		want := []string{"task-1: waits for task-2 (file a.go in scope)", "task-3: waits for task-2 (consumes X)"}
 		if !slices.Equal(c.waiting, want) {
 			t.Errorf("pass %d: waiting = %v, want %v", pass, c.waiting, want)
 		}
@@ -414,7 +414,7 @@ func TestDispatchOrderHeldDispatchStaysGated(t *testing.T) {
 	if len(c.ready) != 0 {
 		t.Fatalf("pass 2: ready = %v, want none", rawIDs(c.ready))
 	}
-	if want := []string{"task-1: waits for task-2 (shared file a.go)", "task-2/implement: running"}; !slices.Equal(c.waiting, want) {
+	if want := []string{"task-1: waits for task-2 (file a.go in scope)", "task-2/implement: running"}; !slices.Equal(c.waiting, want) {
 		t.Errorf("pass 2: waiting = %v, want %v", c.waiting, want)
 	}
 }

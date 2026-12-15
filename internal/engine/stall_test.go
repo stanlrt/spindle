@@ -569,6 +569,24 @@ func TestStallIdleGuard(t *testing.T) {
 			t.Errorf("only a human step open: check exit %d %q", code, out)
 		}
 	})
+	t.Run("nothing open", func(t *testing.T) {
+		e := loadStall(t, "ask-only-question")
+		st, _ := e.rs()
+		if err := st.Update(func(rs *state.RunState) error {
+			for _, r := range rs.Steps {
+				if r.State == state.StepRunning {
+					r.State = state.StepDone
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(e.root)
+		if idle(e.root, graph.Decision{}) {
+			t.Errorf("nothing open and no wait: idle guard holds the turn")
+		}
+	})
 	t.Run("question and a job", func(t *testing.T) {
 		e := loadStall(t, "ask-only-question")
 		e.startSleeper("task-1/code-check", time.Hour)

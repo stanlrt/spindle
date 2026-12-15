@@ -214,7 +214,7 @@ func (c *runCtx) waitUndispatched(id model.TaskID, t *plan.Task) {
 		return
 	}
 	if name, path := c.sharedFile(id, t.Files, c.held); name != "" {
-		c.wait(fmt.Sprintf("task-%s: waits for %s (shared file %s)", id, name, path))
+		c.wait(fmt.Sprintf("task-%s: waits for %s (file %s in scope)", id, name, path))
 		return
 	}
 	if c.active(statePlanReviewing) {

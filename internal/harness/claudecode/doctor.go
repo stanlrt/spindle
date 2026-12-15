@@ -15,8 +15,9 @@ import (
 )
 
 // DoctorChecks is the Claude Code adapter's doctor check for the repo at
-// repoRoot: legacy plugins still enabled, the spindle plugin, the statusline
-// command and the statusline refresh interval. exe is resolved through
+// repoRoot: legacy plugins still enabled, the spindle plugin, the installed
+// plugin's SubagentStop hook (pluginHookFindings), the statusline command and
+// the statusline refresh interval. exe is resolved through
 // filepath.EvalSymlinks, as install does, before the statusline is compared.
 // hasWrapped reports whether the user file stores a wrapped statusline for a
 // settings path; nil skips that check. embedded reports whether the user's own

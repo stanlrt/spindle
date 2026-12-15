@@ -13,15 +13,26 @@ var ErrDiskUnsupported = errors.New("disk check unsupported")
 
 const mib = 1 << 20
 
+// floorDefault is the floor source of a floor that no user config file sets.
+const floorDefault = "default"
+
+// floorError is a config error from DiskFloor. diskGate refuses a job on it;
+// a FreeDisk error only warns.
+type floorError struct{ err error }
+
+func (e floorError) Error() string { return e.err.Error() }
+
+func (e floorError) Unwrap() error { return e.err }
+
 // DiskFloor returns the free-disk floor in MiB and its source: the user
-// config file that sets machine.min_free_disk_mb, or "default".
+// config file that sets machine.min_free_disk_mb, or floorDefault.
 func DiskFloor() (mb int, source string, err error) {
 	mb, set, path, err := config.UserMinFreeDiskMB()
 	if err != nil {
 		return 0, "", err
 	}
 	if !set {
-		return config.DefaultMinFreeDiskMB, "default", nil
+		return config.DefaultMinFreeDiskMB, floorDefault, nil
 	}
 	return mb, path, nil
 }
@@ -32,7 +43,7 @@ type Disk struct {
 	Mount       string // mount point of the file system
 	FreeBytes   uint64 // bytes available to an unprivileged user
 	FloorMB     int
-	FloorSource string // "default" or the user config file
+	FloorSource string // floorDefault or the user config file
 }
 
 // FreeMB is the free space in whole MiB, rounded down.
@@ -54,20 +65,20 @@ func (d Disk) Summary() string {
 }
 
 func floorSourceText(source string) string {
-	if source == "default" {
+	if source == floorDefault {
 		return "default"
 	}
 	return "set in " + source
 }
 
 // CheckDisk measures the file system that holds dir against the floor.
-// Errors: a config error from DiskFloor, or the FreeDisk error
-// (ErrDiskUnsupported or the statfs error); with a FreeDisk error the floor
-// fields are still set.
+// Errors: a floorError for a config error from DiskFloor, or the FreeDisk
+// error (ErrDiskUnsupported or the statfs error); with a FreeDisk error the
+// floor fields are still set.
 func CheckDisk(dir string) (Disk, error) {
 	floor, source, err := DiskFloor()
 	if err != nil {
-		return Disk{}, err
+		return Disk{}, floorError{err}
 	}
 	d := Disk{FloorMB: floor, FloorSource: source}
 	mount, free, err := FreeDisk(dir)
@@ -84,18 +95,16 @@ func CheckDisk(dir string) (Disk, error) {
 // starts. A config error refuses too. Where the OS has no check, both are
 // empty.
 func diskGate(dir string) (refuse, warn string) {
-	floor, source, err := DiskFloor()
-	if err != nil {
-		return err.Error(), ""
-	}
-	mount, free, err := FreeDisk(dir)
+	d, err := CheckDisk(dir)
+	var fe floorError
 	switch {
+	case errors.As(err, &fe):
+		return err.Error() + "; fix machine.min_free_disk_mb in the user config, then rerun", ""
 	case errors.Is(err, ErrDiskUnsupported):
 		return "", ""
 	case err != nil:
 		return "", fmt.Sprintf("disk check skipped: %v", err)
 	}
-	d := Disk{Mount: mount, FreeBytes: free, FloorMB: floor, FloorSource: source}
 	if d.Below() {
 		return d.Refusal(), ""
 	}

@@ -301,3 +301,16 @@ wake: start spindle wait in the background, then end the turn
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
 }
+
+// A WAIT section whose every wait is a human step tells the controller to end
+// the turn: no spindle wait is armed for an answer that arrives on resume.
+func TestNextWakeLineHumanOnly(t *testing.T) {
+	human := nextText(graph.Decision{Waiting: []string{"human/plan-errors: waiting for answer"}}, NextFormat{})
+	if !strings.Contains(human, "wake: "+humanWakeLine+"\n") || strings.Contains(human, "start spindle wait") {
+		t.Errorf("human-only wait: wake line wrong:\n%s", human)
+	}
+	mixed := nextText(graph.Decision{Waiting: []string{"human/plan-errors: waiting for answer", "task-1/code-check: job j1 running"}}, NextFormat{})
+	if !strings.Contains(mixed, "wake: "+wakeLine+"\n") {
+		t.Errorf("mixed wait: wake line wrong:\n%s", mixed)
+	}
+}

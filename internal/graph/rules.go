@@ -104,7 +104,7 @@ func (w *walker) stuckReason() string {
 		}
 	}
 	return fmt.Sprintf("no step is ready: mode %s, %d of %d leaves committed, %d fix waves, %d minor findings open",
-		w.in.Run.Mode, committed, leaves, w.in.Run.FixWaves, len(w.in.Run.MinorFindings))
+		w.in.Run.Mode, committed, leaves, w.in.Run.FixWaves, len(minorReports(w.in.Run)))
 }
 
 func (w *walker) rec(id string) *state.StepRecord { return w.in.Run.Steps[id] }
@@ -121,6 +121,24 @@ func (w *walker) wait(line string) {
 	if !slices.Contains(w.waiting, line) {
 		w.waiting = append(w.waiting, line)
 	}
+}
+
+// WaitStep returns the step id a wait line names: the text before ": ". The
+// wait lines walker.wait, itemcheck and itememit write have this form.
+func WaitStep(line string) string {
+	step, _, _ := strings.Cut(line, ": ")
+	return step
+}
+
+// OnlyHumanWaits reports that every wait line names a human step, and that
+// there is at least one wait line.
+func OnlyHumanWaits(waiting []string) bool {
+	for _, l := range waiting {
+		if !IsHumanStep(WaitStep(l)) {
+			return false
+		}
+	}
+	return len(waiting) > 0
 }
 
 // aliveJob returns the latest alive job of a command step.
@@ -418,6 +436,12 @@ func (w *walker) command(id string, task model.TaskID, cmd string) Action {
 // RunLine returns the command that runs cmd as step through spindle run.
 func RunLine(step string, shell []string, cmd string) string {
 	return "spindle run --step " + step + " -- " + shellLine(shell, cmd)
+}
+
+// ExclusiveRunLine returns the command that runs cmd as step through spindle
+// run, holding the named lock: spindle run --exclusive lock -- <shell> <cmd>.
+func ExclusiveRunLine(step string, shell []string, lock, cmd string) string {
+	return "spindle run --step " + step + " --exclusive " + shellWord(lock) + " -- " + shellLine(shell, cmd)
 }
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
@@ -886,7 +910,7 @@ func noLogReason(gates []string) string {
 // reviewsPassed reports that every final review passed and is current and no
 // minor finding is open, so only the gates can start a fix wave.
 func (w *walker) reviewsPassed() bool {
-	if len(w.in.Run.MinorFindings) > 0 {
+	if len(minorReports(w.in.Run)) > 0 {
 		return false
 	}
 	if !w.quick && !w.unitDone(FinalReviewStep, passedStatuses) {

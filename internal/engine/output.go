@@ -25,6 +25,10 @@ const (
 // wakeLine tells the controller how to wait after a WAIT section.
 const wakeLine = "start spindle wait in the background, then end the turn"
 
+// humanWakeLine tells the controller how to wait when every wait is a human
+// step: no spindle wait is needed, the answer arrives on resume.
+const humanWakeLine = "end the turn: the answer arrives on resume, so no spindle wait is needed"
+
 // promptNone fills an empty template, brief or report line in a subagent
 // prompt, so the prompt never names a controller command.
 const promptNone = "none"
@@ -81,13 +85,16 @@ func WriteNext(w io.Writer, d graph.Decision, f NextFormat) {
 			jl[j.Step] = j
 		}
 		for _, l := range d.Waiting {
-			step, _, _ := strings.Cut(l, ": ")
-			if j, ok := jl[step]; ok {
+			if j, ok := jl[graph.WaitStep(l)]; ok {
 				l = jobWaitLine(j)
 			}
 			fmt.Fprintln(w, l)
 		}
-		fmt.Fprintf(w, "wake: %s\n", wakeLine)
+		wake := wakeLine
+		if graph.OnlyHumanWaits(d.Waiting) {
+			wake = humanWakeLine
+		}
+		fmt.Fprintf(w, "wake: %s\n", wake)
 	}
 	if len(printed) > 0 {
 		fmt.Fprintf(w, "printed: %s\n", strings.Join(printed, " "))

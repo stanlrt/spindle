@@ -236,6 +236,7 @@ func (p *pass) parentFixFiles(t *plan.Task, fix *state.StepRecord) ([]string, er
 	}
 	rep, err := report.ParseFile(fix.Report)
 	if err != nil {
+		p.note(fix.ID, t.ID, "parent fix report unreadable, committing leaf files only: %v", err)
 		return files, nil
 	}
 	claimed := map[string]bool{}
@@ -253,8 +254,10 @@ func (p *pass) parentFixFiles(t *plan.Task, fix *state.StepRecord) ([]string, er
 	}
 	// A path that an uncommitted leaf outside t declares (or keeps) stays
 	// out even when the fixer changed it: it may hold that leaf's work in
-	// progress, and that leaf's own commit takes it. So such a path can stay
-	// uncommitted after the parent commit, until the owning leaf commits.
+	// progress, so the parent commit waits for that task's commit, which takes
+	// the path. This departs from R18's "no path the fix changed is left
+	// uncommitted": the path stays uncommitted after the parent commit, until
+	// the owning leaf commits.
 	owned := map[string]bool{}
 	for _, id := range p.plan.Leaves() {
 		if under(p.plan, id, t.ID) {
@@ -290,11 +293,11 @@ func (p *pass) repoRel(f string) (string, bool) {
 		}
 		f = rel
 	}
-	f = filepath.ToSlash(filepath.Clean(f))
-	if f == "." || f == ".." || strings.HasPrefix(f, "../") {
+	f = filepath.Clean(f)
+	if f == "." || pathclass.Escapes(f) {
 		return "", false
 	}
-	return f, true
+	return filepath.ToSlash(f), true
 }
 
 // under reports whether task id is anc or lies below it in pl.

@@ -247,25 +247,35 @@ func StatuslineEmbedded() (bool, error) {
 	return sl.Embedded, nil
 }
 
-// userStatuslineLayer reads and decodes the [statusline] table of the user
-// file, returning the file path too. A missing file returns the zero layer.
-func userStatuslineLayer() (layerStatusline, string, error) {
-	path, err := UserFile()
+// decodeUserFile decodes the user file into v and returns its path. found is
+// false when the file is missing, and v is left as it was.
+func decodeUserFile(v any) (path string, found bool, err error) {
+	path, err = UserFile()
 	if err != nil {
-		return layerStatusline{}, "", err
+		return "", false, err
 	}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return layerStatusline{}, path, nil
+		return path, false, nil
 	}
 	if err != nil {
-		return layerStatusline{}, path, fmt.Errorf("config: read %s: %w", path, err)
+		return path, false, fmt.Errorf("config: read %s: %w", path, err)
 	}
+	if _, err := toml.Decode(string(data), v); err != nil {
+		return path, false, fmt.Errorf("%s: %w", path, err)
+	}
+	return path, true, nil
+}
+
+// userStatuslineLayer reads and decodes the [statusline] table of the user
+// file, returning the file path too. A missing file returns the zero layer.
+func userStatuslineLayer() (layerStatusline, string, error) {
 	var l struct {
 		Statusline layerStatusline `toml:"statusline"`
 	}
-	if _, err := toml.Decode(string(data), &l); err != nil {
-		return layerStatusline{}, path, fmt.Errorf("%s: %w", path, err)
+	path, _, err := decodeUserFile(&l)
+	if err != nil {
+		return layerStatusline{}, path, err
 	}
 	return l.Statusline, path, nil
 }
@@ -275,24 +285,17 @@ func userStatuslineLayer() (layerStatusline, string, error) {
 // no other layer and checks no other key (Load checks those), so a broken
 // repo config does not block `spindle run`.
 func UserMinFreeDiskMB() (mb int, set bool, path string, err error) {
-	path, err = UserFile()
-	if err != nil {
-		return 0, false, "", err
-	}
-	data, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return 0, false, path, nil
-	}
-	if err != nil {
-		return 0, false, path, fmt.Errorf("config: read %s: %w", path, err)
-	}
 	var l struct {
 		Machine struct {
 			MinFreeDiskMB *int `toml:"min_free_disk_mb"`
 		} `toml:"machine"`
 	}
-	if _, err := toml.Decode(string(data), &l); err != nil {
-		return 0, false, path, fmt.Errorf("%s: %w", path, err)
+	path, found, err := decodeUserFile(&l)
+	if err != nil {
+		return 0, false, path, err
+	}
+	if !found {
+		return 0, false, path, nil
 	}
 	if err := checkMinFreeDiskMB(l.Machine.MinFreeDiskMB); err != nil {
 		return 0, false, path, fmt.Errorf("%s: %w", path, err)

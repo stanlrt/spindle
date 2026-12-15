@@ -317,12 +317,26 @@ func engineQuestion(step string, actions []string, unchanged bool) ask.Question 
 	if unchanged {
 		q.Question = "The last fix wave changed no open finding. What should happen next?"
 	}
+	// After an unchanged wave another wave may not help, so the recommendation
+	// is the first option that is not a wave (stop, or abandon on a red gate).
+	recommended := 0
+	if unchanged {
+		for i, a := range actions {
+			if a != graph.ActionWave {
+				recommended = i
+				break
+			}
+		}
+	}
 	for i, a := range actions {
 		o := ask.Option{Action: a}
 		switch a {
 		case graph.ActionWave:
 			o.Label, o.Summary = "Run one more fix wave", "Give the open findings to one more fix wave."
 			o.Pros, o.Cons = []string{"The fixer gets another try."}, []string{"The last wave did not converge."}
+			if unchanged {
+				o.Cons = []string{"The last wave changed no open finding, so another wave may not help."}
+			}
 			o.Consequences.Cost = "One more fix and re-review round."
 		case graph.ActionStop:
 			o.Label, o.Summary = "Accept and finish", "Accept the open findings and minors, then finish."
@@ -337,8 +351,11 @@ func engineQuestion(step string, actions []string, unchanged bool) ask.Question 
 			o.Pros, o.Cons = []string{"The engine runs " + a + "."}, []string{"No other action runs."}
 			o.Consequences.Reversibility = "Depends on the action."
 		}
-		if i == 0 {
+		if i == recommended {
 			o.Recommended, o.Why = true, "It is the engine's default next step."
+			if unchanged {
+				o.Why = "The last wave changed no open finding, so another wave may not help."
+			}
 		}
 		q.Options = append(q.Options, o)
 	}
@@ -399,11 +416,15 @@ func (p *pass) parsePlan(path string) (*plan.Plan, []error) {
 		return nil, []error{err}
 	}
 	derive(pl, p.cfg)
-	var errs []error
-	for _, e := range pl.Validate(p.runLimits()) {
-		errs = append(errs, e)
-	}
-	return pl, errs
+	return pl, planProblems(pl, p.runLimits())
+}
+
+// planProblems is every problem that refuses a plan: the limits Validate
+// checks and the R12 command refusal. Every engine plan validation site
+// calls it, so a live, proposed, replanned or checked plan meets the same
+// rules.
+func planProblems(pl *plan.Plan, lim plan.Limits) []error {
+	return append(pl.Validate(lim), commandProblems(pl)...)
 }
 
 // runLimits is the config's plan limits with Finished set to the run's

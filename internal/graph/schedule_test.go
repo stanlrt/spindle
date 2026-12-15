@@ -90,7 +90,7 @@ func TestOverlappingReadyLeavesRunOneAtATime(t *testing.T) {
 	}
 	put(&in, running("task-1/implement", model.StepKindAgent))
 	_, waiting := walkLines(in)
-	if !slices.Contains(waiting, "task-2: waits for task-1 (shared file x.go)") {
+	if !slices.Contains(waiting, "task-2: waits for task-1 (file x.go in scope)") {
 		t.Errorf("waiting = %v", waiting)
 	}
 	if got := ids(Decide(in).Ready); !slices.Equal(got, []string{"task-3/implement"}) {
@@ -106,7 +106,7 @@ func TestSharedFileLineNamesFirstSortedPath(t *testing.T) {
 	in := schedInput(leaf("1", "z.go", "m.go"), leaf("2", "m.go", "z.go"))
 	put(&in, running("task-1/implement", model.StepKindAgent))
 	_, waiting := walkLines(in)
-	if !slices.Contains(waiting, "task-2: waits for task-1 (shared file m.go)") {
+	if !slices.Contains(waiting, "task-2: waits for task-1 (file m.go in scope)") {
 		t.Errorf("waiting = %v", waiting)
 	}
 }
@@ -148,7 +148,7 @@ func TestCriticalPathOrder(t *testing.T) {
 		if want := []string{"task-2/implement"}; !slices.Equal(order, want) {
 			t.Errorf("order = %v, want %v", order, want)
 		}
-		if !slices.Contains(waiting, "task-1: waits for task-2 (shared file x.go)") {
+		if !slices.Contains(waiting, "task-1: waits for task-2 (file x.go in scope)") {
 			t.Errorf("waiting = %v", waiting)
 		}
 	})
@@ -203,7 +203,7 @@ func TestRunningParentFixHoldsScopeFiles(t *testing.T) {
 		t.Errorf("ready = %v", got)
 	}
 	_, waiting := walkLines(in)
-	if !slices.Contains(waiting, "task-3: waits for parent-0 (shared file b.go)") {
+	if !slices.Contains(waiting, "task-3: waits for parent-0 (file b.go in scope)") {
 		t.Errorf("waiting = %v", waiting)
 	}
 }
@@ -226,7 +226,7 @@ func TestArchivedWriterWorkStillHoldsFiles(t *testing.T) {
 		t.Errorf("ready = %v, want [task-1/implement]", got)
 	}
 	_, waiting := walkLines(in)
-	if !slices.Contains(waiting, "task-2: waits for task-1 (shared file x.go)") {
+	if !slices.Contains(waiting, "task-2: waits for task-1 (file x.go in scope)") {
 		t.Errorf("waiting = %v", waiting)
 	}
 }
@@ -242,7 +242,7 @@ func TestPromotedSplitLeafKeepsHoldingUntilChildrenCommit(t *testing.T) {
 		t.Errorf("ready = %v", got)
 	}
 	_, waiting := walkLines(in)
-	if !slices.Contains(waiting, "task-3: waits for task-1 (shared file y.go)") {
+	if !slices.Contains(waiting, "task-3: waits for task-1 (file y.go in scope)") {
 		t.Errorf("waiting = %v", waiting)
 	}
 	setItem(&in, "1.1", state.ItemState{Committed: true})
@@ -256,7 +256,7 @@ func TestQuestionPausedLeafKeepsHoldingFiles(t *testing.T) {
 	in := schedInput(leaf("1", "x.go"), leaf("2", "x.go"))
 	put(&in, rec("task-1/implement", model.StatusBlockedDesign, 5), humanRunning("human/consultant-1", "1"))
 	_, waiting := walkLines(in)
-	if !slices.Contains(waiting, "task-2: waits for task-1 (shared file x.go)") {
+	if !slices.Contains(waiting, "task-2: waits for task-1 (file x.go in scope)") {
 		t.Errorf("waiting = %v", waiting)
 	}
 }
@@ -273,7 +273,7 @@ func TestWriterWorkWithoutLiveImplementHolds(t *testing.T) {
 		in := schedInput(leaf("2", "x.go"), leaf("1", "x.go"))
 		put(&in, running("task-1/fix-1", model.StepKindAgent))
 		_, waiting := walkLines(in)
-		if !slices.Contains(waiting, "task-2: waits for task-1 (shared file x.go)") {
+		if !slices.Contains(waiting, "task-2: waits for task-1 (file x.go in scope)") {
 			t.Errorf("waiting = %v", waiting)
 		}
 	})
@@ -313,7 +313,7 @@ func TestSchedulingStallWithNothingRunningIsStuck(t *testing.T) {
 		t.Fatalf("ready = %v, want [human/stuck]; waiting = %v", got, d.Waiting)
 	}
 	r := d.Ready[0].Step.Reason
-	for _, want := range []string{"task-5: waits for task-1 (shared file y.go)", "task-1.2: waits for task-5 (consumes S)"} {
+	for _, want := range []string{"task-5: waits for task-1 (file y.go in scope)", "task-1.2: waits for task-5 (consumes S)"} {
 		if !strings.Contains(r, want) {
 			t.Errorf("reason %q lacks %q", r, want)
 		}
@@ -348,7 +348,7 @@ func TestOverlapChainStartsFirstAndThird(t *testing.T) {
 	if want := []string{"task-1/implement", "task-3/implement"}; !slices.Equal(order, want) {
 		t.Errorf("order = %v, want %v", order, want)
 	}
-	if !slices.Contains(waiting, "task-2: waits for task-1 (shared file x.go)") {
+	if !slices.Contains(waiting, "task-2: waits for task-1 (file x.go in scope)") {
 		t.Errorf("waiting = %v", waiting)
 	}
 }
@@ -367,7 +367,7 @@ func TestParentFixWaitsForRunningLeafSharingScope(t *testing.T) {
 	if got := ids(d.Ready); len(got) != 0 {
 		t.Fatalf("ready = %v, want the fix held", got)
 	}
-	if !slices.Contains(d.Waiting, "parent-0: waits for task-3 (shared file b.go)") {
+	if !slices.Contains(d.Waiting, "parent-0: waits for task-3 (file b.go in scope)") {
 		t.Errorf("waiting = %v", d.Waiting)
 	}
 	setItem(&in, "3", state.ItemState{Committed: true})
