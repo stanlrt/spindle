@@ -239,7 +239,7 @@ func (p *pass) effQuestion(e graph.RunEffect) error {
 		}
 	}
 	var buf bytes.Buffer
-	if err := toml.NewEncoder(&buf).Encode(engineQuestion(e.Step, e.Question)); err != nil {
+	if err := toml.NewEncoder(&buf).Encode(engineQuestion(e.Step, e.Question, e.Unchanged)); err != nil {
 		return err
 	}
 	dst := p.store.QuestionPath(state.FileName(e.Step, attempt))
@@ -308,11 +308,14 @@ func (p *pass) stuckOnEffect(prev graph.Decision, cause error) (graph.Decision, 
 
 // engineQuestion builds the question of step with one option per action, in
 // order; the first option is the recommended one.
-func engineQuestion(step string, actions []string) ask.Question {
+func engineQuestion(step string, actions []string, unchanged bool) ask.Question {
 	q := ask.Question{
 		ID:       strings.Trim(strings.ReplaceAll(strings.TrimPrefix(step, graph.HumanPrefix), "/", "-"), "-"),
 		Question: "The final fix waves did not converge. What should happen next?",
 		Context:  "Spindle raised " + step + " itself. Each option names the action the engine takes.",
+	}
+	if unchanged {
+		q.Question = "The last fix wave changed no open finding. What should happen next?"
 	}
 	for i, a := range actions {
 		o := ask.Option{Action: a}

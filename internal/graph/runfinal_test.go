@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -349,8 +350,8 @@ func TestConvergenceSameIDStalls(t *testing.T) {
 	h := waveThenReReview(t, []report.Finding{rvFinding("f1", report.SeverityImportant)},
 		model.StatusFail, rvFinding("f1", report.SeverityImportant))
 	s, got := h.stalled()
-	if !s || !slices.Equal(got, []string{"f1"}) {
-		t.Fatalf("stalled = %v %v, want true [f1]", s, got)
+	if !s || !slices.Equal(got, []string{"final/review/f1"}) {
+		t.Fatalf("stalled = %v %v, want true [final/review/f1]", s, got)
 	}
 	h.pass()
 	h.wantIn(stateMainFinalEscalated)
@@ -379,8 +380,8 @@ func TestConvergenceCountGrowthStalls(t *testing.T) {
 	h := waveThenReReview(t, []report.Finding{rvFinding("a", report.SeverityImportant)},
 		model.StatusFail, rvFinding("b", report.SeverityCritical), rvFinding("c", report.SeverityImportant))
 	s, got := h.stalled()
-	if !s || !slices.Equal(got, []string{"b", "c"}) {
-		t.Fatalf("stalled = %v %v, want true [b c]", s, got)
+	if !s || !slices.Equal(got, []string{"final/review/b", "final/review/c"}) {
+		t.Fatalf("stalled = %v %v, want true [final/review/b final/review/c]", s, got)
 	}
 	h.pass()
 	h.wantIn(stateMainFinalEscalated)
@@ -392,7 +393,7 @@ func TestConvergenceMinorsNeverStall(t *testing.T) {
 	h.apply(reviewRec(FinalRefactorStep, model.StatusPass, 11, 1), reviewRep(model.StatusPass))
 	h.pass()
 	h.wantIn(stateMainFinalFixing)
-	if w := h.in.Run.Waves; len(w) != 1 || !slices.Equal(w[0].Inputs, []string{"m1"}) {
+	if w := h.in.Run.Waves; len(w) != 1 || !slices.Equal(w[0].Inputs, []string{"final/review/m1"}) {
 		t.Fatalf("waves = %+v", w)
 	}
 	h.fixDoneAt(1, 12, model.StatusDone)
@@ -543,7 +544,7 @@ func TestFindingsFixedAfterCleanReReview(t *testing.T) {
 	}
 	h.pass()
 	h.wantIn(stateMainFinalFixing)
-	if w := h.in.Run.Waves; len(w) != 1 || !slices.Equal(w[0].Inputs, []string{"f1", "task-1/review__a1#1", "final/review__a1#2"}) {
+	if w := h.in.Run.Waves; len(w) != 1 || !slices.Equal(w[0].Inputs, []string{"final/review/f1", "task-1/review__a1#1", "final/review__a1#2"}) {
 		t.Fatalf("waves = %+v", w)
 	}
 	h.fixDoneAt(1, 12, model.StatusDone)
@@ -561,15 +562,18 @@ func TestFindingsFixedAfterCleanReReview(t *testing.T) {
 	h.wantIn(stateMainFinalCommitting)
 }
 
+// TestFindingsEchoNewSeverity: an echo takes the new severity and does not
+// stall. The re-review also reports a new minor, so the open set changed
+// and the next wave runs (R7: an unchanged set escalates).
 func TestFindingsEchoNewSeverity(t *testing.T) {
 	h := waveThenReReview(t, []report.Finding{rvFinding("f1", report.SeverityImportant)},
-		model.StatusPassMinor, rvFinding("f1", report.SeverityMinor))
-	f := h.in.Run.Findings[slices.IndexFunc(h.in.Run.Findings, func(f state.Finding) bool { return f.ID == "f1" })]
+		model.StatusPassMinor, rvFinding("f1", report.SeverityMinor), rvFinding("n1", report.SeverityMinor))
+	f := h.in.Run.Findings[slices.IndexFunc(h.in.Run.Findings, func(f state.Finding) bool { return f.ID == "final/review/f1" })]
 	if f.Severity != string(report.SeverityMinor) || f.State != state.FindingOpen || f.Report != "/r/final_review-a2.md" {
 		t.Errorf("echoed finding = %+v", f)
 	}
-	if len(h.in.Run.Findings) != 1 {
-		t.Errorf("findings = %+v, want one entry", h.in.Run.Findings)
+	if len(h.in.Run.Findings) != 2 {
+		t.Errorf("findings = %+v, want the echoed entry and the new one", h.in.Run.Findings)
 	}
 	if want := []string{"/r/final_review-a2.md"}; !slices.Equal(h.in.Run.MinorFindings, want) {
 		t.Errorf("minors = %v, want %v", h.in.Run.MinorFindings, want)
@@ -650,7 +654,7 @@ func TestConvergenceMinorEchoedImportantGranted(t *testing.T) {
 	h.apply(reviewRec(FinalRefactorStep, model.StatusPass, 11, 1), reviewRep(model.StatusPass))
 	h.pass()
 	h.wantIn(stateMainFinalFixing)
-	if w := h.in.Run.Waves; len(w) != 1 || !slices.Equal(w[0].Inputs, []string{"m1"}) || len(w[0].Severe) != 0 {
+	if w := h.in.Run.Waves; len(w) != 1 || !slices.Equal(w[0].Inputs, []string{"final/review/m1"}) || len(w[0].Severe) != 0 {
 		t.Fatalf("waves = %+v", w)
 	}
 	h.fixDoneAt(1, 12, model.StatusDone)
@@ -658,13 +662,15 @@ func TestConvergenceMinorEchoedImportantGranted(t *testing.T) {
 	h.pass()
 	h.wantIn(stateMainFinalReviewing)
 	h.in.Stale[FinalReviewStep] = false
-	h.apply(reviewRec(FinalReviewStep, model.StatusFail, 13, 2), reviewRep(model.StatusFail, rvFinding("m1", report.SeverityImportant)))
+	// The new minor n1 changes the open set, so R7 does not escalate.
+	h.apply(reviewRec(FinalReviewStep, model.StatusFail, 13, 2), reviewRep(model.StatusFail,
+		rvFinding("m1", report.SeverityImportant), rvFinding("n1", report.SeverityMinor)))
 	if s, got := h.stalled(); s {
 		t.Fatalf("a minors-only wave stalled on an upgraded echo: %v", got)
 	}
 	h.pass()
 	h.wantIn(stateMainFinalFixing)
-	if w := h.in.Run.Waves; len(w) != 2 || !slices.Equal(w[1].Severe, []string{"m1"}) {
+	if w := h.in.Run.Waves; len(w) != 2 || !slices.Equal(w[1].Severe, []string{"final/review/m1"}) {
 		t.Errorf("waves = %+v", w)
 	}
 }
@@ -677,8 +683,8 @@ func TestConvergenceEchoedMinorCountsBefore(t *testing.T) {
 		[]report.Finding{rvFinding("a", report.SeverityImportant), rvFinding("b", report.SeverityImportant)},
 		model.StatusFail,
 		rvFinding("a", report.SeverityMinor), rvFinding("c", report.SeverityImportant), rvFinding("d", report.SeverityCritical))
-	if w := h.in.Run.Waves[0]; !slices.Equal(w.Severe, []string{"a", "b"}) {
-		t.Fatalf("wave 1 Severe = %v, want [a b]", w.Severe)
+	if w := h.in.Run.Waves[0]; !slices.Equal(w.Severe, []string{"final/review/a", "final/review/b"}) {
+		t.Fatalf("wave 1 Severe = %v, want [final/review/a final/review/b]", w.Severe)
 	}
 	if s, got := h.stalled(); s {
 		t.Fatalf("stalled with 2 important before and 2 after: %v", got)
@@ -711,7 +717,7 @@ func TestConvergenceGateNoLogThenLogStalls(t *testing.T) {
 
 // TestFindingsNotFixedWhenOtherReviewEchoes: after a done wave, an input id
 // becomes fixed only when no re-review reports it again (S17.5), whatever
-// order the re-reviews end in.
+// order the re-reviews end in. Another step echoes it by its run key (R6).
 func TestFindingsNotFixedWhenOtherReviewEchoes(t *testing.T) {
 	for _, echoFirst := range []bool{true, false} {
 		t.Run(fmt.Sprintf("echo first %v", echoFirst), func(t *testing.T) {
@@ -719,7 +725,7 @@ func TestFindingsNotFixedWhenOtherReviewEchoes(t *testing.T) {
 			echo := func(min int) {
 				h.in.Stale[FinalRefactorStep] = false
 				h.apply(reviewRec(FinalRefactorStep, model.StatusFail, min, 2),
-					reviewRep(model.StatusFail, rvFinding("f1", report.SeverityImportant)))
+					reviewRep(model.StatusFail, rvFinding("final/review/f1", report.SeverityImportant)))
 			}
 			clean := func(min int) {
 				h.apply(reviewRec(FinalReviewStep, model.StatusPass, min, 2), reviewRep(model.StatusPass))
@@ -731,11 +737,11 @@ func TestFindingsNotFixedWhenOtherReviewEchoes(t *testing.T) {
 				clean(13)
 				echo(14)
 			}
-			if got := findingStates(h.in.Run)["f1"]; got != state.FindingOpen {
-				t.Fatalf("f1 = %q, want open", got)
+			if got := findingStates(h.in.Run)["final/review/f1"]; got != state.FindingOpen {
+				t.Fatalf("final/review/f1 = %q, want open", got)
 			}
-			if s, got := h.stalled(); !s || !slices.Equal(got, []string{"f1"}) {
-				t.Errorf("stalled = %v %v, want true [f1]", s, got)
+			if s, got := h.stalled(); !s || !slices.Equal(got, []string{"final/review/f1"}) {
+				t.Errorf("stalled = %v %v, want true [final/review/f1]", s, got)
 			}
 			h.pass()
 			h.wantIn(stateMainFinalEscalated)
@@ -988,7 +994,7 @@ func TestFinalRegionLostWaveReReviews(t *testing.T) {
 	if a := h.action(fix); !slices.Equal(a.Inputs, []string{"/r/final_review-a2.md"}) {
 		t.Errorf("wave inputs = %v", a.Inputs)
 	}
-	if w := h.in.Run.Waves; len(w) != 1 || w[0].N != 1 || !slices.Equal(w[0].Inputs, []string{"f1"}) {
+	if w := h.in.Run.Waves; len(w) != 1 || w[0].N != 1 || !slices.Equal(w[0].Inputs, []string{"final/review/f1"}) {
 		t.Errorf("waves = %+v, want wave 1 replaced in place", w)
 	}
 }
@@ -1029,5 +1035,191 @@ func TestFinalRegionEscalatedWaveWithStaleReview(t *testing.T) {
 	h.wantIn(stateMainFinalReviewing)
 	if got, want := ids(h.c.ready), []string{FinalRefactorStep}; !slices.Equal(got, want) {
 		t.Errorf("re-reviews ready = %v, want %v", got, want)
+	}
+}
+
+// minorTaskReview applies the pass-minor review of task id at minute min
+// with minor findings of the report ids.
+func (h *finalHarness) minorTaskReview(task string, min int, ids ...string) {
+	h.t.Helper()
+	r := reviewRec("task-"+task+"/review", model.StatusPassMinor, min, 1)
+	r.Task = model.TaskID(task)
+	var fs []report.Finding
+	for _, id := range ids {
+		fs = append(fs, rvFinding(id, report.SeverityMinor))
+	}
+	h.apply(r, reviewRep(model.StatusPassMinor, fs...))
+}
+
+// TestFindingKeysPerStep (R6): the pilot run's case. Tasks 1.2, 2.2 and 1.3
+// each report F-1 and F-2; every finding keeps its own entry, keyed by its
+// step, and none replaces another.
+func TestFindingKeysPerStep(t *testing.T) {
+	h := newFinalHarness(t, finalInput())
+	h.minorTaskReview("1.2", 5, "F-1", "F-2")
+	h.minorTaskReview("2.2", 6, "F-1", "F-2")
+	h.minorTaskReview("1.3", 7, "F-1", "F-2")
+	want := map[string]string{}
+	for _, task := range []string{"1.2", "2.2", "1.3"} {
+		for _, id := range []string{"F-1", "F-2"} {
+			want["task-"+task+"/review/"+id] = state.FindingOpen
+		}
+	}
+	if got := findingStates(h.in.Run); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("findings = %v, want %v", got, want)
+	}
+	for _, f := range h.in.Run.Findings {
+		task := strings.TrimPrefix(f.ID[:strings.Index(f.ID, "/review/")], "task-")
+		if wantRep := fmt.Sprintf("/r/task-%s_review-a1.md", task); f.Report != wantRep {
+			t.Errorf("finding %s report = %s, want %s", f.ID, f.Report, wantRep)
+		}
+	}
+	if len(h.in.Run.MinorFindings) != 3 {
+		t.Errorf("minors = %v, want the three task reports", h.in.Run.MinorFindings)
+	}
+}
+
+// TestFindingKeyReReviewSameStep (R6): a re-review of the same step matches
+// its earlier finding by the step key; one that no longer reports it closes
+// it after a done wave.
+func TestFindingKeyReReviewSameStep(t *testing.T) {
+	h := waveThenReReview(t, []report.Finding{rvFinding("F-1", report.SeverityImportant)}, model.StatusPass)
+	if got, want := findingStates(h.in.Run), map[string]string{"final/review/F-1": state.FindingFixed}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("findings = %v, want %v", got, want)
+	}
+}
+
+// TestFindingKeyLegacyBareID (R6): a run written before step keys holds a
+// bare F-1. A new step's F-1 gets its own key and leaves the old entry as
+// it is; an old state without a line field loads with Line nil.
+func TestFindingKeyLegacyBareID(t *testing.T) {
+	var old state.Finding
+	if err := json.Unmarshal([]byte(`{"id":"F-1","severity":"minor","report":"/old.md","path":"a.go","summary":"s","state":"open"}`), &old); err != nil {
+		t.Fatal(err)
+	}
+	if old.ID != "F-1" || old.Line != nil {
+		t.Fatalf("old finding = %+v", old)
+	}
+	in := finalInput()
+	in.Run.Findings = []state.Finding{old}
+	in.Run.MinorFindings = []string{"/old.md"}
+	h := newFinalHarness(t, in)
+	h.minorTaskReview("1.3", 7, "F-1")
+	want := map[string]string{"F-1": state.FindingOpen, "task-1.3/review/F-1": state.FindingOpen}
+	if got := findingStates(h.in.Run); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("findings = %v, want %v", got, want)
+	}
+	if h.in.Run.Findings[0] != old {
+		t.Errorf("legacy entry = %+v, want %+v", h.in.Run.Findings[0], old)
+	}
+}
+
+// TestFindingLineCopied (R5 support): the entry holds the report's line as
+// its own copy; a finding without a line has none.
+func TestFindingLineCopied(t *testing.T) {
+	run := &state.RunState{Steps: map[string]*state.StepRecord{}}
+	line := 42
+	f := rvFinding("F-1", report.SeverityImportant)
+	f.Line = &line
+	rep := reviewRep(model.StatusFail, f, rvFinding("F-2", report.SeverityMinor))
+	recordFindings(run, reviewRec(FinalReviewStep, model.StatusFail, 5, 1), rep)
+	if len(run.Findings) != 2 || run.Findings[0].Line == nil || *run.Findings[0].Line != 42 || run.Findings[1].Line != nil {
+		t.Fatalf("findings = %+v", run.Findings)
+	}
+	line = 7
+	if *run.Findings[0].Line != 42 {
+		t.Errorf("entry line follows the report: %d", *run.Findings[0].Line)
+	}
+}
+
+// minorsWave runs wave 1 for the minors ids of a pass-minor final review at
+// minute 11 and ends it done at minute 12.
+func minorsWave(t *testing.T, ids ...string) *finalHarness {
+	t.Helper()
+	h := newFinalHarness(t, finalInput())
+	var fs []report.Finding
+	for _, id := range ids {
+		fs = append(fs, rvFinding(id, report.SeverityMinor))
+	}
+	h.apply(reviewRec(FinalReviewStep, model.StatusPassMinor, 11, 1), reviewRep(model.StatusPassMinor, fs...))
+	h.apply(reviewRec(FinalRefactorStep, model.StatusPass, 11, 1), reviewRep(model.StatusPass))
+	h.pass()
+	h.wantIn(stateMainFinalFixing)
+	h.fixDoneAt(1, 12, model.StatusDone)
+	return h
+}
+
+// TestWaveUnchangedNoReReview (R7): the pilot's last wave edited nothing,
+// so the reviews stayed current and none ran again. Its minors are still
+// open in the ledger (Apply dropped their report from MinorFindings), so
+// the run escalates at once instead of reaching the gates.
+func TestWaveUnchangedNoReReview(t *testing.T) {
+	h := minorsWave(t, "m1", "m2")
+	if len(h.in.Run.MinorFindings) != 0 {
+		t.Fatalf("minors after the wave = %v", h.in.Run.MinorFindings)
+	}
+	h.pass()
+	h.wantIn(stateMainFinalEscalated)
+	h.reset()
+	if got, want := h.c.escalationReason(), "final/fix-1 changed no open finding; still open: final/review/m1, final/review/m2"; got != want {
+		t.Errorf("reason = %q, want %q", got, want)
+	}
+}
+
+// TestWaveUnchangedEchoed (R7): the re-review reports every input again and
+// nothing else, so the wave changed no open finding.
+func TestWaveUnchangedEchoed(t *testing.T) {
+	h := minorsWave(t, "m1", "m2")
+	h.in.Stale[FinalReviewStep] = true
+	h.pass()
+	h.wantIn(stateMainFinalReviewing)
+	h.in.Stale[FinalReviewStep] = false
+	h.apply(reviewRec(FinalReviewStep, model.StatusPassMinor, 13, 2), reviewRep(model.StatusPassMinor,
+		rvFinding("m2", report.SeverityMinor), rvFinding("m1", report.SeverityMinor)))
+	h.pass()
+	h.wantIn(stateMainFinalEscalated)
+}
+
+// TestWaveClosesOneOpensAnother (R7): a wave that closes one finding while
+// the re-review opens another changed the open set, so the next wave runs
+// with the new set.
+func TestWaveClosesOneOpensAnother(t *testing.T) {
+	h := minorsWave(t, "m1", "m2")
+	h.in.Stale[FinalReviewStep] = true
+	h.pass()
+	h.in.Stale[FinalReviewStep] = false
+	h.apply(reviewRec(FinalReviewStep, model.StatusPassMinor, 13, 2), reviewRep(model.StatusPassMinor,
+		rvFinding("m1", report.SeverityMinor), rvFinding("m3", report.SeverityMinor)))
+	if got, want := findingStates(h.in.Run), map[string]string{
+		"final/review/m1": state.FindingOpen, "final/review/m2": state.FindingFixed, "final/review/m3": state.FindingOpen,
+	}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("findings = %v, want %v", got, want)
+	}
+	h.pass()
+	h.wantIn(stateMainFinalFixing)
+	if w := h.in.Run.Waves; len(w) != 2 || !slices.Equal(w[1].Inputs, []string{"final/review/m1", "final/review/m3"}) {
+		t.Errorf("waves = %+v", w)
+	}
+	h.action(FinalFixStep("2"))
+}
+
+// TestFindingKeyUpgradedMidWave (review F-5): a run upgraded during wave 1
+// holds the bare f1 in the ledger and the wave's inputs. The re-review's
+// echo of f1 keeps that entry open, so the wave stalls on it instead of
+// marking it fixed and opening a new key.
+func TestFindingKeyUpgradedMidWave(t *testing.T) {
+	h := failingFinal(t, rvFinding("f1", report.SeverityImportant))
+	h.pass()
+	h.wantIn(stateMainFinalFixing)
+	h.fixDoneAt(1, 12, model.StatusDone)
+	// As stored before step keys: bare ids in the ledger and the wave.
+	h.in.Run.Findings[0].ID = "f1"
+	h.in.Run.Waves[0].Inputs, h.in.Run.Waves[0].Severe = []string{"f1"}, []string{"f1"}
+	h.apply(reviewRec(FinalReviewStep, model.StatusFail, 13, 2), reviewRep(model.StatusFail, rvFinding("f1", report.SeverityImportant)))
+	if got, want := findingStates(h.in.Run), map[string]string{"f1": state.FindingOpen}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("findings = %v, want %v", got, want)
+	}
+	if s, got := h.stalled(); !s || !slices.Equal(got, []string{"f1"}) {
+		t.Errorf("stalled = %v %v, want true [f1]", s, got)
 	}
 }

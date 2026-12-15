@@ -341,7 +341,9 @@ func recoverFinal(c *runCtx) string {
 			failed = true
 		}
 	}
-	if failed || len(run.MinorFindings) > 0 {
+	// minorReports, not MinorFindings: a wave that edited nothing leaves its
+	// minors open in the ledger only (R7), and its wave rule must still run.
+	if failed || len(minorReports(run)) > 0 {
 		return recoverWave(c, fixEnd, stateMainFinalReviewing)
 	}
 	if len(PendingWaves(run)) > 0 {

@@ -8,6 +8,7 @@ import (
 	"github.com/stanlrt/spindle/internal/jobs"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/plan"
+	"github.com/stanlrt/spindle/internal/report"
 	"github.com/stanlrt/spindle/internal/state"
 )
 
@@ -253,7 +254,11 @@ func TestChainMinorWave(t *testing.T) {
 	if in.Run.FixWaves != 1 || len(in.Run.MinorFindings) != 0 {
 		t.Fatalf("waves %d minors %v", in.Run.FixWaves, in.Run.MinorFindings)
 	}
-	allPass(&in, 26, "final/review", "final/refactor")
+	for _, id := range []string{"final/review", "final/refactor"} {
+		r := rec(id, model.StatusPass, 26)
+		put(&in, r)
+		Apply(in.Run, r, &report.Report{Status: model.StatusPass}, in.Cfg, nil)
+	}
 	if got := ids(Decide(in).Ready); !slices.Equal(got, []string{"final/commit-1"}) {
 		t.Fatalf("ready = %v", got)
 	}

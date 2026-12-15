@@ -30,7 +30,8 @@ const (
 // chart fields a later action of the same pass changed. Remove deletes the
 // record instead of archiving it; Stale sets StalePlanReview and ends its
 // moot chase. Question lists the option actions of the question to write.
-// Event is the ledger event of a RunEffectLedger.
+// Unchanged marks a question raised because the last fix wave changed no open
+// finding (R7). Event is the ledger event of a RunEffectLedger.
 type RunEffect struct {
 	Kind                  RunEffectKind
 	Step                  string
@@ -39,6 +40,7 @@ type RunEffect struct {
 	Rename, Remove, Stale bool
 	Suffix                string
 	Question              []string
+	Unchanged             bool
 	Event                 state.LedgerEvent
 }
 

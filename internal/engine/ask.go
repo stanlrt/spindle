@@ -85,6 +85,11 @@ func Ask(ctx context.Context, repoRoot, file string, opts AskOpts, o Options) (s
 		}
 	} else if p.rs.Steps[id] != nil {
 		return "", fmt.Errorf("step %s exists", id)
+	} else if id == graph.HumanFixWavesStep {
+		// Only the engine raises human/fix-waves: its answer acts through
+		// the escalation rows (accept marks the open findings accepted).
+		// An ad-hoc one would accept nothing and leave finish merged refused.
+		return "", fmt.Errorf("question id %q is reserved: the engine raises %s itself when the fix waves stall, change no open finding or reach the ceiling; run spindle next for the run's steps, or ask with another question id", q.ID, id)
 	}
 	for _, b := range opts.Blocks {
 		if !p.validBlock(b) {
