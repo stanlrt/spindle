@@ -63,7 +63,7 @@ R16. Files-added test edits need no plan review (gap 90). Adding test files in a
 
 R17. Disk check (gap 92). Before it starts a job, `spindle run` checks the free space of the file system that holds the job's working directory. Below the floor (default 2 GiB; `[machine] min_free_disk_mb` overrides it) it refuses with a message that names the file system, the free space and the floor. `spindle doctor` reports free disk and the floor.
 
-R18. Parent fixes are committed (gap 93). A parent fix step's changed files are committed like a leaf fix's, scoped to the files the fixer changed. After a parent fix, the tree has no uncommitted path that the fix made.
+R18. Parent fixes are committed (gap 93). A parent fix step's changed files are committed like a leaf fix's, scoped to the files the fixer changed. After a parent fix, the tree has no uncommitted path that the fix made, except a path that another uncommitted task declares: that path waits for its owner's commit (ruling 2026-12-15).
 
 ### Bench
 
