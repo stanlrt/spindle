@@ -37,6 +37,12 @@ type Plan struct {
 	Preamble string
 	Type     model.ChangeType
 	Slug     string
+	// SpecPath is the backticked repo-relative path that opens the preamble
+	// line starting with **Spec:**; empty when there is none.
+	SpecPath string
+	// SpecLine is the 1-based line of that **Spec:** line; 0 when the
+	// preamble has none.
+	SpecLine int
 	Tasks    map[model.TaskID]*Task
 	// Order lists every task ID in document order.
 	Order []model.TaskID

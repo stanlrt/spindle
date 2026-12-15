@@ -292,6 +292,10 @@ func planCheckMain(_ context.Context, args []string, stdout, stderr io.Writer) i
 		say(line, "%s", e.Error())
 		problems++
 	}
+	for _, e := range plan.CheckSpec(root, pl, len(pl.Tasks) == 1) {
+		say(max(pl.SpecLine, 1), "%s", e.Error())
+		problems++
+	}
 	for _, id := range pl.Leaves() {
 		t := pl.Tasks[id]
 		v := sizecheck.Leaf(root, t, cfg)

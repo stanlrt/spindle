@@ -1311,6 +1311,9 @@ func Start(ctx context.Context, repoRoot, planPath string, quick bool, label str
 	if errs := pl.Validate(cfg.PlanLimits()); len(errs) > 0 {
 		return nil, errJoin(errs)
 	}
+	if errs := plan.CheckSpec(root, pl, quick); len(errs) > 0 {
+		return nil, errJoin(errs)
+	}
 	if quick && len(pl.Tasks) != 1 {
 		return nil, fmt.Errorf("quick mode needs a one-task plan; %s has %d tasks", planPath, len(pl.Tasks))
 	}

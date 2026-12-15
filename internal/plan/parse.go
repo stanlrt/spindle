@@ -74,6 +74,7 @@ func Parse(name string, src []byte) (*Plan, error) {
 		Preamble: strings.Join(lines[:firstHead], "\n"),
 		Tasks:    map[model.TaskID]*Task{},
 	}
+	p.SpecPath, p.SpecLine = specPointer(lines[:firstHead], fences)
 
 	var runs []fence
 	for _, f := range fences {

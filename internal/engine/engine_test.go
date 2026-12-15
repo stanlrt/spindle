@@ -183,6 +183,10 @@ func newEnv(t *testing.T) *env {
 	if err := os.WriteFile(filepath.Join(root, "README.md"), []byte("hello\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// planText points every plan at this settled spec.
+	if err := os.WriteFile(filepath.Join(root, "spec.md"), []byte("# Spec\n\n## Decisions\n\n- demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	gitIn(t, root, "add", "-A")
 	gitIn(t, root, "commit", "-q", "-m", "init")
 	e := &env{t: t, root: root, clock: time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)}
@@ -210,7 +214,7 @@ type tk struct {
 
 func planText(typ, slug string, tasks ...tk) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# Demo plan\n\n**Goal:** demo\n\n```spindle-run\ntype = %q\nslug = %q\n```\n\n", typ, slug)
+	fmt.Fprintf(&b, "# Demo plan\n\n**Goal:** demo\n**Spec:** `spec.md`\n\n```spindle-run\ntype = %q\nslug = %q\n```\n\n", typ, slug)
 	for _, t := range tasks {
 		depth := strings.Count(t.id, ".") + 2
 		fmt.Fprintf(&b, "%s Task %s: %s\n\n- [ ] do it\n\n```spindle-task\nid = %q\n%s%s```\n\n", strings.Repeat("#", depth), t.id, t.title, t.id, t.files, t.extra)
@@ -525,6 +529,64 @@ func TestStartRejectsBadPlans(t *testing.T) {
 	}
 }
 
+// TestStartRefusesUnsettledSpec covers spec R4: start refuses a plan whose
+// spec is missing or still has open questions; a quick plan needs none.
+func TestStartRefusesUnsettledSpec(t *testing.T) {
+	one := tk{"1", "A", files("a.txt"), "test = \"true\"\nrisk = []\n"}
+	two := tk{"2", "B", files("b.txt"), "test = \"true\"\nrisk = []\n"}
+	withSpec := func(line string) string {
+		return strings.Replace(planText("feat", "demo", one, two), "**Spec:** `spec.md`", line, 1)
+	}
+	e := newEnv(t)
+	missing := e.write("missing.md", withSpec("**Spec:** `docs/none.md`"))
+	if _, err := e.start(missing, false, false); err == nil || !strings.Contains(err.Error(), "spec docs/none.md does not exist") {
+		t.Errorf("missing spec: %v", err)
+	}
+	e.write("docs/open.md", "# S\n\n## Open questions\n\n- Which port?\n")
+	open := e.write("open.md", withSpec("**Spec:** `docs/open.md`"))
+	if _, err := e.start(open, false, false); err == nil || !strings.Contains(err.Error(), "docs/open.md:5: open question") ||
+		!strings.Contains(err.Error(), "move them to ## Decisions, or remove the section") {
+		t.Errorf("open questions: %v", err)
+	}
+	none := e.write("none.md", withSpec(""))
+	if _, err := e.start(none, false, false); err == nil || !strings.Contains(err.Error(), "brainstorming") {
+		t.Errorf("no spec: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(e.root, ".spindle", "current")); err == nil {
+		t.Error("a refused start left a current run")
+	}
+	quick := e.write(".spindle/scratch/quick-feat-demo.md", strings.Replace(planText("feat", "demo", one), "**Spec:** `spec.md`\n", "", 1))
+	if _, err := e.start(quick, true, false); err != nil {
+		t.Errorf("quick with no spec: %v", err)
+	}
+}
+
+func TestPlanCheckSpec(t *testing.T) {
+	e := newEnv(t)
+	t.Chdir(e.root)
+	check := func(path string) (int, string) {
+		var out bytes.Buffer
+		code := PlanCommand().Run(context.Background(), []string{"check", path}, &out, &out)
+		return code, out.String()
+	}
+	one := tk{"1", "A", files("a.txt"), "test = \"true\"\nrisk = []\n"}
+	two := tk{"2", "B", files("b.txt"), "test = \"true\"\nrisk = []\n"}
+	e.write("docs/open.md", "## Open questions\n* q\n")
+	open := e.write("open.md", strings.Replace(planText("feat", "demo", one, two), "`spec.md`", "`docs/open.md`", 1))
+	if code, out := check(open); code != 3 || !strings.Contains(out, open+":4: docs/open.md:2: open question") {
+		t.Errorf("open questions: %d %q", code, out)
+	}
+	nospec := strings.Replace(planText("feat", "demo", one, two), "**Spec:** `spec.md`\n", "", 1)
+	plain := e.write("plain.md", nospec)
+	if code, out := check(plain); code != 3 || !strings.Contains(out, "brainstorming") {
+		t.Errorf("no spec: %d %q", code, out)
+	}
+	quick := e.write("quick.md", strings.Replace(planText("feat", "demo", one), "**Spec:** `spec.md`\n", "", 1))
+	if code, out := check(quick); code != 0 || out != "ok: 1 tasks, 1 leaves\n" {
+		t.Errorf("quick: %d %q", code, out)
+	}
+}
+
 func TestStartCommitsSpecAndPlan(t *testing.T) {
 	e := newEnv(t)
 	dir := "docs/spindle/2026-12-13-feat-demo"
@@ -651,7 +713,7 @@ func TestPlanCheck(t *testing.T) {
 		tk{"1", "A", files("a", "b", "c", "d"), "test = \"true\"\nrisk = []\n"},
 		tk{"2", "B", files("z"), "test = \"true\"\nrisk = []\n"}))
 	code, out := check(big)
-	if code != 3 || !strings.Contains(out, big+":10: task 1: files 4 > 3") {
+	if code != 3 || !strings.Contains(out, big+":11: task 1: files 4 > 3") {
 		t.Errorf("size: %d %q", code, out)
 	}
 	q := e.write("q.md", planText("feat", "demo", tk{"1", "A", files("a.txt"), "test = \"true\"\nproduces = [\"pkg.Thing\"]\nrisk = []\n"}))
@@ -664,7 +726,7 @@ func TestPlanCheck(t *testing.T) {
 	}
 	norisk := e.write("norisk.md", planText("feat", "demo", tk{"1", "A", files("a.txt"), "test = \"true\"\n"}, tk{"2", "B", files("b.txt"), "test = \"true\"\nrisk = [\"data-migration\"]\n"}))
 	code, out = check(norisk)
-	if code != 0 || !strings.Contains(out, norisk+":10: task 1: no risk key (write risk = [] for none)") ||
+	if code != 0 || !strings.Contains(out, norisk+":11: task 1: no risk key (write risk = [] for none)") ||
 		!strings.Contains(out, ": task 2: data-migration is derived; remove it") || !strings.Contains(out, "ok: 2 tasks, 2 leaves") {
 		t.Errorf("warnings: %d %q", code, out)
 	}

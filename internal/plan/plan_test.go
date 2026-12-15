@@ -282,3 +282,32 @@ func TestVagueSymbol(t *testing.T) {
 		}
 	}
 }
+
+func TestParseSpecPath(t *testing.T) {
+	cases := []struct {
+		name, preamble string
+		path           string
+		line           int
+	}{
+		{"pointer", "**Spec:** `docs/a/spec.md` (R1-R4)\n", "docs/a/spec.md", 3},
+		{"spaces", "**Spec:** ` docs/my spec.md `\n", "docs/my spec.md", 3},
+		{"none", "**Goal:** g\n", "", 0},
+		{"no backtick", "**Spec:** docs/a/spec.md\n", "", 3},
+		{"unclosed backtick", "**Spec:** `docs/a/spec.md\n", "", 3},
+		{"prose before path", "**Spec:** see `docs/a/spec.md`\n", "", 3},
+		{"not at line start", "See **Spec:** `docs/a/spec.md`\n", "", 0},
+		{"in a fence", "```\n**Spec:** `docs/a/spec.md`\n```\n", "", 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			src := "# P\n\n" + c.preamble + "\n```spindle-run\ntype = \"feat\"\nslug = \"demo\"\n```\n\n## Task 1: A\n\n**Spec:** `docs/task/spec.md`\n\n```spindle-task\nid = \"1\"\n```\n"
+			p, err := Parse("plan.md", []byte(src))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p.SpecPath != c.path || p.SpecLine != c.line {
+				t.Errorf("spec = (%q, %d), want (%q, %d)", p.SpecPath, p.SpecLine, c.path, c.line)
+			}
+		})
+	}
+}
