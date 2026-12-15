@@ -96,7 +96,7 @@ Review Focus: two steps that both report `F-1`; a re-review of the same step tha
 
 ```spindle-task
 id = "2.1"
-files = ["internal/graph/runfinal.go", "internal/graph/runfinish.go", "internal/graph/effects.go", "internal/graph/runfinal_test.go", "internal/graph/runfinish_test.go", "internal/graph/minors_test.go", "internal/ask/answer.go", "internal/ask/ask_test.go", "internal/engine/record.go", "internal/engine/record_minors_test.go", "internal/engine/multiwave_test.go", "internal/state/chart.go"]
+files = ["internal/graph/runfinal.go", "internal/graph/runfinish.go", "internal/graph/effects.go", "internal/graph/runfinal_test.go", "internal/graph/runfinish_test.go", "internal/graph/minors_test.go", "internal/ask/answer.go", "internal/ask/ask_test.go", "internal/engine/record.go", "internal/engine/record_minors_test.go", "internal/engine/multiwave_test.go", "internal/state/chart.go", "internal/graph/recover.go", "internal/graph/recover_test.go", "internal/graph/apply.go", "internal/engine/ask.go"]
 produces = ["state.Finding.Line"]
 consumes = []
 test = "PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph/ ./internal/ask/ ./internal/engine/"
