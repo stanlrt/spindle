@@ -28,6 +28,7 @@ import (
 	"github.com/stanlrt/spindle/internal/jobs"
 	"github.com/stanlrt/spindle/internal/metrics"
 	"github.com/stanlrt/spindle/internal/model"
+	"github.com/stanlrt/spindle/internal/plan"
 	"github.com/stanlrt/spindle/internal/stamp"
 	"github.com/stanlrt/spindle/internal/state"
 	"github.com/stanlrt/spindle/internal/status"
@@ -2627,5 +2628,115 @@ func TestDriftKeepsResultOfTaskThatGainedFiles(t *testing.T) {
 	}
 	if _, rs := e.rs(); rs.Steps["task-1/implement"] == nil || rs.Steps["task-1/implement"].State != "done" {
 		t.Errorf("the result of the grown task was not recorded: %+v", rs.Steps["task-1/implement"])
+	}
+}
+
+// parentFixReady starts parentPlan and drives it until parent-1/fix-1 is
+// ready after a failed parent check. task-2 (outside the parent) has written
+// c.txt and is not reviewed, so c.txt is uncommitted while the fix runs. It
+// drives its own leaves so that no writer still runs when the parent check
+// is due.
+func (e *env) parentFixReady() graph.Decision {
+	e.t.Helper()
+	e.startPlan(parentPlan()...)
+	d := e.next()
+	e.write("a.txt", "a\n")
+	e.agentDone(d, "task-1.1/implement", writerDone)
+	e.write("b.txt", "b\n")
+	e.agentDone(d, "task-1.2/implement", writerDone)
+	d = e.next()
+	e.write("c.txt", "outside, not yet reviewed\n")
+	e.agentDone(d, "task-2/implement", writerDone)
+	e.runCmd("task-1.1/code-check", "true")
+	e.runCmd("task-1.2/code-check", "true")
+	d = e.next()
+	e.agentDone(d, "task-1.1/review", reviewPass)
+	e.agentDone(d, "task-1.2/review", reviewPass)
+	e.next()
+	e.runCmd("parent-1/check", "exit 1")
+	return e.next()
+}
+
+// parentFixCommitted re-runs the parent check after the fix and returns the
+// parent commit record, which must be done.
+func (e *env) parentFixCommitted() *state.StepRecord {
+	e.t.Helper()
+	e.next()
+	e.runCmd("parent-1/check", "true")
+	e.next()
+	_, rs := e.rs()
+	r := rs.Steps["parent-1/commit"]
+	if r == nil || r.State != state.StepDone {
+		e.t.Fatalf("parent-1/commit not done: %+v", r)
+	}
+	return r
+}
+
+// R18, gap 93: a parent fix's changed files are committed by the parent
+// commit, also a file outside the parent's leaf files. The fixer's files are
+// the ones its report names: a file another writer changed in the fix window
+// stays out, and a file that an unfinished leaf outside the parent declares
+// stays for that leaf's commit.
+func TestParentFixCommitsFixerFiles(t *testing.T) {
+	e := newEnv(t)
+	d := e.parentFixReady()
+	e.write("a.txt", "a fixed\n")
+	e.write("pin_test.txt", "clock pin\n")
+	e.write("c.txt", "outside, touched by the fixer too\n")
+	// Another writer's undeclared edit lands in the same window.
+	e.write("stray.txt", "another writer, in progress\n")
+	e.agentDone(d, "parent-1/fix-1", "status = \"done\"\nfiles_changed = [\"a.txt\", \"./pin_test.txt\", \"c.txt\"]\ntests = \"go test\"\n")
+	e.parentFixCommitted()
+	if got := e.lastSubject(); !strings.Contains(got, "parent 1 fix") {
+		t.Fatalf("last commit %q, want the parent fix commit", got)
+	}
+	if got := e.git("show", "--name-only", "--format=", "HEAD"); got != "a.txt\npin_test.txt" {
+		t.Errorf("parent fix commit holds %q, want a.txt and pin_test.txt", got)
+	}
+	for _, rel := range []string{"a.txt", "pin_test.txt"} {
+		if !e.planClean(rel) {
+			t.Errorf("%s left uncommitted after the parent fix: %s", rel, e.git("status", "--porcelain"))
+		}
+	}
+	if e.planClean("c.txt") {
+		t.Errorf("c.txt of the unreviewed task 2 was committed by the parent fix")
+	}
+	if e.planClean("stray.txt") {
+		t.Errorf("stray.txt of a concurrent writer was swept into the parent fix commit")
+	}
+}
+
+// R18: a parent fix that changed no file makes no commit; the parent commit
+// step still ends.
+func TestParentFixNoChangeNoCommit(t *testing.T) {
+	e := newEnv(t)
+	d := e.parentFixReady()
+	head := e.git("rev-parse", "HEAD")
+	e.agentDone(d, "parent-1/fix-1", "status = \"done\"\nfiles_changed = []\ntests = \"go test\"\n")
+	e.parentFixCommitted()
+	if got := e.git("rev-parse", "HEAD"); got != head {
+		t.Errorf("a parent fix that changed nothing made commit %q", e.lastSubject())
+	}
+}
+
+// R18: a fix record with no saved trees, or no report, scopes the parent
+// commit to the leaf files alone.
+func TestParentFixFilesWithoutTrees(t *testing.T) {
+	pl := &plan.Plan{Order: []model.TaskID{"1", "1.1", "2"}, Tasks: map[model.TaskID]*plan.Task{
+		"1":   {ID: "1", Children: []model.TaskID{"1.1"}},
+		"1.1": {ID: "1.1", Parent: "1", Files: []string{"src/a.go"}},
+		"2":   {ID: "2", Files: []string{"src/c.go"}},
+	}}
+	p := &pass{plan: pl, rs: &state.RunState{}}
+	for _, fix := range []*state.StepRecord{
+		{Report: "/nonexistent/report.md"},
+		{BaseTree: "base", Report: "/nonexistent/report.md"},
+		{BaseTree: "base", Tree: "tree"},
+		{BaseTree: "base", Tree: "tree", Report: "/nonexistent/report.md"},
+	} {
+		got, err := p.parentFixFiles(pl.Tasks["1"], fix)
+		if err != nil || !slices.Equal(got, []string{"src/a.go"}) {
+			t.Errorf("fix %+v: files %v, %v; want the leaf files", fix, got, err)
+		}
 	}
 }

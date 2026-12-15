@@ -14,6 +14,7 @@ import (
 	"github.com/stanlrt/spindle/internal/cli"
 	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/graph"
+	"github.com/stanlrt/spindle/internal/jobs"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/runbind"
 	"github.com/stanlrt/spindle/internal/state"
@@ -66,7 +67,8 @@ var agentStopStdin io.Reader = os.Stdin
 
 // decide runs f and prints its decision: JSON with asJSON, else text.
 // With exitReady it returns 2 while a step is ready or check blocks an
-// undispatched step (F47), and 0 with no run.
+// undispatched step (F47), or while the run is idle with no wait armed
+// (R14), and 0 with no run.
 func decide(ctx context.Context, name string, asJSON bool, stdout, stderr io.Writer, f func(context.Context, string, Options) (graph.Decision, error), exitReady bool, text func(root string, w io.Writer, d graph.Decision)) int {
 	root, err := cwdRoot()
 	if err != nil {
@@ -93,7 +95,67 @@ func decide(ctx context.Context, name string, asJSON bool, stdout, stderr io.Wri
 	if exitReady && (len(d.Ready) > 0 || len(d.Undispatched) > 0) {
 		return 2
 	}
+	if exitReady && idle(root, d) {
+		w := stdout
+		if asJSON {
+			w = stderr
+		}
+		fmt.Fprintln(w, idleLine)
+		return 2
+	}
 	return 0
+}
+
+// idleLine is what check prints when it refuses an idle turn end (R14).
+// hooks/run-hook matches "no spindle wait is armed" in it to leave out its
+// steps-are-ready lead line; keep that phrase.
+const idleLine = "no step is ready, no agent step runs and no spindle wait is armed: start spindle wait in the background, then end the turn"
+
+// idle reports the idle guard of check (R14, gaps 88b and 100): the run is
+// active, nothing is ready (the caller checked), no agent step runs, no wake
+// wait is armed, and the open work is not only human steps. Open work is a
+// running record or an alive job; a running human step alone lets the turn
+// end, so a print-mode session can end and take the answer on resume. It
+// only reads: a state or job list that cannot be read reads as not idle.
+func idle(root string, d graph.Decision) bool {
+	if d.Done {
+		return false
+	}
+	store, err := state.Active(root)
+	if err != nil {
+		return false
+	}
+	rs, err := store.Load()
+	if err != nil || rs.Finished != nil {
+		return false
+	}
+	human, work := false, false
+	for key, r := range rs.Steps {
+		if state.Archived(key) || r.State != state.StepRunning {
+			continue
+		}
+		switch {
+		case r.Kind == model.StepKindAgent:
+			return false
+		case r.Kind == model.StepKindHuman || graph.IsHumanStep(key):
+			human = true
+		default:
+			work = true
+		}
+	}
+	all, err := jobs.List(store.JobsDir())
+	if err != nil {
+		return false
+	}
+	for _, j := range all {
+		if jobs.Alive(j) {
+			work = true
+		}
+	}
+	if human && !work {
+		return false
+	}
+	return !waitArmed(store.Dir)
 }
 
 // nextFormat is the NextFormat of the repo's harness; the defaults when the
@@ -134,12 +196,13 @@ func NextCommand() cli.Command {
 	}}
 }
 
-// CheckCommand is `spindle check`: exit 2 with the ready steps or an issued
-// step no agent started (the dispatch block, F47), else 0. It writes only
+// CheckCommand is `spindle check`: exit 2 with the ready steps, an issued
+// step no agent started (the dispatch block, F47), or an idle run with no
+// spindle wait armed (R14), else 0. It writes only
 // the .blocks counter of a step it blocks (S17.8).
 // `spindle check --agent-stop` is the agent-stop guard (AgentStopMain).
 func CheckCommand() cli.Command {
-	return cli.Command{Name: "check", Summary: "stop hook: exit 2 while a step is ready or undispatched (writes only block counters)", Run: func(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	return cli.Command{Name: "check", Summary: "stop hook: exit 2 while a step is ready or undispatched, or the run idles with no wait armed (writes only block counters)", Run: func(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fs := flag.NewFlagSet("check", flag.ContinueOnError)
 		fs.SetOutput(stderr)
 		asJSON := fs.Bool("json", false, "print JSON")
