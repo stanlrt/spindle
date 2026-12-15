@@ -120,7 +120,7 @@ Review Focus: a check whose scope is a parent directory of the writer's file; a 
 
 ```spindle-task
 id = "2.2"
-files = ["internal/graph/itememit.go", "internal/graph/itemcheck.go", "internal/graph/events.go", "internal/graph/admitw.go", "internal/graph/runplan.go", "internal/graph/events_test.go", "internal/graph/runplan_test.go", "internal/graph/schedule_test.go", "internal/plan/validate.go", "internal/plan/plan.go", "internal/plan/plan_test.go", "internal/engine/chart.go"]
+files = ["internal/graph/itememit.go", "internal/graph/itemcheck.go", "internal/graph/events.go", "internal/graph/admitw.go", "internal/graph/runplan.go", "internal/graph/events_test.go", "internal/graph/runplan_test.go", "internal/graph/schedule_test.go", "internal/plan/validate.go", "internal/plan/plan.go", "internal/plan/plan_test.go", "internal/engine/chart.go", "internal/graph/churn_check_test.go", "internal/engine/brief_run_test.go", "internal/engine/churn_engine_test.go", "internal/engine/churn_stale_test.go", "internal/engine/dispatch_wire_test.go", "internal/engine/pass_gaps_test.go"]
 produces = ["plan.Limits.Finished"]
 consumes = []
 test = "PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/graph/ ./internal/plan/ ./internal/engine/"
