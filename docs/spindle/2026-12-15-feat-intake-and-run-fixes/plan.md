@@ -170,7 +170,7 @@ Review Focus: a final fix brief with zero open findings; a finding with no file 
 
 ```spindle-task
 id = "3.2"
-files = ["internal/engine/record.go", "internal/engine/brief.go", "internal/engine/brief_test.go", "internal/engine/brief_run_test.go", "internal/engine/final_inputs_test.go", "internal/engine/dispatch.go", "internal/engine/dispatch_test.go", "internal/review/brief.go", "internal/review/brief_test.go", "internal/review/package.go", "internal/review/package_test.go"]
+files = ["internal/engine/record.go", "internal/engine/brief.go", "internal/engine/brief_test.go", "internal/engine/brief_run_test.go", "internal/engine/final_inputs_test.go", "internal/engine/dispatch.go", "internal/engine/dispatch_test.go", "internal/review/brief.go", "internal/review/brief_test.go", "internal/review/package.go", "internal/review/package_test.go", "internal/engine/done_chart_test.go"]
 produces = []
 consumes = ["shellcheck.RewriteFlock", "state.Finding.Line", "plan.Plan.SpecPath"]
 test = "PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine/ ./internal/review/"
