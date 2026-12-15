@@ -25,12 +25,14 @@ func wireCheckCmd(t *testing.T, e *env) (int, string) {
 
 // wireTwoWriters is startTwoWriters on the real clock: spindle check runs
 // with the wall clock, so a fixed test clock would make it chase the steps.
+// Each task's file sits in its own directory, so task-2's running writer
+// does not hold task-1's code check (R15).
 func wireTwoWriters(t *testing.T) *env {
 	t.Helper()
 	RegisterDispatchHarness(testDispatchHarness)
 	e := newEnv(t)
 	e.realClock(0)
-	e.startPlan(tk{"1", "A", files("a.txt"), "test = \"true\"\nrisk = []\n"}, tk{"2", "B", files("b.txt"), "test = \"true\"\nrisk = []\n"})
+	e.startPlan(tk{"1", "A", files("a/a.txt"), "test = \"true\"\nrisk = []\n"}, tk{"2", "B", files("b/b.txt"), "test = \"true\"\nrisk = []\n"})
 	e.next()
 	return e
 }
@@ -52,7 +54,7 @@ func TestDispatchWireCheckExits2(t *testing.T) {
 	}
 	// A ready step and an undispatched one: the dispatch line prints before
 	// `run spindle next`, and no step id prints there.
-	e.write("a.txt", "alpha\n")
+	e.write("a/a.txt", "alpha\n")
 	st, _ := e.rs()
 	e.reportFor(model.Step{Report: st.ReportPath("task-1/implement", 1)}, writerDone)
 	e.mustDone("task-1/implement", "", DoneOpts{})

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/graph"
 	"github.com/stanlrt/spindle/internal/model"
 )
@@ -66,6 +67,32 @@ func TestWriteNextNoAgentTypeWhenEmpty(t *testing.T) {
 	}
 	if !strings.Contains(got, "done: spindle done task-1/implement --agent-id <id> --tokens <n>\n") {
 		t.Errorf("done flags missing:\n%s", got)
+	}
+}
+
+// R13: when the harness's agent-stop hook records the tokens, the done line
+// has no --tokens.
+func TestWriteNextStopTokensDropsTokensFlag(t *testing.T) {
+	d := graph.Decision{Ready: []graph.Action{{Step: implementStep()}}}
+	got := nextText(d, NextFormat{StopTokens: true})
+	if !strings.Contains(got, "done: spindle done task-1/implement --agent-id <id>\n") || strings.Contains(got, "--tokens") {
+		t.Errorf("done line with StopTokens:\n%s", got)
+	}
+}
+
+func TestNextFormatStopTokens(t *testing.T) {
+	e := newEnv(t)
+	cfg, _, err := config.Load(e.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withStopHarness(t, cfg.Harness, testStopDecoder)
+	if f := nextFormat(e.root); !f.StopTokens {
+		t.Errorf("nextFormat with the %s stop decoder = %+v, want StopTokens", cfg.Harness, f)
+	}
+	withStopHarness(t, cfg.Harness+"-other", testStopDecoder)
+	if f := nextFormat(e.root); f.StopTokens {
+		t.Errorf("nextFormat with another harness's stop decoder = %+v, want no StopTokens", f)
 	}
 }
 
@@ -272,5 +299,18 @@ wake: start spindle wait in the background, then end the turn
 `
 	if got != want {
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// A WAIT section whose every wait is a human step tells the controller to end
+// the turn: no spindle wait is armed for an answer that arrives on resume.
+func TestNextWakeLineHumanOnly(t *testing.T) {
+	human := nextText(graph.Decision{Waiting: []string{"human/plan-errors: waiting for answer"}}, NextFormat{})
+	if !strings.Contains(human, "wake: "+humanWakeLine+"\n") || strings.Contains(human, "start spindle wait") {
+		t.Errorf("human-only wait: wake line wrong:\n%s", human)
+	}
+	mixed := nextText(graph.Decision{Waiting: []string{"human/plan-errors: waiting for answer", "task-1/code-check: job j1 running"}}, NextFormat{})
+	if !strings.Contains(mixed, "wake: "+wakeLine+"\n") {
+		t.Errorf("mixed wait: wake line wrong:\n%s", mixed)
 	}
 }

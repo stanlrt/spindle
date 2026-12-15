@@ -163,8 +163,14 @@ func TestItemChartAnswered(t *testing.T) {
 	if c.it.Phase != string(PhaseNeedsHuman) || len(c.events) != 0 {
 		t.Errorf("not answered: phase %q events %v", c.it.Phase, c.events)
 	}
+	// A consulting leaf whose human answer emits the writer after a cap hit
+	// moves on that answer, as guidance does.
+	c = fireItem(PhaseConsulting, EvAnswered, itemFacts{Answered: true})
+	if c.it.Phase != string(PhaseImplementing) || len(c.events) != 0 {
+		t.Errorf("consulting answered: phase %q events %v", c.it.Phase, c.events)
+	}
 	for _, p := range ItemPhases() {
-		if p == PhaseNeedsHuman {
+		if p == PhaseNeedsHuman || p == PhaseConsulting {
 			continue
 		}
 		if !slices.Contains(ItemChart.Ignored[string(p)], EvAnswered) {

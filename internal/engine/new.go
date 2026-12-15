@@ -22,6 +22,7 @@ import (
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/plan"
 	"github.com/stanlrt/spindle/internal/runbind"
+	"github.com/stanlrt/spindle/internal/shellcheck"
 	"github.com/stanlrt/spindle/internal/sizecheck"
 	"github.com/stanlrt/spindle/internal/state"
 	"github.com/stanlrt/spindle/internal/workspace"
@@ -242,27 +243,30 @@ func usedByRun(root, plan string) bool {
 // PlanCommand is `spindle plan <subcommand>`; its only subcommand is check.
 func PlanCommand() cli.Command {
 	check := PlanCheckCommand()
-	return cli.Command{Name: "plan", Summary: "plan tools: plan check <plan.md>",
+	return cli.Command{Name: "plan", Summary: "plan tools: plan check [--quick] <plan.md>",
 		Run: func(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			if len(args) == 0 || args[0] != check.Name {
-				fmt.Fprintln(stderr, "usage: spindle plan check <plan.md>")
+				fmt.Fprintln(stderr, "usage: spindle plan check [--quick] <plan.md>")
 				return 2
 			}
 			return check.Run(ctx, args[1:], stdout, stderr)
 		}}
 }
 
-// PlanCheckCommand is `spindle plan check <plan.md>`.
+// PlanCheckCommand is `spindle plan check [--quick] <plan.md>`.
 func PlanCheckCommand() cli.Command {
 	return cli.Command{Name: "check", Summary: "parse and validate a plan", Run: planCheckMain}
 }
 
 func planCheckMain(_ context.Context, args []string, stdout, stderr io.Writer) int {
-	if len(args) != 1 {
-		fmt.Fprintln(stderr, "usage: spindle plan check <plan.md>")
+	fs := flag.NewFlagSet("check", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	quick := fs.Bool("quick", false, "check a one-task quick plan, which needs no spec (as spindle start --quick)")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "usage: spindle plan check [--quick] <plan.md>")
 		return 2
 	}
-	path := args[0]
+	path := fs.Arg(0)
 	root, err := repoRoot()
 	if err != nil {
 		root, _ = os.Getwd()
@@ -281,7 +285,7 @@ func planCheckMain(_ context.Context, args []string, stdout, stderr io.Writer) i
 	say := func(line int, format string, a ...any) {
 		fmt.Fprintf(stdout, "%s:%d: %s\n", path, line, fmt.Sprintf(format, a...))
 	}
-	for _, e := range pl.Validate(cfg.PlanLimits()) {
+	for _, e := range planProblems(pl, cfg.PlanLimits()) {
 		line := 1
 		var pr *plan.Problem
 		if errors.As(e, &pr) && len(pr.Tasks) > 0 {
@@ -290,6 +294,15 @@ func planCheckMain(_ context.Context, args []string, stdout, stderr io.Writer) i
 			}
 		}
 		say(line, "%s", e.Error())
+		problems++
+	}
+	if *quick && len(pl.Tasks) != 1 {
+		say(1, "quick mode needs a one-task plan; this plan has %d tasks", len(pl.Tasks))
+		problems++
+	}
+	// CheckSpec's messages carry their own file and line, so they print as is.
+	for _, e := range plan.CheckSpec(root, pl, *quick) {
+		fmt.Fprintln(stdout, e.Error())
 		problems++
 	}
 	for _, id := range pl.Leaves() {
@@ -334,4 +347,36 @@ func cwdRootOf(dir string) (string, error) {
 		return "", err
 	}
 	return repo.Root, nil
+}
+
+// commandProblems refuses the plan command fields the run line cannot run
+// as the plan means them (R12): a test or integration_test with a pipe, since
+// a pipe's status is its last stage's, and one that runs flock anywhere but
+// as a leading `flock <abs path>`, which spindle run --exclusive replaces.
+// Each problem names its task, so plan check and start print its line.
+func commandProblems(pl *plan.Plan) []error {
+	var errs []error
+	for _, id := range pl.Order {
+		t := pl.Tasks[id]
+		for _, f := range []struct{ field, cmd string }{{"test", t.Test}, {"integration_test", t.IntegrationTest}} {
+			if msg := commandProblem(f.field, f.cmd); msg != "" {
+				errs = append(errs, &plan.Problem{Tasks: []model.TaskID{id}, Msg: fmt.Sprintf("task %s: %s", id, msg)})
+			}
+		}
+	}
+	return errs
+}
+
+// commandProblem is the problem with one plan command, "" when it is fine.
+func commandProblem(field, cmd string) string {
+	if cmd == "" {
+		return ""
+	}
+	if piped, err := shellcheck.HasPipe(cmd); err == nil && piped {
+		return field + " pipes its output: a pipeline exits with its last stage's status, so a failing command can pass. Remove the pipe; spindle logs shows the output"
+	}
+	if ok, err := shellcheck.FlockAllowed(cmd); err == nil && !ok {
+		return field + " runs flock outside a leading `flock <abs path>`: start the command with flock and an absolute lock path, or drop flock, since spindle run --exclusive takes the lock"
+	}
+	return ""
 }

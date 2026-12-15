@@ -143,6 +143,10 @@ const (
 // DefaultMaxWriters is the writer cap when no layer sets machine.max_writers.
 const DefaultMaxWriters = 2
 
+// DefaultMinFreeDiskMB is the free-disk floor in MiB when the user file does
+// not set machine.min_free_disk_mb.
+const DefaultMinFreeDiskMB = 2048
+
 // WritersCap returns the writer cap: machine.max_writers when a layer sets
 // it, else DefaultMaxWriters. A nil Config gives the default.
 func (c *Config) WritersCap() int {
@@ -157,6 +161,11 @@ func (c *Config) WritersCap() int {
 type Machine struct {
 	MinFreeMB      *int     `toml:"min_free_mb"`
 	MaxCPUPressure *float64 `toml:"max_cpu_pressure"`
+	// MinFreeDiskMB is the free-disk floor in MiB that `spindle run` checks
+	// on the file system of a job's working directory. Only the built-in and
+	// user layers may set it; it must be positive. Unset means
+	// DefaultMinFreeDiskMB.
+	MinFreeDiskMB *int `toml:"min_free_disk_mb"`
 	// MaxWriters caps how many writers run at once. Only the built-in and user
 	// layers may set it; it must be positive.
 	MaxWriters *int `toml:"max_writers"`

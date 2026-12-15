@@ -25,12 +25,22 @@ func writerOn(in *Input, sid string, role model.Role, live bool, files ...string
 	return r
 }
 
+// parentOffRoot moves the parent input's leaves into directory p and its
+// integration test to ./p/..., so the parent's scope (checkScope) is p alone:
+// a root file is in the scope of the whole tree, and a writer in q is out of
+// scope.
+func parentOffRoot(in *Input) {
+	in.Plan.Tasks["0"].IntegrationTest = "go test ./p/..."
+	in.Plan.Tasks["1"].Files = []string{"p/a.go"}
+	in.Plan.Tasks["2"].Files = []string{"p/b.go"}
+}
+
 // TestParentCheckWaitsForWriters: a parent check is not issued while a
 // running writer has a file in the parent's scope; it prints a wait line
-// naming the writer step and the shared file, and the check is issued on the
+// naming the writer step and the file in scope, and the check is issued on the
 // first pass after the writer ends (R1).
 func TestParentCheckWaitsForWriters(t *testing.T) {
-	const held = "parent-0: check waits for task-3/implement (shared file a.go)"
+	const held = "parent-0: check waits for task-3/implement (file a.go in scope)"
 	tests := []struct {
 		name      string
 		phase     string
@@ -44,14 +54,15 @@ func TestParentCheckWaitsForWriters(t *testing.T) {
 		{name: "running fixer's scope beats its task files", phase: ParentChecking, mutate: func(in *Input) {
 			r := writerOn(in, "task-3/fix-1", model.RoleFixer, true, "c.go")
 			r.Scope = []string{glob.LiteralPathspec("b.go")}
-		}, wait: "parent-0: check waits for task-3/fix-1 (shared file b.go)"},
+		}, wait: "parent-0: check waits for task-3/fix-1 (file b.go in scope)"},
 		{name: "writer scope stored lit-ed, as the engine records it, holds the check", phase: ParentChecking, mutate: func(in *Input) {
 			r := writerOn(in, "task-3/implement", model.RoleImplementer, true, "c.go")
 			r.Scope = []string{glob.LiteralPathspec("a.go")}
 		}, wait: held},
 		{name: "lit-ed scope without the parent's file does not hold", phase: ParentChecking, mutate: func(in *Input) {
-			r := writerOn(in, "task-3/implement", model.RoleImplementer, true, "a.go")
-			r.Scope = []string{glob.LiteralPathspec("c.go")}
+			parentOffRoot(in)
+			r := writerOn(in, "task-3/implement", model.RoleImplementer, true, "p/a.go")
+			r.Scope = []string{glob.LiteralPathspec("q/c.go")}
 		}, wantCheck: true},
 		{name: "running check holds no wait and is shown as before", phase: ParentChecking, mutate: func(in *Input) {
 			writerOn(in, "task-3/implement", model.RoleImplementer, true, "a.go")
@@ -61,7 +72,8 @@ func TestParentCheckWaitsForWriters(t *testing.T) {
 			writerOn(in, "task-3/implement", model.RoleImplementer, false, "a.go")
 		}, wantCheck: true},
 		{name: "running writer with no file in scope does not hold", phase: ParentChecking, mutate: func(in *Input) {
-			writerOn(in, "task-3/implement", model.RoleImplementer, true, "c.go")
+			parentOffRoot(in)
+			writerOn(in, "task-3/implement", model.RoleImplementer, true, "q/c.go")
 		}, wantCheck: true},
 		{name: "running non-writer agent does not hold", phase: ParentChecking, mutate: func(in *Input) {
 			r := writerOn(in, "task-3/implement", model.RoleImplementer, false, "a.go")

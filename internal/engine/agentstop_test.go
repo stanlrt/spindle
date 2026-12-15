@@ -14,6 +14,7 @@ import (
 
 	"github.com/stanlrt/spindle/internal/flock"
 	"github.com/stanlrt/spindle/internal/jobs"
+	"github.com/stanlrt/spindle/internal/metrics"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/state"
 )
@@ -36,11 +37,21 @@ func testStopDecoder(payload []byte) (string, string, state.StepFacts, []string,
 	return in.Step, in.Agent, state.StepFacts{InputTokens: &in1, OutputTokens: &out}, in.Background, true
 }
 
+// testHarness is the harness name the test decoder registers under.
+const testHarness = "test-harness"
+
 func withStopDecoder(t *testing.T, d StopDecoder) {
 	t.Helper()
-	old := currentStopDecoder()
-	RegisterStopDecoder(d)
-	t.Cleanup(func() { RegisterStopDecoder(old) })
+	withStopHarness(t, testHarness, d)
+}
+
+// withStopHarness registers d as the stop decoder of harness name and
+// restores the previous registration when t ends.
+func withStopHarness(t *testing.T, name string, d StopDecoder) {
+	t.Helper()
+	oldName, old := currentStopHarness()
+	RegisterStopDecoder(name, d)
+	t.Cleanup(func() { RegisterStopDecoder(oldName, old) })
 }
 
 type stopResult struct {
@@ -280,7 +291,7 @@ func TestAgentStopNotesOnlyWhenMarking(t *testing.T) {
 func TestAgentStopFailsOpen(t *testing.T) {
 	t.Run("no decoder", func(t *testing.T) {
 		e := stopEnv(t)
-		RegisterStopDecoder(nil)
+		RegisterStopDecoder(testHarness, nil)
 		if r := agentStop(stopPayload{Step: stopStep}); r.code != 0 {
 			t.Errorf("no decoder = %+v", r)
 		}
@@ -480,4 +491,118 @@ func TestDecodeStop(t *testing.T) {
 	if !ok || step != "task-1/implement" || agent != "a1" || f.InputTokens == nil || *f.InputTokens != 100 || len(bg) != 1 || bg[0] != "b" {
 		t.Fatalf("DecodeStop = %q %q %+v %v %v", step, agent, f, bg, ok)
 	}
+}
+
+func TestStopHarnessRegistered(t *testing.T) {
+	withStopDecoder(t, testStopDecoder)
+	if !StopHarnessRegistered(testHarness) {
+		t.Errorf("%s not registered", testHarness)
+	}
+	for _, name := range []string{"other", ""} {
+		if StopHarnessRegistered(name) {
+			t.Errorf("harness %q registered", name)
+		}
+	}
+	RegisterStopDecoder(testHarness, nil)
+	if StopHarnessRegistered(testHarness) {
+		t.Error("harness registered with a nil decoder")
+	}
+}
+
+// stopMetric returns the metrics entry of stopStep.
+func (e *env) stopMetric() metrics.Entry {
+	e.t.Helper()
+	entries, _, err := metrics.ReadAll(e.root)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	for _, en := range entries {
+		if en.Step == stopStep {
+			return en
+		}
+	}
+	e.t.Fatalf("no metrics entry for %s in %+v", stopStep, entries)
+	return metrics.Entry{}
+}
+
+// R13: the tokens the agent-stop hook records reach the step's record and
+// its metrics entry when spindle done gives no token flags.
+func TestAgentStopTokensReachMetrics(t *testing.T) {
+	e := stopEnv(t)
+	e.stopReport(goodReport)
+	if r := agentStop(stopPayload{Step: stopStep, Agent: "a1"}); r.code != 0 {
+		t.Fatalf("stop = %+v", r)
+	}
+	e.mustDone(stopStep, "", DoneOpts{})
+	_, rs := e.rs()
+	if rec := rs.Steps[stopStep]; rec.InputTokens == nil || *rec.InputTokens != 100 || rec.OutputTokens == nil || *rec.OutputTokens != 20 || rec.AgentID != "a1" {
+		t.Fatalf("record = %+v", rec)
+	}
+	en := e.stopMetric()
+	if en.InputTokens == nil || *en.InputTokens != 100 || en.OutputTokens == nil || *en.OutputTokens != 20 ||
+		en.TotalTokens == nil || *en.TotalTokens != 120 || en.Unmeasured {
+		t.Fatalf("metrics entry = %+v", en)
+	}
+}
+
+// With no facts (a harness that records no tokens), done without flags
+// writes null token fields and no error.
+func TestAgentStopNoFactsLeavesMetricsNull(t *testing.T) {
+	e := stopEnv(t)
+	e.stopReport(goodReport)
+	e.mustDone(stopStep, "", DoneOpts{})
+	en := e.stopMetric()
+	if en.InputTokens != nil || en.OutputTokens != nil || en.TotalTokens != nil || !en.Unmeasured {
+		t.Fatalf("metrics entry = %+v, want null tokens and unmeasured", en)
+	}
+}
+
+// A token flag that differs from the recorded fact is refused; the same
+// value is accepted.
+func TestAgentStopFactsFlagMismatch(t *testing.T) {
+	e := stopEnv(t)
+	e.stopReport(goodReport)
+	if r := agentStop(stopPayload{Step: stopStep, Agent: "a1"}); r.code != 0 {
+		t.Fatalf("stop = %+v", r)
+	}
+	bad := 99
+	err := e.done(stopStep, "", DoneOpts{InputTokens: &bad})
+	if err == nil || !strings.Contains(err.Error(), "--input-tokens 99 does not match the observed 100") {
+		t.Fatalf("mismatch err = %v", err)
+	}
+	same := 100
+	e.mustDone(stopStep, "", DoneOpts{InputTokens: &same})
+	if en := e.stopMetric(); en.InputTokens == nil || *en.InputTokens != 100 || en.OutputTokens == nil || *en.OutputTokens != 20 {
+		t.Fatalf("metrics entry = %+v", en)
+	}
+}
+
+// A malformed facts file refuses done with the file's path, and no metrics
+// entry is written; nothing panics.
+func TestAgentStopMalformedFacts(t *testing.T) {
+	e := stopEnv(t)
+	e.stopReport(goodReport)
+	st, _ := e.rs()
+	if err := os.MkdirAll(filepath.Dir(st.FactsPath(stopStep)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(st.FactsPath(stopStep), []byte("{not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.done(stopStep, "", DoneOpts{}); err != nil {
+		t.Fatalf("malformed facts refused done: %v", err)
+	}
+	if !e.hasLedger("note", st.FactsPath(stopStep)) {
+		t.Errorf("no ledger note names the malformed facts file %s", st.FactsPath(stopStep))
+	}
+	entries, _, _ := metrics.ReadAll(e.root)
+	for _, en := range entries {
+		if en.Step == stopStep {
+			if en.TotalTokens != nil || en.InputTokens != nil || en.OutputTokens != nil {
+				t.Errorf("tokens recorded from malformed facts: %+v", en)
+			}
+			return
+		}
+	}
+	t.Fatalf("no metrics entry for %s after done", stopStep)
 }

@@ -44,6 +44,72 @@ type PackageOptions struct {
 	// those of Base..HEAD and the diff HEAD..Head (the uncommitted
 	// working-tree edits) follows them. Unset: one tree diff Base..Head.
 	FirstParent bool
+	// ShowState replaces the fixed no-commit header line with the real
+	// state of Head: committed when Head is a commit or HEAD's tree, else
+	// uncommitted working-tree edits on top of HEAD (R9).
+	ShowState bool
+	// Delta marks a final re-review after a fix wave: the header says the
+	// package holds the fix-wave delta, not the full branch (R9).
+	Delta bool
+}
+
+// baseCommitEnv pins the identity and dates of the commit BaseCommit writes,
+// so the same tree and parent give the same commit id and no git identity
+// needs to be configured.
+var baseCommitEnv = []string{
+	"GIT_AUTHOR_NAME=spindle", "GIT_AUTHOR_EMAIL=spindle@localhost", "GIT_AUTHOR_DATE=@0 +0000",
+	"GIT_COMMITTER_NAME=spindle", "GIT_COMMITTER_EMAIL=spindle@localhost", "GIT_COMMITTER_DATE=@0 +0000",
+}
+
+// BaseCommit returns a commit id for the review base ref: ref's own commit
+// when it names one, else a new commit of ref's tree whose parent is HEAD
+// (none when the repository has no commit), so `git log` and `git merge-base`
+// work on the base (R9). The commit is an object only: no ref or index
+// changes.
+func BaseCommit(ctx context.Context, r *gitx.Repo, ref string) (string, error) {
+	if c, err := r.Git(ctx, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil {
+		return strings.TrimSpace(c), nil
+	}
+	tree, err := r.Git(ctx, "rev-parse", "--verify", "--quiet", ref+"^{tree}")
+	if err != nil {
+		return "", fmt.Errorf("review: base %s is not a tree: %w", ref, err)
+	}
+	args := []string{"commit-tree", strings.TrimSpace(tree), "-m", "spindle review base"}
+	if head, err := r.Git(ctx, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); err == nil {
+		args = append(args, "-p", strings.TrimSpace(head))
+	}
+	out, err := r.Run(ctx, baseCommitEnv, args...)
+	if err != nil {
+		return "", fmt.Errorf("review: commit base tree %s: %w", ref, err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// changeState is the header line that says whether the changes up to head
+// are committed: head is a commit or HEAD's tree, or else it holds
+// working-tree edits on top of HEAD.
+func changeState(ctx context.Context, r *gitx.Repo, head string) (string, error) {
+	if _, err := r.Git(ctx, "rev-parse", "--verify", "--quiet", head+"^{commit}"); err == nil {
+		return "# Changes: committed (the head is a commit)\n", nil
+	}
+	headCommit, err := r.Git(ctx, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+	if err != nil {
+		return "# Changes: uncommitted (the repository has no commit yet)\n", nil
+	}
+	short := strings.TrimSpace(headCommit)
+	short = short[:min(len(short), 7)]
+	headTree, err := r.Git(ctx, "rev-parse", "--verify", "--quiet", "HEAD^{tree}")
+	if err != nil {
+		return "", fmt.Errorf("review: HEAD tree: %w", err)
+	}
+	tree, err := r.Git(ctx, "rev-parse", "--verify", "--quiet", head+"^{tree}")
+	if err != nil {
+		return "", fmt.Errorf("review: head tree: %w", err)
+	}
+	if strings.TrimSpace(tree) == strings.TrimSpace(headTree) {
+		return "# Changes: committed (the head tree is HEAD " + short + ")\n", nil
+	}
+	return "# Changes: uncommitted (the head tree holds working-tree edits on top of HEAD " + short + ")\n", nil
 }
 
 // gitDiffArgs pins the output format of every diff call: no colour, no
@@ -117,10 +183,20 @@ func buildPackage(ctx context.Context, r *gitx.Repo, o PackageOptions) (builtPac
 	if len(o.Paths) > 0 {
 		fmt.Fprintf(&b, "# Scoped to: %s\n", strings.Join(o.Paths, " "))
 	}
+	if o.Delta {
+		b.WriteString("# Scope: fix-wave delta (only the edits of the fix waves since the last review, not the full branch)\n")
+	}
 	if o.FirstParent {
 		b.WriteString("# First-parent commits only: each merge commit shows its --remerge-diff (the conflict resolution only)\n")
-	} else {
+	} else if !o.ShowState {
 		b.WriteString("# (no-commit model: changes are uncommitted in the working tree)\n")
+	}
+	if o.ShowState {
+		line, err := changeState(ctx, r, o.Head)
+		if err != nil {
+			return builtPackage{}, err
+		}
+		b.WriteString(line)
 	}
 	fmt.Fprintf(&b, "# Context: each hunk shows its whole enclosing function (cap: %d lines per file)\n", o.Cap)
 	if len(capped) > 0 {

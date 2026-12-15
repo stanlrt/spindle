@@ -43,7 +43,7 @@ A tag whose test is met but is missing from the list is a finding. A tag whose t
 ## Statuses
 
 - `pass`: no findings. A result with only minor findings uses `fixed`.
-- `fixed`: you found evidence-backed plan fixes. Write the full fixed plan to `plan.proposed.md` in the step dir, the proposed-plan path the brief names. Run `spindle plan check <that path>` until it prints `ok`. Then report `fixed`. Never edit the live plan. A `fixed` with no change is refused. Give each fix as a finding whose summary holds the exact replacement text. The engine adopts the proposed plan.
+- `fixed`: you found evidence-backed plan fixes. Write the full fixed plan to `plan.proposed.md` in the step dir, the proposed-plan path the brief names. Run `spindle plan check [--quick] <that path>` until it prints `ok` (`--quick` for a one-task plan). Then report `fixed`. Never edit the live plan. A `fixed` with no change is refused. Give each fix as a finding whose summary holds the exact replacement text. The engine adopts the proposed plan.
 - `needs-human`: two valid readings change the design. Give the options and what each costs. Run `spindle template question` for the format. Write the file next to the report path, and name it in the body.
 
 Each finding uses the reviewer front matter. `path` is the plan file. `line` is the task heading line.

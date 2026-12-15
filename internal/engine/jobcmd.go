@@ -102,15 +102,15 @@ func wakeWait(ctx context.Context, root string, timeout time.Duration, stdout, s
 	}
 	if !ok {
 		pid := "?"
-		if b, err := os.ReadFile(lock); err == nil && strings.TrimSpace(string(b)) != "" {
-			pid = strings.TrimSpace(string(b))
+		if p, _, ok := readWaitRecord(lock); ok {
+			pid = p
 		}
 		fmt.Fprintf(stdout, "already waiting: pid %s; end the turn\n", pid)
 		return 0
 	}
 	defer unlock()
 	// The lock is a flock on the inode, so rewriting the content keeps it.
-	if err := os.WriteFile(lock, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(lock, []byte(waitRecord(os.Getpid())), 0o644); err != nil {
 		fmt.Fprintf(stderr, "spindle wait: %v\n", err)
 		return 1
 	}
@@ -147,6 +147,42 @@ func wakeWait(ctx context.Context, root string, timeout time.Duration, stdout, s
 			return 0
 		}
 	}
+}
+
+// waitRecord is the content a wake wait writes into wait.lock: its pid and
+// the pid's start token (jobs.ProcStart), so a reused pid does not read as
+// the wait. The record stays in the file after the wait ends.
+func waitRecord(pid int) string {
+	return strconv.Itoa(pid) + " " + jobs.ProcStart(pid) + "\n"
+}
+
+// readWaitRecord reads wait.lock: the pid and the start token after the
+// first space (a ps start token holds spaces). A file written before the
+// token was recorded holds the pid alone. ok is false when the file is
+// missing or empty.
+func readWaitRecord(path string) (pid, start string, ok bool) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", "", false
+	}
+	pid, start, _ = strings.Cut(strings.TrimSpace(string(b)), " ")
+	return pid, strings.TrimSpace(start), pid != ""
+}
+
+// waitArmed reports whether a wake wait runs for the run in runDir: the
+// pid in its wait.lock runs with the recorded start token. It only reads
+// the file; it never takes the lock, so a wait that starts at the same
+// moment still gets it. A wait that crashed reads as not armed.
+func waitArmed(runDir string) bool {
+	p, start, ok := readWaitRecord(filepath.Join(runDir, "wait.lock"))
+	if !ok {
+		return false
+	}
+	pid, err := strconv.Atoi(p)
+	if err != nil {
+		return false
+	}
+	return jobs.PIDAlive(pid, start)
 }
 
 // wakeFail ends a wake wait whose view of the run failed. It still prints

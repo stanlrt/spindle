@@ -22,6 +22,7 @@ import (
 	"github.com/stanlrt/spindle/internal/report"
 	"github.com/stanlrt/spindle/internal/review"
 	"github.com/stanlrt/spindle/internal/runbind"
+	"github.com/stanlrt/spindle/internal/shellcheck"
 	"github.com/stanlrt/spindle/internal/state"
 )
 
@@ -214,29 +215,58 @@ func (p *pass) writeBrief(a *graph.Action, rec *state.StepRecord, tree string) e
 	default:
 		parts = append(parts, "# "+s.ID)
 	}
+	reviewer := s.Role == model.RoleTaskReviewer || s.Role == model.RoleFinalReviewer || s.Role == model.RoleRefactorReviewer
+	base, firstParent := briefBase(*a, p.rs)
+	// A final re-review after a done fix wave carries the wave's base and
+	// reads the fix-wave delta only (R9).
+	delta := reviewer && s.Role != model.RoleTaskReviewer && a.Base != "" && !firstParent
+	if delta {
+		parts = append(parts, "Scope: fix-wave delta. The review package holds only the edits of the fix waves since the last review, not the full branch.")
+	}
 	if s.Reason != "" {
 		parts = append(parts, "## Reason\n\n"+s.Reason)
 	}
-	if len(rec.Inputs) > 0 {
-		parts = append(parts, "## Inputs\n\n- "+strings.Join(rec.Inputs, "\n- "))
+	var recheck []string
+	if reviewer {
+		// A final or refactor review, first or re-review, checks every open
+		// finding of the run (R9); a task review checks its own step's.
+		if delta || s.Role == model.RoleFinalReviewer || s.Role == model.RoleRefactorReviewer {
+			recheck = p.allOpenFindingLines()
+		} else {
+			recheck = p.openFindingLines(s.ID)
+		}
+	}
+	if in := inputsSection(rec.Inputs, recheck); in != "" {
+		parts = append(parts, in)
+	}
+	if graph.IsFinalFix(s.ID) {
+		if sec := openFindingsSection(p.allOpenFindingLines()); sec != "" {
+			parts = append(parts, sec)
+		}
+	}
+	if s.Role == model.RoleTaskReviewer && task != nil {
+		if impl := p.implementerReport(s.Task); impl != "" {
+			parts = append(parts, "## Implementer report\n\n"+impl)
+		}
 	}
 	if s.Role != model.RoleController {
 		parts = append(parts, searchSection(p.cfg.HarnessCaps(p.cfg.Harness).NestedSearch))
 	}
 	switch s.Role {
 	case model.RoleTaskReviewer, model.RoleFinalReviewer, model.RoleRefactorReviewer:
-		if open := p.openFindingLines(s.ID); len(open) > 0 {
-			parts = append(parts, "## Open findings\n\nThese findings of earlier attempts are open. When you report one again, give it the same id.\n\n- "+
-				strings.Join(open, "\n- "))
-		}
-		base, firstParent := briefBase(*a, p.rs)
-		opts := review.PackageOptions{Base: base, FirstParent: firstParent, Head: tree, Cap: max(p.cfg.Review.ContextCap, 1), InstructionFiles: p.cfg.Review.InstructionFiles}
+		opts := review.PackageOptions{Base: base, FirstParent: firstParent, Head: tree, Cap: max(p.cfg.Review.ContextCap, 1),
+			InstructionFiles: p.cfg.Review.InstructionFiles, ShowState: true, Delta: delta}
 		if s.Role == model.RoleTaskReviewer && task != nil {
 			if it := p.rs.Items[s.Task]; it != nil && it.BaseTree != "" {
 				opts.Base, opts.FirstParent = it.BaseTree, false
 			}
 			opts.Paths = lit(task.Files)
 		}
+		commit, err := review.BaseCommit(p.ctx, p.repo, opts.Base)
+		if err != nil {
+			return err
+		}
+		opts.Base = commit
 		text, err := review.BuildPackage(p.ctx, p.repo, opts)
 		if err != nil {
 			return err
@@ -259,7 +289,7 @@ func (p *pass) writeBrief(a *graph.Action, rec *state.StepRecord, tree string) e
 			shell := p.cfg.Commands.ShellArgv(runtime.GOOS)
 			lines := make([]string, len(cmds))
 			for i, c := range cmds {
-				lines[i] = graph.RunLine(s.ID, shell, c)
+				lines[i] = runLineFor(s.ID, shell, c)
 			}
 			tail := "Copy this line; never type a step id."
 			if len(lines) > 1 {
@@ -282,9 +312,10 @@ func (p *pass) writeBrief(a *graph.Action, rec *state.StepRecord, tree string) e
 // runCommands lists the commands the Run section of a writer brief offers,
 // each run under the writer's own step id (R12). A final fix wave gets the
 // command of every gate that applies to the branch at tree, in walker.gates
-// order; a parent fix gets the command its parent check runs over the fix's
-// scope, or none when the parent has no integration test; a leaf writer gets
-// its test.
+// order; with no such gate it gets the distinct test commands of the plan's
+// leaves, in plan order, so it still has a run line (gap 98). A parent fix
+// gets the command its parent check runs over the fix's scope, or none when
+// the parent has no integration test; a leaf writer gets its test.
 func (p *pass) runCommands(s *model.Step, rec *state.StepRecord, tree string) ([]string, error) {
 	task := p.leaf(s.Task)
 	switch {
@@ -296,6 +327,13 @@ func (p *pass) runCommands(s *model.Step, rec *state.StepRecord, tree string) ([
 		var out []string
 		for _, g := range graph.BranchGates(p.cfg, pathclass.Classify(p.cfg.Classes, names)) {
 			out = append(out, g.Cmd)
+		}
+		if len(out) == 0 && p.plan != nil {
+			for _, id := range p.plan.Leaves() {
+				if t := p.plan.Tasks[id]; t.Test != "" && !slices.Contains(out, t.Test) {
+					out = append(out, t.Test)
+				}
+			}
 		}
 		return out, nil
 	case strings.HasPrefix(s.ID, graph.ParentPrefix):
@@ -310,8 +348,8 @@ func (p *pass) runCommands(s *model.Step, rec *state.StepRecord, tree string) ([
 }
 
 // openFindingLines lists the open findings of the earlier records of step,
-// live or archived, as "<id> (<severity>) <path>: <summary>", in ledger
-// order, so a re-review can echo their ids (S17.5).
+// live or archived, as findingLine gives them, in ledger order, so a
+// re-review can echo their ids (S17.5).
 func (p *pass) openFindingLines(step string) []string {
 	keys := map[string]bool{step: true}
 	for k, r := range p.rs.Steps {
@@ -322,10 +360,94 @@ func (p *pass) openFindingLines(step string) []string {
 	var out []string
 	for _, f := range p.rs.Findings {
 		if f.State == state.FindingOpen && keys[f.Report] {
-			out = append(out, fmt.Sprintf("%s (%s) %s: %s", f.ID, f.Severity, f.Path, f.Summary))
+			out = append(out, findingLine(f))
 		}
 	}
 	return out
+}
+
+// allOpenFindingLines lists every open finding of the run, as findingLine
+// gives them, in ledger order: what a final fix wave fixes (R5) and a final
+// re-review after it re-checks (R9).
+func (p *pass) allOpenFindingLines() []string {
+	var out []string
+	for _, f := range p.rs.Findings {
+		if f.State == state.FindingOpen {
+			out = append(out, findingLine(f))
+		}
+	}
+	return out
+}
+
+// findingLine renders a finding as "<key> (<severity>) <path>:<line>:
+// <summary> (report: <report>)". The key is the finding's run key (R6). A
+// finding with no line drops ":<line>", one with no path drops the location,
+// and one with no report drops the report.
+func findingLine(f state.Finding) string {
+	s := f.ID + " (" + f.Severity + ")"
+	if f.Path != "" {
+		s += " " + f.Path
+		if f.Line != nil {
+			s += ":" + strconv.Itoa(*f.Line)
+		}
+	}
+	s += ": " + f.Summary
+	if f.Report != "" {
+		s += " (report: " + f.Report + ")"
+	}
+	return s
+}
+
+// inputsSection is the brief's `## Inputs` section: the input paths, then the
+// open findings a review re-checks (R9); "" when both are empty.
+func inputsSection(paths, recheck []string) string {
+	var b strings.Builder
+	if len(paths) > 0 {
+		b.WriteString("\n\n- " + strings.Join(paths, "\n- "))
+	}
+	if len(recheck) > 0 {
+		b.WriteString("\n\nRe-check these open findings. When you report one again, give it the same id.\n\n- " + strings.Join(recheck, "\n- "))
+	}
+	if b.Len() == 0 {
+		return ""
+	}
+	return "## Inputs" + b.String()
+}
+
+// openFindingsSection is the `## Open findings` section of a final fix
+// brief (R5): every open finding of the run; "" when none is open.
+func openFindingsSection(open []string) string {
+	if len(open) == 0 {
+		return ""
+	}
+	return "## Open findings\n\nFix every finding below. Minors are in scope.\n\n- " + strings.Join(open, "\n- ")
+}
+
+// implementerReport is the report path of task's implement step (R10), as
+// the live record gives it or as the store names it for its attempt; ""
+// when the task has no implement record.
+func (p *pass) implementerReport(task model.TaskID) string {
+	rec := p.rs.Steps[graph.TaskStep(task, "implement")]
+	switch {
+	case rec == nil:
+		return ""
+	case rec.Report != "":
+		return rec.Report
+	}
+	return p.store.ReportPath(rec.ID, rec.Attempt)
+}
+
+// runLineFor is the run line of cmd for step. A cmd that
+// shellcheck.RewriteFlockChain accepts takes its lock through
+// spindle run --exclusive, so no brief tells an agent to run a raw
+// flock (R11). Both forms come from graph's run-line builders, so they
+// quote the shell and the command the same way.
+func runLineFor(step string, shell []string, cmd string) string {
+	rewritten, lockPath, ok := shellcheck.RewriteFlockChain(cmd)
+	if !ok {
+		return graph.RunLine(step, shell, cmd)
+	}
+	return graph.ExclusiveRunLine(step, shell, lockPath, rewritten)
 }
 
 // searchSection is the brief section that tells an agent whether it may start
@@ -581,11 +703,17 @@ func (p *pass) unbindRun() {
 // facts the harness stored for step (S0.2). A given flag that differs from a
 // stored fact is refused. Each count is compared with the fact of the same
 // name only: a total and a split are not compared, since a harness total may
-// count tokens the split does not.
+// count tokens the split does not. A facts file that cannot be read is not a
+// refusal: the step is recorded with the counts it has, the tokens null, and
+// a ledger note names the file.
 func (p *pass) withFacts(step string, opts DoneOpts) (DoneOpts, error) {
 	f, ok, err := p.store.ReadFacts(step)
-	if err != nil || !ok {
-		return opts, err
+	if err != nil {
+		p.note(step, "", "facts ignored, tokens left null: %v", err)
+		return opts, nil
+	}
+	if !ok {
+		return opts, nil
 	}
 	switch {
 	case opts.AgentID == "":
@@ -831,7 +959,7 @@ func (p *pass) adoptedKnown() bool {
 func (p *pass) checkOpenMinors() error {
 	var open []string
 	for _, f := range p.rs.Findings {
-		if f.State == state.FindingOpen && f.Severity == string(report.SeverityMinor) {
+		if graph.OpenMinor(f) {
 			open = append(open, f.ID+" ("+f.Report+")")
 		}
 	}
@@ -856,7 +984,7 @@ func (p *pass) checkReplanPlan(planPath string) error {
 	if err != nil {
 		return err
 	}
-	if errs := pl.Validate(p.cfg.PlanLimits()); len(errs) > 0 {
+	if errs := planProblems(pl, p.runLimits()); len(errs) > 0 {
 		return errJoin(errs)
 	}
 	return nil
@@ -880,7 +1008,7 @@ func (p *pass) replanned(planPath string) error {
 	if err != nil {
 		return err
 	}
-	return errJoin(pl.Validate(p.cfg.PlanLimits()))
+	return errJoin(planProblems(pl, p.runLimits()))
 }
 
 // covers reports whether every entry of scope is in files.

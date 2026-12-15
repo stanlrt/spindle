@@ -304,3 +304,45 @@ func TestBriefCommandPlanPathErrorKinds(t *testing.T) {
 		t.Errorf("ENOTDIR stderr = %q, want the real error", other)
 	}
 }
+
+// TestBriefSpecPath checks R10: a task whose text names a spec requirement
+// id gets the spec path, from the plan's **Spec:** pointer, resolved against
+// the repo root; a task with no R-id, or a plan with no spec, gets none.
+func TestBriefSpecPath(t *testing.T) {
+	repo := briefRepo(t)
+	r := openRepo(t, repo)
+	src := "# Engine plan: demo\n\n**Spec:** `docs/spec.md` (R1-R3)\n**Goal:** Ship it.\n\n" +
+		"```spindle-run\ntype = \"feat\"\nslug = \"demo\"\n```\n\n" +
+		"### Task 1: Named\n\n```spindle-task\nid = \"1\"\n```\n\nSpec R2 and R3.\n\n" +
+		"### Task 2: Plain\n\n```spindle-task\nid = \"2\"\n```\n\nNo requirement here; Run it.\n"
+	p, err := plan.Parse("plan.md", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "Spec: " + filepath.Join(r.Root, "docs/spec.md")
+	got, err := Brief(context.Background(), r, p, "1", "", testNames)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, "\n"+want+"\n") {
+		t.Errorf("brief of a task naming R-ids lacks %q:\n%s", want, got)
+	}
+	got, err = Brief(context.Background(), r, p, "2", "", testNames)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(got, "Spec: ") {
+		t.Errorf("brief of a task with no R-id has a spec line:\n%s", got)
+	}
+	noSpec, err := plan.Parse("plan.md", []byte(strings.Replace(src, "**Spec:** `docs/spec.md` (R1-R3)\n", "", 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = Brief(context.Background(), nil, noSpec, "1", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(got, "Spec: ") {
+		t.Errorf("brief from a plan with no spec has a spec line:\n%s", got)
+	}
+}

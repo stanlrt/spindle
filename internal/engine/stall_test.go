@@ -7,7 +7,10 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -229,7 +232,8 @@ func TestStallSequentialFinalChecks(t *testing.T) {
 	stallExpected(t, "sequential-final-checks", "expected.txt", e.text(d))
 }
 
-// 5. check exits 2 while a step is ready and 0 while only a job runs.
+// 5. check exits 2 while a step is ready. While only a job runs it exits 2
+// until a spindle wait is armed, then 0 (R14).
 func TestStallIdleWhileReady(t *testing.T) {
 	e := loadStall(t, "idle-while-ready")
 	t.Chdir(e.root)
@@ -238,9 +242,12 @@ func TestStallIdleWhileReady(t *testing.T) {
 		t.Fatalf("ready state: check exit %d %q", code, out.String())
 	}
 	e.startSleeper("task-1/code-check", time.Hour)
-	out.Reset()
-	if code := CheckCommand().Run(context.Background(), nil, &out, &errb); code != 0 {
-		t.Errorf("job running: check exit %d %q", code, out.String())
+	if code, out := checkExit(t, e); code != 2 || out != idleLine+"\n" {
+		t.Errorf("job running, no wait armed: check exit %d %q", code, out)
+	}
+	e.armWait()
+	if code, out := checkExit(t, e); code != 0 || out != "" {
+		t.Errorf("job running, wait armed: check exit %d %q", code, out)
 	}
 	d := e.stallNext()
 	if len(d.Ready) != 0 || len(d.Waiting) != 1 || !strings.HasPrefix(e.norm(d.Waiting[0]), "task-1/code-check: job <job> running") {
@@ -446,6 +453,10 @@ func TestStallAskDoesNotBlock(t *testing.T) {
 			t.Errorf("check-ask: %d %q", code, errs)
 		}
 	})
+	// hooks/run-hook keys its lead line on this phrase.
+	if !strings.Contains(idleLine, "no spindle wait is armed") {
+		t.Fatalf("idleLine %q lost the phrase hooks/run-hook matches", idleLine)
+	}
 	t.Run("only a question", func(t *testing.T) {
 		checkAskBudget = 30 * time.Second
 		e := loadStall(t, "ask-only-question")
@@ -500,5 +511,138 @@ func TestStallAskDoesNotBlock(t *testing.T) {
 			t.Errorf("no run: %d %q %q", code, out, errs)
 		}
 		_ = gitx.Open
+	})
+}
+
+// checkExit runs spindle check in e's repo and returns its exit code and
+// stdout.
+func checkExit(t *testing.T, e *env) (int, string) {
+	t.Helper()
+	t.Chdir(e.root)
+	var out, errb bytes.Buffer
+	code := CheckCommand().Run(context.Background(), nil, &out, &errb)
+	return code, out.String()
+}
+
+// startWaitProc starts a live process that stands in for a spindle wait.
+// The test kills it by its recorded PID at cleanup.
+func startWaitProc(t *testing.T) *exec.Cmd {
+	t.Helper()
+	cmd := exec.Command("sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	return cmd
+}
+
+// writeWaitLock writes body into the run's wait.lock, as a wake wait does.
+func (e *env) writeWaitLock(body string) {
+	e.t.Helper()
+	st, _ := e.rs()
+	if err := os.WriteFile(filepath.Join(st.Dir, "wait.lock"), []byte(body), 0o644); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// armWait records a live stand-in process as the run's wake wait and
+// returns it.
+func (e *env) armWait() *exec.Cmd {
+	e.t.Helper()
+	cmd := startWaitProc(e.t)
+	e.writeWaitLock(waitRecord(cmd.Process.Pid))
+	return cmd
+}
+
+// R14 (gaps 88b, 100): the Stop hook refuses an idle turn end unless a
+// spindle wait is armed or only human steps are open.
+func TestStallIdleGuard(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in wait uses sleep and SIGKILL")
+	}
+	t.Run("only a question", func(t *testing.T) {
+		e := loadStall(t, "ask-only-question")
+		if code, out := checkExit(t, e); code != 0 || out != "" {
+			t.Errorf("only a human step open: check exit %d %q", code, out)
+		}
+	})
+	t.Run("nothing open", func(t *testing.T) {
+		e := loadStall(t, "ask-only-question")
+		st, _ := e.rs()
+		if err := st.Update(func(rs *state.RunState) error {
+			for _, r := range rs.Steps {
+				if r.State == state.StepRunning {
+					r.State = state.StepDone
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(e.root)
+		if idle(e.root, graph.Decision{}) {
+			t.Errorf("nothing open and no wait: idle guard holds the turn")
+		}
+	})
+	t.Run("question and a job", func(t *testing.T) {
+		e := loadStall(t, "ask-only-question")
+		e.startSleeper("task-1/code-check", time.Hour)
+		if code, out := checkExit(t, e); code != 2 || out != idleLine+"\n" {
+			t.Errorf("human step and a job, no wait: check exit %d %q", code, out)
+		}
+		e.armWait()
+		if code, out := checkExit(t, e); code != 0 {
+			t.Errorf("human step and a job, wait armed: check exit %d %q", code, out)
+		}
+	})
+	t.Run("crashed wait", func(t *testing.T) {
+		e := loadStall(t, "idle-while-ready")
+		e.startSleeper("task-1/code-check", time.Hour)
+		cmd := e.armWait()
+		if code, _ := checkExit(t, e); code != 0 {
+			t.Fatalf("wait armed: check exit %d", code)
+		}
+		if err := cmd.Process.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		_ = cmd.Wait()
+		// The record stays in wait.lock; its pid no longer runs.
+		if code, out := checkExit(t, e); code != 2 || out != idleLine+"\n" {
+			t.Errorf("crashed wait: check exit %d %q", code, out)
+		}
+	})
+	t.Run("reused pid", func(t *testing.T) {
+		e := loadStall(t, "idle-while-ready")
+		e.startSleeper("task-1/code-check", time.Hour)
+		// A live pid with another start token is not the wait.
+		cmd := startWaitProc(t)
+		e.writeWaitLock(strconv.Itoa(cmd.Process.Pid) + " 1\n")
+		if code, out := checkExit(t, e); code != 2 || out != idleLine+"\n" {
+			t.Errorf("reused pid: check exit %d %q", code, out)
+		}
+		// A record without a start token, from before R14, is not proof either.
+		e.writeWaitLock(strconv.Itoa(cmd.Process.Pid) + "\n")
+		if code, _ := checkExit(t, e); code != 2 {
+			t.Errorf("pid without token: check exit %d", code)
+		}
+	})
+	t.Run("agent step runs", func(t *testing.T) {
+		e := loadStall(t, "ask-review-running")
+		if code, out := checkExit(t, e); code != 0 || out != "" {
+			t.Errorf("agent step running: check exit %d %q", code, out)
+		}
+	})
+	t.Run("check reads only", func(t *testing.T) {
+		e := loadStall(t, "idle-while-ready")
+		e.startSleeper("task-1/code-check", time.Hour)
+		st, _ := e.rs()
+		lock := filepath.Join(st.Dir, "wait.lock")
+		checkExit(t, e)
+		if _, err := os.Stat(lock); !os.IsNotExist(err) {
+			t.Errorf("check created wait.lock: %v", err)
+		}
 	})
 }

@@ -931,3 +931,60 @@ func TestWrappedCommandLastMatch(t *testing.T) {
 		t.Fatalf("broken file: %v %v", ok, err)
 	}
 }
+
+func TestMinFreeDiskMBUserOnly(t *testing.T) {
+	setUser(t, "[machine]\nmin_free_disk_mb = 4096\n")
+	cfg, _ := mustLoad(t, repoWith(t, ""))
+	if v := cfg.Machine.MinFreeDiskMB; v == nil || *v != 4096 {
+		t.Fatalf("MinFreeDiskMB = %v, want 4096", v)
+	}
+	if v := Defaults().Machine.MinFreeDiskMB; v != nil {
+		t.Errorf("Defaults MinFreeDiskMB = %d, want unset", *v)
+	}
+
+	setUser(t, "")
+	body := "[machine]\nmin_free_disk_mb = 4096\n"
+	for name, root := range map[string]string{
+		"spindle.toml": repoWith(t, body),
+		".superpowers/spindle.toml": func() string {
+			r := repoWith(t, "")
+			writeFile(t, filepath.Join(r, workspace.Dir, "spindle.toml"), body)
+			return r
+		}(),
+	} {
+		if _, _, err := Load(root); err == nil || !strings.Contains(err.Error(), "machine.min_free_disk_mb: user config only") {
+			t.Errorf("%s: error = %v, want user config only", name, err)
+		}
+	}
+}
+
+func TestMinFreeDiskMBMustBePositive(t *testing.T) {
+	for _, v := range []string{"0", "-5"} {
+		setUser(t, "[machine]\nmin_free_disk_mb = "+v+"\n")
+		if _, _, err := Load(repoWith(t, "")); err == nil || !strings.Contains(err.Error(), "machine.min_free_disk_mb must be positive, got "+v) {
+			t.Errorf("min_free_disk_mb = %s: error = %v", v, err)
+		}
+		if _, _, _, err := UserMinFreeDiskMB(); err == nil || !strings.Contains(err.Error(), "machine.min_free_disk_mb must be positive, got "+v) {
+			t.Errorf("UserMinFreeDiskMB with %s: error = %v", v, err)
+		}
+	}
+}
+
+func TestUserMinFreeDiskMB(t *testing.T) {
+	setUser(t, "")
+	if mb, set, _, err := UserMinFreeDiskMB(); err != nil || set || mb != 0 {
+		t.Errorf("no user file: %d %v %v, want unset", mb, set, err)
+	}
+	path := setUser(t, "[machine]\nmin_free_mb = 100\n")
+	if _, set, got, err := UserMinFreeDiskMB(); err != nil || set || got != path {
+		t.Errorf("file without key: set %v path %q err %v", set, got, err)
+	}
+	path = setUser(t, "[machine]\nmin_free_disk_mb = 512\n")
+	if mb, set, got, err := UserMinFreeDiskMB(); err != nil || !set || mb != 512 || got != path {
+		t.Errorf("file with key: %d %v %q %v", mb, set, got, err)
+	}
+	setUser(t, "[machine\n")
+	if _, _, _, err := UserMinFreeDiskMB(); err == nil {
+		t.Error("malformed user file: no error")
+	}
+}

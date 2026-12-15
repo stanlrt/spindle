@@ -29,19 +29,37 @@ type StopDecoder func(payload []byte) (step, agentID string, f state.StepFacts, 
 var (
 	stopDecoderMu sync.Mutex
 	stopDecoder   StopDecoder
+	stopHarness   string
 )
 
-// RegisterStopDecoder sets the decoder AgentStopMain uses.
-func RegisterStopDecoder(d StopDecoder) {
+// RegisterStopDecoder sets the decoder AgentStopMain uses and name, the
+// harness whose agent-stop payload it decodes. That harness's agent-stop hook
+// records each agent's token counts in the step's facts, which spindle done
+// merges, so its done line has no --tokens (R13). A nil d registers no
+// harness.
+func RegisterStopDecoder(name string, d StopDecoder) {
 	stopDecoderMu.Lock()
 	defer stopDecoderMu.Unlock()
-	stopDecoder = d
+	stopHarness, stopDecoder = name, d
+}
+
+// currentStopHarness returns the registered harness name and decoder.
+func currentStopHarness() (string, StopDecoder) {
+	stopDecoderMu.Lock()
+	defer stopDecoderMu.Unlock()
+	return stopHarness, stopDecoder
 }
 
 func currentStopDecoder() StopDecoder {
-	stopDecoderMu.Lock()
-	defer stopDecoderMu.Unlock()
-	return stopDecoder
+	_, d := currentStopHarness()
+	return d
+}
+
+// StopHarnessRegistered reports whether harness name has the registered stop
+// decoder: its agent-stop hook records the tokens.
+func StopHarnessRegistered(name string) bool {
+	n, d := currentStopHarness()
+	return d != nil && name != "" && n == name
 }
 
 // DecodeStop decodes payload with the registered stop decoder. ok is false

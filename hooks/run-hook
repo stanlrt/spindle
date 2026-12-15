@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Hook entry point for the spindle plugin.
 # Modes: session-start | stop | check-ask | check-shell | agent-stop. Fails open
-# unless a step is ready (stop), the blocking question tool is used while work
+# unless a step is ready or the run idles with no wait armed (stop), the blocking question tool is used while work
 # is ready (check-ask), a raw flock is run while a run is active (check-shell),
 # or a stopping subagent's report is missing or invalid (agent-stop).
 set -u
@@ -24,7 +24,12 @@ case "$mode" in
     out="$("$spindle" check 2>&1)"
     rc=$?
     if [ "$rc" -eq 2 ]; then
-      echo "spindle: steps are ready. Run spindle next and act on every step before you end the turn." >&2
+      # The idle exit (R14) carries its own instruction: arm spindle wait.
+      # Its text is idleLine in internal/engine/command.go.
+      case "$out" in
+        *"no spindle wait is armed"*) ;;
+        *) echo "spindle: steps are ready. Run spindle next and act on every step before you end the turn." >&2 ;;
+      esac
       printf '%s\n' "$out" >&2
       exit 2
     fi

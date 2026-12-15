@@ -54,6 +54,10 @@ max_context_rounds = 2
 
 [machine]
 contain = "auto"
+# min_free_disk_mb is the free-disk floor in MiB: `spindle run` refuses to
+# start a job when the file system of its working directory has less free
+# space. User config only; it must be positive.
+# min_free_disk_mb = 2048
 
 [[processes.shared]]
 helper = "chrome_crashpad_handler"

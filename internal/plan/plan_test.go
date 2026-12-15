@@ -2,6 +2,7 @@ package plan
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -263,6 +264,57 @@ func TestValidateErrors(t *testing.T) {
 	}
 }
 
+// TestValidateFinishedSibling: the sibling-file rule does not refuse a pair
+// in which one sibling is finished (Limits.Finished, R15). Nil Finished, as
+// plan check outside a run passes, and an empty set stay strict.
+func TestValidateFinishedSibling(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("# Shared\n\n```spindle-run\ntype = \"feat\"\nslug = \"finished\"\n```\n\n")
+	for _, id := range []string{"1", "2", "3"} {
+		fmt.Fprintf(&b, "## Task %s: T\n\n```spindle-task\nid = %q\nfiles = [\"x.go\"]\ntest = \"make test\"\n```\n\n", id, id)
+	}
+	path := filepath.Join(t.TempDir(), "plan.md")
+	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, err := ParseFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := func(ids ...model.TaskID) *TaskSet {
+		s := TaskSet{}
+		for _, id := range ids {
+			s[id] = true
+		}
+		return &s
+	}
+	tests := []struct {
+		name     string
+		finished *TaskSet
+		want     []string
+	}{
+		{"nil outside a run", nil, []string{"siblings 1 and 2 both declare file x.go", "siblings 1 and 3 both declare file x.go"}},
+		{"empty in a run", set(), []string{"siblings 1 and 2 both declare file x.go", "siblings 1 and 3 both declare file x.go"}},
+		{"first finished", set("1"), []string{"siblings 2 and 3 both declare file x.go"}},
+		{"middle finished", set("2"), []string{"siblings 1 and 3 both declare file x.go"}},
+		{"two finished", set("1", "2"), nil},
+		{"all finished", set("1", "2", "3"), nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			l := okLimits
+			l.Finished = tt.finished
+			var got []string
+			for _, e := range p.Validate(l) {
+				got = append(got, e.Error())
+			}
+			if fmt.Sprint(got) != fmt.Sprint(tt.want) {
+				t.Errorf("Validate() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestVagueSymbol(t *testing.T) {
 	tests := []struct {
 		sym  string
@@ -280,5 +332,34 @@ func TestVagueSymbol(t *testing.T) {
 		if got := VagueSymbol(tt.sym); got != tt.want {
 			t.Errorf("VagueSymbol(%q) = %v, want %v", tt.sym, got, tt.want)
 		}
+	}
+}
+
+func TestParseSpecPath(t *testing.T) {
+	cases := []struct {
+		name, preamble string
+		path           string
+		line           int
+	}{
+		{"pointer", "**Spec:** `docs/a/spec.md` (R1-R4)\n", "docs/a/spec.md", 3},
+		{"spaces", "**Spec:** ` docs/my spec.md `\n", "docs/my spec.md", 3},
+		{"none", "**Goal:** g\n", "", 0},
+		{"no backtick", "**Spec:** docs/a/spec.md\n", "", 3},
+		{"unclosed backtick", "**Spec:** `docs/a/spec.md\n", "", 3},
+		{"prose before path", "**Spec:** see `docs/a/spec.md`\n", "", 3},
+		{"not at line start", "See **Spec:** `docs/a/spec.md`\n", "", 0},
+		{"in a fence", "```\n**Spec:** `docs/a/spec.md`\n```\n", "", 0},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			src := "# P\n\n" + c.preamble + "\n```spindle-run\ntype = \"feat\"\nslug = \"demo\"\n```\n\n## Task 1: A\n\n**Spec:** `docs/task/spec.md`\n\n```spindle-task\nid = \"1\"\n```\n"
+			p, err := Parse("plan.md", []byte(src))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p.SpecPath != c.path || p.SpecLine != c.line {
+				t.Errorf("spec = (%q, %d), want (%q, %d)", p.SpecPath, p.SpecLine, c.path, c.line)
+			}
+		})
 	}
 }

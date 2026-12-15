@@ -104,7 +104,9 @@ func (c *runCtx) fireWriterConditions(id model.TaskID, t *plan.Task) {
 	}
 	// nextWriterMove returns a writer in needs-human only once the human
 	// answered human/consultant-<id> or human/context-<id> after the cap hit.
-	if c.itemPhase(id) == PhaseNeedsHuman && mv.writer != "" {
+	// A consulting leaf whose cap hit was answered by the human emits the
+	// writer on that answer too, and the answer moves it to implementing.
+	if ph := c.itemPhase(id); (ph == PhaseNeedsHuman || ph == PhaseConsulting) && mv.writer != "" {
 		c.fireItemEvent(id, t, EvAnswered, itemFacts{Answered: true})
 	}
 }
@@ -212,7 +214,7 @@ func (c *runCtx) waitUndispatched(id model.TaskID, t *plan.Task) {
 		return
 	}
 	if name, path := c.sharedFile(id, t.Files, c.held); name != "" {
-		c.wait(fmt.Sprintf("task-%s: waits for %s (shared file %s)", id, name, path))
+		c.wait(fmt.Sprintf("task-%s: waits for %s (file %s in scope)", id, name, path))
 		return
 	}
 	if c.active(statePlanReviewing) {
