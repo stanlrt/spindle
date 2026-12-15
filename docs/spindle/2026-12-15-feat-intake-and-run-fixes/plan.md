@@ -62,16 +62,16 @@ Decisions:
 - New `plan.CheckSpec(repoRoot string, p *Plan, quick bool) []error`, returning `*Problem` values (`internal/plan/plan.go:73`). It reports a problem when the spec file does not exist, or when it has an `## Open questions` section that contains a list item (`- ` or `* ` or `1. ` at line start, before the next `## ` heading). The problem names the file and the line of the first item, and lists the ways on: answer the questions and move them to `## Decisions`, or remove the section.
 - A plan with an empty `SpecPath` passes when `quick` is true and fails otherwise with a problem that says to write a spec with the brainstorming skill. The plan package has no quick marker: quick is a caller fact.
 - Do not call it from `Plan.Validate`: that method has no repo root, and fuzz (`internal/fuzz/world.go:138`), replans (`internal/engine/record.go:859,883`) and proposed-plan parsing (`internal/engine/chart.go:400`) also call it. Call `CheckSpec` in exactly two places. `engine.Start` (`internal/engine/engine.go:1311`, after `Validate`) passes its `quick` argument. `spindle plan check` (`internal/engine/new.go:284`) passes `len(pl.Tasks) == 1`, the same quick test it uses for `sizecheck.Quick` at `new.go:298`. It prints each problem through its `say` line.
-- Existing engine tests start plans through `planText` (`internal/engine/engine_test.go:211`) and `env.start`. Make `planText` emit a `**Spec:**` line, and make the start helpers write a settled spec file at that path. Quick-mode tests pass `quick` and need nothing.
+- Existing engine tests start plans from two generators: `planText` (`internal/engine/engine_test.go:211`) and `fuzz.Scenario.PlanText` (`internal/fuzz/scenario.go:116`). The second is used by `newEngineBackend` (`internal/engine/fuzz_backend_test.go:95`) and by the plan rewrites at `fuzz_backend_test.go:352,475` and `w1b_test.go:72`. Make both generators emit ``**Spec:** `spec.md` ``. `newEnv` (`engine_test.go:176`) writes a settled `spec.md` into its init commit, so no start sees an untracked file. Quick-mode tests pass `quick` and need nothing.
 
 Review Focus: a `## Open questions` heading with no items (passes); items under a later section after it (pass); a missing spec file; a quick plan with no spec; a path with spaces or a missing backtick.
 
 ```spindle-task
 id = "1.2"
-files = ["internal/plan/spec.go", "internal/plan/spec_test.go", "internal/plan/parse.go", "internal/plan/plan.go", "internal/plan/plan_test.go", "internal/engine/engine.go", "internal/engine/new.go", "internal/engine/engine_test.go"]
+files = ["internal/plan/spec.go", "internal/plan/spec_test.go", "internal/plan/parse.go", "internal/plan/plan.go", "internal/plan/plan_test.go", "internal/engine/engine.go", "internal/engine/new.go", "internal/engine/engine_test.go", "internal/fuzz/scenario.go"]
 produces = ["plan.CheckSpec", "plan.Plan.SpecPath"]
 consumes = []
-test = "PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/plan/ ./internal/engine/"
+test = "PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/plan/ ./internal/engine/ ./internal/fuzz/"
 risk = ["parsing-semantics", "cross-module-invariant"]
 ```
 
@@ -109,8 +109,9 @@ Spec R15, R16.
 
 Decisions:
 - R15a: a leaf code check (emitted at `internal/graph/itemcheck.go:101`) is not issued while a running writer step has a declared file in the check's package or test scope. Reuse the hotfix R1 hold for parent checks: `runCtx.runningWriterOn` (`internal/graph/itemcheck.go:280`) and its `c.wait` line (`itemcheck.go:266`). Widen the match from equal files to the check's package or test scope in that one helper, so parent and leaf checks share it. The check is issued once that writer ends.
-- R15b, grant rule: `grantable` (`internal/graph/events.go:137`) skips a sibling only when its item is `Committed` (`events.go:172`). A finished sibling (writer done, its result recorded) must not block a test file (a file the path classifier marks as test) in the editing task's own directory.
-- R15b, plan check: the sibling-file rule in `Plan.Validate` (`internal/plan/validate.go:93-99`) has no run state. Add `Finished map[model.TaskID]bool` to `plan.Limits` (`internal/plan/plan.go:46`); nil outside a run. The rule does not refuse a pair in which one sibling is finished. The engine sets it from the run's committed items where it validates an edited plan (`parsePlan`, `internal/engine/chart.go:393`). `spindle plan check` outside a run passes nil and stays strict.
+- R15b: a finished sibling is one whose item is `Committed`. Both rules below use only this definition.
+- R15b, grant rule: `grantable` (`internal/graph/events.go:137`) already skips a `Committed` sibling (`events.go:172`). Keep it, and pin with a test that such a sibling does not block a test file (a file the path classifier marks as test) in the editing task's own directory.
+- R15b, plan check: the sibling-file rule in `Plan.Validate` (`internal/plan/validate.go:93-99`) has no run state. Add `Finished map[model.TaskID]bool` to `plan.Limits` (`internal/plan/plan.go:46`); nil outside a run. The rule does not refuse a pair in which one sibling is finished. The engine sets it from the run's `Committed` items where it validates an edited plan (`parsePlan`, `internal/engine/chart.go:393`). `spindle plan check` outside a run passes nil and stays strict.
 - R15c: a writer re-issued after `needs-context` does not take the writer slot while another writer step is already ready; the ready step goes first.
 - Tests: R15a and R15c cases go in `schedule_test.go`, R15b grant cases in `events_test.go`, R16 in `runplan_test.go`, and the `Limits.Finished` rule in `plan_test.go`.
 - R16: adding test files in a task's own directory to an unfinished task's `files` is adopted with a ruling by `editGrantable` (`internal/graph/runplan.go:148`) in every task state before `done`, including a needs-context state with no recorded implement result. Find why the hotfix run (gap 90) issued a full plan review, and pin that case with a test.
@@ -139,14 +140,14 @@ Spec R11 (lock and rewrite; the brief wiring is task 3.2).
 
 Decisions:
 - `spindle run --exclusive <absolute path>` already locks that path itself: `exclusivePath` returns an absolute path unchanged (`internal/jobs/exclusive.go:48-53`), and `takeExclusive` takes `flock.TryLock` on it (`exclusive.go:230`), which is `flock(2)` (`internal/flock/flock_unix.go:15`). The `by-path` file is only the holder note (`exclusive.go:142`). Do not rewrite the lock code. Pin the behaviour with one test: `spindle run --exclusive /tmp/x.lock` waits while a raw `flock /tmp/x.lock sleep` holds it.
-- New `shellcheck.RewriteFlock(cmd string) (rewritten string, lockPath string, ok bool)`: for a command of the form `[VAR=value ...] flock <path> <cmd...>` (also `flock -x <path>`), it returns `env VAR=value ... <cmd...>` (or `<cmd...>` with no assignments) and `<path>`. Any other form returns ok false. Find the form with the package's lexer and prefix walk (`lex`, `skipPrefix`, as `CallsFlock` uses them at `internal/shellcheck/shellcheck.go:52-84`); `lex` unquotes words, so cut the rewritten text from the original string, keeping quoting word for word.
+- New `shellcheck.RewriteFlock(cmd string) (rewritten string, lockPath string, ok bool)`: for a command of the form `[VAR=value ...] flock <path> <cmd...>` (also `flock -x <path>`), it returns `env VAR=value ... <cmd...>` (or `<cmd...>` with no assignments) and `<path>`. Any other form returns ok false. Find the form with the package's lexer and prefix walk (`lex`, `skipPrefix`, as `CallsFlock` uses them at `internal/shellcheck/shellcheck.go:52-84`); `lex` unquotes words and keeps no positions, so re-quoting lexed words would turn `PATH=/x:$PATH` into a literal. Record each word's start and end byte offset in the lexer (`internal/shellcheck/lex.go`, `lexBody` scans the input by index), and cut each assignment and `<cmd...>` from the original string, so quoting and `$VAR` text stay word for word.
 - The check-shell hook's refusal for a raw `flock` prints `spindle run --exclusive <path> -- <rewritten>` built with `RewriteFlock`.
 
 Review Focus: a relative lock path (not rewritten; refusal says to use an absolute path); `flock` with `-n` or `-w` options (not rewritten); assignments with quoted values containing spaces; a `spindle run --exclusive /tmp/x.lock` waiting while `flock /tmp/x.lock sleep` holds it; the lock released when the supervisor is killed.
 
 ```spindle-task
 id = "3.1"
-files = ["internal/shellcheck/flock.go", "internal/shellcheck/flock_test.go", "internal/shellcheck/shellcheck.go", "internal/shellcheck/command.go", "internal/jobs/exclusive.go", "internal/jobs/exclusive_test.go", "internal/jobs/exclusive_cmd_test.go"]
+files = ["internal/shellcheck/flock.go", "internal/shellcheck/flock_test.go", "internal/shellcheck/shellcheck.go", "internal/shellcheck/lex.go", "internal/shellcheck/command.go", "internal/jobs/exclusive.go", "internal/jobs/exclusive_test.go", "internal/jobs/exclusive_cmd_test.go"]
 produces = ["shellcheck.RewriteFlock"]
 consumes = []
 test = "PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/shellcheck/ ./internal/jobs/"
@@ -203,7 +204,7 @@ Spec R14, R18.
 
 Decisions:
 - R14: `spindle check` (the Stop hook) also exits 2 when the run is active, no step is ready, no agent step is running, no `spindle wait` is armed, and the open steps are not only `human/*` steps. Its message says to arm `spindle wait` in the background. When only `human/*` steps are open, it exits 0. The exit mapping is `decide` (`internal/engine/command.go:93`), called from `CheckCommand` (`command.go:141`).
-- R14, armed wait: reuse the existing record. The run-level wait (`wakeWait`, `internal/engine/jobcmd.go:85`) holds `<run dir>/wait.lock` and writes its pid into it. The pid stays in the file after the wait ends. Check reads the pid and calls `jobs.PIDAlive` (`internal/jobs/jobs.go:621`), so a crashed wait reads as not armed. Write the pid with its start stamp so a reused pid does not count. Never probe with `flock.TryLock`: it creates and takes the lock, so a wait that starts at that moment would see "already waiting" and end at once. `Check` stays read-only. `internal/jobs/wait.go` is the job wait and does not change.
+- R14, armed wait: reuse the existing record. The run-level wait (`wakeWait`, `internal/engine/jobcmd.go:85`) holds `<run dir>/wait.lock` and writes its pid into it. The pid stays in the file after the wait ends. Write the pid with its start token from `jobs.ProcStart` (`internal/jobs/jobs.go:627`), so a reused pid does not count. Check reads both and calls `jobs.PIDAlive(pid, start)` (`jobs.go:621`), so a crashed wait reads as not armed. The "already waiting: pid" reader in `wakeWait` (`jobcmd.go:104-108`) reads the new format and prints only the pid. Never probe with `flock.TryLock`: it creates and takes the lock, so a wait that starts at that moment would see "already waiting" and end at once. `Check` stays read-only. `internal/jobs/wait.go` is the job wait and does not change.
 - R18: a parent fix step's changed files are committed like a leaf fix's, scoped to the files the fixer changed (`commitPaths`, `internal/engine/auto.go:26`, as the leaf fix commits at `auto.go:260,295`). After a parent fix, no path the fix changed is left uncommitted. Pin the gap 93 case with a test.
 
 Review Focus: a `spindle wait` that crashed and left its pid (stale, not armed); a pid reused by another process; only human steps plus a running job (job counts as work, exit 0 not forced); a parent fix that changed no file; a parent fix that changed a file outside the parent's scope.
@@ -238,25 +239,6 @@ test = "PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp
 risk = ["platform-specific"]
 ```
 
-### Task 3.6: Tokens at agent stop
-
-Spec R13.
-
-Decisions:
-- The agent-stop hook writes `facts/<step>.json` with `input_tokens` and `output_tokens` (the pilot run shows it does). Find why `metrics.jsonl` token fields stay null (statechart run). The metrics entry is built at `internal/engine/engine.go:741` from the record's tokens, which `done` merges from facts. Fix the path from facts to metrics, so each step's metrics entry has its tokens.
-- When the harness records tokens at agent stop, the printed `done` line for an agent step has no `--tokens`. That line is `agentDoneFlags` (`internal/engine/output.go:18,162`). The default harness records tokens, so 14 engine goldens and stall files that print this line change (`grep -rlF 'tokens <n>' internal/engine/testdata`). They do not fit the 12-file limit. Add exactly those files to this task by a files-added plan edit when the change is made, and say so in the report.
-
-Review Focus: facts file missing or malformed (metrics fields stay null, no crash); a harness that records no tokens (done line keeps `--tokens`); tokens given on the command line and in facts that differ.
-
-```spindle-task
-id = "3.6"
-files = ["internal/engine/agentstop.go", "internal/engine/agentstop_test.go", "internal/harness/claudecode/agentstop.go", "internal/harness/claudecode/agentstop_test.go", "internal/metrics/metrics.go", "internal/metrics/metrics_test.go", "internal/engine/engine.go", "internal/engine/output.go", "internal/engine/output_next_test.go"]
-produces = []
-consumes = []
-test = "PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine/ ./internal/harness/... ./internal/metrics/"
-risk = ["cross-module-invariant"]
-```
-
 ## Task 4: Bench documents
 
 ```spindle-task
@@ -284,4 +266,31 @@ produces = []
 consumes = []
 test = "test -s docs/bench/2026-12-long-bench.md"
 risk = []
+```
+
+## Task 5: Token metrics
+
+```spindle-task
+id = "5"
+integration_test = "PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine/ ./internal/harness/... ./internal/metrics/"
+```
+
+### Task 5.1: Tokens at agent stop
+
+Spec R13. This leaf sits under its own parent because it edits `internal/engine/command.go`, which task 3.4, a child of Task 3, also declares; the engine serialises the two by their shared file.
+
+Decisions:
+- The agent-stop hook writes `facts/<step>.json` with `input_tokens` and `output_tokens` (the pilot run shows it does). Find why `metrics.jsonl` token fields stay null (statechart run). The metrics entry is built at `internal/engine/engine.go:741` from the record's tokens, which `done` merges from facts. Fix the path from facts to metrics, so each step's metrics entry has its tokens.
+- Which harness records tokens: `RegisterStopDecoder` (`internal/engine/agentstop.go:35`) takes the harness name with the decoder, as `RegisterDispatchHarness` does (`internal/engine/chart.go:454`). `harness.Install` (`internal/harness/harness.go:35`) passes `claudecode.Name`. Update the test helper at `agentstop_test.go:41-43`.
+- The done line: add a `NextFormat` field (`internal/engine/output.go:28`) that `nextFormat` (`internal/engine/command.go:106`) sets when `cfg.Harness` is the registered stop harness. When it is set, the agent done line (`agentDoneFlags`, `output.go:18,162`) has no `--tokens`. Update the assertions at `internal/engine/output_next_test.go:46,67`. The engine goldens and stall files do not change: they print the test-local `writeText` line (`internal/engine/output_text_test.go:76`), not `agentDoneFlags`.
+
+Review Focus: facts file missing or malformed (metrics fields stay null, no crash); a harness that records no tokens (done line keeps `--tokens`); tokens given on the command line and in facts that differ.
+
+```spindle-task
+id = "5.1"
+files = ["internal/engine/agentstop.go", "internal/engine/agentstop_test.go", "internal/harness/harness.go", "internal/harness/claudecode/agentstop.go", "internal/harness/claudecode/agentstop_test.go", "internal/metrics/metrics.go", "internal/metrics/metrics_test.go", "internal/engine/engine.go", "internal/engine/output.go", "internal/engine/output_next_test.go", "internal/engine/command.go"]
+produces = []
+consumes = []
+test = "PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine/ ./internal/harness/... ./internal/metrics/"
+risk = ["cross-module-invariant"]
 ```
