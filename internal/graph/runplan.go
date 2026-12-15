@@ -401,6 +401,16 @@ var (
 			c.ruling(c.ev.Step, c.noReviewText("replanned plan"))
 		}
 	}}
+	// plaRefusalNote notes why a files-added edit or replan opens a plan
+	// review: the first file not granted and, when another unfinished leaf
+	// declares it, that owning task (R16).
+	plaRefusalNote = runAction{Name: "note why a files-added change is not granted", Fn: func(c *runCtx) {
+		if ch := c.liveChange(); ch.Kind == plan.ChangeFilesAdded {
+			if why := grantRefusal(c.in, ch.Added); why != "" {
+				c.ledger(state.KindNote, c.ev.Step, filesAddedText(ch.Added, "need a plan review: "+why))
+			}
+		}
+	}}
 	plaRulingSkip = runAction{Name: "ruling: " + reviewSkipped, Fn: func(c *runCtx) { c.ruling("", reviewSkipped) }}
 	plaAdoptFix   = runAction{Name: "adopt the review fix", Fn: func(c *runCtx) {
 		f := c.reviewFix()
@@ -582,7 +592,7 @@ func planRegions(b *chart.Spec[*runCtx]) {
 	internal(statePlanApproved, EvPlanEdited, plgEditBookkeeping, plaAdoptEdit, plaRulingEdit)
 	internal(statePlanApproved, EvPlanEdited, plgEditGrantable, plaAdoptEdit, plaRulingEdit)
 	internal(statePlanApproved, EvPlanEdited, plgEditNoReview, plaAdoptEdit, plaRulingEdit)
-	row(statePlanApproved, EvPlanEdited, statePlanReviewing, plgEditNotGrantable, plaAdoptEdit)
+	row(statePlanApproved, EvPlanEdited, statePlanReviewing, plgEditNotGrantable, plaAdoptEdit, plaRefusalNote)
 	row(statePlanApproved, EvPlanEdited, statePlanReviewing, plgEditStructural, plaAdoptEdit)
 	row(statePlanApproved, EvEditStepStarted, statePlanEditing, runGuard{})
 
@@ -593,7 +603,7 @@ func planRegions(b *chart.Spec[*runCtx]) {
 	row(statePlanEditing, EvEditStepDone, statePlanUnrev, plgChangedFirst, plaReplanAdopt)
 	row(statePlanEditing, EvEditStepDone, statePlanReviewing, plgChangedInterrupted, plaReplanAdopt)
 	row(statePlanEditing, EvEditStepDone, statePlanApproved, plgChangedGrantable, plaReplanAdopt, plaRulingReplan)
-	row(statePlanEditing, EvEditStepDone, statePlanReviewing, plgChangedOther, plaReplanAdopt)
+	row(statePlanEditing, EvEditStepDone, statePlanReviewing, plgChangedOther, plaReplanAdopt, plaRefusalNote)
 	row(statePlanEditing, EvEditStepDone, statePlanAgent, plgInvalidInterrupted)
 	row(statePlanEditing, EvEditStepDone, statePlanUnrev, plgInvalidFirst)
 	row(statePlanEditing, EvEditStepDone, statePlanApproved, plgInvalidReviewed)

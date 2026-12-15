@@ -55,6 +55,19 @@ type Limits struct {
 	MaxLeaves   int
 	// Vocab is nil until config supplies it: then the type is not checked.
 	Vocab *Vocabulary
+	// Finished marks the leaves a run has committed. It is nil outside a
+	// run. The sibling-file rule does not refuse a pair of siblings in which
+	// one is finished (R15). It is a pointer, as Vocab is, so Limits stays
+	// comparable with ==.
+	Finished *TaskSet
+}
+
+// TaskSet is a set of task IDs.
+type TaskSet map[model.TaskID]bool
+
+// finished reports that the run has committed leaf id.
+func (l Limits) finished(id model.TaskID) bool {
+	return l.Finished != nil && (*l.Finished)[id]
 }
 
 // Vocabulary is the config's allowed change types.

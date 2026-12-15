@@ -1,6 +1,7 @@
 package graph
 
 import (
+	"fmt"
 	"maps"
 	"path"
 	"slices"
@@ -135,9 +136,19 @@ func isTaskReplan(id string) bool {
 // plan declares it, and it has no schema trait (D12). Without a config,
 // nothing is grantable.
 func grantable(in Input, added map[model.TaskID][]string) bool {
+	return grantRefusal(in, added) == ""
+}
+
+// grantRefusal is "" when grantable holds, else why the first refused file
+// (tasks in order) is not granted. A file another unfinished leaf declares
+// names that owning task (R16).
+func grantRefusal(in Input, added map[model.TaskID][]string) string {
 	cfg := in.Cfg
-	if cfg == nil || len(added) == 0 {
-		return false
+	if cfg == nil {
+		return "no config"
+	}
+	if len(added) == 0 {
+		return "no file added"
 	}
 	live := in.PlanFacts.Live
 	var all []string
@@ -148,9 +159,9 @@ func grantable(in Input, added map[model.TaskID][]string) bool {
 	tests := pathclass.InClasses(classes, cfg.TraitClasses(traitTests))
 	schema := cfg.SchemaPaths(all)
 	leaves := live.Leaves()
-	for task, files := range added {
+	for _, task := range slices.Sorted(maps.Keys(added)) {
 		if !slices.Contains(leaves, task) {
-			return false
+			return fmt.Sprintf("task %s is not a leaf of the live plan", task)
 		}
 		dirs := map[string]bool{}
 		if t := adoptedTask(in.Plan, task); t != nil {
@@ -158,12 +169,12 @@ func grantable(in Input, added map[model.TaskID][]string) bool {
 				dirs[path.Dir(f)] = true
 			}
 		}
-		for _, f := range files {
+		for _, f := range added[task] {
 			if slices.Contains(schema, f) {
-				return false
+				return fmt.Sprintf("%s has the schema trait", f)
 			}
 			if !slices.Contains(tests, f) && !dirs[path.Dir(f)] {
-				return false
+				return fmt.Sprintf("%s is not a test file and not in a directory of task %s's files", f, task)
 			}
 			for _, other := range leaves {
 				if other == task {
@@ -173,12 +184,12 @@ func grantable(in Input, added map[model.TaskID][]string) bool {
 					continue
 				}
 				if slices.Contains(live.Tasks[other].Files, f) {
-					return false
+					return fmt.Sprintf("%s is declared by unfinished task %s", f, other)
 				}
 			}
 		}
 	}
-	return true
+	return ""
 }
 
 // adoptedTask returns task of p, or nil when p or the task is missing.

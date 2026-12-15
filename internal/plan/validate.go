@@ -89,9 +89,14 @@ func (p *Plan) Validate(l Limits) []error {
 		}
 	}
 
+	// A finished sibling owns no file here: only two unfinished siblings
+	// that declare the same file are refused.
 	owners := map[string]model.TaskID{}
 	for _, id := range p.Order {
 		t := p.Tasks[id]
+		if l.finished(id) {
+			continue
+		}
 		for _, f := range t.Files {
 			key := string(t.Parent) + "\x00" + path.Clean(f)
 			prev, ok := owners[key]

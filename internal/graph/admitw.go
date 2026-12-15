@@ -35,10 +35,12 @@ func hasDispatchFact(rs *state.RunState) bool {
 // has a dispatch fact (the gate undispatched uses), a running writer counts
 // only when it is dispatched, resumed, or issued less than undispatchedHold
 // before now; a run with no dispatch fact counts every running writer. Ready
-// writer steps beyond max minus that count, in printed order, move from
-// d.Ready to d.Held. When no ready step is left and a step is held, it adds
-// one Waiting line per running writer, sorted by id, so the decision is a
-// wait.
+// writer steps beyond max minus that count move from d.Ready to d.Held: the
+// free slots go first to fresh writers, then to writers re-issued after
+// needs-context (contextReissue), each group in printed order (R15), so a
+// re-issue never takes the slot from a writer that is already ready. When
+// no ready step is left and a step is held, it adds one Waiting line per
+// running writer, sorted by id, so the decision is a wait.
 func HoldWriters(d *Decision, rs *state.RunState, max int, now time.Time) {
 	gated := hasDispatchFact(rs)
 	var running []string
@@ -52,14 +54,18 @@ func HoldWriters(d *Decision, rs *state.RunState, max int, now time.Time) {
 		running = append(running, id)
 	}
 	free := max - len(running)
-	var ready []Action
-	for _, a := range d.Ready {
-		if !IsWriter(a.Step.Role) {
-			ready = append(ready, a)
-			continue
+	admit := map[int]bool{}
+	for _, reissue := range []bool{false, true} {
+		for i, a := range d.Ready {
+			if IsWriter(a.Step.Role) && contextReissue(rs, a.Step.ID) == reissue && free > 0 {
+				free--
+				admit[i] = true
+			}
 		}
-		if free > 0 {
-			free--
+	}
+	var ready []Action
+	for i, a := range d.Ready {
+		if !IsWriter(a.Step.Role) || admit[i] {
 			ready = append(ready, a)
 			continue
 		}
@@ -75,4 +81,12 @@ func HoldWriters(d *Decision, rs *state.RunState, max int, now time.Time) {
 			d.Waiting = append(d.Waiting, id+": running (holds writer admission)")
 		}
 	}
+}
+
+// contextReissue reports that step is a writer issued again after it
+// finished with needs-context or blocked-context: its live record is done
+// with one of those statuses.
+func contextReissue(rs *state.RunState, step string) bool {
+	r := rs.Steps[step]
+	return r != nil && r.State == state.StepDone && (r.Status == model.StatusNeedsContext || r.Status == model.StatusBlockedContext)
 }

@@ -402,3 +402,140 @@ func TestQuickModeUnchanged(t *testing.T) {
 		t.Errorf("ready = %v", got)
 	}
 }
+
+// writerRunning stores a running implement record of task id with the
+// implementer role.
+func writerRunning(in *Input, id string) {
+	r := running("task-"+id+"/implement", model.StepKindAgent)
+	r.Role = model.RoleImplementer
+	put(in, r)
+}
+
+// TestCodeCheckWaitsForWritersInScope: a leaf code check is not issued while
+// a running writer of another task has a file in the check's package or test
+// scope; it prints a wait line and is issued, once, on the first pass after
+// the writer ends (R15).
+func TestCodeCheckWaitsForWritersInScope(t *testing.T) {
+	tests := []struct {
+		name      string
+		test      string   // task 1's test command
+		files     []string // task 1's files
+		writer    []string // task 2's files; task 2's implement runs
+		wait      string   // the wait line; "" when the check is issued
+		runningCC bool     // task 1's code check already runs
+	}{
+		{name: "writer file in the check's package", test: "go test ./a/", files: []string{"a/x.go"}, writer: []string{"a/y.go"},
+			wait: "task-1: code-check waits for task-2/implement (file a/y.go in scope)"},
+		{name: "writer file in the check's test scope", test: "go test ./a/ ./b/", files: []string{"a/x.go"}, writer: []string{"b/z.go"},
+			wait: "task-1: code-check waits for task-2/implement (file b/z.go in scope)"},
+		{name: "check scope is a parent directory of the writer's file", test: "go test ./a/...", files: []string{"a/x.go"}, writer: []string{"a/sub/y.go"},
+			wait: "task-1: code-check waits for task-2/implement (file a/sub/y.go in scope)"},
+		{name: "package directory covers a writer in a subdirectory", test: "make test", files: []string{"a/x.go"}, writer: []string{"a/sub/y.go"},
+			wait: "task-1: code-check waits for task-2/implement (file a/sub/y.go in scope)"},
+		{name: "first writer file in scope in sorted order", test: "go test ./a/", files: []string{"a/x.go"}, writer: []string{"c/w.go", "a/z.go", "a/y.go"},
+			wait: "task-1: code-check waits for task-2/implement (file a/y.go in scope)"},
+		{name: "writer outside the scope does not hold", test: "go test ./a/", files: []string{"a/x.go"}, writer: []string{"c/w.go"}},
+		{name: "sibling directory with a shared prefix does not hold", test: "go test ./a/", files: []string{"a/x.go"}, writer: []string{"ab/w.go"}},
+		{name: "running code check is shown as before", test: "go test ./a/", files: []string{"a/x.go"}, writer: []string{"a/y.go"}, runningCC: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t1 := leaf("1", tc.files...)
+			t1.Test = tc.test
+			in := schedInput(t1, leaf("2", tc.writer...))
+			put(&in, rec("task-1/implement", model.StatusDone, 5))
+			writerRunning(&in, "2")
+			if tc.runningCC {
+				put(&in, running("task-1/code-check", model.StepKindCommand))
+			}
+			order, waiting := walkLines(in)
+			if n := countOf(order, "task-1/code-check"); (n == 1) != (tc.wait == "") || n > 1 {
+				t.Errorf("ready = %v: task-1/code-check %d times (waiting %v)", order, n, waiting)
+			}
+			if tc.wait != "" && !slices.Contains(waiting, tc.wait) {
+				t.Errorf("waiting = %v, want %q", waiting, tc.wait)
+			}
+			for _, w := range waiting {
+				if tc.wait == "" && strings.Contains(w, "code-check waits") {
+					t.Errorf("unexpected wait %q", w)
+				}
+			}
+		})
+	}
+}
+
+// TestHeldCodeCheckIssuedOnceWriterEnds: a code check held by a writer is
+// issued once on the first pass after the writer ends, and a fix writer in
+// scope holds it as an implementer does.
+func TestHeldCodeCheckIssuedOnceWriterEnds(t *testing.T) {
+	t1 := leaf("1", "a/x.go")
+	t1.Test = "go test ./a/"
+	in := schedInput(t1, leaf("2", "a/y.go"))
+	put(&in, rec("task-1/implement", model.StatusDone, 5))
+	writerRunning(&in, "2")
+	if got := ids(Decide(in).Ready); slices.Contains(got, "task-1/code-check") {
+		t.Fatalf("while task-2 writes, ready = %v", got)
+	}
+	put(&in, rec("task-2/implement", model.StatusDone, 6))
+	in.Run.Steps["task-2/implement"].Role = model.RoleImplementer
+	got := ids(Decide(in).Ready)
+	if n := countOf(got, "task-1/code-check"); n != 1 {
+		t.Fatalf("after task-2 ends, ready = %v: task-1/code-check %d times, want once", got, n)
+	}
+	// A running fix of task 2 holds the next check of task 1 the same way.
+	fix := running("task-2/fix-1", model.StepKindAgent)
+	fix.Role = model.RoleFixer
+	put(&in, rec("task-1/code-check", model.StatusFail, 7), rec("task-1/fix-1", model.StatusDone, 8), fix)
+	in.Run.Steps["task-1/fix-1"].Role = model.RoleFixer
+	setItem(&in, "1", state.ItemState{Rounds: 1})
+	_, waiting := walkLines(in)
+	if want := "task-1: code-check waits for task-2/fix-1 (file a/y.go in scope)"; !slices.Contains(waiting, want) {
+		t.Errorf("waiting = %v, want %q", waiting, want)
+	}
+}
+
+// TestContextReissueYieldsWriterSlot: a writer re-issued after needs-context
+// does not take the writer slot while another writer step is ready; with no
+// other ready writer, or a free slot for both, it takes one at once (R15).
+func TestContextReissueYieldsWriterSlot(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		status    model.Status
+		other     bool // task 2 is in the plan, unstarted
+		max       int
+		wantReady []string
+		wantHeld  []string
+	}{
+		{name: "needs-context yields to a ready writer", status: model.StatusNeedsContext, other: true, max: 1,
+			wantReady: []string{"task-2/implement"}, wantHeld: []string{"task-1/implement"}},
+		{name: "blocked-context yields to a ready writer", status: model.StatusBlockedContext, other: true, max: 1,
+			wantReady: []string{"task-2/implement"}, wantHeld: []string{"task-1/implement"}},
+		{name: "alone it takes the slot at once", status: model.StatusNeedsContext, max: 1,
+			wantReady: []string{"task-1/implement"}},
+		{name: "a free slot for both admits both", status: model.StatusNeedsContext, other: true, max: 2,
+			wantReady: []string{"task-1/implement", "task-2/implement"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tasks := []*plan.Task{leaf("1", "a/x.go")}
+			if tc.other {
+				tasks = append(tasks, leaf("2", "b/y.go"))
+			}
+			in := schedInput(tasks...)
+			r := rec("task-1/implement", tc.status, 5)
+			r.Role = model.RoleImplementer
+			put(&in, r)
+			d := Decide(in)
+			HoldWriters(&d, in.Run, tc.max, in.Now)
+			if got := ids(d.Ready); !slices.Equal(got, tc.wantReady) {
+				t.Errorf("ready = %v, want %v", got, tc.wantReady)
+			}
+			var held []string
+			for _, h := range d.Held {
+				held = append(held, strings.SplitN(h, ":", 2)[0])
+			}
+			if !slices.Equal(held, tc.wantHeld) {
+				t.Errorf("held = %v, want %v", d.Held, tc.wantHeld)
+			}
+		})
+	}
+}

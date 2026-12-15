@@ -312,6 +312,13 @@ func TestFactEventsGrantable(t *testing.T) {
 		{name: "schema trait", add1: []string{"a/m.sql"}},
 		{name: "declared by unfinished leaf", add1: []string{"a/z.go"}, decl2: []string{"a/z.go"}},
 		{name: "declared by finished leaf", add1: []string{"a/z.go"}, decl2: []string{"a/z.go"}, committed: true, want: true},
+		// R15: a finished (committed) sibling's declared files do not block
+		// a test file in the editing task's own directory; an unfinished
+		// sibling's do.
+		{name: "test file in own directory declared by finished sibling", add1: []string{"a/x_test.go"}, decl2: []string{"a/x_test.go"}, committed: true, want: true},
+		{name: "test file in own directory declared by unfinished sibling", add1: []string{"a/x_test.go"}, decl2: []string{"a/x_test.go"}},
+		{name: "test file in sibling's directory declared by unfinished sibling", add1: []string{"b/y_test.go"}, decl2: []string{"b/y_test.go"}},
+		{name: "test file and a non-test file in another directory", add1: []string{"a/x_test.go", "c/w.go"}},
 	}
 	for _, c := range cases {
 		base := func() *plan.Plan {
@@ -359,5 +366,20 @@ func TestGrantableNeedsLeafAndConfig(t *testing.T) {
 	in.Cfg = nil
 	if grantable(in, added) {
 		t.Error("grantable with no config")
+	}
+}
+
+// TestGrantableTestFileWithoutTestsTrait: with no tests class configured (the
+// default), a test file is granted by its directory alone: in the editing
+// task's own directory it is granted, in a sibling's directory it is not.
+func TestGrantableTestFileWithoutTestsTrait(t *testing.T) {
+	in := factInput(mkPlan(leaf("1", "a/x.go"), leaf("2", "b/y.go")))
+	in.Cfg.Classes = map[string][]string{"tests": {}}
+	editLive(&in, mkPlan(leaf("1", "a/x.go"), leaf("2", "b/y.go")))
+	if !grantable(in, map[model.TaskID][]string{"1": {"a/x_test.go"}}) {
+		t.Error("a test file in the task's own directory is not grantable")
+	}
+	if grantable(in, map[model.TaskID][]string{"1": {"b/y_test.go"}}) {
+		t.Error("a test file in a sibling's directory is grantable")
 	}
 }

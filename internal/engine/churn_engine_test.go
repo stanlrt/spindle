@@ -39,12 +39,23 @@ func (e *env) runningJob(step string) jobs.Job {
 	return got
 }
 
-// codeCheckRuns drives task 1 of three until task-1/code-check runs a job.
+// threeApart is three with each task's file in its own directory. A code
+// check is held while a running writer has a file in its package directory
+// (R15), so root files would hold task 1's check while task 2 is written.
+func threeApart() []tk {
+	return []tk{
+		{"1", "One", files("a/a.txt"), "test = \"true\"\nrisk = []\n"},
+		{"2", "Two", files("b/b.txt"), "test = \"true\"\nrisk = []\n"},
+	}
+}
+
+// codeCheckRuns drives task 1 of threeApart until task-1/code-check runs a
+// job.
 func (e *env) codeCheckRuns() jobs.Job {
 	e.t.Helper()
-	e.startPlan(three("")...)
+	e.startPlan(threeApart()...)
 	d := e.next()
-	e.write("a.txt", "1\n")
+	e.write("a/a.txt", "1\n")
 	e.agentDone(d, "task-1/implement", writerDone)
 	e.step(e.next(), "task-1/code-check")
 	return e.runningJob("task-1/code-check")
@@ -76,7 +87,7 @@ func noStopSteps(t *testing.T, d graph.Decision) {
 func TestChurnEngineStopsStaleRunningJob(t *testing.T) {
 	e := newEnv(t)
 	j := e.codeCheckRuns()
-	e.write("a.txt", "changed while the check ran\n")
+	e.write("a/a.txt", "changed while the check ran\n")
 
 	d := e.next()
 	want := "stopped job " + j.ID + ": stale: files in the job's scope changed since its tree " + j.Tree[:7]
@@ -102,7 +113,7 @@ func TestChurnEngineStopsStaleRunningJob(t *testing.T) {
 func TestChurnEngineStaleStopFails(t *testing.T) {
 	e := newEnv(t)
 	j := e.codeCheckRuns()
-	e.write("a.txt", "changed while the check ran\n")
+	e.write("a/a.txt", "changed while the check ran\n")
 
 	o := e.opts()
 	o.stopJob = func(string, string) error { return errors.New("signal refused") }
@@ -133,7 +144,7 @@ func TestChurnEngineStaleStopFails(t *testing.T) {
 func TestChurnEngineCheckStopsNothing(t *testing.T) {
 	e := newEnv(t)
 	j := e.codeCheckRuns()
-	e.write("a.txt", "changed while the check ran\n")
+	e.write("a/a.txt", "changed while the check ran\n")
 
 	noStopSteps(t, e.check())
 	if g, err := jobs.Get(e.rsStore().JobsDir(), j.ID); err != nil || !jobs.Alive(g) || g.Stopped {
@@ -147,14 +158,14 @@ func TestChurnEngineCheckStopsNothing(t *testing.T) {
 // R6: a status write from done counts a step with an alive job as running.
 func TestChurnEngineDoneStatusShowsLiveJob(t *testing.T) {
 	e := newEnv(t)
-	e.startPlan(three("")...)
+	e.startPlan(threeApart()...)
 	d := e.next()
-	e.write("a.txt", "a\n")
+	e.write("a/a.txt", "a\n")
 	e.agentDone(d, "task-1/implement", writerDone)
 	e.step(e.next(), "task-1/code-check")
 	e.runningJob("task-1/code-check")
 
-	e.write("b.txt", "b\n")
+	e.write("b/b.txt", "b\n")
 	e.agentDone(d, "task-2/implement", writerDone)
 	s := e.snap()
 	if !slices.Contains(s.Running, "task-1/code-check") || !slices.Contains(s.Jobs, "task-1/code-check") {

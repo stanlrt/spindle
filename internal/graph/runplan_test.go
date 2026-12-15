@@ -1025,3 +1025,109 @@ func TestPlanRegionReviewPlanNever(t *testing.T) {
 		}
 	})
 }
+
+// TestPlanRegionTestFileAddedEveryTaskState: adding a test file in a task's
+// own directory to an unfinished task's files is adopted with a ruling and
+// no plan review in every task state before done, a needs-context state
+// with no recorded implement result included (R16).
+func TestPlanRegionTestFileAddedEveryTaskState(t *testing.T) {
+	impl := func(st model.Status) *state.StepRecord {
+		r := rec("task-1/implement", st, 4)
+		r.Role = model.RoleImplementer
+		return r
+	}
+	for _, tc := range []struct {
+		name  string
+		phase ItemPhase
+		recs  []*state.StepRecord
+	}{
+		{name: "pending", phase: PhasePending},
+		{name: "implementing", phase: PhaseImplementing, recs: []*state.StepRecord{running("task-1/implement", model.StepKindAgent)}},
+		{name: "needs-context, no implement result", phase: PhaseImplementing, recs: []*state.StepRecord{impl(model.StatusNeedsContext)}},
+		{name: "checking", phase: PhaseChecking, recs: []*state.StepRecord{impl(model.StatusDone)}},
+		{name: "reviewing", phase: PhaseReviewing, recs: []*state.StepRecord{impl(model.StatusDone), rec("task-1/code-check", model.StatusPass, 5)}},
+		{name: "fixing", phase: PhaseFixing, recs: []*state.StepRecord{impl(model.StatusDone), rec("task-1/code-check", model.StatusFail, 5)}},
+		{name: "needs-human", phase: PhaseNeedsHuman, recs: []*state.StepRecord{impl(model.StatusBlockedDesign)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := planInput()
+			in.Cfg.Classes = map[string][]string{}
+			put(&in, tc.recs...)
+			setItem(&in, "1", state.ItemState{Phase: string(tc.phase)})
+			liveWith(&in, func(p *plan.Plan) { p.Tasks["1"].Files = append(p.Tasks["1"].Files, "a/x_test.go") })
+			h := approvedAt(t, in, config.PlanReviewAlways)
+			h.pass()
+			h.wantIn(statePlanApproved)
+			if len(h.effectsOf(RunEffectAdoptPlan)) != 1 {
+				t.Errorf("adopts = %+v", h.effectsOf(RunEffectAdoptPlan))
+			}
+			got := h.ledgerTexts()
+			if len(got) != 1 || !strings.Contains(got[0], "task 1: a/x_test.go") || !strings.HasPrefix(got[0], "ruling: ") {
+				t.Errorf("ledger = %v, want a ruling naming task 1 and a/x_test.go", got)
+			}
+			if h.chart.Review.Episode != 1 {
+				t.Errorf("episode = %d, want 1: no plan review", h.chart.Review.Episode)
+			}
+		})
+	}
+}
+
+// TestPlanRegionGap90SharedTestFile pins the hotfix run's full plan review
+// (gap 90): plan version 6 added internal/engine/engine_test.go, in task
+// 2.3's own directory, to task 2.3 while task 3.2, unfinished, also declared
+// it. A file another unfinished leaf declares is not grantable (S11.4), so
+// the edit opened a plan review; the task's state played no part. Once that
+// leaf is committed, the same edit is granted. A files-added edit that also
+// adds a non-test file in another directory is not grantable. A review
+// notes why: the refused file and, for a shared file, its owning task.
+func TestPlanRegionGap90SharedTestFile(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		committed bool   // leaf 2 is committed
+		extra     string // a further file added to leaf 1
+		review    bool
+		note      string // the refusal note of a review
+	}{
+		{name: "declared by an unfinished leaf opens a review", review: true,
+			note: "note: files added (task 1: a/x_test.go) need a plan review: a/x_test.go is declared by unfinished task 2"},
+		{name: "declared by a committed leaf is granted", committed: true},
+		{name: "with a non-test file elsewhere opens a review", committed: true, extra: "c/w.go", review: true,
+			note: "note: files added (task 1: a/x_test.go, c/w.go) need a plan review: c/w.go is not a test file and not in a directory of task 1's files"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := planInput()
+			in.Cfg.Classes = map[string][]string{}
+			in.Plan.Tasks["2"].Files = append(in.Plan.Tasks["2"].Files, "a/x_test.go")
+			wr := running("task-1/implement", model.StepKindAgent)
+			wr.Role = model.RoleImplementer
+			put(&in, rec(PlanReviewStep, model.StatusPass, 5), wr)
+			setItem(&in, "1", state.ItemState{Phase: string(PhaseImplementing)})
+			if tc.committed {
+				setItem(&in, "2", state.ItemState{Committed: true, Phase: string(PhaseCommitted)})
+			}
+			liveWith(&in, func(p *plan.Plan) {
+				p.Tasks["2"].Files = append(p.Tasks["2"].Files, "a/x_test.go")
+				p.Tasks["1"].Files = append(p.Tasks["1"].Files, "a/x_test.go")
+				if tc.extra != "" {
+					p.Tasks["1"].Files = append(p.Tasks["1"].Files, tc.extra)
+				}
+			})
+			h := approvedAt(t, in, config.PlanReviewAlways)
+			h.pass()
+			if tc.review {
+				h.wantIn(statePlanAgent)
+				if h.chart.Review.Episode != 2 {
+					t.Errorf("episode = %d, want 2", h.chart.Review.Episode)
+				}
+				if got := h.ledgerTexts(); !slices.Contains(got, tc.note) {
+					t.Errorf("ledger = %q, want the note %q", got, tc.note)
+				}
+				return
+			}
+			h.wantIn(statePlanApproved)
+			if got := h.ledgerTexts(); len(got) != 1 || !strings.Contains(got[0], "task 1: a/x_test.go") {
+				t.Errorf("ledger = %v, want a ruling naming task 1 and a/x_test.go", got)
+			}
+		})
+	}
+}

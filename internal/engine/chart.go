@@ -389,7 +389,7 @@ func (p *pass) planFacts() graph.PlanFacts {
 }
 
 // parsePlan parses, derives (as the adopted plan is) and validates the plan
-// at path. A parse error gives a nil plan.
+// at path with the run's limits (runLimits). A parse error gives a nil plan.
 func (p *pass) parsePlan(path string) (*plan.Plan, []error) {
 	pl, err := plan.ParseFile(path)
 	if err != nil {
@@ -397,10 +397,29 @@ func (p *pass) parsePlan(path string) (*plan.Plan, []error) {
 	}
 	derive(pl, p.cfg)
 	var errs []error
-	for _, e := range pl.Validate(p.cfg.PlanLimits()) {
+	for _, e := range pl.Validate(p.runLimits()) {
 		errs = append(errs, e)
 	}
 	return pl, errs
+}
+
+// runLimits is the config's plan limits with Finished set to the run's
+// committed leaves, so an edited plan in which a sibling shares a file with
+// a finished one passes (R15). Outside a run, plan check uses the config's
+// limits alone and stays strict.
+func (p *pass) runLimits() plan.Limits {
+	lim := p.cfg.PlanLimits()
+	if p.rs == nil {
+		return lim
+	}
+	done := plan.TaskSet{}
+	for id, it := range p.rs.Items {
+		if it != nil && it.Committed {
+			done[id] = true
+		}
+	}
+	lim.Finished = &done
+	return lim
 }
 
 // scopeTree is the tree of scope inside tree: the tree itself for an empty

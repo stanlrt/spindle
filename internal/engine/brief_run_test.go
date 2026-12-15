@@ -29,7 +29,7 @@ func TestBriefRunLineParentFix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "\n\n## Run\n\nspindle run --step parent-1/fix-1 -- sh -c 'true && vet ./.'\n\nCopy this line; never type a step id.\n"
+	want := "\n\n## Run\n\nspindle run --step parent-1/fix-1 -- sh -c 'true && vet ./p'\n\nCopy this line; never type a step id.\n"
 	if !strings.HasSuffix(string(b), want) {
 		t.Errorf("parent fix brief does not end with the parent check run line:\n%s", b)
 	}
