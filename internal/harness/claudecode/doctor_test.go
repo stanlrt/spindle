@@ -307,3 +307,44 @@ func TestDoctorEmbeddedStatusline(t *testing.T) {
 		}
 	})
 }
+
+// installPlugin writes an install record of the spindle plugin under home's
+// default config dir with the given hooks.json body, and enables the plugin.
+func installPlugin(t *testing.T, home, hooks string) string {
+	t.Helper()
+	dir := filepath.Join(home, ".claude")
+	inst := filepath.Join(dir, "plugins", "cache", "spindle", "spindle", "0.1.0")
+	writeFile(t, filepath.Join(inst, "hooks", "hooks.json"), hooks)
+	rec, _ := json.Marshal(map[string]any{"plugins": map[string]any{PluginKey: []map[string]string{{"installPath": inst, "version": "0.1.0"}}}})
+	writeFile(t, filepath.Join(dir, "plugins", "installed_plugins.json"), string(rec))
+	writeFile(t, filepath.Join(dir, "settings.json"), `{"enabledPlugins":{"`+PluginKey+`":true}}`)
+	return inst
+}
+
+func TestDoctorPluginWithoutSubagentStopWarns(t *testing.T) {
+	home := t.TempDir()
+	inst := installPlugin(t, home, `{"hooks":{"Stop":[]}}`)
+	s := texts(DoctorChecks(func(string) string { return "" }, home, "/opt/spindle", nil, nil)(""))
+	want := "warn: the installed plugin " + PluginKey + " 0.1.0 (" + inst + ") has no SubagentStop hook, so agent tokens are not recorded; update it, then restart Claude Code: " + UpdateHint
+	if !strings.Contains(s, want) {
+		t.Fatalf("missing %q in\n%s", want, s)
+	}
+}
+
+func TestDoctorPluginWithSubagentStop(t *testing.T) {
+	home := t.TempDir()
+	inst := installPlugin(t, home, `{"hooks":{"SubagentStop":[]}}`)
+	s := texts(DoctorChecks(func(string) string { return "" }, home, "/opt/spindle", nil, nil)(""))
+	if !strings.Contains(s, "ok: plugin hooks include SubagentStop ("+inst+")") || strings.Contains(s, "no SubagentStop") {
+		t.Fatalf("hook check:\n%s", s)
+	}
+}
+
+func TestDoctorPluginNoInstallRecordSilent(t *testing.T) {
+	home := t.TempDir()
+	writeFile(t, filepath.Join(home, ".claude", "settings.json"), `{"enabledPlugins":{"`+PluginKey+`":true}}`)
+	s := texts(DoctorChecks(func(string) string { return "" }, home, "/opt/spindle", nil, nil)(""))
+	if strings.Contains(s, "SubagentStop") || strings.Contains(s, "installed plugins") {
+		t.Fatalf("hook finding without an install record:\n%s", s)
+	}
+}

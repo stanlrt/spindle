@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/stanlrt/spindle/internal/engine"
+	"github.com/stanlrt/spindle/internal/harness/claudecode"
 	"github.com/stanlrt/spindle/internal/jobs"
 	"github.com/stanlrt/spindle/internal/shellcheck"
 )
@@ -58,5 +59,17 @@ func TestOwnerEnvHasClaudeCode(t *testing.T) {
 	}
 	if len(slices.Compact(slices.Clone(got))) != len(got) {
 		t.Errorf("OwnerEnv() = %v, has repeats", got)
+	}
+}
+
+// The done line drops --tokens only when the stop decoder's harness name is
+// the configured harness, so Install must register it under claudecode.Name.
+func TestInstallRegistersStopHarnessName(t *testing.T) {
+	Install()
+	if !engine.StopHarnessRegistered(claudecode.Name) {
+		t.Fatalf("stop decoder not registered under %q", claudecode.Name)
+	}
+	if engine.StopHarnessRegistered(claudecode.Name + "-other") {
+		t.Fatal("stop decoder registered under another name")
 	}
 }

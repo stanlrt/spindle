@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/graph"
 	"github.com/stanlrt/spindle/internal/model"
 )
@@ -66,6 +67,32 @@ func TestWriteNextNoAgentTypeWhenEmpty(t *testing.T) {
 	}
 	if !strings.Contains(got, "done: spindle done task-1/implement --agent-id <id> --tokens <n>\n") {
 		t.Errorf("done flags missing:\n%s", got)
+	}
+}
+
+// R13: when the harness's agent-stop hook records the tokens, the done line
+// has no --tokens.
+func TestWriteNextStopTokensDropsTokensFlag(t *testing.T) {
+	d := graph.Decision{Ready: []graph.Action{{Step: implementStep()}}}
+	got := nextText(d, NextFormat{StopTokens: true})
+	if !strings.Contains(got, "done: spindle done task-1/implement --agent-id <id>\n") || strings.Contains(got, "--tokens") {
+		t.Errorf("done line with StopTokens:\n%s", got)
+	}
+}
+
+func TestNextFormatStopTokens(t *testing.T) {
+	e := newEnv(t)
+	cfg, _, err := config.Load(e.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withStopHarness(t, cfg.Harness, testStopDecoder)
+	if f := nextFormat(e.root); !f.StopTokens {
+		t.Errorf("nextFormat with the %s stop decoder = %+v, want StopTokens", cfg.Harness, f)
+	}
+	withStopHarness(t, cfg.Harness+"-other", testStopDecoder)
+	if f := nextFormat(e.root); f.StopTokens {
+		t.Errorf("nextFormat with another harness's stop decoder = %+v, want no StopTokens", f)
 	}
 }
 

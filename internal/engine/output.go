@@ -15,7 +15,12 @@ import (
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 
 // agentDoneFlags follow the step id on a non-controller agent's done line.
-const agentDoneFlags = "--agent-id <id> --tokens <n>"
+// agentStopDoneFlags replace them when the harness's agent-stop hook records
+// the tokens (NextFormat.StopTokens).
+const (
+	agentStopDoneFlags = "--agent-id <id>"
+	agentDoneFlags     = agentStopDoneFlags + " --tokens <n>"
+)
 
 // wakeLine tells the controller how to wait after a WAIT section.
 const wakeLine = "start spindle wait in the background, then end the turn"
@@ -29,6 +34,10 @@ type NextFormat struct {
 	// AgentType is the subagent type printed for non-controller agent steps;
 	// empty prints no agent-type line.
 	AgentType string
+	// StopTokens is true when the harness's agent-stop hook records each
+	// agent's token counts, which spindle done merges from the step's facts:
+	// the agent done line then has no --tokens.
+	StopTokens bool
 }
 
 // WriteNext prints a decision for the controller: the plan note, when set,
@@ -159,7 +168,11 @@ func writeNextStep(w io.Writer, s model.Step, f NextFormat) {
 	case s.Kind == model.StepKindCommand:
 		line("done", "automatic: the engine records the result when the job ends")
 	case subagent:
-		line("done", fmt.Sprintf("spindle done %s %s", s.ID, agentDoneFlags))
+		flags := agentDoneFlags
+		if f.StopTokens {
+			flags = agentStopDoneFlags
+		}
+		line("done", fmt.Sprintf("spindle done %s %s", s.ID, flags))
 	case s.Kind == model.StepKindHuman:
 		line("done", fmt.Sprintf("spindle done %s answered --file <answer.md>", s.ID))
 	case s.Kind != model.StepKindAuto:

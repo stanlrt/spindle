@@ -165,7 +165,7 @@ func nextFormat(root string) NextFormat {
 	if err != nil {
 		return NextFormat{}
 	}
-	return NextFormat{AgentType: cfg.AgentType(cfg.Harness)}
+	return NextFormat{AgentType: cfg.AgentType(cfg.Harness), StopTokens: StopHarnessRegistered(cfg.Harness)}
 }
 
 // NextCommand is `spindle next [--json]` and `spindle next <id>...`.
