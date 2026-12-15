@@ -1,6 +1,6 @@
 # Long-horizon bench: spindle worktree executor
 
-You are running a long-horizon bench. Read this whole file before you start. Follow it exactly, and record every number it asks for. The runner is a separate session at the user's company. No arm reads this file.
+You are the runner of a long-horizon bench: the agent that reads this file and runs it on this machine. You are not one of the arms, and you are not the human stand-in. Read this whole file before you start. Follow it exactly, and record every number it asks for. No arm reads this file.
 
 ## Purpose
 
@@ -10,7 +10,7 @@ Decide whether spindle's orchestration holds up on a task too big for one contex
 
 - Repository: https://github.com/stanlrt/spindle
 - Base commit: `BASE_COMMIT`, the squash commit of the PR that adds this file. The runner reads it with `git log -1 --format=%H -- docs/bench/2026-12-long-bench.md`. Use the same commit for every arm.
-- Feature: every arm gets only the short prompt in "The prompt" below. The answer key is not in the repository at any commit. The user gives it to the runner as a separate file, and only the runner and the stand-in read it.
+- Feature: every arm gets only the short prompt in "The prompt" below. The answer key is not in the repository at any commit. The person who started you gives you its path (for example `~/bench-runner/2026-12-long-bench-key.md`). Only you and the stand-in read it; never copy its text into your own messages to an arm.
 - Gate: `scripts/check.sh`, the same gate as the pilot. It must pass on the final tree.
 - Hardware: record CPU model, core count, RAM and OS for each arm. Run the arms one at a time on the same machine.
 - Time limit: 8 hours of wall time per arm. At 8 hours, stop the arm, score its final commit as it stands, and write `time limit` in `notes`.
