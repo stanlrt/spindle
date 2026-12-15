@@ -146,3 +146,15 @@ func TestLockSpellingsShareGate(t *testing.T) {
 		t.Fatal("second spelling of the same path locked while held")
 	}
 }
+
+// A zero timeout means try once: an uncontended Lock must succeed every time.
+func TestLockZeroTimeoutUncontended(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "zero.lock")
+	for i := 0; i < 1000; i++ {
+		unlock, err := Lock(path, 0)
+		if err != nil {
+			t.Fatalf("iteration %d: uncontended Lock(path, 0) failed: %v", i, err)
+		}
+		unlock()
+	}
+}
