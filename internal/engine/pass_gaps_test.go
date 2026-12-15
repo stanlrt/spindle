@@ -57,14 +57,14 @@ func (e *env) planClean(rel string) bool { return e.git("status", "--porcelain",
 // scope while it waits never makes it stale.
 func TestPassGapsQueuedJobNotStale(t *testing.T) {
 	e := newEnv(t)
-	e.startPlan(three("")...)
+	e.startPlan(threeApart()...)
 	d := e.next()
-	e.write("a.txt", "1\n")
+	e.write("a/a.txt", "1\n")
 	e.agentDone(d, "task-1/implement", writerDone)
 	d = e.next()
 	e.step(d, "task-1/code-check")
 	j := e.queueJob("task-1/code-check")
-	e.write("a.txt", "changed while queued\n")
+	e.write("a/a.txt", "changed while queued\n")
 	e.next()
 	e.queuedJobKept(j)
 }
@@ -92,15 +92,29 @@ func parentPlan() []tk {
 	}
 }
 
-// parentCheckReady starts parentPlan and drives both leaves until
+// parentPlanApart is parentPlan with the leaves' files in directory p and
+// the outside leaf's file in q. A check is held while a running writer has a
+// file in its package directory (R15): with root files, the running
+// task-2/implement would hold the parent check.
+func parentPlanApart() []tk {
+	leaf := "test = \"true\"\nrisk = []\n"
+	return []tk{
+		{"1", "Parent", "", "integration_test = \"true\"\n"},
+		{"1.1", "Leaf A", files("p/a.txt"), leaf},
+		{"1.2", "Leaf B", files("p/b.txt"), leaf},
+		{"2", "Outside", files("q/c.txt"), leaf},
+	}
+}
+
+// parentCheckReady starts parentPlanApart and drives both leaves until
 // parent-1/check is ready.
 func (e *env) parentCheckReady() {
 	e.t.Helper()
-	e.startPlan(parentPlan()...)
+	e.startPlan(parentPlanApart()...)
 	d := e.next()
-	e.write("a.txt", "a\n")
+	e.write("p/a.txt", "a\n")
 	e.agentDone(d, "task-1.1/implement", writerDone)
-	e.write("b.txt", "b\n")
+	e.write("p/b.txt", "b\n")
 	e.agentDone(d, "task-1.2/implement", writerDone)
 	e.next()
 	e.runCmd("task-1.1/code-check", "true")
@@ -119,7 +133,7 @@ func TestPassGapsParentCheckStaysCurrent(t *testing.T) {
 	e.parentCheckReady()
 
 	j := e.queueJob("parent-1/check")
-	e.write("c.txt", "outside, while the check is queued\n")
+	e.write("q/c.txt", "outside, while the check is queued\n")
 	e.next()
 	e.queuedJobKept(j)
 	e.endJob(j)
@@ -129,10 +143,10 @@ func TestPassGapsParentCheckStaysCurrent(t *testing.T) {
 		t.Fatalf("parent check re-issued right after it passed: ready %v", got)
 	}
 	_, rs := e.rs()
-	if sc := rs.Steps["parent-1/check"].Scope; !slices.Equal(sc, []string{":(literal)a.txt", ":(literal)b.txt"}) {
+	if sc := rs.Steps["parent-1/check"].Scope; !slices.Equal(sc, []string{":(literal)p/a.txt", ":(literal)p/b.txt"}) {
 		t.Errorf("parent check scope %v", sc)
 	}
-	e.write("c.txt", "outside, after the check passed\n")
+	e.write("q/c.txt", "outside, after the check passed\n")
 	if got := e.ids(e.next()); slices.Contains(got, "parent-1/check") {
 		t.Errorf("a change outside the subtree re-issued the parent check: ready %v", got)
 	}
@@ -172,10 +186,10 @@ func TestPassGapsParentCheckCollectedWithBrokenPlan(t *testing.T) {
 	if rec == nil || rec.Status != model.StatusPass {
 		t.Fatalf("parent check not recorded after the plan was restored: %+v", rec)
 	}
-	if !slices.Equal(rec.Scope, []string{":(literal)a.txt", ":(literal)b.txt"}) {
+	if !slices.Equal(rec.Scope, []string{":(literal)p/a.txt", ":(literal)p/b.txt"}) {
 		t.Errorf("parent check scope %v", rec.Scope)
 	}
-	e.write("c.txt", "outside, after the check passed\n")
+	e.write("q/c.txt", "outside, after the check passed\n")
 	if got := e.ids(e.next()); slices.Contains(got, "parent-1/check") {
 		t.Errorf("a change outside the subtree re-issued the parent check: ready %v", got)
 	}

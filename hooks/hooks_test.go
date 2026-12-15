@@ -67,6 +67,20 @@ func runHookStdin(t *testing.T, pathDir, mode, stdin string) (int, string, strin
 	return code, out.String(), errb.String()
 }
 
+// R14: the idle exit of spindle check carries its own instruction, so the
+// Stop hook prints it without the steps-are-ready lead line.
+func TestStopIdleExitHasNoReadyLine(t *testing.T) {
+	idle := "no step is ready, no agent step runs and no spindle wait is armed: start spindle wait in the background, then end the turn"
+	code, _, errOut := runHook(t, writeFake(t, "#!/usr/bin/env bash\necho \""+idle+"\"\nexit 2\n"), "stop")
+	if code != 2 || errOut != idle+"\n" {
+		t.Fatalf("idle exit: code %d stderr %q, want only the idle line", code, errOut)
+	}
+	code, _, errOut = runHook(t, writeFake(t, "#!/usr/bin/env bash\necho \"run spindle next\"\nexit 2\n"), "stop")
+	if code != 2 || errOut != "spindle: steps are ready. Run spindle next and act on every step before you end the turn.\nrun spindle next\n" {
+		t.Fatalf("ready exit: code %d stderr %q, want the lead line and check's output", code, errOut)
+	}
+}
+
 func TestStopBlocksOnReadyAndFailsOpen(t *testing.T) {
 	code, _, errOut := runHook(t, fakeSpindle(t, "2"), "stop")
 	if code != 2 || !strings.Contains(errOut, "steps are ready") || !strings.Contains(errOut, "fake check") {

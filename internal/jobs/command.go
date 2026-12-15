@@ -163,12 +163,34 @@ func runMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "job %s already running for %s; spindle wait %s\n", dup.ID, *step, dup.ID)
 			return 0
 		}
+		if !checkDiskBeforeStart(wd, stderr) {
+			unlock()
+			return 1
+		}
 		job, err := StartExclusive(dirs[0], run, *step, argv, wd, tree, *deadline, exclusive)
 		unlock()
 		return reportStart(stdout, stderr, dirs[0], job, err)
 	}
+	if !checkDiskBeforeStart(wd, stderr) {
+		return 1
+	}
 	job, err := StartExclusive(dirs[0], run, *step, argv, wd, tree, *deadline, exclusive)
 	return reportStart(stdout, stderr, dirs[0], job, err)
+}
+
+// checkDiskBeforeStart runs the disk check for a job that starts in wd. It
+// prints a refusal and returns false when the job must not start; a check
+// that could not run prints a warning and returns true.
+func checkDiskBeforeStart(wd string, stderr io.Writer) bool {
+	refuse, warn := diskGate(wd)
+	if refuse != "" {
+		fmt.Fprintf(stderr, "spindle run: %s\n", refuse)
+		return false
+	}
+	if warn != "" {
+		fmt.Fprintf(stderr, "spindle run: warning: %s\n", warn)
+	}
+	return true
 }
 
 // reportStart prints the outcome of a job start: the error, or the job with

@@ -219,6 +219,9 @@ func TestEscalationWritesQuestion(t *testing.T) {
 		if len(q) != 1 || q[0].Step != HumanFixWavesStep || !slices.Equal(q[0].Question, []string{ActionWave, ActionStop}) {
 			t.Fatalf("question effects = %+v", q)
 		}
+		if q[0].Unchanged {
+			t.Errorf("ceiling question marked Unchanged")
+		}
 		a := h.action(HumanFixWavesStep)
 		if !slices.Equal(a.Step.Actions, []string{ActionWave, ActionStop}) {
 			t.Errorf("actions = %v", a.Step.Actions)
@@ -246,7 +249,7 @@ func TestEscalationWritesQuestion(t *testing.T) {
 		h.apply(reviewRec(FinalReviewStep, model.StatusFail, 13, 2), reviewRep(model.StatusFail, rvFinding("f1", report.SeverityImportant)))
 		h.pass()
 		h.wantIn(stateMainFinalEscalated)
-		if a := h.action(HumanFixWavesStep); a.Step.Reason != "final/fix-1 stalled; still failing: f1" {
+		if a := h.action(HumanFixWavesStep); a.Step.Reason != "final/fix-1 stalled; still failing: final/review/f1" {
 			t.Errorf("reason = %q", a.Step.Reason)
 		}
 	})
@@ -580,5 +583,94 @@ func TestFinalReviewBaseAfterFixWave(t *testing.T) {
 	fnaActReviewing.Fn(h.c)
 	if a := h.action(FinalReviewStep); a.Base != "head-1" {
 		t.Errorf("Base = %q, want head-1", a.Base)
+	}
+}
+
+// unchangedWaveDone ends a minors-only wave 1 that edits nothing (R7): the
+// reviews stay current, and both minors are open in the ledger only.
+func unchangedWaveDone(t *testing.T) *finishHarness {
+	t.Helper()
+	h := newFinishHarness(t, finalInput(), stateMainFinalReviewing)
+	h.apply(reviewRec(FinalReviewStep, model.StatusPassMinor, 11, 1), reviewRep(model.StatusPassMinor,
+		rvFinding("m1", report.SeverityMinor), rvFinding("m2", report.SeverityMinor)))
+	h.apply(reviewRec(FinalRefactorStep, model.StatusPass, 11, 1), reviewRep(model.StatusPass))
+	h.seeAll()
+	h.pass()
+	h.wantIn(stateMainFinalFixing)
+	a := h.action(FinalFixStep("1"))
+	r := rec(FinalFixStep("1"), model.StatusDone, 12)
+	r.Inputs = a.Inputs
+	h.apply(r, nil)
+	return h
+}
+
+// unchangedEscalated runs unchangedWaveDone and the pass that escalates.
+func unchangedEscalated(t *testing.T) *finishHarness {
+	t.Helper()
+	h := unchangedWaveDone(t)
+	h.pass()
+	h.wantIn(stateMainFinalEscalated)
+	if a := h.action(HumanFixWavesStep); !strings.Contains(a.Step.Reason, "final/fix-1 changed no open finding") {
+		t.Errorf("human/fix-waves reason = %q", a.Step.Reason)
+	}
+	return h
+}
+
+// TestEscalationUnchangedWaveAnswer (R7): a wave answer after an unchanged
+// wave runs wave 2 with the open minors' report, read from the ledger.
+func TestEscalationUnchangedWaveAnswer(t *testing.T) {
+	h := unchangedEscalated(t)
+	h.answer(20, FixWavesActions(false), ActionWave, false)
+	h.pass()
+	h.wantIn(stateMainFinalFixing)
+	if a := h.action(FinalFixStep("2")); !slices.Equal(a.Inputs, []string{"/r/final_review-a1.md"}) {
+		t.Errorf("wave 2 inputs = %v", a.Inputs)
+	}
+	if w := h.in.Run.Waves; len(w) != 2 || !slices.Equal(w[1].Inputs, []string{"final/review/m1", "final/review/m2"}) {
+		t.Errorf("waves = %+v", w)
+	}
+}
+
+// TestEscalationUnchangedAccept (R8): accept after an unchanged wave marks
+// every open finding accepted, one ledger line each.
+func TestEscalationUnchangedAccept(t *testing.T) {
+	h := unchangedEscalated(t)
+	h.answer(20, FixWavesActions(false), ActionStop, true)
+	h.pass()
+	if chart.In(h.cfg, stateMainFinalEscalated) || chart.In(h.cfg, stateMainFinalFixing) {
+		t.Fatalf("config after accept = %v", h.cfg)
+	}
+	for id, st := range findingStates(h.in.Run) {
+		if st != state.FindingAccepted {
+			t.Errorf("finding %s is %s, want accepted", id, st)
+		}
+	}
+	if got := h.ledgerTexts(state.KindAccepted); len(got) != 2 {
+		t.Errorf("accepted ledger = %v, want two lines", got)
+	}
+}
+
+// TestAcceptNoOpenFindings (R8): accept with no open finding changes no
+// entry and writes no ledger line.
+func TestAcceptNoOpenFindings(t *testing.T) {
+	in := finalInput()
+	in.Run.Findings = []state.Finding{{ID: "final/review/F-1", Severity: "minor", Report: "/r.md", State: state.FindingFixed}}
+	h := newFinishHarness(t, in, stateMainFinalEscalated)
+	h.reset()
+	esaAccept.Fn(h.c)
+	if h.in.Run.Findings[0].State != state.FindingFixed || len(h.ledgerTexts(state.KindAccepted)) != 0 {
+		t.Errorf("findings %+v ledger %v", h.in.Run.Findings, h.ledgerTexts(state.KindAccepted))
+	}
+}
+
+// TestEscalationUnchangedQuestionEffect (R7): the question effect of an
+// unchanged wave carries Unchanged, so the question text can say so.
+func TestEscalationUnchangedQuestionEffect(t *testing.T) {
+	h := unchangedWaveDone(t)
+	h.pass()
+	h.wantIn(stateMainFinalEscalated)
+	q := h.effects(RunEffectWriteQuestion)
+	if len(q) != 1 || !q[0].Unchanged {
+		t.Fatalf("question effects = %+v", q)
 	}
 }

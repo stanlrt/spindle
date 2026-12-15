@@ -221,3 +221,75 @@ func TestRetriedBlockedWaveCommitsAgain(t *testing.T) {
 		t.Errorf("%d wave commits, want 2", n)
 	}
 }
+
+// finalMinors is a final review that passes with two minors, F-1 and F-2.
+const finalMinors = "status = \"pass-minor\"\n\n[[finding]]\nid = \"F-1\"\nseverity = \"minor\"\npath = \"a.txt\"\nsummary = \"small\"\n\n" +
+	"[[finding]]\nid = \"F-2\"\nseverity = \"minor\"\npath = \"a.txt\"\nsummary = \"also small\"\n"
+
+// TestAcceptedMinorsFinishMerged drives the pilot run's end (R7, R8): the
+// final review passes with open minors, a fix wave edits nothing, so no
+// review runs again. The run asks human/fix-waves at once, the accept marks
+// every open finding accepted, and finish merged succeeds.
+func TestAcceptedMinorsFinishMerged(t *testing.T) {
+	e := loadStall(t, "sequential-final-checks")
+	at := e.finalReviews(1, finalMinors)
+	d, err := Next(context.Background(), e.root, stageAt(at))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.reportFor(e.step(d, "final/fix-1"), writerDone)
+	if err := Done(context.Background(), e.root, "final/fix-1", "", DoneOpts{}, stageAt(at+1)); err != nil {
+		t.Fatal(err)
+	}
+	d, err = Next(context.Background(), e.root, stageAt(at+2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := e.step(d, graph.HumanFixWavesStep); !strings.Contains(s.Reason, "final/fix-1 changed no open finding") {
+		t.Errorf("human/fix-waves reason = %q", s.Reason)
+	}
+	// Option 2 of the engine question is stop: accept and finish.
+	if err := e.answerFixWaves(at+3, "choice = 2\naccept = true\n"); err != nil {
+		t.Fatal(err)
+	}
+	_, rs := e.rs()
+	for _, f := range rs.Findings {
+		if f.State != state.FindingAccepted {
+			t.Errorf("finding %s is %s, want accepted", f.ID, f.State)
+		}
+	}
+	for _, id := range []string{"final/review/F-1", "final/review/F-2"} {
+		if !e.hasLedger(state.KindAccepted, id) {
+			t.Errorf("no accepted ledger line for %s", id)
+		}
+	}
+	// The no-edit wave still has its commit step; then the run finishes.
+	for i := 0; i < 4; i++ {
+		d, err = Next(context.Background(), e.root, stageAt(at+4+i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slices.Contains(e.ids(d), graph.StepFinish) {
+			break
+		}
+	}
+	e.step(d, graph.StepFinish)
+	if err := Done(context.Background(), e.root, graph.StepFinish, model.StatusMerged, DoneOpts{}, stageAt(at+9)); err != nil {
+		t.Fatalf("finish merged after accept: %v", err)
+	}
+}
+
+// TestAskFixWavesReserved (review F-4): the pilot's controller asked
+// human/fix-waves itself while the run was finishing, so the accept marked
+// no finding. Ask refuses that id unless the engine raised the step.
+func TestAskFixWavesReserved(t *testing.T) {
+	e := loadStall(t, "sequential-final-checks")
+	q := e.write("fix-waves.toml", validQuestion("fix-waves"))
+	_, err := Ask(context.Background(), e.root, q, AskOpts{}, stageAt(1))
+	if err == nil || !strings.Contains(err.Error(), `question id "fix-waves" is reserved`) {
+		t.Fatalf("ask fix-waves = %v, want reserved", err)
+	}
+	if _, rs := e.rs(); rs.Steps[graph.HumanFixWavesStep] != nil {
+		t.Errorf("refused ask wrote %+v", rs.Steps[graph.HumanFixWavesStep])
+	}
+}

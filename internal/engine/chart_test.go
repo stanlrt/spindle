@@ -838,3 +838,15 @@ func TestNextAdoptsUnknownAdoptedText(t *testing.T) {
 		t.Errorf("plan hash %s version %d, want the live plan adopted as version 2", rs.PlanHash, rs.PlanVersion)
 	}
 }
+
+// TestEngineQuestionText (R7): the unchanged-wave question says the last wave
+// changed no open finding; the other escalations keep the convergence text.
+func TestEngineQuestionText(t *testing.T) {
+	acts := []string{graph.ActionWave, graph.ActionStop}
+	if q := engineQuestion(graph.HumanFixWavesStep, acts, true); q.Question != "The last fix wave changed no open finding. What should happen next?" {
+		t.Errorf("unchanged question = %q", q.Question)
+	}
+	if q := engineQuestion(graph.HumanFixWavesStep, acts, false); q.Question != "The final fix waves did not converge. What should happen next?" {
+		t.Errorf("default question = %q", q.Question)
+	}
+}

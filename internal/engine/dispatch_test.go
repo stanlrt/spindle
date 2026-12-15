@@ -458,3 +458,23 @@ func TestUndispatchedCapNoteBumpFails(t *testing.T) {
 		t.Fatalf("block count = %d, want %d", n, dispatchBlockCap)
 	}
 }
+
+// TestReviewBriefNamesImplementerReport checks R10: a task review brief
+// names the implementer report path.
+func TestReviewBriefNamesImplementerReport(t *testing.T) {
+	e := newEnv(t)
+	e.startPlan(three("")...)
+	d := e.next()
+	impl := e.step(d, "task-1/implement")
+	e.write("a.txt", "1\n")
+	e.agentDone(d, "task-1/implement", writerDone)
+	e.next()
+	e.runCmd("task-1/code-check", "true")
+	b, err := os.ReadFile(e.step(e.next(), "task-1/review").Brief)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), "\n## Implementer report\n\n"+impl.Report+"\n") {
+		t.Errorf("review brief does not name the implementer report %s:\n%s", impl.Report, b)
+	}
+}

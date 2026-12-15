@@ -12,6 +12,7 @@ import (
 
 	"github.com/stanlrt/spindle/internal/cli"
 	"github.com/stanlrt/spindle/internal/gitx"
+	"github.com/stanlrt/spindle/internal/jobs"
 	"github.com/stanlrt/spindle/internal/state"
 )
 
@@ -66,6 +67,7 @@ func Run(e Env, w io.Writer, checks ...Check) int {
 				emit(Finding{Text: "run " + rs.ID + " readable"})
 			}
 		}
+		emit(diskFinding(e.RepoRoot))
 	}
 	for _, check := range checks {
 		for _, f := range check(e.RepoRoot) {
@@ -76,6 +78,22 @@ func Run(e Env, w io.Writer, checks ...Check) int {
 		return 1
 	}
 	return 0
+}
+
+// diskFinding reports the free disk of the file system that holds dir and
+// the floor `spindle run` checks, with the floor's source. It warns below the
+// floor, on a config error and on a failed statfs.
+func diskFinding(dir string) Finding {
+	d, err := jobs.CheckDisk(dir)
+	switch {
+	case errors.Is(err, jobs.ErrDiskUnsupported):
+		return Finding{Text: "disk check unsupported"}
+	case err != nil:
+		return Finding{Warn: true, Text: "disk: " + err.Error()}
+	case d.Below():
+		return Finding{Warn: true, Text: d.Summary() + ": below the floor, so spindle run refuses jobs"}
+	}
+	return Finding{Text: d.Summary()}
 }
 
 // DoctorCommand is `spindle doctor [--fix NAME]`. --fix runs that fix and

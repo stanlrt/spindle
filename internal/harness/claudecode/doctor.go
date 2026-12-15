@@ -1,8 +1,12 @@
 package claudecode
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -11,8 +15,9 @@ import (
 )
 
 // DoctorChecks is the Claude Code adapter's doctor check for the repo at
-// repoRoot: legacy plugins still enabled, the spindle plugin, the statusline
-// command and the statusline refresh interval. exe is resolved through
+// repoRoot: legacy plugins still enabled, the spindle plugin, the installed
+// plugin's SubagentStop hook (pluginHookFindings), the statusline command and
+// the statusline refresh interval. exe is resolved through
 // filepath.EvalSymlinks, as install does, before the statusline is compared.
 // hasWrapped reports whether the user file stores a wrapped statusline for a
 // settings path; nil skips that check. embedded reports whether the user's own
@@ -55,6 +60,9 @@ func DoctorChecks(getenv func(string) string, home, exe string, hasWrapped func(
 		}
 		if pluginOn {
 			out = append(out, doctor.Finding{Text: "plugin " + PluginKey + " enabled"})
+			if userOK {
+				out = append(out, pluginHookFindings(filepath.Dir(files[0]))...)
+			}
 		} else {
 			out = append(out, doctor.Finding{Warn: true, Text: "plugin " + PluginKey + " is not enabled; run spindle install"})
 		}
@@ -172,4 +180,58 @@ func RefreshFix(getenv func(string) string, home string) doctor.Fix {
 			return nil
 		},
 	}
+}
+
+// UpdateHint is the command that refreshes the installed spindle plugin from
+// its marketplace. Claude Code applies it after a restart.
+const UpdateHint = CLI + " plugin marketplace update spindle && " + CLI + " plugin update " + PluginKey
+
+// pluginHookFindings checks each installed copy of the spindle plugin under
+// configDir (plugins/installed_plugins.json) for the SubagentStop hook. A copy
+// without it never records agent tokens or guards agent stops: the plugin
+// cache predates the hook. No install record gives no finding; the enabled
+// check above covers that case.
+func pluginHookFindings(configDir string) []doctor.Finding {
+	b, err := os.ReadFile(filepath.Join(configDir, "plugins", "installed_plugins.json"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return []doctor.Finding{{Warn: true, Text: "cannot read the installed plugins: " + err.Error()}}
+	}
+	var installed struct {
+		Plugins map[string][]struct {
+			InstallPath string `json:"installPath"`
+			Version     string `json:"version"`
+		} `json:"plugins"`
+	}
+	if err := json.Unmarshal(b, &installed); err != nil {
+		return []doctor.Finding{{Warn: true, Text: "cannot parse the installed plugins: " + err.Error()}}
+	}
+	var out []doctor.Finding
+	for _, inst := range installed.Plugins[PluginKey] {
+		if inst.InstallPath == "" {
+			continue
+		}
+		hooksPath := filepath.Join(inst.InstallPath, "hooks", "hooks.json")
+		hb, err := os.ReadFile(hooksPath)
+		if err != nil {
+			out = append(out, doctor.Finding{Warn: true, Text: "cannot read the installed plugin hooks " + hooksPath + ": " + err.Error() + "; update the plugin: " + UpdateHint})
+			continue
+		}
+		var hooks struct {
+			Hooks map[string]json.RawMessage `json:"hooks"`
+		}
+		if err := json.Unmarshal(hb, &hooks); err != nil {
+			out = append(out, doctor.Finding{Warn: true, Text: "cannot parse the installed plugin hooks " + hooksPath + ": " + err.Error() + "; update the plugin: " + UpdateHint})
+			continue
+		}
+		if _, ok := hooks.Hooks["SubagentStop"]; !ok {
+			out = append(out, doctor.Finding{Warn: true, Text: "the installed plugin " + PluginKey + " " + inst.Version + " (" + inst.InstallPath +
+				") has no SubagentStop hook, so agent tokens are not recorded; update it, then restart Claude Code: " + UpdateHint})
+			continue
+		}
+		out = append(out, doctor.Finding{Text: "plugin hooks include SubagentStop (" + inst.InstallPath + ")"})
+	}
+	return out
 }

@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/stanlrt/spindle/internal/cli"
@@ -21,10 +22,15 @@ import (
 // ErrTaskNotFound is returned by Brief when the plan has no such task.
 var ErrTaskNotFound = errors.New("task not found")
 
-// Brief renders the brief for task id: the plan's header lines, one heading
-// line per ancestor, the task's section, a Context section when extra is
-// set, and the configured instruction files (names) that govern the task's
-// files. r nil (no git repository) leaves out the instruction files.
+// specRefRe matches a spec requirement id such as R5 or R12.
+var specRefRe = regexp.MustCompile(`\bR[0-9]+\b`)
+
+// Brief renders the brief for task id: the plan's header lines, the spec
+// path when the task's section names a spec requirement id (R10), one
+// heading line per ancestor, the task's section, a Context section when
+// extra is set, and the configured instruction files (names) that govern the
+// task's files. r nil (no git repository) leaves out the instruction files
+// and keeps the spec path as the plan gives it.
 func Brief(ctx context.Context, r *gitx.Repo, p *plan.Plan, id model.TaskID, extra string, names []string) (string, error) {
 	t, ok := p.Tasks[id]
 	if !ok {
@@ -32,8 +38,16 @@ func Brief(ctx context.Context, r *gitx.Repo, p *plan.Plan, id model.TaskID, ext
 	}
 
 	var parts []string
-	if h := planHeader(p.Preamble); h != "" {
-		parts = append(parts, h)
+	header := planHeader(p.Preamble)
+	if p.SpecPath != "" && specRefRe.MatchString(t.Section) {
+		spec := p.SpecPath
+		if r != nil && !filepath.IsAbs(spec) {
+			spec = filepath.Join(r.Root, spec)
+		}
+		header = strings.TrimLeft(header+"\nSpec: "+spec, "\n")
+	}
+	if header != "" {
+		parts = append(parts, header)
 	}
 	var ancestors []string
 	for a := t.Parent; a != ""; a = p.Tasks[a].Parent {

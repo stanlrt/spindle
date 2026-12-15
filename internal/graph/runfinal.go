@@ -101,9 +101,32 @@ func (c *runCtx) openReviews() []*state.StepRecord {
 }
 
 // openFindings reports open findings (S17.5): a failed final review with an
-// open critical or important finding, or an open minor (MinorFindings).
+// open critical or important finding, or an open minor (minorReports).
 func (c *runCtx) openFindings() bool {
-	return len(c.openReviews()) > 0 || len(c.in.Run.MinorFindings) > 0
+	return len(c.openReviews()) > 0 || len(minorReports(c.in.Run)) > 0
+}
+
+// OpenMinor reports whether f is an open minor finding. minorReports,
+// pruneMinors and the engine's open-minor check all use this one predicate,
+// so the report view and the ledger view cannot drift.
+func OpenMinor(f state.Finding) bool {
+	return f.State == state.FindingOpen && f.Severity == string(report.SeverityMinor)
+}
+
+// minorReports returns the reports that hold an open minor: MinorFindings,
+// then the report of each open minor ledger entry it does not list, in
+// ledger order. The two differ after a done wave that no re-review followed
+// (a wave that edited nothing leaves the reviews current): Apply drops the
+// wave's input reports from MinorFindings, and only a re-review closes or
+// re-reports their entries, so the entries stay open in the ledger alone.
+func minorReports(run *state.RunState) []string {
+	out := slices.Clone(run.MinorFindings)
+	for _, f := range run.Findings {
+		if OpenMinor(f) && !slices.Contains(out, f.Report) {
+			out = append(out, f.Report)
+		}
+	}
+	return out
 }
 
 // redGates returns the current failed gates: the fix inputs of each (its
@@ -236,6 +259,72 @@ func stalled(c *runCtx) (bool, []string) {
 	return len(out) > 0, out
 }
 
+// openKeys returns the keys of the open findings a wave takes, in ledger
+// order per report: the open critical and important entries of the current
+// failed final reviews (also in sev), then the open minor entries of the
+// reports minorReports lists.
+func (c *runCtx) openKeys() (keys, sev []string) {
+	run := c.in.Run
+	for _, r := range c.openReviews() {
+		key := findingKey(r)
+		for _, f := range run.Findings {
+			if f.Report == key && f.State == state.FindingOpen && severe(f.Severity) {
+				keys = append(keys, f.ID)
+				sev = append(sev, f.ID)
+			}
+		}
+	}
+	for _, p := range minorReports(run) {
+		for _, f := range run.Findings {
+			if f.Report == p && f.State == state.FindingOpen && !severe(f.Severity) && !slices.Contains(keys, f.ID) {
+				keys = append(keys, f.ID)
+			}
+		}
+	}
+	return keys, sev
+}
+
+// unchanged reports that the last fix wave changed no open finding (R7): it
+// ended done, its inputs are finding keys (not red gates), no
+// human/fix-waves answer came after it, and the keys open now (openKeys) are
+// the same set as its inputs. Its re-reviews have run when the guards read
+// it (all final reviews current), or none was needed because the wave
+// edited nothing. Another wave would get the same findings, so the run asks
+// the human at once.
+func unchanged(c *runCtx) bool {
+	run := c.in.Run
+	if len(run.Waves) == 0 {
+		return false
+	}
+	w := run.Waves[len(run.Waves)-1]
+	fix := run.Steps[FinalFixStep(strconv.Itoa(w.N))]
+	if fix == nil || !fixDone(fix) || len(w.Inputs) == 0 || c.answeredAfter(HumanFixWavesStep, fix.Ended) {
+		return false
+	}
+	if slices.ContainsFunc(w.Inputs, func(in string) bool { _, _, ok := gateEntry(in); return ok }) {
+		return false
+	}
+	open, _ := c.openKeys()
+	if len(open) != len(w.Inputs) {
+		return false
+	}
+	for _, k := range open {
+		if !slices.Contains(w.Inputs, k) {
+			return false
+		}
+	}
+	return true
+}
+
+// waveStuck reports that the last wave stalled or changed no open finding:
+// the final-review rows escalate instead of opening another wave.
+func waveStuck(c *runCtx) bool {
+	if s, _ := stalled(c); s {
+		return true
+	}
+	return unchanged(c)
+}
+
 // fnaRecordWave records the input of wave FixWaves+1 in RunState.Waves: the
 // open finding ids when findings caused it, with the critical and important
 // ones in Severe as they are now, else the red gates as
@@ -246,24 +335,8 @@ func stalled(c *runCtx) (bool, []string) {
 var fnaRecordWave = runAction{Name: "record the wave's input finding ids and red gates", Fn: func(c *runCtx) {
 	run := c.in.Run
 	var inputs, sev []string
-	reviews := c.openReviews()
-	if len(reviews) > 0 || len(run.MinorFindings) > 0 {
-		for _, r := range reviews {
-			key := findingKey(r)
-			for _, f := range run.Findings {
-				if f.Report == key && f.State == state.FindingOpen && severe(f.Severity) {
-					inputs = append(inputs, f.ID)
-					sev = append(sev, f.ID)
-				}
-			}
-		}
-		for _, p := range run.MinorFindings {
-			for _, f := range run.Findings {
-				if f.Report == p && f.State == state.FindingOpen && !severe(f.Severity) && !slices.Contains(inputs, f.ID) {
-					inputs = append(inputs, f.ID)
-				}
-			}
-		}
+	if c.openFindings() {
+		inputs, sev = c.openKeys()
 	} else {
 		_, inputs, _ = c.redGates()
 	}
@@ -286,15 +359,15 @@ var (
 		if !c.reviewsCurrent() || !c.openFindings() || c.lastWaveNotDone() != nil || c.wavesAtCeiling() {
 			return false
 		}
-		s, _ := stalled(c)
-		return !s
+		return !waveStuck(c)
 	}}
+	// fngStalled: a wave that changed no open finding (unchanged, R7)
+	// stalled too.
 	fngStalled = runGuard{Name: "all final reviews current; open findings; the last wave stalled", Fn: func(c *runCtx) bool {
 		if !c.reviewsCurrent() || !c.openFindings() || c.lastWaveNotDone() != nil {
 			return false
 		}
-		s, _ := stalled(c)
-		return s
+		return waveStuck(c)
 	}}
 	fngCeiling = runGuard{Name: "all final reviews current; open findings; waves at the ceiling", Fn: func(c *runCtx) bool {
 		return c.reviewsCurrent() && c.openFindings() && c.lastWaveNotDone() == nil && c.wavesAtCeiling()
@@ -442,8 +515,8 @@ var (
 		for _, r := range c.openReviews() {
 			inputs = append(inputs, r.Report)
 		}
-		if len(inputs) > 0 || len(run.MinorFindings) > 0 {
-			inputs = append(inputs, run.MinorFindings...)
+		if minors := minorReports(run); len(inputs) > 0 || len(minors) > 0 {
+			inputs = append(inputs, minors...)
 		} else {
 			var noLog []string
 			inputs, _, noLog = c.redGates()
@@ -509,10 +582,42 @@ func finalRegion(b *chart.Spec[*runCtx]) {
 	b.Ignore(stateMainFinalReviewing, EvStepDone)
 }
 
+// findingID returns the run key of the i-th finding (from 0) of rec, whose
+// report gives it the id id (R6): the generated <step id>__a<attempt>#<n>
+// when id is empty (n counts from 1 in report order; I2); else the step's
+// own key <step id>/<id> when the ledger holds it (a re-review of the same
+// step); else id itself when it is a step-qualified key (it holds a "/")
+// the ledger holds (an echo of another step's finding); else the new key
+// <step id>/<id>. A bare id is matched only as an input of the last wave
+// echoed by a final review (a run upgraded during that wave); else never
+// across steps, so two steps that both report F-1 keep two entries, and the
+// bare-id entries of an old run stay as they are.
+func findingID(run *state.RunState, rec *state.StepRecord, i int, id string) string {
+	if id == "" {
+		return fmt.Sprintf("%s__a%d#%d", rec.ID, max(rec.Attempt, 1), i+1)
+	}
+	known := func(k string) bool {
+		return slices.ContainsFunc(run.Findings, func(x state.Finding) bool { return x.ID == k })
+	}
+	own := rec.ID + "/" + id
+	if known(own) {
+		return own
+	}
+	if strings.Contains(id, "/") && known(id) {
+		return id
+	}
+	// A run upgraded during a wave holds bare ids in the last wave's inputs:
+	// a final re-review's echo of one keeps that entry, so the wave's stall
+	// and fixed rules still see the echo.
+	if n := len(run.Waves); n > 0 && IsFinalReview(rec.ID) && slices.Contains(run.Waves[n-1].Inputs, id) && known(id) {
+		return id
+	}
+	return own
+}
+
 // recordFindings is recordFindingsHook (S17.8, F40, F42): Apply calls it once
 // for each task and final review record. It
-//   - gives every finding without an id the id <step id>__a<attempt>#<n> (n
-//     counts from 1 in report order; I2);
+//   - keys every finding by findingID (R6) and copies its line;
 //   - adds or updates an open ledger entry per finding: every finding of a
 //     final review, and the minors of a task review that passed with minors
 //     (the ones MinorFindings tracks); an echoed id takes the new severity,
@@ -538,11 +643,12 @@ func recordFindings(run *state.RunState, rec *state.StepRecord, rep *report.Repo
 		if !final && (rec.Status != model.StatusPassMinor || f.Severity != report.SeverityMinor) {
 			continue
 		}
-		id := f.ID
-		if id == "" {
-			id = fmt.Sprintf("%s__a%d#%d", rec.ID, max(rec.Attempt, 1), i+1)
-		}
+		id := findingID(run, rec, i, f.ID)
 		e := state.Finding{ID: id, Severity: string(f.Severity), Report: key, Path: f.Path, Summary: f.Summary, State: state.FindingOpen}
+		if f.Line != nil {
+			line := *f.Line
+			e.Line = &line
+		}
 		if j := slices.IndexFunc(run.Findings, func(x state.Finding) bool { return x.ID == id }); j >= 0 {
 			run.Findings[j] = e
 		} else {
@@ -577,7 +683,7 @@ func recordFindings(run *state.RunState, rec *state.StepRecord, rep *report.Repo
 				continue
 			}
 			known = true
-			if f.State == state.FindingOpen && f.Severity == string(report.SeverityMinor) {
+			if OpenMinor(f) {
 				return true, true
 			}
 		}

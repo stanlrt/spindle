@@ -30,19 +30,19 @@ func archivedAttempt(rs *state.RunState, step string) int {
 	return best
 }
 
-// leafCheckFails drives task 1 of three to a failed task-1/code-check whose
+// leafCheckFails drives task 1 of threeApart to a failed task-1/code-check whose
 // job ran on the tree before stale, when stale is set.
 func (e *env) leafCheckFails(stale bool) {
 	e.t.Helper()
-	e.startPlan(three("")...)
+	e.startPlan(threeApart()...)
 	d := e.next()
-	e.write("a.txt", "one\n")
-	e.write("b.txt", "two\n")
+	e.write("a/a.txt", "one\n")
+	e.write("b/b.txt", "two\n")
 	e.agentDone(d, "task-1/implement", writerDone)
 	e.next()
 	e.runCmd("task-1/code-check", "exit 1")
 	if stale {
-		e.write("a.txt", "written while the check ran\n")
+		e.write("a/a.txt", "written while the check ran\n")
 	}
 }
 
@@ -119,7 +119,7 @@ func TestChurnStaleParentFailureRechecks(t *testing.T) {
 	rounds, tier := before.Items["1"].Rounds, before.Items["1"].Tier
 
 	e.runCmd("parent-1/check", "exit 1")
-	e.write("a.txt", "written while the parent check ran\n")
+	e.write("p/a.txt", "written while the parent check ran\n")
 	d := e.next()
 	if got := e.ids(d); slices.ContainsFunc(got, func(id string) bool { return strings.HasPrefix(id, "parent-1/fix-") }) {
 		t.Fatalf("stale parent failure opened a fix: ready %v", got)

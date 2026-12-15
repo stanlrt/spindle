@@ -9,8 +9,9 @@ spindle decides every mechanical choice: step order, models, checks and commits.
 
 Pick the entry point:
 
-- Code change with a clear scope: run `spindle new --quick <type> <slug>`, write the one-task plan, then follow the `spindle` skill (the loop).
-- Larger work: follow the writing-plans skill.
+- Change not fully specified: follow the brainstorming skill first, before writing-plans or quick mode. Fully specified means every choice that changes the build is stated in the request or fixed by the code, and the request names every user-visible interface it adds or changes: config keys and defaults, commands and flags, file formats, plan syntax, output text. When unsure, follow the brainstorming skill.
+- Fully specified code change with a clear scope: run `spindle new --quick <type> <slug>`, write the one-task plan, then follow the `spindle` skill (the loop).
+- Fully specified larger work: follow the writing-plans skill.
 - Active run (check with `spindle status`): follow the `spindle` skill (the loop).
 
 Questions to the user go through `spindle ask` with the `question` template. Do not use a blocking question tool while work is ready.

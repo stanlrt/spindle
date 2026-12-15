@@ -2,7 +2,9 @@ package graph
 
 import (
 	"fmt"
+	"path"
 	"slices"
+	"strings"
 
 	"github.com/stanlrt/spindle/internal/glob"
 	"github.com/stanlrt/spindle/internal/model"
@@ -91,13 +93,24 @@ func (c *runCtx) resultStale(id string, wr *state.StepRecord) bool {
 // finished and has no failing result current,
 // check until it is current and passed, then the review until it is current
 // and passed, then the commit. A failing current result is a fix round,
-// which nextWriterMove has already chosen.
+// which nextWriterMove has already chosen. While a running writer step has
+// a file in the code check's scope (checkScope), it issues no new code check
+// and adds a wait line instead, as emitParentCheck does: the check runs on
+// the first pass after that writer ends. runningWriterOn does not skip the
+// task's own writers; none runs here, since emitChecks runs only after the
+// task's latest writer finished.
 func (c *runCtx) emitChecks(id model.TaskID, t *plan.Task) {
 	pre := TaskStepPrefix(id)
 	wr := c.latestWriter(pre)
 	review := c.agent(pre+"review", model.RoleTaskReviewer, id, t.Files, 0, reviewStatuses)
 	cc := c.rec(pre + "code-check")
 	if cc == nil || !c.current(cc.ID) || superseded(cc, wr) || cc.Status != model.StatusPass {
+		if cc == nil || cc.State != state.StepRunning {
+			if step, path := c.runningWriterOn(checkScope(t.Test, t.Files)); step != "" {
+				c.wait(fmt.Sprintf("task-%s: code-check waits for %s (file %s in scope)", id, step, path))
+				return
+			}
+		}
 		c.emit(c.command(pre+"code-check", id, CodeCheckCmd(c.in.Cfg, t)))
 		return
 	}
@@ -263,8 +276,8 @@ func (c *runCtx) emitParentCheck(p *plan.Task) {
 	}
 	files := c.leafFiles(p)
 	if r == nil || r.State != state.StepRunning {
-		if step, path := c.runningWriterOn(files); step != "" {
-			c.wait(fmt.Sprintf("parent-%s: check waits for %s (shared file %s)", p.ID, step, path))
+		if step, path := c.runningWriterOn(checkScope(p.IntegrationTest, files)); step != "" {
+			c.wait(fmt.Sprintf("parent-%s: check waits for %s (file %s in scope)", p.ID, step, path))
 			return
 		}
 	}
@@ -272,13 +285,13 @@ func (c *runCtx) emitParentCheck(p *plan.Task) {
 }
 
 // runningWriterOn returns the first running writer record, by step id, that
-// has a file of files, and the first such file in sorted order. A writer's
-// files are its record's Scope, else the plan files of its task; the engine
-// stores both as :(literal) pathspecs, so files are compared in that form.
-// Only live running implement and fix records count: a task whose writer has
-// ended holds nothing here, unlike runningFiles.
-func (c *runCtx) runningWriterOn(files []string) (step, path string) {
-	sorted := slices.Sorted(slices.Values(files))
+// has a file in scope (inScope), and the first such file of the writer in
+// sorted order. A writer's files are its record's Scope, else the plan files
+// of its task; the engine stores both as :(literal) pathspecs, so the magic
+// is stripped before the match. Only live running implement and fix records
+// count: a task whose writer has ended holds nothing here, unlike
+// runningFiles. Leaf code checks and parent checks share it.
+func (c *runCtx) runningWriterOn(scope []string) (step, path string) {
 	for _, sid := range sortedIDs(c.in.Run.Steps) {
 		r := c.in.Run.Steps[sid]
 		if r == nil || r.State != state.StepRunning || !IsWriter(r.Role) || state.Archived(sid) {
@@ -290,13 +303,49 @@ func (c *runCtx) runningWriterOn(files []string) (step, path string) {
 				mine = LiteralPathspecs(t.Files)
 			}
 		}
-		for _, f := range sorted {
-			if slices.Contains(mine, glob.LiteralPathspec(f)) {
+		for _, f := range slices.Sorted(slices.Values(mine)) {
+			if f = strings.TrimPrefix(f, glob.LiteralPathspec("")); inScope(f, scope) {
 				return sid, f
 			}
 		}
 	}
 	return "", ""
+}
+
+// checkScope is the scope of a check (R15): the package directory of each of
+// its files, then each "./"-prefixed path word of its test command, "/..."
+// and trailing slashes cut and cleaned. A check's scope covers each listed
+// path and everything under it. By design, a file in the repository root
+// (go.mod, a Makefile) and a "./..." test command both give ".", the whole
+// tree: such a check waits while any writer runs, since any written file
+// can change its result.
+func checkScope(test string, files []string) []string {
+	var out []string
+	for _, f := range files {
+		out = append(out, path.Dir(path.Clean(f)))
+	}
+	for _, w := range strings.Fields(test) {
+		w = strings.Trim(w, `'"`)
+		if !strings.HasPrefix(w, "./") {
+			continue
+		}
+		w = strings.TrimSuffix(strings.TrimSuffix(w, "/"), "...")
+		out = append(out, path.Clean(w))
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// inScope reports that file f is one of scope's paths or lies under one;
+// "." covers every path.
+func inScope(f string, scope []string) bool {
+	f = path.Clean(f)
+	for _, s := range scope {
+		if s == "." || f == s || strings.HasPrefix(f, s+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // LiteralPathspecs returns each path as the :(literal) pathspec the engine
@@ -327,7 +376,7 @@ func (c *runCtx) emitParentFix(p *plan.Task) {
 		return
 	}
 	if name, path := c.sharedFile(p.ID, c.leafFiles(p), c.held); name != "" {
-		c.wait(fmt.Sprintf("parent-%s: waits for %s (shared file %s)", p.ID, name, path))
+		c.wait(fmt.Sprintf("parent-%s: waits for %s (file %s in scope)", p.ID, name, path))
 		return
 	}
 	c.emit(c.parentFixStep(p, nfix+1))

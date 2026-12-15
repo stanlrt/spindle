@@ -54,12 +54,16 @@ const (
 )
 
 // Finding is one reviewer finding. State is FindingOpen, FindingFixed or
-// FindingAccepted.
+// FindingAccepted. ID is the finding's key in the run: <step id>/<report
+// finding id> for a reported id, or the generated <step id>__a<n>#<k>. Runs
+// written before keys were step-qualified hold bare report ids; they load
+// as they are. Line is the report's line, nil when the report gives none.
 type Finding struct {
 	ID       string `json:"id"`
 	Severity string `json:"severity"`
 	Report   string `json:"report"`
 	Path     string `json:"path"`
+	Line     *int   `json:"line,omitempty"`
 	Summary  string `json:"summary"`
 	State    string `json:"state"`
 }

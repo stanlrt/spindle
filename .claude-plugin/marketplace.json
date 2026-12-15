@@ -6,7 +6,7 @@
       "name": "spindle",
       "source": "./",
       "description": "Deterministic workflow engine: plan review, cheap implementers, strong reviewers, one committing controller.",
-      "version": "0.1.0"
+      "version": "0.2.0"
     }
   ]
 }

@@ -115,7 +115,7 @@ func quoteList(items []string) string {
 // PlanText renders the scenario as plan markdown.
 func (s Scenario) PlanText() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# Fuzz plan\n\n**Goal:** fuzz\n\n```spindle-run\ntype = %q\nslug = %q\n```\n\n", s.Type, s.Slug)
+	fmt.Fprintf(&b, "# Fuzz plan\n\n**Goal:** fuzz\n**Spec:** `spec.md`\n\n```spindle-run\ntype = %q\nslug = %q\n```\n\n", s.Type, s.Slug)
 	lastParent := ""
 	for _, l := range s.Leaves {
 		if p := parentOf(l.ID); p != lastParent {

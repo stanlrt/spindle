@@ -14,6 +14,7 @@ import (
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/pathclass"
 	"github.com/stanlrt/spindle/internal/plan"
+	"github.com/stanlrt/spindle/internal/report"
 	"github.com/stanlrt/spindle/internal/sizecheck"
 	"github.com/stanlrt/spindle/internal/state"
 )
@@ -221,6 +222,99 @@ func sizecheckPromote(changed, declared, other []string, lines int, cfg *config.
 	return sizecheck.Promote(sizecheck.Facts{ChangedFiles: changed, Declared: declared, OtherDeclared: other, DiffLines: lines}, cfg.Thresholds)
 }
 
+// parentFixFiles is the path scope of a parent commit (R18, gap 93): the
+// files of every leaf under t, plus each file the parent fixer changed, also
+// one outside those leaves. The fixer's files are the report's files_changed
+// that also changed in the fix window (fix.BaseTree to fix.Tree): other
+// writers may run beside the fix, so a path that only changed in the window
+// is never swept into the parent commit. A fix with no saved trees or no
+// readable report adds nothing beyond the leaf files.
+func (p *pass) parentFixFiles(t *plan.Task, fix *state.StepRecord) ([]string, error) {
+	files := leafFiles(p.plan, t)
+	if fix.BaseTree == "" || fix.Tree == "" || fix.Report == "" {
+		return files, nil
+	}
+	rep, err := report.ParseFile(fix.Report)
+	if err != nil {
+		p.note(fix.ID, t.ID, "parent fix report unreadable, committing leaf files only: %v", err)
+		return files, nil
+	}
+	claimed := map[string]bool{}
+	for _, f := range rep.FilesChanged {
+		if rel, ok := p.repoRel(f); ok {
+			claimed[rel] = true
+		}
+	}
+	if len(claimed) == 0 {
+		return files, nil
+	}
+	changed, err := p.repo.DiffNames(p.ctx, fix.BaseTree, fix.Tree)
+	if err != nil {
+		return nil, err
+	}
+	// A path that an uncommitted leaf outside t declares (or keeps) stays
+	// out even when the fixer changed it: it may hold that leaf's work in
+	// progress, so the parent commit waits for that task's commit, which takes
+	// the path. This departs from R18's "no path the fix changed is left
+	// uncommitted": the path stays uncommitted after the parent commit, until
+	// the owning leaf commits.
+	owned := map[string]bool{}
+	for _, id := range p.plan.Leaves() {
+		if under(p.plan, id, t.ID) {
+			continue
+		}
+		it := p.rs.Items[id]
+		if it != nil && it.Committed {
+			continue
+		}
+		for _, f := range keptFiles(p.plan.Tasks[id], it) {
+			owned[f] = true
+		}
+	}
+	for _, f := range changed {
+		if claimed[f] && !owned[f] && !slices.Contains(files, f) {
+			files = append(files, f)
+		}
+	}
+	return files, nil
+}
+
+// repoRel turns a path a report names into a clean repo-relative, slash
+// separated name; ok is false for a path outside the repo.
+func (p *pass) repoRel(f string) (string, bool) {
+	f = strings.TrimSpace(f)
+	if f == "" {
+		return "", false
+	}
+	if filepath.IsAbs(f) {
+		rel, err := filepath.Rel(p.root, f)
+		if err != nil {
+			return "", false
+		}
+		f = rel
+	}
+	f = filepath.Clean(f)
+	if f == "." || pathclass.Escapes(f) {
+		return "", false
+	}
+	return filepath.ToSlash(f), true
+}
+
+// under reports whether task id is anc or lies below it in pl.
+func under(pl *plan.Plan, id, anc model.TaskID) bool {
+	for seen := 0; id != "" && seen <= len(pl.Tasks); seen++ {
+		if id == anc {
+			return true
+		}
+		t := pl.Tasks[id]
+		if t == nil {
+			return false
+		}
+		id = t.Parent
+	}
+	return false
+}
+
 // runCommit commits one task, parent or final wave. It returns false when the
 // reviewed paths changed since the review (the review is marked stale).
 func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
@@ -277,7 +371,10 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 		if t == nil || chk == nil || fix == nil {
 			return false, fmt.Errorf("commit %s: missing check or fix", id)
 		}
-		files := leafFiles(p.plan, t)
+		files, err := p.parentFixFiles(t, fix)
+		if err != nil {
+			return false, err
+		}
 		same, err := p.repo.DiffQuiet(p.ctx, chk.Tree, cur, lit(files)...)
 		if err != nil {
 			return false, err

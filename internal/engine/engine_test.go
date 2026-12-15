@@ -28,6 +28,7 @@ import (
 	"github.com/stanlrt/spindle/internal/jobs"
 	"github.com/stanlrt/spindle/internal/metrics"
 	"github.com/stanlrt/spindle/internal/model"
+	"github.com/stanlrt/spindle/internal/plan"
 	"github.com/stanlrt/spindle/internal/stamp"
 	"github.com/stanlrt/spindle/internal/state"
 	"github.com/stanlrt/spindle/internal/status"
@@ -183,6 +184,10 @@ func newEnv(t *testing.T) *env {
 	if err := os.WriteFile(filepath.Join(root, "README.md"), []byte("hello\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// planText points every plan at this settled spec.
+	if err := os.WriteFile(filepath.Join(root, "spec.md"), []byte("# Spec\n\n## Decisions\n\n- demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	gitIn(t, root, "add", "-A")
 	gitIn(t, root, "commit", "-q", "-m", "init")
 	e := &env{t: t, root: root, clock: time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)}
@@ -210,7 +215,7 @@ type tk struct {
 
 func planText(typ, slug string, tasks ...tk) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# Demo plan\n\n**Goal:** demo\n\n```spindle-run\ntype = %q\nslug = %q\n```\n\n", typ, slug)
+	fmt.Fprintf(&b, "# Demo plan\n\n**Goal:** demo\n**Spec:** `spec.md`\n\n```spindle-run\ntype = %q\nslug = %q\n```\n\n", typ, slug)
 	for _, t := range tasks {
 		depth := strings.Count(t.id, ".") + 2
 		fmt.Fprintf(&b, "%s Task %s: %s\n\n- [ ] do it\n\n```spindle-task\nid = %q\n%s%s```\n\n", strings.Repeat("#", depth), t.id, t.title, t.id, t.files, t.extra)
@@ -525,6 +530,71 @@ func TestStartRejectsBadPlans(t *testing.T) {
 	}
 }
 
+// TestStartRefusesUnsettledSpec covers spec R4: start refuses a plan whose
+// spec is missing or still has open questions; a quick plan needs none.
+func TestStartRefusesUnsettledSpec(t *testing.T) {
+	one := tk{"1", "A", files("a.txt"), "test = \"true\"\nrisk = []\n"}
+	two := tk{"2", "B", files("b.txt"), "test = \"true\"\nrisk = []\n"}
+	withSpec := func(line string) string {
+		return strings.Replace(planText("feat", "demo", one, two), "**Spec:** `spec.md`", line, 1)
+	}
+	e := newEnv(t)
+	missing := e.write("missing.md", withSpec("**Spec:** `docs/none.md`"))
+	if _, err := e.start(missing, false, false); err == nil || !strings.Contains(err.Error(), "spec docs/none.md does not exist") {
+		t.Errorf("missing spec: %v", err)
+	}
+	e.write("docs/open.md", "# S\n\n## Open questions\n\n- Which port?\n")
+	open := e.write("open.md", withSpec("**Spec:** `docs/open.md`"))
+	if _, err := e.start(open, false, false); err == nil || !strings.Contains(err.Error(), "docs/open.md:5: open question") ||
+		!strings.Contains(err.Error(), "move them to ## Decisions, or remove the section") {
+		t.Errorf("open questions: %v", err)
+	}
+	none := e.write("none.md", withSpec(""))
+	if _, err := e.start(none, false, false); err == nil || !strings.Contains(err.Error(), "brainstorming") {
+		t.Errorf("no spec: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(e.root, ".spindle", "current")); err == nil {
+		t.Error("a refused start left a current run")
+	}
+	quick := e.write(".spindle/scratch/quick-feat-demo.md", strings.Replace(planText("feat", "demo", one), "**Spec:** `spec.md`\n", "", 1))
+	if _, err := e.start(quick, true, false); err != nil {
+		t.Errorf("quick with no spec: %v", err)
+	}
+}
+
+func TestPlanCheckSpec(t *testing.T) {
+	e := newEnv(t)
+	t.Chdir(e.root)
+	check := func(args ...string) (int, string) {
+		var out bytes.Buffer
+		code := PlanCommand().Run(context.Background(), append([]string{"check"}, args...), &out, &out)
+		return code, out.String()
+	}
+	one := tk{"1", "A", files("a.txt"), "test = \"true\"\nrisk = []\n"}
+	two := tk{"2", "B", files("b.txt"), "test = \"true\"\nrisk = []\n"}
+	e.write("docs/open.md", "## Open questions\n* q\n")
+	open := e.write("open.md", strings.Replace(planText("feat", "demo", one, two), "`spec.md`", "`docs/open.md`", 1))
+	if code, out := check(open); code != 3 || !strings.Contains(out, "docs/open.md:2: open question") || strings.Contains(out, open+":4: docs/open.md") {
+		t.Errorf("open questions: %d %q", code, out)
+	}
+	nospec := strings.Replace(planText("feat", "demo", one, two), "**Spec:** `spec.md`\n", "", 1)
+	plain := e.write("plain.md", nospec)
+	if code, out := check(plain); code != 3 || !strings.Contains(out, "brainstorming") {
+		t.Errorf("no spec: %d %q", code, out)
+	}
+	// A one-task plan with no spec is a full plan unless --quick says otherwise.
+	quick := e.write("quick.md", strings.Replace(planText("feat", "demo", one), "**Spec:** `spec.md`\n", "", 1))
+	if code, out := check(quick); code != 3 || !strings.Contains(out, "brainstorming") {
+		t.Errorf("one-task full plan with no spec: %d %q", code, out)
+	}
+	if code, out := check("--quick", quick); code != 0 || out != "ok: 1 tasks, 1 leaves\n" {
+		t.Errorf("quick: %d %q", code, out)
+	}
+	if code, out := check("--quick", plain); code != 3 || !strings.Contains(out, "quick mode needs a one-task plan; this plan has 2 tasks") {
+		t.Errorf("quick with two tasks: %d %q", code, out)
+	}
+}
+
 func TestStartCommitsSpecAndPlan(t *testing.T) {
 	e := newEnv(t)
 	dir := "docs/spindle/2026-12-13-feat-demo"
@@ -651,7 +721,7 @@ func TestPlanCheck(t *testing.T) {
 		tk{"1", "A", files("a", "b", "c", "d"), "test = \"true\"\nrisk = []\n"},
 		tk{"2", "B", files("z"), "test = \"true\"\nrisk = []\n"}))
 	code, out := check(big)
-	if code != 3 || !strings.Contains(out, big+":10: task 1: files 4 > 3") {
+	if code != 3 || !strings.Contains(out, big+":11: task 1: files 4 > 3") {
 		t.Errorf("size: %d %q", code, out)
 	}
 	q := e.write("q.md", planText("feat", "demo", tk{"1", "A", files("a.txt"), "test = \"true\"\nproduces = [\"pkg.Thing\"]\nrisk = []\n"}))
@@ -664,7 +734,7 @@ func TestPlanCheck(t *testing.T) {
 	}
 	norisk := e.write("norisk.md", planText("feat", "demo", tk{"1", "A", files("a.txt"), "test = \"true\"\n"}, tk{"2", "B", files("b.txt"), "test = \"true\"\nrisk = [\"data-migration\"]\n"}))
 	code, out = check(norisk)
-	if code != 0 || !strings.Contains(out, norisk+":10: task 1: no risk key (write risk = [] for none)") ||
+	if code != 0 || !strings.Contains(out, norisk+":11: task 1: no risk key (write risk = [] for none)") ||
 		!strings.Contains(out, ": task 2: data-migration is derived; remove it") || !strings.Contains(out, "ok: 2 tasks, 2 leaves") {
 		t.Errorf("warnings: %d %q", code, out)
 	}
@@ -2566,4 +2636,143 @@ func TestDriftKeepsResultOfTaskThatGainedFiles(t *testing.T) {
 	if _, rs := e.rs(); rs.Steps["task-1/implement"] == nil || rs.Steps["task-1/implement"].State != "done" {
 		t.Errorf("the result of the grown task was not recorded: %+v", rs.Steps["task-1/implement"])
 	}
+}
+
+// parentFixReady starts parentPlan and drives it until parent-1/fix-1 is
+// ready after a failed parent check. task-2 (outside the parent) has written
+// c.txt and is not reviewed, so c.txt is uncommitted while the fix runs. It
+// drives its own leaves so that no writer still runs when the parent check
+// is due.
+func (e *env) parentFixReady() graph.Decision {
+	e.t.Helper()
+	e.startPlan(parentPlan()...)
+	d := e.next()
+	e.write("a.txt", "a\n")
+	e.agentDone(d, "task-1.1/implement", writerDone)
+	e.write("b.txt", "b\n")
+	e.agentDone(d, "task-1.2/implement", writerDone)
+	d = e.next()
+	e.write("c.txt", "outside, not yet reviewed\n")
+	e.agentDone(d, "task-2/implement", writerDone)
+	e.runCmd("task-1.1/code-check", "true")
+	e.runCmd("task-1.2/code-check", "true")
+	d = e.next()
+	e.agentDone(d, "task-1.1/review", reviewPass)
+	e.agentDone(d, "task-1.2/review", reviewPass)
+	e.next()
+	e.runCmd("parent-1/check", "exit 1")
+	return e.next()
+}
+
+// parentFixCommitted re-runs the parent check after the fix and returns the
+// parent commit record, which must be done.
+func (e *env) parentFixCommitted() *state.StepRecord {
+	e.t.Helper()
+	e.next()
+	e.runCmd("parent-1/check", "true")
+	e.next()
+	_, rs := e.rs()
+	r := rs.Steps["parent-1/commit"]
+	if r == nil || r.State != state.StepDone {
+		e.t.Fatalf("parent-1/commit not done: %+v", r)
+	}
+	return r
+}
+
+// R18, gap 93: a parent fix's changed files are committed by the parent
+// commit, also a file outside the parent's leaf files. The fixer's files are
+// the ones its report names: a file another writer changed in the fix window
+// stays out, and a file that an unfinished leaf outside the parent declares
+// stays for that leaf's commit.
+func TestParentFixCommitsFixerFiles(t *testing.T) {
+	e := newEnv(t)
+	d := e.parentFixReady()
+	e.write("a.txt", "a fixed\n")
+	e.write("pin_test.txt", "clock pin\n")
+	e.write("c.txt", "outside, touched by the fixer too\n")
+	// Another writer's undeclared edit lands in the same window.
+	e.write("stray.txt", "another writer, in progress\n")
+	e.agentDone(d, "parent-1/fix-1", "status = \"done\"\nfiles_changed = [\"a.txt\", \"./pin_test.txt\", \"c.txt\"]\ntests = \"go test\"\n")
+	e.parentFixCommitted()
+	if got := e.lastSubject(); !strings.Contains(got, "parent 1 fix") {
+		t.Fatalf("last commit %q, want the parent fix commit", got)
+	}
+	if got := e.git("show", "--name-only", "--format=", "HEAD"); got != "a.txt\npin_test.txt" {
+		t.Errorf("parent fix commit holds %q, want a.txt and pin_test.txt", got)
+	}
+	for _, rel := range []string{"a.txt", "pin_test.txt"} {
+		if !e.planClean(rel) {
+			t.Errorf("%s left uncommitted after the parent fix: %s", rel, e.git("status", "--porcelain"))
+		}
+	}
+	if e.planClean("c.txt") {
+		t.Errorf("c.txt of the unreviewed task 2 was committed by the parent fix")
+	}
+	if e.planClean("stray.txt") {
+		t.Errorf("stray.txt of a concurrent writer was swept into the parent fix commit")
+	}
+}
+
+// R18: a parent fix that changed no file makes no commit; the parent commit
+// step still ends.
+func TestParentFixNoChangeNoCommit(t *testing.T) {
+	e := newEnv(t)
+	d := e.parentFixReady()
+	head := e.git("rev-parse", "HEAD")
+	e.agentDone(d, "parent-1/fix-1", "status = \"done\"\nfiles_changed = []\ntests = \"go test\"\n")
+	e.parentFixCommitted()
+	if got := e.git("rev-parse", "HEAD"); got != head {
+		t.Errorf("a parent fix that changed nothing made commit %q", e.lastSubject())
+	}
+}
+
+// R18: a fix record with no saved trees, or no report, scopes the parent
+// commit to the leaf files alone.
+func TestParentFixFilesWithoutTrees(t *testing.T) {
+	pl := &plan.Plan{Order: []model.TaskID{"1", "1.1", "2"}, Tasks: map[model.TaskID]*plan.Task{
+		"1":   {ID: "1", Children: []model.TaskID{"1.1"}},
+		"1.1": {ID: "1.1", Parent: "1", Files: []string{"src/a.go"}},
+		"2":   {ID: "2", Files: []string{"src/c.go"}},
+	}}
+	p := &pass{plan: pl, rs: &state.RunState{}}
+	for _, fix := range []*state.StepRecord{
+		{Report: "/nonexistent/report.md"},
+		{BaseTree: "base", Report: "/nonexistent/report.md"},
+		{BaseTree: "base", Tree: "tree"},
+		{BaseTree: "base", Tree: "tree", Report: "/nonexistent/report.md"},
+	} {
+		got, err := p.parentFixFiles(pl.Tasks["1"], fix)
+		if err != nil || !slices.Equal(got, []string{"src/a.go"}) {
+			t.Errorf("fix %+v: files %v, %v; want the leaf files", fix, got, err)
+		}
+	}
+}
+
+// R18: a fix report that does not parse falls back to the leaf files and
+// writes a ledger note that says so, so the fallback is visible in the run.
+func TestParentFixFilesUnreadableReportNote(t *testing.T) {
+	pl := &plan.Plan{Order: []model.TaskID{"1", "1.1"}, Tasks: map[model.TaskID]*plan.Task{
+		"1":   {ID: "1", Children: []model.TaskID{"1.1"}},
+		"1.1": {ID: "1.1", Parent: "1", Files: []string{"src/a.go"}},
+	}}
+	store, err := state.NewRun(t.TempDir(), &state.RunState{ID: "fix-note"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &pass{plan: pl, rs: &state.RunState{}, store: store, mark: true}
+	fix := &state.StepRecord{ID: "parent-1/fix-1", BaseTree: "base", Tree: "tree", Report: "/nonexistent/report.md"}
+	got, err := p.parentFixFiles(pl.Tasks["1"], fix)
+	if err != nil || !slices.Equal(got, []string{"src/a.go"}) {
+		t.Fatalf("files %v, %v; want the leaf files", got, err)
+	}
+	evs, err := store.ReadLedger()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range evs {
+		if ev.Kind == state.KindNote && strings.Contains(ev.Text, "parent fix report unreadable, committing leaf files only") {
+			return
+		}
+	}
+	t.Errorf("no fallback note in the ledger: %+v", evs)
 }

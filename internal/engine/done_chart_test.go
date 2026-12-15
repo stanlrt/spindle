@@ -395,7 +395,7 @@ func TestDoneChartSkeletonError(t *testing.T) {
 }
 
 // A final re-review's brief lists the open findings of its earlier
-// attempts with their ids.
+// attempts with their ids under ## Inputs (R9).
 func TestDoneChartReReviewListsOpenFindings(t *testing.T) {
 	e := loadStall(t, "sequential-final-checks")
 	at := e.finalReviews(1, finalFail)
@@ -408,7 +408,7 @@ func TestDoneChartReReviewListsOpenFindings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(b), "## Open findings") || !strings.Contains(string(b), "final/review__a1#1 (important) a.txt: bad") {
+	if !strings.Contains(string(b), "## Inputs") || !strings.Contains(string(b), "final/review__a1#1 (important) a.txt: bad") {
 		t.Errorf("re-review brief lacks the open finding:\n%s", b)
 	}
 }

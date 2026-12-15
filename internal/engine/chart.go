@@ -239,7 +239,7 @@ func (p *pass) effQuestion(e graph.RunEffect) error {
 		}
 	}
 	var buf bytes.Buffer
-	if err := toml.NewEncoder(&buf).Encode(engineQuestion(e.Step, e.Question)); err != nil {
+	if err := toml.NewEncoder(&buf).Encode(engineQuestion(e.Step, e.Question, e.Unchanged)); err != nil {
 		return err
 	}
 	dst := p.store.QuestionPath(state.FileName(e.Step, attempt))
@@ -308,11 +308,25 @@ func (p *pass) stuckOnEffect(prev graph.Decision, cause error) (graph.Decision, 
 
 // engineQuestion builds the question of step with one option per action, in
 // order; the first option is the recommended one.
-func engineQuestion(step string, actions []string) ask.Question {
+func engineQuestion(step string, actions []string, unchanged bool) ask.Question {
 	q := ask.Question{
 		ID:       strings.Trim(strings.ReplaceAll(strings.TrimPrefix(step, graph.HumanPrefix), "/", "-"), "-"),
 		Question: "The final fix waves did not converge. What should happen next?",
 		Context:  "Spindle raised " + step + " itself. Each option names the action the engine takes.",
+	}
+	if unchanged {
+		q.Question = "The last fix wave changed no open finding. What should happen next?"
+	}
+	// After an unchanged wave another wave may not help, so the recommendation
+	// is the first option that is not a wave (stop, or abandon on a red gate).
+	recommended := 0
+	if unchanged {
+		for i, a := range actions {
+			if a != graph.ActionWave {
+				recommended = i
+				break
+			}
+		}
 	}
 	for i, a := range actions {
 		o := ask.Option{Action: a}
@@ -320,6 +334,9 @@ func engineQuestion(step string, actions []string) ask.Question {
 		case graph.ActionWave:
 			o.Label, o.Summary = "Run one more fix wave", "Give the open findings to one more fix wave."
 			o.Pros, o.Cons = []string{"The fixer gets another try."}, []string{"The last wave did not converge."}
+			if unchanged {
+				o.Cons = []string{"The last wave changed no open finding, so another wave may not help."}
+			}
 			o.Consequences.Cost = "One more fix and re-review round."
 		case graph.ActionStop:
 			o.Label, o.Summary = "Accept and finish", "Accept the open findings and minors, then finish."
@@ -334,8 +351,11 @@ func engineQuestion(step string, actions []string) ask.Question {
 			o.Pros, o.Cons = []string{"The engine runs " + a + "."}, []string{"No other action runs."}
 			o.Consequences.Reversibility = "Depends on the action."
 		}
-		if i == 0 {
+		if i == recommended {
 			o.Recommended, o.Why = true, "It is the engine's default next step."
+			if unchanged {
+				o.Why = "The last wave changed no open finding, so another wave may not help."
+			}
 		}
 		q.Options = append(q.Options, o)
 	}
@@ -389,18 +409,41 @@ func (p *pass) planFacts() graph.PlanFacts {
 }
 
 // parsePlan parses, derives (as the adopted plan is) and validates the plan
-// at path. A parse error gives a nil plan.
+// at path with the run's limits (runLimits). A parse error gives a nil plan.
 func (p *pass) parsePlan(path string) (*plan.Plan, []error) {
 	pl, err := plan.ParseFile(path)
 	if err != nil {
 		return nil, []error{err}
 	}
 	derive(pl, p.cfg)
-	var errs []error
-	for _, e := range pl.Validate(p.cfg.PlanLimits()) {
-		errs = append(errs, e)
+	return pl, planProblems(pl, p.runLimits())
+}
+
+// planProblems is every problem that refuses a plan: the limits Validate
+// checks and the R12 command refusal. Every engine plan validation site
+// calls it, so a live, proposed, replanned or checked plan meets the same
+// rules.
+func planProblems(pl *plan.Plan, lim plan.Limits) []error {
+	return append(pl.Validate(lim), commandProblems(pl)...)
+}
+
+// runLimits is the config's plan limits with Finished set to the run's
+// committed leaves, so an edited plan in which a sibling shares a file with
+// a finished one passes (R15). Outside a run, plan check uses the config's
+// limits alone and stays strict.
+func (p *pass) runLimits() plan.Limits {
+	lim := p.cfg.PlanLimits()
+	if p.rs == nil {
+		return lim
 	}
-	return pl, errs
+	done := plan.TaskSet{}
+	for id, it := range p.rs.Items {
+		if it != nil && it.Committed {
+			done[id] = true
+		}
+	}
+	lim.Finished = &done
+	return lim
 }
 
 // scopeTree is the tree of scope inside tree: the tree itself for an empty

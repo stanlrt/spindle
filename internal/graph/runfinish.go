@@ -9,7 +9,6 @@ import (
 	"github.com/stanlrt/spindle/internal/chart"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/plan"
-	"github.com/stanlrt/spindle/internal/report"
 	"github.com/stanlrt/spindle/internal/state"
 )
 
@@ -71,9 +70,9 @@ func (c *runCtx) gateCause() bool {
 }
 
 // escalationReason builds the reason of human/fix-waves in the order of the
-// rows into final.escalated: the ended wave, the stalled ids or gates, then
-// the ceiling. A configuration with none of them (one recovery restored) keeps
-// the ceiling text.
+// rows into final.escalated: the ended wave, the stalled ids or gates, the
+// wave that changed no open finding (R7), then the ceiling. A configuration
+// with none of them (one recovery restored) keeps the ceiling text.
 func (c *runCtx) escalationReason() string {
 	run := c.in.Run
 	if r := c.lastWaveNotDone(); r != nil {
@@ -82,6 +81,11 @@ func (c *runCtx) escalationReason() string {
 	if s, ids := stalled(c); s {
 		n := run.Waves[len(run.Waves)-1].N
 		return fmt.Sprintf("%s stalled; still failing: %s", FinalFixStep(strconv.Itoa(n)), strings.Join(ids, ", "))
+	}
+	if unchanged(c) {
+		n := run.Waves[len(run.Waves)-1].N
+		open, _ := c.openKeys()
+		return fmt.Sprintf("%s changed no open finding; still open: %s", FinalFixStep(strconv.Itoa(n)), strings.Join(open, ", "))
 	}
 	ceiling := c.in.Cfg.Thresholds.MaxFixWaves
 	if c.wavesAtCeiling() {
@@ -170,7 +174,7 @@ func pruneMinors(run *state.RunState) {
 				continue
 			}
 			known = true
-			if f.State == state.FindingOpen && f.Severity == string(report.SeverityMinor) {
+			if OpenMinor(f) {
 				return false
 			}
 		}
@@ -247,25 +251,18 @@ var (
 	// esaQuestion writes the engine question of human/fix-waves for this
 	// attempt (F39, G66); writing it again on a replay gives the same file.
 	esaQuestion = runAction{Name: "write the engine question of human/fix-waves", Fn: func(c *runCtx) {
-		c.effect(RunEffect{Kind: RunEffectWriteQuestion, Step: HumanFixWavesStep, Question: FixWavesActions(c.gateCause())})
+		c.effect(RunEffect{Kind: RunEffectWriteQuestion, Step: HumanFixWavesStep, Question: FixWavesActions(c.gateCause()), Unchanged: unchanged(c)})
 	}}
-	// esaAccept marks every open finding accepted: the open critical and
-	// important findings of the current failed final reviews and every open
-	// minor, one KindAccepted ledger line each. Apply has already cleared
-	// MinorFindings when the record carries Accept; pruning keeps it equal
-	// to the reports with an open minor when it does not.
+	// esaAccept marks every open finding of the ledger accepted (R8), one
+	// KindAccepted ledger line each, so finish merged passes its open-minor
+	// check. Apply has already cleared MinorFindings when the record carries
+	// Accept; pruning keeps it equal to the reports with an open minor when
+	// it does not. With no open finding it does nothing.
 	esaAccept = runAction{Name: "every open finding and open minor becomes accepted", Fn: func(c *runCtx) {
 		run := c.in.Run
-		keys := map[string]bool{}
-		for _, r := range c.openReviews() {
-			keys[findingKey(r)] = true
-		}
 		for i := range run.Findings {
 			f := &run.Findings[i]
 			if f.State != state.FindingOpen {
-				continue
-			}
-			if !(severe(f.Severity) && keys[f.Report]) && f.Severity != string(report.SeverityMinor) {
 				continue
 			}
 			f.State = state.FindingAccepted

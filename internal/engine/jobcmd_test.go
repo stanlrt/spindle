@@ -99,8 +99,12 @@ func TestWaitWakesOnReadyChange(t *testing.T) {
 		t.Fatal("wait never armed")
 	}
 	b, err := os.ReadFile(filepath.Join(st.Dir, "wait.lock"))
-	if err != nil || strings.TrimSpace(string(b)) != strconv.Itoa(os.Getpid()) {
-		t.Errorf("wait.lock = %q, %v; want pid %d", b, err, os.Getpid())
+	want := strconv.Itoa(os.Getpid()) + " " + jobs.ProcStart(os.Getpid()) + "\n"
+	if err != nil || string(b) != want || jobs.ProcStart(os.Getpid()) == "" {
+		t.Errorf("wait.lock = %q, %v; want pid and start token %q", b, err, want)
+	}
+	if !waitArmed(st.Dir) {
+		t.Error("check does not see the armed wait")
 	}
 
 	// plan-review ends: Check now lists task-1/implement as ready.
@@ -148,6 +152,13 @@ func TestWaitWakeSingleInstance(t *testing.T) {
 	r := runWait("--timeout", "30s")
 	if r.code != 0 || r.out != "already waiting: pid 12345; end the turn\n" {
 		t.Errorf("second wait = %+v, want the already-waiting line", r)
+	}
+	// The record holds the start token after the pid: only the pid prints.
+	if err := os.WriteFile(lock, []byte("12345 Tue Dec 15 10:00:00 2026\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if r := runWait("--timeout", "30s"); r.code != 0 || r.out != "already waiting: pid 12345; end the turn\n" {
+		t.Errorf("second wait with a start token = %+v, want the pid alone", r)
 	}
 
 	// The holder ends: the lock is free again.

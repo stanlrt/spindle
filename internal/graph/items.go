@@ -66,6 +66,7 @@ func conditionRows() []Transition {
 	add(PhaseImplementing, EvContextCap, guardContextCap, PhaseNeedsHuman)
 	add(PhaseFixing, EvCapAgain, guardCapAgain, PhaseNeedsHuman)
 	add(PhaseNeedsHuman, EvAnswered, guardAnswered, PhaseImplementing)
+	add(PhaseConsulting, EvAnswered, guardAnswered, PhaseImplementing)
 	add(PhaseReviewing, EvCheckStale, Guard{}, PhaseChecking)
 	add(PhaseCommitting, EvCheckStale, Guard{}, PhaseChecking)
 	add(PhaseCommitting, EvReviewStale, Guard{}, PhaseReviewing)
@@ -159,7 +160,7 @@ func buildItemChart() chart.Spec[*applyCtx] {
 		PhaseFixing, PhaseConsulting, PhaseReplanning, PhaseNeedsHuman, PhaseCommitted})
 	ignore(Event(EvStepLost), []ItemPhase{PhasePending, PhaseCommitting, PhaseReplanning, PhaseNeedsHuman, PhaseCommitted})
 	ignore(Event(EvAnswered), []ItemPhase{PhasePending, PhaseImplementing, PhaseChecking, PhaseReviewing,
-		PhaseCommitting, PhaseFixing, PhaseConsulting, PhaseReplanning, PhaseCommitted})
+		PhaseCommitting, PhaseFixing, PhaseReplanning, PhaseCommitted})
 	return s
 }
 

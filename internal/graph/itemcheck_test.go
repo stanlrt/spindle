@@ -315,7 +315,7 @@ func TestParentActivity(t *testing.T) {
 			in.Plan.Order = append(in.Plan.Order, "3")
 			setItem(in, "3", state.ItemState{Phase: string(PhaseImplementing)})
 			put(in, rec("parent-0/check", model.StatusFail, 20), running("task-3/implement", model.StepKindAgent))
-		}, waiting: []string{"task-3/implement: running", "parent-0: waits for task-3 (shared file a.go)"}, after: ParentFixing},
+		}, waiting: []string{"task-3/implement: running", "parent-0: waits for task-3 (file a.go in scope)"}, after: ParentFixing},
 		{name: "re-check pass after a done parent commit needs no new commit", phase: ParentChecking, rounds: 1, mutate: func(in *Input) {
 			fixes(in, 1)
 			put(in, rec("parent-0/commit", model.StatusDone, 25))

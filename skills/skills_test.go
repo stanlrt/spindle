@@ -55,3 +55,15 @@ func TestSkills(t *testing.T) {
 		})
 	}
 }
+
+func TestBrainstormingRules(t *testing.T) {
+	b, err := os.ReadFile("brainstorming/SKILL.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"spindle ask", "builder-check", "## Decisions"} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("brainstorming skill does not name %q", want)
+		}
+	}
+}

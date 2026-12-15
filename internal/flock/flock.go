@@ -36,12 +36,17 @@ func gateFor(path string) chan struct{} {
 func Lock(path string, timeout time.Duration) (unlock func(), err error) {
 	deadline := time.Now().Add(timeout)
 	gate := gateFor(path)
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
 	select {
 	case gate <- struct{}{}:
-	case <-timer.C:
-		return nil, fmt.Errorf("flock: lock busy for %s (another goroutine holds %s)", timeout, path)
+	default:
+		// The gate is busy: wait for it up to timeout. A zero timeout fails here.
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case gate <- struct{}{}:
+		case <-timer.C:
+			return nil, fmt.Errorf("flock: lock busy for %s (another goroutine holds %s)", timeout, path)
+		}
 	}
 	release := func() { <-gate }
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)

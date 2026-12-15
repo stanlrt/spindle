@@ -57,6 +57,7 @@ type layerMachine struct {
 	MinFreeMB      *int     `toml:"min_free_mb"`
 	MaxCPUPressure *float64 `toml:"max_cpu_pressure"`
 	MaxWriters     *int     `toml:"max_writers"`
+	MinFreeDiskMB  *int     `toml:"min_free_disk_mb"`
 	Contain        string   `toml:"contain"`
 	SystemdScope   *bool    `toml:"systemd_scope"`
 }
@@ -246,27 +247,72 @@ func StatuslineEmbedded() (bool, error) {
 	return sl.Embedded, nil
 }
 
-// userStatuslineLayer reads and decodes the [statusline] table of the user
-// file, returning the file path too. A missing file returns the zero layer.
-func userStatuslineLayer() (layerStatusline, string, error) {
-	path, err := UserFile()
+// decodeUserFile decodes the user file into v and returns its path. found is
+// false when the file is missing, and v is left as it was.
+func decodeUserFile(v any) (path string, found bool, err error) {
+	path, err = UserFile()
 	if err != nil {
-		return layerStatusline{}, "", err
+		return "", false, err
 	}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return layerStatusline{}, path, nil
+		return path, false, nil
 	}
 	if err != nil {
-		return layerStatusline{}, path, fmt.Errorf("config: read %s: %w", path, err)
+		return path, false, fmt.Errorf("config: read %s: %w", path, err)
 	}
+	if _, err := toml.Decode(string(data), v); err != nil {
+		return path, false, fmt.Errorf("%s: %w", path, err)
+	}
+	return path, true, nil
+}
+
+// userStatuslineLayer reads and decodes the [statusline] table of the user
+// file, returning the file path too. A missing file returns the zero layer.
+func userStatuslineLayer() (layerStatusline, string, error) {
 	var l struct {
 		Statusline layerStatusline `toml:"statusline"`
 	}
-	if _, err := toml.Decode(string(data), &l); err != nil {
-		return layerStatusline{}, path, fmt.Errorf("%s: %w", path, err)
+	path, _, err := decodeUserFile(&l)
+	if err != nil {
+		return layerStatusline{}, path, err
 	}
 	return l.Statusline, path, nil
+}
+
+// UserMinFreeDiskMB returns machine.min_free_disk_mb from the user file and
+// the file's path. set is false when the file or the key is missing. It reads
+// no other layer and checks no other key (Load checks those), so a broken
+// repo config does not block `spindle run`.
+func UserMinFreeDiskMB() (mb int, set bool, path string, err error) {
+	var l struct {
+		Machine struct {
+			MinFreeDiskMB *int `toml:"min_free_disk_mb"`
+		} `toml:"machine"`
+	}
+	path, found, err := decodeUserFile(&l)
+	if err != nil {
+		return 0, false, path, err
+	}
+	if !found {
+		return 0, false, path, nil
+	}
+	if err := checkMinFreeDiskMB(l.Machine.MinFreeDiskMB); err != nil {
+		return 0, false, path, fmt.Errorf("%s: %w", path, err)
+	}
+	if l.Machine.MinFreeDiskMB == nil {
+		return 0, false, path, nil
+	}
+	return *l.Machine.MinFreeDiskMB, true, path, nil
+}
+
+// checkMinFreeDiskMB refuses a set machine.min_free_disk_mb that is not
+// positive.
+func checkMinFreeDiskMB(v *int) error {
+	if v != nil && *v <= 0 {
+		return fmt.Errorf("machine.min_free_disk_mb must be positive, got %d", *v)
+	}
+	return nil
 }
 
 // checkWrapped validates [[statusline.wrapped]] entries.
@@ -344,7 +390,7 @@ func capKey(harness, key string) string {
 func (ld *loader) apply(idx int, name string, l *layer, md *toml.MetaData) error {
 	c := ld.c
 	if idx > 1 {
-		for _, key := range [][]string{{"processes"}, {"machine", "systemd_scope"}, {"machine", "contain"}, {"machine", "max_writers"}, {"statusline"}, {"harness"}} {
+		for _, key := range [][]string{{"processes"}, {"machine", "systemd_scope"}, {"machine", "contain"}, {"machine", "max_writers"}, {"machine", "min_free_disk_mb"}, {"statusline"}, {"harness"}} {
 			if md.IsDefined(key...) {
 				return fmt.Errorf("%s: user config only", strings.Join(key, "."))
 			}
@@ -392,6 +438,7 @@ func (ld *loader) apply(idx int, name string, l *layer, md *toml.MetaData) error
 	pick(md, &c.Machine.MinFreeMB, l.Machine.MinFreeMB, "machine", "min_free_mb")
 	pick(md, &c.Machine.MaxCPUPressure, l.Machine.MaxCPUPressure, "machine", "max_cpu_pressure")
 	pick(md, &c.Machine.MaxWriters, l.Machine.MaxWriters, "machine", "max_writers")
+	pick(md, &c.Machine.MinFreeDiskMB, l.Machine.MinFreeDiskMB, "machine", "min_free_disk_mb")
 	if md.IsDefined("machine", "contain") {
 		switch l.Machine.Contain {
 		case ContainAuto, ContainOn, ContainOff:
@@ -936,6 +983,9 @@ func (c *Config) validate() error {
 	}
 	if v := c.Machine.MinFreeMB; v != nil && *v <= 0 {
 		return fmt.Errorf("machine.min_free_mb must be positive, got %d", *v)
+	}
+	if err := checkMinFreeDiskMB(c.Machine.MinFreeDiskMB); err != nil {
+		return err
 	}
 	if v := c.Machine.MaxWriters; v != nil && *v <= 0 {
 		return fmt.Errorf("machine.max_writers must be positive, got %d", *v)

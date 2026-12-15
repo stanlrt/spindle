@@ -846,3 +846,21 @@ func TestRecoverPure(t *testing.T) {
 		t.Errorf("fact events after recovery = %v, want none", evNames(evs))
 	}
 }
+
+// TestRecoverUnchangedWave (review F-1): a run recovered after a wave that
+// edited nothing (R7: its minors open in the ledger only, MinorFindings
+// empty, reviews current) recovers to final.reviewing, not
+// final.committing, so the settle escalates as the live chart does.
+func TestRecoverUnchangedWave(t *testing.T) {
+	h := unchangedWaveDone(t)
+	if len(h.in.Run.MinorFindings) != 0 {
+		t.Fatalf("minors = %v, want none", h.in.Run.MinorFindings)
+	}
+	cs := Recover(h.in)
+	if !chart.In(cs.Config, stateMainFinalReviewing) {
+		t.Fatalf("recovered config = %v, want %s", cs.Config, stateMainFinalReviewing)
+	}
+	h.cfg, h.chart.Config = cs.Config, cs.Config
+	h.pass()
+	h.wantIn(stateMainFinalEscalated)
+}

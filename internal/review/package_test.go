@@ -731,3 +731,86 @@ func TestPackageRemergeVersionError(t *testing.T) {
 		t.Errorf("supported version: %v", err)
 	}
 }
+
+// TestBaseCommit checks R9: a commit base is kept as it is, and a tree base
+// gets a commit of that tree on top of HEAD, so `git log` and `git merge-base`
+// work on it; the same tree gives the same commit id.
+func TestBaseCommit(t *testing.T) {
+	repo := newTestRepo(t)
+	fileIn(t, repo, "f.txt", "a\n")
+	commitAll(t, repo, "A")
+	head := testutil.RunGit(t, repo, "rev-parse", "HEAD")
+	r := openRepo(t, repo)
+	ctx := context.Background()
+	if got, err := BaseCommit(ctx, r, head); err != nil || got != head {
+		t.Errorf("BaseCommit(commit) = %q, %v; want %q", got, err, head)
+	}
+	fileIn(t, repo, "f.txt", "wave1\n")
+	tree, err := r.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := BaseCommit(ctx, r, tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if typ := testutil.RunGit(t, repo, "cat-file", "-t", got); typ != "commit" {
+		t.Fatalf("BaseCommit(tree) = %s, a %s; want a commit", got, typ)
+	}
+	if gotTree := testutil.RunGit(t, repo, "rev-parse", got+"^{tree}"); gotTree != tree {
+		t.Errorf("base commit tree = %s; want %s", gotTree, tree)
+	}
+	if mb := testutil.RunGit(t, repo, "merge-base", got, "HEAD"); mb != head {
+		t.Errorf("merge-base = %s; want HEAD %s", mb, head)
+	}
+	if again, err := BaseCommit(ctx, r, tree); err != nil || again != got {
+		t.Errorf("BaseCommit(tree) again = %q, %v; want %q", again, err, got)
+	}
+	if _, err := BaseCommit(ctx, r, "nope"); err == nil {
+		t.Error("BaseCommit(bad ref): want an error")
+	}
+}
+
+// TestPackageShowState checks R9: with ShowState the header says from the
+// real tree state whether the changes are committed, in place of the fixed
+// no-commit line, and Delta adds the fix-wave delta scope line.
+func TestPackageShowState(t *testing.T) {
+	repo := newTestRepo(t)
+	fileIn(t, repo, "f.txt", "a\n")
+	commitAll(t, repo, "A")
+	base := testutil.RunGit(t, repo, "rev-parse", "HEAD")
+	fileIn(t, repo, "f.txt", "b\n")
+	commitAll(t, repo, "B")
+	r := openRepo(t, repo)
+	ctx := context.Background()
+	build := func(head string, delta bool) string {
+		t.Helper()
+		got, err := BuildPackage(ctx, r, PackageOptions{Base: base, Head: head, Cap: 400, ShowState: true, Delta: delta})
+		if err != nil {
+			t.Fatalf("BuildPackage: %v", err)
+		}
+		return got
+	}
+
+	headTree := testutil.RunGit(t, repo, "rev-parse", "HEAD^{tree}")
+	pkg := build(headTree, false)
+	mustHave(t, pkg, "# Changes: committed (the head tree is HEAD ")
+	mustLack(t, pkg, "no-commit model")
+	mustLack(t, pkg, "# Scope:")
+	mustHave(t, build("HEAD", false), "# Changes: committed (the head is a commit)")
+
+	fileIn(t, repo, "f.txt", "c\n")
+	tree, err := r.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg = build(tree, true)
+	mustHave(t, pkg, "# Changes: uncommitted (the head tree holds working-tree edits on top of HEAD ")
+	mustHave(t, pkg, "# Scope: fix-wave delta")
+	mustLine(t, pkg, "+c")
+
+	// A wave that changed nothing still builds and states the scope.
+	pkg = build(base, true)
+	mustHave(t, pkg, "# Scope: fix-wave delta")
+	mustHave(t, pkg, "# Changes: committed (the head is a commit)")
+}

@@ -156,9 +156,16 @@ func TestExclusiveAbsolutePathSharesRawFlock(t *testing.T) {
 }
 
 func TestExclusiveReleasedWhenSupervisorKilled(t *testing.T) {
+	t.Run("name", func(t *testing.T) { exclusiveReleasedWhenSupervisorKilled(t, "lk") })
+	t.Run("absolute path", func(t *testing.T) {
+		exclusiveReleasedWhenSupervisorKilled(t, filepath.Join(t.TempDir(), "x.lock"))
+	})
+}
+
+func exclusiveReleasedWhenSupervisorKilled(t *testing.T, lock string) {
 	withHostDir(t)
 	jobsDir := newJobsDir(t)
-	a := startExclusiveJob(t, jobsDir, []string{"lk"}, "sleep", "30")
+	a := startExclusiveJob(t, jobsDir, []string{lock}, "sleep", "30")
 	var rec Job
 	waitFor(t, "job A to run", func() bool {
 		j, err := Get(jobsDir, a.ID)
@@ -172,7 +179,7 @@ func TestExclusiveReleasedWhenSupervisorKilled(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "supervisor to die", func() bool { return pidGone(rec.SupervisorPID, 50*time.Millisecond) })
-	b := startExclusiveJob(t, jobsDir, []string{"lk"}, "sh", "-c", "exit 0")
+	b := startExclusiveJob(t, jobsDir, []string{lock}, "sh", "-c", "exit 0")
 	waitEnded(t, jobsDir, b.ID)
 }
 

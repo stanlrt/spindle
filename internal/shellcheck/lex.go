@@ -31,8 +31,12 @@ type heredoc struct {
 // opener in procSub ("<" or ">") and the index of the command the
 // substitution belongs to in outer, -1 when unknown. nested marks a command
 // that came from a substitution body, as seen by the lexer that read it.
+// spans holds, for each word, its start and end byte offsets in the string
+// the lexer read, quotes included; a nested command's offsets are in its
+// substitution body.
 type command struct {
 	words   []string
+	spans   [][2]int
 	pipeTo  int
 	group   []int
 	procSub byte
@@ -142,8 +146,12 @@ func lexBody(s string, depth int, gid *int) ([]command, error) {
 		stack    []scope
 		closed   = -1 // id of the group just closed, -1 when the last command did not close one
 		cur      []string
+		curSpans [][2]int
 		word     strings.Builder
 		inWord   bool
+		wordAt   = -1      // offset in s where the current word starts, -1 if none
+		wordEnd  int       // offset in s just past the current word's last byte
+		byteAt   int       // offset of the byte the loop reads, when no word is open
 		heredocs []heredoc // here-docs opened on this line, bodies still unread
 		pending  *heredoc  // a bare << or <<- was read; the next word is its delimiter
 		quoteAt  = -1      // byte offset in word where quoting began, -1 if none
@@ -179,9 +187,11 @@ func lexBody(s string, depth int, gid *int) ([]command, error) {
 			}
 		}
 		cur = append(cur, w)
+		curSpans = append(curSpans, [2]int{wordAt, wordEnd})
 		word.Reset()
 		inWord = false
 		quoteAt = -1
+		wordAt = -1
 	}
 	endCmd := func() {
 		endWord()
@@ -209,7 +219,7 @@ func lexBody(s string, depth int, gid *int) ([]command, error) {
 		if w == "case" {
 			stack = append(stack, scope{kind: 'c'})
 		}
-		c := command{words: cur, pipeTo: -1, outer: -1}
+		c := command{words: cur, spans: curSpans, pipeTo: -1, outer: -1}
 		for _, sc := range stack {
 			if sc.kind == '{' || sc.kind == '(' {
 				c.group = append(c.group, sc.id)
@@ -234,6 +244,7 @@ func lexBody(s string, depth int, gid *int) ([]command, error) {
 		procWait = nil
 		cmds = append(cmds, c)
 		cur = nil
+		curSpans = nil
 	}
 	// subst lexes the substitution body and records its commands, shifting
 	// their command indices to their place in cmds.
@@ -267,6 +278,9 @@ func lexBody(s string, depth int, gid *int) ([]command, error) {
 	for i := 0; i < len(s); i++ {
 		if inArith && i > arithEnd+1 {
 			inArith = false
+		}
+		if !inWord {
+			byteAt = i
 		}
 		c := s[i]
 		if c == '(' && !inWord && !inArith && i+1 < len(s) && s[i+1] == '(' {
@@ -310,9 +324,12 @@ func lexBody(s string, depth int, gid *int) ([]command, error) {
 			w := word.String()
 			kind := w[len(w)-1]
 			if before, _ := procOpSplit(w); before != "" {
+				// The operator is unquoted, so its bytes end the raw word.
+				wordEnd = i - (len(w) - len(before))
 				word.Reset()
 				word.WriteString(before)
 				endWord()
+				wordAt = wordEnd
 				word.WriteString(w[len(before):])
 				inWord = true
 			}
@@ -415,6 +432,12 @@ func lexBody(s string, depth int, gid *int) ([]command, error) {
 		default:
 			word.WriteByte(c)
 			inWord = true
+		}
+		if inWord {
+			if wordAt < 0 {
+				wordAt = byteAt
+			}
+			wordEnd = i + 1
 		}
 	}
 	endCmd()
