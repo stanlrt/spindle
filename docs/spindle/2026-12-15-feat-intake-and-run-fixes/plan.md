@@ -147,7 +147,7 @@ Review Focus: a relative lock path (not rewritten; refusal says to use an absolu
 
 ```spindle-task
 id = "3.1"
-files = ["internal/shellcheck/flock.go", "internal/shellcheck/flock_test.go", "internal/shellcheck/shellcheck.go", "internal/shellcheck/lex.go", "internal/shellcheck/command.go", "internal/jobs/exclusive.go", "internal/jobs/exclusive_test.go", "internal/jobs/exclusive_cmd_test.go"]
+files = ["internal/shellcheck/flock.go", "internal/shellcheck/flock_test.go", "internal/shellcheck/shellcheck.go", "internal/shellcheck/lex.go", "internal/shellcheck/command.go", "internal/shellcheck/command_test.go", "internal/jobs/exclusive.go", "internal/jobs/exclusive_test.go", "internal/jobs/exclusive_cmd_test.go"]
 produces = ["shellcheck.RewriteFlock"]
 consumes = []
 test = "PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/shellcheck/ ./internal/jobs/"
