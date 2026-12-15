@@ -214,6 +214,11 @@ func TestWriterActivityPhases(t *testing.T) {
 		{name: "cap hit again while consulting asks the human", phase: PhaseConsulting, mutate: guidedCapSpent,
 			ready: []string{"human/consultant-1"}, after: PhaseConsulting,
 			step: &want{reason: "the writer hit its cap again after guidance on task 1"}},
+		{name: "human answer after the consulting cap hit emits the writer", phase: PhaseConsulting, mutate: func(in *Input) {
+			guidedCapSpent(in)
+			put(in, rec("human/consultant-1", model.StatusAnswered, 9))
+		}, ready: []string{"task-1/implement"}, after: PhaseImplementing,
+			step: &want{role: model.RoleImplementer, model: "haiku", statuses: writer}},
 
 		// needs-human
 		{name: "consultant needs-human asks the human", phase: PhaseNeedsHuman, mutate: func(in *Input) {
