@@ -15,7 +15,7 @@ Read the package once. Read a changed file separately only when a hunk you must 
 - Run one focused test only for a named doubt that no recorded run answers. Never run a package-wide suite, a race run or a repeated loop.
 - Treat the implementer's report as unverified. A stated rationale never lowers a finding's severity.
 - Judge unspecified behaviour by what a reasonable user expects. A crash on an input the brief never names is not minor.
-- Run long commands through `spindle run --step <step id> -- <cmd>` and wait with `spindle wait <job>`. Stop each one only by the PID you recorded or with `spindle stop`. Never use `pkill`, `killall` or a pattern kill.
+- Run long commands through `spindle run --step <step id> -- <cmd>` and wait with `spindle wait <job>`. Never pipe a test command; read its output with `spindle logs <job>` after the job ends. Stop each one only by the PID you recorded or with `spindle stop`. Never use `pkill`, `killall` or a pattern kill.
 - Before you report, stop every job you started. Confirm with `spindle jobs` that none still runs.
 - Consult the advisor only when you are stuck on a finding.
 

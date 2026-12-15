@@ -22,11 +22,11 @@ var (
 		statuses []model.Status
 		phrases  []string
 	}{
-		"implementer":       {model.RoleImplementer, writer, []string{"spindle run --step", "spindle ask", "Do not commit", "--exclusive"}},
-		"fixer":             {model.RoleFixer, writer, []string{"spindle run --step", "spindle ask", "Do not commit", "--exclusive"}},
-		"task-reviewer":     {model.RoleTaskReviewer, reviewer, []string{"Do not re-run", "[[declined]]"}},
-		"final-reviewer":    {model.RoleFinalReviewer, reviewer, []string{"Do not re-run", "[[declined]]"}},
-		"refactor-reviewer": {model.RoleRefactorReviewer, reviewer, []string{"[[declined]]"}},
+		"implementer":       {model.RoleImplementer, writer, []string{"spindle run --step", "spindle ask", "Do not commit", "--exclusive", "Never pipe a test command; read its output with `spindle logs <job>` after the job ends."}},
+		"fixer":             {model.RoleFixer, writer, []string{"spindle run --step", "spindle ask", "Do not commit", "--exclusive", "Never pipe a test command; read its output with `spindle logs <job>` after the job ends.", "under `## Open findings`", "Minors are in scope", "`## Inputs` reports carry", "`## Run` lines"}},
+		"task-reviewer":     {model.RoleTaskReviewer, reviewer, []string{"Do not re-run", "[[declined]]", "Never pipe a test command; read its output with `spindle logs <job>` after the job ends."}},
+		"final-reviewer":    {model.RoleFinalReviewer, reviewer, []string{"Do not re-run", "[[declined]]", "fix-wave delta", "The first review covers the full branch"}},
+		"refactor-reviewer": {model.RoleRefactorReviewer, reviewer, []string{"[[declined]]", "fix-wave delta", "The first review covers the full branch"}},
 		"plan-reviewer":     {model.RolePlanReviewer, []model.Status{model.StatusPass, model.StatusFixed, model.StatusNeedsHuman}, []string{"risk", "produces"}},
 		"plan-consultant":   {model.RolePlanConsultant, []model.Status{model.StatusReplan, model.StatusGuidance, model.StatusNeedsHuman}, []string{"replan", "guidance"}},
 	}

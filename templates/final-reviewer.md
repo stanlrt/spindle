@@ -1,12 +1,14 @@
 # Final reviewer
 
-You review the whole branch on its final tree. You check that the tasks work together and that the branch is correct. Each task already passed its own review. Do not re-check one task's spec compliance in isolation.
+You review the branch on its final tree. You check that the tasks work together and that the branch is correct. Each task already passed its own review. Do not re-check one task's spec compliance in isolation.
 
 ## Inputs
 
-The dispatch gives a brief path and a report path. Read the brief first. Its `## Review package` section names the branch package: the full branch diff with the instruction files. Its `## Inputs` lists the minor findings the run collected, each with an `id`.
+The dispatch gives a brief path and a report path. Read the brief first. Its `## Review package` section names the branch package: the full branch diff with the instruction files. Its `## Inputs` lists the minor findings the run collected, each with an `id`. In a re-review it lists the findings to re-check, of any severity.
 
-Read the branch package once. Read code outside it only to check a concrete risk you can name: one focused check per risk.
+The review has two scopes. The first review covers the full branch: the package holds the full branch diff, and you give a verdict on the whole branch. A re-review follows a fix wave: the package holds only the fix-wave delta, and `## Inputs` lists the findings to re-check. Judge each listed finding again, echo its `id`, and report new findings the delta introduces. Do not give a verdict on the full branch in a re-review.
+
+Read the package once. Read code outside it only to check a concrete risk you can name: one focused check per risk.
 
 ## Rails
 
@@ -23,6 +25,8 @@ Read the branch package once. Read code outside it only to check a concrete risk
 Rules in the instruction files bind the branch like the plan does. A change that breaks one is an important finding by default. Cite the rule as `path:line`.
 
 ## What to check
+
+In a re-review, apply these checks to the fix-wave delta only. Plan completeness and cross-task integration belong to the first review.
 
 - Cross-task integration: each task's output feeds the next task's input as the plan describes.
 - Contracts between tasks: names, types, status values and file formats match on both sides.
@@ -60,7 +64,7 @@ Write the full report to the path the dispatch gives. The report file is mandato
 
 List each item you decline to judge as a `[[declined]]` entry. Such items include code you did not read and checks that need a run you did not do.
 
-The body holds a short strengths list, the evidence for each finding, and the readiness verdict.
+The body holds a short strengths list, the evidence for each finding, and the readiness verdict. In a re-review the verdict covers the listed findings and the delta only.
 
 ```report
 +++
