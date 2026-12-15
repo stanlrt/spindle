@@ -211,7 +211,7 @@ Review Focus: a `spindle wait` that crashed and left its pid (stale, not armed);
 
 ```spindle-task
 id = "3.4"
-files = ["internal/engine/command.go", "internal/engine/jobcmd.go", "internal/engine/jobcmd_test.go", "internal/engine/auto.go", "internal/engine/stall_test.go", "internal/engine/engine_test.go"]
+files = ["internal/engine/command.go", "internal/engine/jobcmd.go", "internal/engine/jobcmd_test.go", "internal/engine/auto.go", "internal/engine/stall_test.go", "internal/engine/engine_test.go", "hooks/run-hook", "hooks/hooks_test.go"]
 produces = []
 consumes = []
 test = "PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine/"
