@@ -261,7 +261,7 @@ Review Focus: any design decision of the worktree executor leaking into the prom
 
 ```spindle-task
 id = "4.1"
-files = ["docs/bench/2026-12-long-bench.md", "docs/bench/2026-12-pilot-summary.md"]
+files = ["docs/bench/2026-12-long-bench.md", "docs/bench/2026-12-pilot-summary.md", "docs/bench/long-bench-scenario.sh"]
 produces = []
 consumes = []
 test = "test -s docs/bench/2026-12-long-bench.md"
