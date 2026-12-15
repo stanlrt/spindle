@@ -104,7 +104,9 @@ func (c *runCtx) fireWriterConditions(id model.TaskID, t *plan.Task) {
 	}
 	// nextWriterMove returns a writer in needs-human only once the human
 	// answered human/consultant-<id> or human/context-<id> after the cap hit.
-	if c.itemPhase(id) == PhaseNeedsHuman && mv.writer != "" {
+	// A consulting leaf whose cap hit was answered by the human emits the
+	// writer on that answer too, and the answer moves it to implementing.
+	if ph := c.itemPhase(id); (ph == PhaseNeedsHuman || ph == PhaseConsulting) && mv.writer != "" {
 		c.fireItemEvent(id, t, EvAnswered, itemFacts{Answered: true})
 	}
 }
