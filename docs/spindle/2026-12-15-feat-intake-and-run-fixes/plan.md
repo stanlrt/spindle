@@ -288,7 +288,7 @@ Review Focus: facts file missing or malformed (metrics fields stay null, no cras
 
 ```spindle-task
 id = "5.1"
-files = ["internal/engine/agentstop.go", "internal/engine/agentstop_test.go", "internal/harness/harness.go", "internal/harness/claudecode/agentstop.go", "internal/harness/claudecode/agentstop_test.go", "internal/metrics/metrics.go", "internal/metrics/metrics_test.go", "internal/engine/engine.go", "internal/engine/output.go", "internal/engine/output_next_test.go", "internal/engine/command.go"]
+files = ["internal/engine/agentstop.go", "internal/engine/agentstop_test.go", "internal/harness/harness.go", "internal/harness/claudecode/agentstop.go", "internal/harness/claudecode/agentstop_test.go", "internal/metrics/metrics.go", "internal/metrics/metrics_test.go", "internal/engine/engine.go", "internal/engine/output.go", "internal/engine/output_next_test.go", "internal/engine/command.go", ".claude-plugin/plugin.json", "internal/harness/harness_test.go", "internal/harness/claudecode/doctor.go", "internal/harness/claudecode/doctor_test.go"]
 produces = []
 consumes = []
 test = "PATH=/home/stan/.local/go/bin:$PATH GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test ./internal/engine/ ./internal/harness/... ./internal/metrics/"
