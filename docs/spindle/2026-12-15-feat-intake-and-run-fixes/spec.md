@@ -59,7 +59,7 @@ When only `human/*` steps are open, the hook allows the turn to end and does not
 
 R15. Checks do not run beside writers in their scope (gaps 89, 91). A code check is not issued while a running writer has a file in the check's package or test scope (as hotfix R1 does for parent checks). A finished sibling's declared files do not block a later task's edit of a test file. A writer re-issued after `needs-context` does not take the writer slot from a step that is already ready.
 
-R16. Files-added test edits need no plan review (gap 90). Adding test files in a task's own directory to an unfinished task's `files` is adopted with a ruling by the `editGrantable` rule, in every task state before `done`. Find why the hotfix run refused it, and pin the case with a test.
+R16. Files-added test edits need no plan review (gap 90). Adding test files in a task's own directory to an unfinished task's `files` is adopted with a ruling by the `editGrantable` rule, in every task state before `done`. Find why the hotfix run refused it, and pin the case with a test. Exception (ruling 2026-12-15): when another unfinished task also declares that test file, the edit is not granted, because two unfinished writers would own one file; the plan review it opens is correct, and its message names the owning task.
 
 R17. Disk check (gap 92). Before it starts a job, `spindle run` checks the free space of the file system that holds the job's working directory. Below the floor (default 2 GiB; `[machine] min_free_disk_mb` overrides it) it refuses with a message that names the file system, the free space and the floor. `spindle doctor` reports free disk and the floor.
 
