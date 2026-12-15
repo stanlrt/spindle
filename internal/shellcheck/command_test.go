@@ -47,7 +47,7 @@ func TestRegisterCallDecoderOnce(t *testing.T) {
 	}
 }
 
-const wantMsg = "spindle: a run is active, so raw flock is refused: a forked child keeps the lock after its parent stops. Use: spindle run --exclusive <name> -- <cmd>\n"
+const wantMsg = "spindle: a run is active, so raw flock is refused: a forked child keeps the lock after its parent stops. Use: spindle run --exclusive /tmp/x -- true\n"
 
 // runCheck runs the command in dir with in on stdin.
 func runCheck(t *testing.T, dir, in string) (int, string) {

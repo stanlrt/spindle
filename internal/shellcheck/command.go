@@ -19,7 +19,10 @@ import (
 
 const (
 	maxInput = 1 << 20
-	message  = "spindle: a run is active, so raw flock is refused: a forked child keeps the lock after its parent stops. Use: spindle run --exclusive <name> -- <cmd>"
+	// flockRefused starts every raw flock refusal; flockMessage ends it when
+	// the command cannot be rewritten (see flockRefusal).
+	flockRefused = "spindle: a run is active, so raw flock is refused: a forked child keeps the lock after its parent stops. Use: spindle run --exclusive "
+	flockMessage = flockRefused + "<absolute lock path> -- <cmd>"
 
 	backgroundMessage = "spindle: a run is active, so a background or watcher command is refused here: it outlives the step and nothing reads its result. Use: spindle run --step <step> -- <cmd>, then spindle wait <job>"
 	pipeMessage       = "spindle output is short; run it whole"
@@ -174,7 +177,7 @@ func DecodeCall(payload []byte) Call {
 // when the call is allowed. A command that cannot be parsed is allowed.
 func refusal(call Call) string {
 	if hit, err := CallsFlock(call.Command); err == nil && hit {
-		return message
+		return flockRefusal(call.Command)
 	}
 	if (call.Background || call.Watcher) && (call.Subagent || (!call.AgentKnown && !IsSpindleWait(call.Command))) {
 		return backgroundMessage
@@ -183,6 +186,16 @@ func refusal(call Call) string {
 		return pipeMessage
 	}
 	return ""
+}
+
+// flockRefusal returns the refusal of a raw flock command: it names the
+// rewritten spindle run command when RewriteFlock can rewrite cmd, else the
+// general form with an absolute lock path.
+func flockRefusal(cmd string) string {
+	if rewritten, path, ok := RewriteFlock(cmd); ok {
+		return flockRefused + shellQuote(path) + " -- " + rewritten
+	}
+	return flockMessage
 }
 
 // runActive reports whether the run of the working directory's repo, or else
