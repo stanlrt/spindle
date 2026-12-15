@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/stanlrt/spindle/internal/config"
+	"github.com/stanlrt/spindle/internal/graph"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/plan"
 	"github.com/stanlrt/spindle/internal/state"
@@ -86,5 +87,115 @@ func TestBriefRunLineFinalFix(t *testing.T) {
 		"spindle run --step final/fix-1 -- sh -c 'make unit'\n\nCopy these lines; never type a step id.\n"
 	if !strings.HasSuffix(string(b), want) {
 		t.Errorf("final fix brief does not end with the gate run lines:\n%s", b)
+	}
+}
+
+// TestBriefRunLineFlockRewrite checks R11 and R12: a plan test command of
+// the form `VAR=value flock <path> <cmd>` becomes a run line that takes the
+// lock through spindle run --exclusive, with no raw flock and no pipe.
+func TestBriefRunLineFlockRewrite(t *testing.T) {
+	e := newEnv(t)
+	e.startPlan(tk{"1", "One", files("a.txt"), "test = \"GOFLAGS=-p=1 flock /tmp/spindle-test.lock go test ./x\"\nrisk = []\n"})
+	b, err := os.ReadFile(e.step(e.next(), "task-1/implement").Brief)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "\n\n## Run\n\nspindle run --step task-1/implement --exclusive /tmp/spindle-test.lock -- sh -c 'env GOFLAGS=-p=1 go test ./x'\n\nCopy this line; never type a step id.\n"
+	if !strings.HasSuffix(string(b), want) {
+		t.Errorf("implement brief does not end with the rewritten run line:\n%s", b)
+	}
+	run := section(string(b), "## Run")
+	if strings.Contains(run, "flock") || strings.Contains(run, "|") {
+		t.Errorf("run section has a raw flock or a pipe:\n%s", run)
+	}
+}
+
+// TestRunLineFor checks the R11 run line directly: a lock path that needs
+// quoting is quoted, and a command RewriteFlock refuses keeps the plain
+// RunLine.
+func TestRunLineFor(t *testing.T) {
+	sh := []string{"sh", "-c"}
+	if got, want := runLineFor("s/x", sh, "flock '/tmp/a b.lock' make"), "spindle run --step s/x --exclusive '/tmp/a b.lock' -- sh -c 'make'"; got != want {
+		t.Errorf("runLineFor = %q, want %q", got, want)
+	}
+	if got, want := runLineFor("s/x", sh, "make check"), "spindle run --step s/x -- sh -c 'make check'"; got != want {
+		t.Errorf("runLineFor no flock = %q, want %q", got, want)
+	}
+	// The rewritten line quotes the shell and the command as graph.RunLine
+	// does: only the --exclusive option sits between them.
+	for _, c := range []string{`echo "it's"`, `echo a b`, `echo $HOME`, `echo ''`, `printf '%s' "x y"`} {
+		plain := graph.RunLine("s/x", []string{"/bin/my sh", "-c"}, c)
+		got := runLineFor("s/x", []string{"/bin/my sh", "-c"}, "flock /tmp/a.lock "+c)
+		if want := strings.Replace(plain, " -- ", " --exclusive /tmp/a.lock -- ", 1); got != want {
+			t.Errorf("runLineFor quoting of %q = %q, want %q", c, got, want)
+		}
+	}
+	for _, tc := range []struct{ name, cmd, want string }{
+		{"leaf chain, one lock",
+			`GOFLAGS=-p=1 flock /tmp/go.lock go test ./a && GOFLAGS=-p=1 flock /tmp/go.lock go test ./b`,
+			`spindle run --step s/x --exclusive /tmp/go.lock -- sh -c 'env GOFLAGS=-p=1 go test ./a && env GOFLAGS=-p=1 go test ./b'`},
+		{"chain with a step that takes no lock",
+			`flock /tmp/go.lock go test ./a && sh check.sh './p q'`,
+			`spindle run --step s/x --exclusive /tmp/go.lock -- sh -c 'go test ./a && sh check.sh '\''./p q'\'''`},
+		{"two lock paths stay raw",
+			`flock /tmp/a.lock make a && flock /tmp/b.lock make b`,
+			`spindle run --step s/x -- sh -c 'flock /tmp/a.lock make a && flock /tmp/b.lock make b'`},
+		{"relative lock path stays raw",
+			`flock /tmp/a.lock make a && flock a.lock make b`,
+			`spindle run --step s/x -- sh -c 'flock /tmp/a.lock make a && flock a.lock make b'`},
+		{"&& inside quotes is not a chain",
+			`flock /tmp/a.lock sh -c 'x && y'`,
+			`spindle run --step s/x --exclusive /tmp/a.lock -- sh -c 'sh -c '\''x && y'\'''`},
+		{"flock only as an argument",
+			`flock /tmp/go.lock go test ./a && sh .spindle/scoped-check.sh ./internal/flock ./internal/engine`,
+			`spindle run --step s/x --exclusive /tmp/go.lock -- sh -c 'go test ./a && sh .spindle/scoped-check.sh ./internal/flock ./internal/engine'`},
+		{"flock argument alone is no lock",
+			`sh .spindle/scoped-check.sh ./internal/flock ./internal/engine`,
+			`spindle run --step s/x -- sh -c 'sh .spindle/scoped-check.sh ./internal/flock ./internal/engine'`},
+		{"env wrapper flock stays raw",
+			`GOFLAGS=-p=1 flock /tmp/go.lock go test ./a && env GOFLAGS=-p=1 flock /tmp/go.lock go test ./b`,
+			`spindle run --step s/x -- sh -c 'GOFLAGS=-p=1 flock /tmp/go.lock go test ./a && env GOFLAGS=-p=1 flock /tmp/go.lock go test ./b'`},
+		{"subshell flock stays raw",
+			`flock /tmp/go.lock go test ./a && (flock /tmp/go.lock make)`,
+			`spindle run --step s/x -- sh -c 'flock /tmp/go.lock go test ./a && (flock /tmp/go.lock make)'`},
+		{"sh -c flock stays raw",
+			`flock /tmp/go.lock go test ./a && sh -c 'flock /tmp/go.lock make'`,
+			`spindle run --step s/x -- sh -c 'flock /tmp/go.lock go test ./a && sh -c '\''flock /tmp/go.lock make'\'''`},
+		{"chain with no flock",
+			`make a && make b`,
+			`spindle run --step s/x -- sh -c 'make a && make b'`},
+	} {
+		if got := runLineFor("s/x", sh, tc.cmd); got != tc.want {
+			t.Errorf("%s: runLineFor = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestRunLineParentFlock checks R11 on a parent fix line: the parent check
+// command `<integration test> && <scoped gate>` whose integration test takes
+// a flock becomes one run line that takes the lock through --exclusive and
+// holds no raw flock.
+func TestRunLineParentFlock(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Gates["always"] = []config.Gate{{Name: "vet", Cmd: "make vet", Scoped: "sh .spindle/scoped-check.sh {dirs}"}}
+	pl := &plan.Plan{Tasks: map[model.TaskID]*plan.Task{
+		"1": {ID: "1", Children: []model.TaskID{"1.1"},
+			IntegrationTest: "PATH=/x:$PATH GOFLAGS=-p=1 flock /tmp/go-heavy.lock go test ./src"},
+		"1.1": {ID: "1.1", Parent: "1", Files: []string{"src/a.go"}, Test: "go test ./src"},
+	}}
+	p := &pass{cfg: cfg, plan: pl}
+	s := &model.Step{ID: "parent-1/fix-1", Role: model.RoleFixer, Task: "1"}
+	cmds, err := p.runCommands(s, &state.StepRecord{ID: s.ID, Scope: []string{"src/a.go"}}, "")
+	if err != nil || len(cmds) != 1 {
+		t.Fatalf("runCommands = %q, %v; want one command", cmds, err)
+	}
+	got := runLineFor(s.ID, []string{"sh", "-c"}, cmds[0])
+	want := `spindle run --step parent-1/fix-1 --exclusive /tmp/go-heavy.lock -- sh -c ` +
+		`'env PATH=/x:$PATH GOFLAGS=-p=1 go test ./src && sh .spindle/scoped-check.sh ./src'`
+	if got != want {
+		t.Errorf("parent fix run line = %q, want %q", got, want)
+	}
+	if strings.Contains(got, "flock") {
+		t.Errorf("parent fix run line has a raw flock: %s", got)
 	}
 }
