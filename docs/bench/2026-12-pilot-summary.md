@@ -76,3 +76,4 @@ Wasted steps by the bench's definition: **0**. Re-issued checks stopped as stale
 - Arm A's token count comes from agy's JSON (uncached input plus cache reads). agy prints no cost, so the cost is `NA`. Gemini weekly quota was 11% before the run, and no quota error occurred.
 - Arm C's cost and tokens come from the cumulative `modelUsage` of the resumed session. The first print-mode process was stopped before it wrote its own JSON.
 - `/tmp/spindle-<uid>` is spindle's host state folder. Scoring sandboxes cannot isolate it, so the acceptance runtime checks ran one arm at a time.
+- Arm C ran without an intake stage, because spindle shipped no brainstorming skill, so its result does not measure spindle's intake.
