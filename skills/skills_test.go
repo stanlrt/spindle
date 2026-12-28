@@ -3,9 +3,11 @@ package skills
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
+	"github.com/stanlrt/spindle/internal/task"
 	"github.com/stanlrt/spindle/internal/testutil"
 )
 
@@ -64,6 +66,63 @@ func TestBrainstormingRules(t *testing.T) {
 	for _, want := range []string{"spindle ask", "builder-check", "## Decisions"} {
 		if !strings.Contains(string(b), want) {
 			t.Errorf("brainstorming skill does not name %q", want)
+		}
+	}
+}
+
+// TestWritingTasksExample keeps the example in the skill valid.
+func TestWritingTasksExample(t *testing.T) {
+	b, err := os.ReadFile("writing-tasks/SKILL.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := func(lang string) []byte {
+		found := regexp.MustCompile("(?ms)^```"+lang+"\n(.*?)^```$").FindAllSubmatch(b, -1)
+		if len(found) != 1 {
+			t.Fatalf("%d %s blocks, want 1", len(found), lang)
+		}
+		return found[0][1]
+	}
+	const id = "export-csv"
+	if !strings.Contains(string(b), "Example, `"+id+"`:") {
+		t.Errorf("the example is not named %q", id)
+	}
+	g := task.NewGraph([]task.Folder{
+		{Dir: ".spindle/drafts/" + id, TOML: block("toml"), HasSpec: true, Spec: block("markdown")},
+		{Dir: "docs/spindle/tasks/report-model", TOML: []byte(`title = "Report model"`)},
+	}, nil)
+	for _, p := range g.Problems(id) {
+		t.Error(p)
+	}
+	if got, ok := g.Task(id); !ok || got.Stub || len(got.Needs) == 0 {
+		t.Errorf("the example is %+v, want a task with a spec and a need", got)
+	}
+}
+
+// TestWritingTasksIsNotReachable holds until spindle has the commands that the
+// skill names. The change that adds them links the skill and deletes this test.
+func TestWritingTasksIsNotReachable(t *testing.T) {
+	const name = "writing-tasks"
+	paths, err := filepath.Glob("*/SKILL.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range paths {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if filepath.Dir(path) != name {
+			if strings.Contains(string(b), name) {
+				t.Errorf("%s links %s", path, name)
+			}
+			continue
+		}
+		// A harness finds every skill in this folder, also without a link.
+		for _, key := range []string{"disable-model-invocation: true\n", "user-invocable: false\n"} {
+			if !strings.Contains(string(b), key) {
+				t.Errorf("front matter lacks %q", key)
+			}
 		}
 	}
 }
