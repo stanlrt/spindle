@@ -1,0 +1,237 @@
+package lifecycle
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+)
+
+// step is the context of the chart for one change. r is a copy, so nothing
+// happens to the record of the caller.
+type step struct {
+	r  *Record
+	f  Facts
+	in Input
+	// from is the state before the change.
+	from State
+	// asked holds the effects that the change asks for.
+	asked  []Effect
+	guards map[string]bool
+	row    string
+}
+
+// entry and exit hold what every way into or out of a state has in common. A
+// row that stays in its state does not run them.
+var (
+	entry = map[State][]action{
+		Starting:   do(giveUpCandidate),
+		MergeReady: do(giveSlotBack),
+		Blocked:    do(noteState, giveSlotBack, giveUpCandidate, giveUpLaunch),
+		Done:       do(giveSlotBack, cleanUp),
+		Cancelled:  do(giveSlotBack, cleanUp),
+	}
+	exit = map[State][]action{
+		Blocked: do(clearReason),
+	}
+)
+
+var (
+	takeSlot        = act("take a slot", func(s *step) { s.r.Slot = true })
+	giveSlotBack    = act("give the slot back", func(s *step) { s.r.Slot = false })
+	giveUpCandidate = act("withdraw the candidate", (*step).withdraw)
+	giveUpLaunch    = act("give up the launch", func(s *step) { s.r.drop(Launch) })
+	noteState       = act("note the state", func(s *step) { s.r.BlockedIn = s.from })
+	clearReason     = act("clear the reason", func(s *step) { s.r.Reason, s.r.BlockedBy, s.r.BlockedIn = "", "", "" })
+
+	noteSpec = act("note the files that the agent gets", func(s *step) {
+		s.r.Told, s.r.Harness = s.in.Blobs, s.in.Harness
+	})
+	// Without a record nobody knows whether a candidate of the branch is
+	// published, so it is withdrawn in any case.
+	nameBranch = act("name the branch, withdraw its candidate", func(s *step) {
+		s.r.Branch, s.r.Worktree, s.r.Harness, s.r.Told = s.in.Branch, s.in.Worktree, s.in.Harness, s.in.Blobs
+		s.ask(Effect{Kind: Withdraw})
+	})
+	startSession = act("launch or resume", func(s *step) {
+		s.r.Harness, s.r.Refusal = s.in.Harness, Refused{}
+		if s.r.Resume.Harness != s.in.Harness {
+			s.r.Resume = Session{} // no harness resumes a session of another one
+		}
+		s.ask(Effect{Kind: Launch})
+	})
+	askForSession = act("ask for a session", (*step).askSession)
+	stopSession   = act("stop the session if it lives", func(s *step) {
+		if s.r.Attempt > 0 {
+			s.ask(Effect{Kind: Stop})
+		}
+	})
+	keepReason   = act("keep the reason", (*step).keepReason)
+	countFailure = act("count it", func(s *step) { *s.failures()++ })
+	resetCounts  = act("reset the counts", func(s *step) {
+		s.r.Counts = Counts{}
+		s.f.Harnesses = s.f.Harnesses.tried(s.r.Task)
+	})
+	keepText = act("keep the text to send", func(s *step) {
+		if s.in.Fresh {
+			s.r.Resume = Session{}
+		}
+		if !blank(s.in.Text) {
+			s.r.Corrections = append(s.r.Corrections, Message{Kind: FromReply, Text: s.in.Text, At: s.f.Now})
+		}
+	})
+	keepChange = act("keep the change to send", func(s *step) {
+		if s.now() {
+			s.r.Wish = Blobs{}
+		}
+		s.r.Told = s.in.Blobs
+		s.r.Corrections = append(s.r.Corrections, Message{Kind: SpecChanged, Text: s.in.Text, At: s.f.Now})
+	})
+	consumeClaim = act("consume the claim", func(s *step) { s.r.LastClaim = s.in.Claim.ID })
+	acceptClaim  = act("accept the claim", func(s *step) {
+		r := s.r
+		r.LastClaim = s.in.Claim.ID
+		if s.in.Event == EventFinish {
+			r.Accepted = s.in.Claim.Commit
+		}
+		r.Counts = Counts{}
+		r.Notes = slices.DeleteFunc(r.Notes, func(m Message) bool { return m.Kind == Nudge || m.Kind == ClaimRefused })
+		s.f.Harnesses = s.f.Harnesses.worked(r.Session.Harness, r.LaunchedAt)
+	})
+	sendNudge = act("count and send a nudge", func(s *step) {
+		s.r.Counts.Nudges++
+		kind := Nudge
+		if s.in.Event == EventRejected {
+			kind = ClaimRefused
+		}
+		s.r.Notes = append(s.r.Notes, Message{Kind: kind, Text: s.in.Text, At: s.f.Now})
+	})
+	askToMerge = act("ask to merge trunk", func(s *step) {
+		s.r.Notes = append(s.r.Notes, Message{Kind: MergeTrunk, Text: s.in.Text, At: s.f.Now})
+	})
+	newCandidate = act("new candidate", func(s *step) {
+		s.withdraw()
+		s.ask(Effect{Kind: Publish})
+	})
+	renewWaits = act("renew the lease and the wait for a proof", func(s *step) {
+		s.r.Lease.renew(s.f.Now)
+		s.r.ProofBy = s.f.Now.Add(s.f.Limits.ProofWait)
+	})
+	waitForServer = act("wait before the next try", func(s *step) {
+		wait := s.f.Limits.Retry
+		for range s.r.Counts.Publishes - 1 {
+			wait *= 2
+		}
+		s.failed(s.in.Run, wait)
+	})
+	retryWithdrawal = act("try the withdrawal again", func(s *step) { s.failed(s.in.Run, s.f.Limits.Retry) })
+	cleanUp         = act("clean up", func(s *step) {
+		e := Effect{Kind: Cleanup}
+		if old, ok := s.r.Effect(Withdraw); ok {
+			e.Ref = old.Ref
+		}
+		if s.r.Candidate != nil {
+			e.Ref = s.r.Candidate.Ref
+		}
+		s.r.Candidate = nil
+		s.r.drop(Publish, Withdraw)
+		s.ask(e)
+		s.f.Harnesses = s.f.Harnesses.closed(s.r.Task)
+	})
+)
+
+// now reports whether the change does not wait for the next claim. A changed
+// file does not wait when `task add --now` wished for it.
+func (s *step) now() bool {
+	if s.in.Event == EventSpecChanged {
+		return s.r.Wish != Blobs{} && s.r.Wish == s.in.Blobs
+	}
+	return s.in.Now
+}
+
+// failures returns the count for the event.
+func (s *step) failures() *int {
+	c := &s.r.Counts
+	return map[Event]*int{
+		EventLaunchFailed: &c.Launches,
+		EventSessionLost:  &c.Losses,
+		EventLeaseExpired: &c.Leases,
+		EventPublishFail:  &c.Publishes,
+	}[s.in.Event]
+}
+
+// harnessFailures lists the events that may be the fault of the harness. So
+// may a needs_input without a prompt.
+var harnessFailures = []Event{EventLaunchFailed, EventSessionLost, EventLeaseExpired, EventIdle}
+
+// reasons begin the text that a blocked task shows. The report of the event
+// follows. For branch_found see leftovers.
+var reasons = map[Event]string{
+	EventWorktreeBusy: "a session in the worktree did not end",
+	EventSetupFailed:  "the setup command failed",
+	EventLaunchFailed: "no session came up, for the second time",
+	EventNeedsInput:   "the session waits for you",
+	EventBlock:        "the agent asks",
+	EventRejected:     "the claim to be finished fails a check, also after the nudges",
+	EventIdle:         "the session ends its turns without a claim, also after the nudges",
+	EventLeaseExpired: "the session made no progress until its lease ended, for the second time",
+	EventSessionLost:  "the session ended without a claim, for the second time",
+	EventPublishFail:  "the candidate could not be published or taken back",
+}
+
+func (s *step) keepReason() {
+	ev := s.in.Event
+	reason := reasons[ev]
+	if ev == EventNeedsInput && s.in.NoPrompt {
+		reason = "the session stopped working, and its harness names no question"
+	}
+	if ev == EventBranchFound {
+		reason = s.r.leftovers()
+	}
+	if text := strings.TrimSpace(s.in.Text); text != "" {
+		reason += ": " + text
+	}
+	if ev == EventPublishFail {
+		if e, ok := s.r.Effect(Withdraw); ok && e.Ref != "" {
+			reason += fmt.Sprintf("; close %s by hand", e.Ref)
+		}
+	}
+	s.r.Reason, s.r.BlockedBy = reason, ev
+	if slices.Contains(harnessFailures, ev) || ev == EventNeedsInput && s.in.NoPrompt {
+		s.f.Harnesses = s.f.Harnesses.blocked(s.r.Harness, Failure{Task: s.r.Task, Reason: reason, At: s.f.Now}, s.f.Limits.HarnessFailures)
+	}
+}
+
+// leftovers says what is there of a task that has no record.
+func (r Record) leftovers() string {
+	var found []string
+	if r.Branch != "" {
+		found = append(found, "the branch "+r.Branch)
+	}
+	if r.Worktree != "" {
+		found = append(found, "the worktree "+r.Worktree)
+	}
+	if len(found) == 0 {
+		found = append(found, "a branch or worktree of this task")
+	}
+	return "found " + strings.Join(found, " and ") + ", but no record of the work there; a reply starts a new session in it"
+}
+
+// Limits holds every limit of this package, so that tests can shorten them.
+type Limits struct {
+	Nudges          int           // sent before a task is blocked, rejected claims included
+	HarnessFailures int           // blocked tasks in a row that stop their harness
+	PublishTries    int           // without an answer from the server
+	StartWait       time.Duration // for a harness to report the session that it starts
+	ProofWait       time.Duration // for the hook proof of a started session
+	Retry           time.Duration // before an effect or a refused launch is tried again
+	LockWait        time.Duration // for the lock of the store
+}
+
+// DefaultLimits returns the starting values. They are not measured.
+func DefaultLimits() Limits {
+	return Limits{
+		Nudges: 2, HarnessFailures: 2, PublishTries: 8,
+		StartWait: 5 * time.Minute, ProofWait: 3 * time.Minute, Retry: time.Minute, LockWait: 10 * time.Second,
+	}
+}

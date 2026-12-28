@@ -162,10 +162,39 @@ type plan struct {
 }
 
 func (m *Machine[C]) microstep(active map[string]bool, event string, ctx C, trace *[]string, count *int) (bool, error) {
-	picked := m.selectRows(active, event, ctx)
-	if len(picked) == 0 {
+	plans := m.resolve(active, m.selectRows(active, event, ctx))
+	if len(plans) == 0 {
 		return false, nil
 	}
+	*count++
+	if *count > maxMicrosteps {
+		return false, fmt.Errorf("chart: more than %d microsteps in one macrostep; trace: %s",
+			maxMicrosteps, strings.Join(*trace, " | "))
+	}
+	for _, p := range plans {
+		m.fire(p, active, ctx, event, trace)
+	}
+	return true, nil
+}
+
+// Enabled returns the rows that Step would fire first for event, in firing
+// order, and changes nothing. No row means that Step would ignore the event, so
+// a caller can refuse it. Event "" asks for the completion rows.
+func (m *Machine[C]) Enabled(cfg []string, event string, ctx C) ([]Transition[C], error) {
+	active, err := m.activeSet(cfg)
+	if err != nil {
+		return nil, err
+	}
+	var rows []Transition[C]
+	for _, p := range m.resolve(active, m.selectRows(active, event, ctx)) {
+		rows = append(rows, m.spec.Transitions[p.idx])
+	}
+	return rows, nil
+}
+
+// resolve drops the picked rows that lose a conflict and returns the plans of
+// the others in firing order.
+func (m *Machine[C]) resolve(active map[string]bool, picked []int) []plan {
 	// Conflicts follow SCXML: of two rows whose exit sets overlap, the one
 	// whose source is a descendant of the other's source wins (inner wins,
 	// D2); between unrelated sources the earlier in document order wins.
@@ -202,15 +231,7 @@ func (m *Machine[C]) microstep(active map[string]bool, event string, ctx C, trac
 		}
 		return a.idx - b.idx
 	})
-	*count++
-	if *count > maxMicrosteps {
-		return false, fmt.Errorf("chart: more than %d microsteps in one macrostep; trace: %s",
-			maxMicrosteps, strings.Join(*trace, " | "))
-	}
-	for _, p := range plans {
-		m.fire(p, active, ctx, event, trace)
-	}
-	return true, nil
+	return plans
 }
 
 // selectRows returns the selected transition indexes: each active leaf takes

@@ -62,8 +62,10 @@ type State[C any] struct {
 
 // Transition is one row. An empty Event is a completion transition. Internal
 // runs the actions without exit or entry. A conditional target is a separate
-// guarded row, so each row has one target.
+// guarded row, so each row has one target. ID names the row for its caller and
+// may be empty.
 type Transition[C any] struct {
+	ID       string
 	Source   string
 	Event    string
 	Target   string

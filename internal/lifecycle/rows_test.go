@@ -1,0 +1,406 @@
+package lifecycle
+
+import (
+	"encoding/json"
+	"fmt"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/stanlrt/spindle/internal/task"
+)
+
+// rowCase reaches one row. The record from is so rich that each action of the
+// row and of the states around it changes something.
+type rowCase struct {
+	from   Record
+	change Change
+	to     State
+	// asks lists the effects that the row and the new state ask for.
+	asks []EffectKind
+	// want makes from the record that the row leads to, without its state.
+	want edit
+}
+
+type edit = func(*Record)
+
+func asks(k ...EffectKind) []EffectKind { return k }
+
+func edits(es ...edit) edit {
+	return func(r *Record) {
+		for _, e := range es {
+			e(r)
+		}
+	}
+}
+
+// The parts of what rows do.
+
+func nothing(*Record) {}
+
+func effects(es ...Effect) edit { return func(r *Record) { r.Effects = es } }
+
+func blocked(by Event, reason string) edit {
+	return func(r *Record) {
+		if r.State != Blocked {
+			r.BlockedIn = r.State
+		}
+		r.Slot, r.BlockedBy, r.Reason = false, by, reason
+		r.Effects = nil
+	}
+}
+
+func unblocked(r *Record) { r.Reason, r.BlockedBy, r.BlockedIn = "", "", "" }
+
+// stopped is a record that waits for the next session, resumed one that goes on
+// with the present session then.
+func stopped(r *Record) { r.Launched, r.Refusal, r.Effects = false, Refused{}, []Effect{{Kind: Stop}} }
+func resumed(r *Record) { stopped(r); r.Resume = r.Session }
+
+// withdrawn follows the edit that sets the other effects.
+func withdrawn(r *Record) {
+	r.Candidate = nil
+	r.Effects = append(r.Effects, Effect{Kind: Withdraw, Ref: "pr/1"})
+}
+
+func uncounted(r *Record) { r.Counts = Counts{} }
+
+func noted(kind MessageKind, text string) edit {
+	return func(r *Record) { r.Notes = append(slices.Clone(r.Notes), Message{Kind: kind, Text: text, At: t0}) }
+}
+
+func corrected(kind MessageKind, text string) edit {
+	return func(r *Record) {
+		r.Corrections = append(slices.Clone(r.Corrections), Message{Kind: kind, Text: text, At: t0})
+	}
+}
+
+func consumed(r *Record) { r.LastClaim = claim.ID }
+
+// accepted drops the first of the notes below.
+func accepted(r *Record) { consumed(r); uncounted(r); r.Notes = r.Notes[1:] }
+
+// rowCases has a case for each row, by its id.
+func rowCases() map[string]rowCase {
+	dispatch := Input{Event: EventDispatch, Ready: true, MaxTasks: 2, Harness: "h", Blobs: oldBlobs}
+	found := Input{Event: EventBranchFound, Branch: "spindle/a", Worktree: "/w/a", Harness: "h", Blobs: oldBlobs}
+	launch := Input{Event: EventLaunch, MaxTasks: 2, Harness: "other"}
+	changed := Input{Event: EventSpecChanged, Blobs: newBlobs, Text: "spec.md changed"}
+	conflict := Input{Event: EventConflict, Commit: "m1", Text: "a.go"}
+
+	counted := func(r *Record) { r.Counts = Counts{Launches: 1, Nudges: 1, Losses: 1, Leases: 1, Publishes: 1} }
+	proven := func(r *Record) { r.Proven = true }
+	wishes := func(r *Record) { r.Wish = newBlobs }
+	nudged := func(r *Record) { r.Counts.Nudges = 2 }
+	told := edits(func(r *Record) { r.Told = newBlobs }, corrected(SpecChanged, changed.Text))
+	reply := corrected(FromReply, "x")
+	waiting := with(dispatched(), func(r *Record) {
+		r.Slot, r.Refusal, r.Resume = false, Refused{"no profile", t0.Add(-time.Hour)}, Session{"h", "s0"}
+		r.Effects = []Effect{{Kind: Stop, Run: 1}}
+	})
+	withdrawing := with(publishing(), func(r *Record) {
+		r.Candidate = nil
+		r.Effects = []Effect{{Kind: Withdraw, Run: 2, Ref: "pr/1"}, {Kind: Publish}}
+	})
+	const lost, forTheSecond = "the session ended without a claim, for the second time", ", for the second time"
+
+	cases := map[string]rowCase{
+		"planned/dispatch/ready": {newRecord("a"), dispatch, Starting, nil, func(r *Record) {
+			r.Slot, r.Harness, r.Told = true, "h", oldBlobs
+		}},
+		"planned/branch_found": {newRecord("a"), found, Blocked, asks(Withdraw), edits(
+			blocked(EventBranchFound, "found the branch spindle/a and the worktree /w/a, but no record of the work there; a reply starts a new session in it"),
+			effects(Effect{Kind: Withdraw}),
+			func(r *Record) { r.Branch, r.Worktree, r.Harness, r.Told = "spindle/a", "/w/a", "h", oldBlobs })},
+
+		"starting/launch": {waiting, launch, Starting, asks(Launch), edits(effects(Effect{Kind: Launch}), func(r *Record) {
+			r.Slot, r.Harness, r.Refusal, r.Resume = true, "other", Refused{}, Session{}
+		})},
+		"starting/session_seen/seen": {with(launched(), proven), seen(EventSessionSeen), Building, nil, nothing},
+		"starting/worktree_busy": {launching(), Input{Event: EventWorktreeBusy, Run: 1, Text: "session s0"}, Blocked, nil,
+			blocked(EventWorktreeBusy, "a session in the worktree did not end: session s0")},
+		"starting/setup_failed": {launching(), Input{Event: EventSetupFailed, Run: 1, Text: "exit 1"}, Blocked, nil,
+			blocked(EventSetupFailed, "the setup command failed: exit 1")},
+		"starting/launch_failed/first": {launched(), seen(EventLaunchFailed), Starting, asks(Stop),
+			edits(stopped, func(r *Record) { r.Counts.Launches = 1 })},
+		"starting/launch_failed/else": {with(launched(), counted), seen(EventLaunchFailed), Blocked, asks(Stop),
+			edits(blocked(EventLaunchFailed, "no session came up"+forTheSecond), effects(Effect{Kind: Stop}))},
+		"starting/needs_input": {launched(), seen(EventNeedsInput), Blocked, nil, blocked(EventNeedsInput, "the session waits for you")},
+		"building/needs_input": {building(), seen(EventNeedsInput), Blocked, nil, blocked(EventNeedsInput, "the session waits for you")},
+
+		"building/idle_without_claim/nudge": {building(), seen(EventIdle), Starting, asks(Stop),
+			edits(resumed, noted(Nudge, ""), func(r *Record) { r.Counts.Nudges = 1 })},
+		"building/idle_without_claim/else": {with(building(), nudged), seen(EventIdle), Blocked, asks(Stop),
+			edits(blocked(EventIdle, "the session ends its turns without a claim, also after the nudges"), effects(Effect{Kind: Stop}))},
+		"building/lease_expired/first": {building(), seen(EventLeaseExpired), Starting, asks(Stop),
+			edits(resumed, func(r *Record) { r.Counts.Leases = 1 })},
+		"building/lease_expired/else": {with(building(), counted), seen(EventLeaseExpired), Blocked, asks(Stop),
+			edits(blocked(EventLeaseExpired, "the session made no progress until its lease ended"+forTheSecond), effects(Effect{Kind: Stop}))},
+		"building/session_lost/first": {building(), seen(EventSessionLost), Starting, asks(Stop),
+			edits(resumed, func(r *Record) { r.Counts.Losses = 1 })},
+		"building/session_lost/else": {with(building(), counted), seen(EventSessionLost), Blocked, asks(Stop),
+			edits(blocked(EventSessionLost, lost), effects(Effect{Kind: Stop}))},
+
+		"starting/reply/now":  {with(launched(), counted), Reply{Text: "x", Now: true}, Starting, asks(Stop), edits(stopped, reply, uncounted)},
+		"starting/reply/else": {with(launched(), counted), Reply{Text: "x"}, Starting, nil, edits(reply, uncounted)},
+		"building/reply/now":  {with(building(), counted), Reply{Text: "x", Now: true}, Starting, asks(Stop), edits(resumed, reply, uncounted)},
+		"building/reply/else": {with(building(), counted), Reply{Text: "x"}, Building, nil, edits(reply, uncounted)},
+		"merge_ready/reply": {with(published(), counted), Reply{Text: "x"}, Starting, asks(Stop, Withdraw),
+			edits(resumed, reply, uncounted, withdrawn)},
+		"blocked/reply/empty": {with(blockedIn(MergeReady, EventPublishFail), counted), Reply{}, MergeReady, asks(Publish),
+			edits(unblocked, uncounted, effects(Effect{Kind: Publish}))},
+		"blocked/reply/else": {with(blockedIn(Building, EventNeedsInput), counted), Reply{Text: "x", Fresh: true}, Starting, asks(Stop),
+			edits(unblocked, stopped, reply, uncounted)},
+		"starting/spec_changed/now": {with(launched(), wishes), changed, Starting, asks(Stop),
+			edits(stopped, told, func(r *Record) { r.Wish = Blobs{} })},
+		"starting/spec_changed/else": {launched(), changed, Starting, nil, told},
+		"building/spec_changed/now": {with(building(), wishes), changed, Starting, asks(Stop),
+			edits(resumed, told, func(r *Record) { r.Wish = Blobs{} })},
+		"building/spec_changed/else": {building(), changed, Building, nil, told},
+		"blocked/spec_changed":       {blockedIn(Building, EventIdle), changed, Blocked, nil, told},
+		"merge_ready/spec_changed":   {published(), changed, Starting, asks(Stop, Withdraw), edits(resumed, told, withdrawn)},
+
+		"blocked/input_given/starting": {blockedIn(Starting, EventNeedsInput), seen(EventInputGiven), Starting, nil, edits(unblocked, awake)},
+		"blocked/input_given/else":     {blockedIn(Building, EventNeedsInput), seen(EventInputGiven), Building, nil, edits(unblocked, awake)},
+
+		"merge_ready/conflict": {published(), conflict, Starting, asks(Stop, Withdraw), edits(resumed, noted(MergeTrunk, "a.go"), withdrawn)},
+		"merge_ready/publish_failed/again": {with(publishing(), counted), Input{Event: EventPublishFail, Run: 2, NoAnswer: true}, MergeReady, nil,
+			edits(effects(Effect{Kind: Publish, NotBefore: t0.Add(2 * time.Minute)}), func(r *Record) { r.Counts.Publishes = 2 })},
+		"merge_ready/publish_failed/else": {withdrawing, Input{Event: EventPublishFail, Run: 2, Text: "forbidden"}, Blocked, nil,
+			edits(blocked(EventPublishFail, "the candidate could not be published or taken back: forbidden; close pr/1 by hand"),
+				effects(Effect{Kind: Withdraw, Ref: "pr/1", NotBefore: t0.Add(time.Minute)}))},
+	}
+	// The rows for claims and for the end of the task are the same in several
+	// states.
+	for s, r := range map[State]Record{
+		Starting:   with(launched(), func(r *Record) { r.Proven, r.Refusal = true, Refused{"no profile", t0} }),
+		Building:   building(),
+		MergeReady: published(),
+		Blocked:    blockedIn(Building, EventNeedsInput),
+	} {
+		counted(&r)
+		r.Notes = []Message{{Kind: Nudge, At: t0}, {Kind: MergeTrunk, At: t0}}
+		var withdraw []EffectKind
+		left, givenUp := edit(nothing), edit(nothing)
+		if s == MergeReady {
+			withdraw, givenUp = asks(Withdraw), withdrawn
+		}
+		if s == Blocked {
+			left = unblocked
+		}
+		stop := append(asks(Stop), withdraw...)
+		commit := func(r *Record) { r.Accepted = claim.Commit }
+		cases[string(s)+"/finish_claimed/correction"] = rowCase{owing(r), finish(), Starting, stop, edits(left, accepted, commit, resumed, givenUp)}
+		cases[string(s)+"/finish_claimed/else"] = rowCase{r, finish(), MergeReady, append(slices.Clone(stop), Publish),
+			edits(left, accepted, commit, effects(Effect{Kind: Stop}), givenUp, func(r *Record) {
+				r.Slot, r.Effects = false, append(r.Effects, Effect{Kind: Publish})
+			})}
+		cases[string(s)+"/block_claimed/correction"] = rowCase{owing(r), block(), Starting, stop, edits(left, accepted, resumed, givenUp)}
+		cases[string(s)+"/block_claimed/else"] = rowCase{r, block(), Blocked, withdraw,
+			edits(accepted, blocked(EventBlock, "the agent asks: which format?"), givenUp)}
+		cases[string(s)+"/claim_rejected/nudge"] = rowCase{r, reject(), Starting, stop,
+			edits(left, consumed, resumed, noted(ClaimRefused, "the worktree is dirty"), givenUp, func(r *Record) { r.Counts.Nudges = 2 })}
+		cases[string(s)+"/claim_rejected/else"] = rowCase{with(r, nudged), reject(), Blocked, withdraw, edits(consumed,
+			blocked(EventRejected, "the claim to be finished fails a check, also after the nudges: the worktree is dirty"), givenUp)}
+	}
+	for s, r := range map[State]Record{
+		Planned: newRecord("a"), Starting: launching(), Building: building(), MergeReady: published(),
+		Blocked: with(blockedIn(Building, EventNeedsInput), func(r *Record) { r.Effects = withdrawing.Effects[:1] }),
+	} {
+		cleaned := func(ref string) edit {
+			return edits(unblocked, effects(Effect{Kind: Cleanup, Ref: ref}), func(r *Record) { r.Slot, r.Candidate = false, nil })
+		}
+		ref := ""
+		if s == MergeReady || s == Blocked {
+			ref = "pr/1"
+		}
+		cases[string(s)+"/closed_on_main/done"] = rowCase{r, closing(task.Done), Done, asks(Cleanup), cleaned(ref)}
+		if s == MergeReady {
+			r = withdrawing
+		}
+		cases[string(s)+"/closed_on_main/cancelled"] = rowCase{r, closing(task.Cancelled), Cancelled, asks(Cleanup), cleaned(ref)}
+	}
+	return cases
+}
+
+// awake is a session that goes on after a person spoke to it.
+func awake(r *Record) {
+	r.Slot, r.ProofBy = true, t0.Add(3*time.Minute)
+	r.Lease.Renewed, r.Lease.Ends = t0, t0.Add(time.Hour)
+}
+
+// noRow has events that no row takes, because the guard of the last one says no.
+func noRow() map[string]rowCase {
+	cases := map[string]rowCase{
+		"planned/dispatch":      {from: newRecord("a"), change: Input{Event: EventDispatch, MaxTasks: 2, Harness: "h"}},
+		"starting/session_seen": {from: launched(), change: seen(EventSessionSeen)},
+	}
+	for s, r := range recordInEachState() {
+		if !s.Final() {
+			cases[string(s)+"/closed_on_main"] = rowCase{from: r, change: closing("approved")}
+		}
+	}
+	return cases
+}
+
+// wrongRows runs every case and says where something else came out.
+func wrongRows() []string {
+	var wrong []string
+	for id, c := range rowCases() {
+		res, err := Apply(c.from, facts(), c.change)
+		if err != nil || res.Dropped != "" {
+			wrong = append(wrong, fmt.Sprintf("%s: did not fire: %v%s", id, err, res.Dropped))
+			continue
+		}
+		var asked []EffectKind
+		for _, e := range res.Effects {
+			asked = append(asked, e.Kind)
+		}
+		if res.Row != id || res.Record.State != c.to || !slices.Equal(asked, c.asks) {
+			wrong = append(wrong, fmt.Sprintf("%s: row %s led to %s and asked for %q, want %s and %q",
+				id, res.Row, res.Record.State, asked, c.to, c.asks))
+			continue
+		}
+		want := c.from.clone()
+		c.want(&want)
+		want.State = c.to
+		if got, want := asJSON(res.Record), asJSON(want); got != want {
+			wrong = append(wrong, fmt.Sprintf("%s led to\n%s\nwant\n%s", id, got, want))
+		}
+	}
+	for id, c := range noRow() {
+		res, err := Apply(c.from, facts(), c.change)
+		if err != nil || res.Row != "" || res.Dropped == "" || asJSON(res.Record) != asJSON(c.from) {
+			wrong = append(wrong, fmt.Sprintf("%s: row %q led to %s, dropped %q, %v", id, res.Row, res.Record.State, res.Dropped, err))
+		}
+	}
+	slices.Sort(wrong)
+	return wrong
+}
+
+// asJSON takes no difference between an empty list and none.
+func asJSON(r Record) string {
+	data, err := json.Marshal(r)
+	if err != nil {
+		panic(err)
+	}
+	return string(data)
+}
+
+func TestEachRow(t *testing.T) {
+	cases := rowCases()
+	for _, w := range wrongRows() {
+		t.Error(w)
+	}
+	for _, tr := range taskChart(table).Transitions {
+		if _, ok := cases[tr.ID]; !ok {
+			t.Errorf("the row %s has no case", tr.ID)
+		}
+		delete(cases, tr.ID)
+	}
+	for id := range cases {
+		t.Errorf("the case %s has no row", id)
+	}
+}
+
+// TestEachRowIsNeeded removes one source state of one row after the other. The
+// kernel or the cases above must notice.
+func TestEachRowIsNeeded(t *testing.T) {
+	for i, r := range table {
+		for _, s := range r.from {
+			for _, ev := range r.on {
+				rows := slices.Clone(table)
+				rest := []row{r, r}
+				rest[0].from = slices.DeleteFunc(slices.Clone(r.from), func(x State) bool { return x == s })
+				rest[1].from = at(s)
+				rest[1].on = slices.DeleteFunc(slices.Clone(r.on), func(x Event) bool { return x == ev })
+				rows = slices.Replace(rows, i, i+1, rest...)
+				noticed := true
+				if withTable(rows, func() { noticed = len(wrongRows()) > 0 }) && !noticed {
+					t.Errorf("no test needs the row %s", r.transition(s, ev).ID)
+				}
+			}
+		}
+	}
+}
+
+// TestEachPartOfARowIsNeeded leaves out one action after the other, also those
+// of entering and leaving a state, and gives each guard a fixed answer. The
+// cases above must notice.
+func TestEachPartOfARowIsNeeded(t *testing.T) {
+	check := func(rows []row, format string, args ...any) {
+		noticed := false
+		if !withTable(rows, func() { noticed = len(wrongRows()) > 0 }) {
+			t.Fatalf("the kernel refuses the table")
+		}
+		if !noticed {
+			t.Errorf("no test needs "+format, args...)
+		}
+	}
+	without := func(as []action, i int) []action { return slices.Delete(slices.Clone(as), i, i+1) }
+	for i, r := range table {
+		id := r.transition(r.from[0], r.on[0]).ID
+		change := func(edit func(*row)) []row {
+			rows := slices.Clone(table)
+			edit(&rows[i])
+			return rows
+		}
+		for j, a := range r.effect {
+			check(change(func(r *row) { r.effect = without(r.effect, j) }), "the action %q of the row %s", a.Name, id)
+		}
+		if r.guard.Fn != nil {
+			for _, answer := range []bool{true, false} {
+				fixed := when(r.guard.Name, func(*step) bool { return answer })
+				check(change(func(r *row) { r.guard = fixed }), "the guard of the row %s, which could always say %v", id, answer)
+			}
+		}
+	}
+	for way, actions := range map[string]map[State][]action{"entering": entry, "leaving": exit} {
+		for s, as := range actions {
+			for j, a := range as {
+				actions[s] = without(as, j)
+				check(table, "the action %q of %s %s", a.Name, way, s)
+				actions[s] = as
+			}
+		}
+	}
+}
+
+// TestEveryEventInEveryState sends each event to each state. It steps, or it is
+// dropped with a reason and changes nothing.
+func TestEveryEventInEveryState(t *testing.T) {
+	cases := rowCases()
+	sample := map[Event]Input{EventSessionSeen: seen(EventSessionSeen)}
+	for _, tr := range taskChart(table).Transitions {
+		if in, ok := cases[tr.ID].change.(Input); ok {
+			sample[in.Event] = in
+		}
+	}
+	for s, r := range recordInEachState() {
+		for _, ev := range events {
+			if ev == EventReply {
+				continue // see TestEveryCommandInEveryState
+			}
+			res := must(t, r, facts(), sample[ev])
+			switch {
+			case res.Row == "" && res.Dropped == "":
+				t.Errorf("%s/%s vanished without a reason", s, ev)
+			case res.Row != "" && res.Dropped != "":
+				t.Errorf("%s/%s fired %s and was dropped: %s", s, ev, res.Row, res.Dropped)
+			case res.Row == "" && res.Record.State != s:
+				t.Errorf("%s/%s was dropped and led to %s", s, ev, res.Record.State)
+			}
+		}
+	}
+}
+
+func recordInEachState() map[State]Record {
+	closed := building()
+	closed.Slot, closed.Effects = false, []Effect{{Kind: Cleanup}}
+	return map[State]Record{
+		Planned: newRecord("a"), Starting: launched(), Building: building(), MergeReady: published(),
+		Blocked:   blockedIn(Building, EventNeedsInput),
+		Done:      with(closed, func(r *Record) { r.State = Done }),
+		Cancelled: with(closed, func(r *Record) { r.State = Cancelled }),
+	}
+}
