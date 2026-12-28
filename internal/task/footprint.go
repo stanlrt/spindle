@@ -1,0 +1,92 @@
+package task
+
+import (
+	"fmt"
+	"path"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/stanlrt/spindle/internal/glob"
+)
+
+// footprint is what a task covers: globs and the names of files.
+type footprint struct {
+	globs, files []string
+}
+
+// newFootprint leaves out what shared covers.
+func newFootprint(globs, files, shared []string) footprint {
+	covered := func(p string) bool {
+		return slices.ContainsFunc(shared, func(s string) bool { return covers(s, p) })
+	}
+	sharedFile := func(p string) bool {
+		return slices.ContainsFunc(shared, func(s string) bool { return glob.Match(s, p) })
+	}
+	return footprint{
+		globs: slices.DeleteFunc(slices.Clone(globs), covered),
+		files: slices.DeleteFunc(slices.Clone(files), sharedFile),
+	}
+}
+
+// collide says on what a task that wants to start with the given globs
+// collides with f, or "".
+func (f footprint) collide(globs []string) string {
+	for _, own := range globs {
+		for _, g := range f.globs {
+			if glob.PrefixesCollide(own, g) {
+				return fmt.Sprintf("%q and %q", own, g)
+			}
+		}
+		prefix := glob.Prefix(own)
+		for _, file := range f.files {
+			if glob.Within(prefix, file) && matches(own, file) {
+				return fmt.Sprintf("%q and the changed file %q", own, file)
+			}
+		}
+	}
+	return ""
+}
+
+// matches reports whether g matches the changed file. "app/[id]/**" may mean a
+// folder with brackets in its name, although git reads a class of characters.
+// So both readings count: a collision too many only delays a start.
+func matches(g, file string) bool {
+	if glob.Match(g, file) {
+		return true
+	}
+	if !strings.Contains(g, "[") {
+		return false
+	}
+	names, segments := strings.Split(file, "/"), strings.Split(g, "/")
+	for i, s := range segments {
+		if slices.Contains(names, s) {
+			segments[i] = strings.ReplaceAll(s, "[", `\[`)
+		}
+	}
+	return glob.Match(strings.Join(segments, "/"), file)
+}
+
+// covers reports whether every file that g can match is shared.
+//
+// A g with wildcards is covered only by the same glob, or by a shared folder
+// that contains it. A g without wildcards may name a file or a folder,
+// and nothing here can tell. It counts as a file when the shared glob names it
+// at least in part, as "*.lock" does and "*" does not. "**" at the end covers
+// folders too.
+func covers(shared, g string) bool {
+	if shared == g {
+		return true
+	}
+	dir := glob.Prefix(shared)
+	wholeFolder := !glob.HasWildcard(shared) || shared == path.Join(dir, "**")
+	if wholeFolder && glob.Within(dir, g) {
+		return true
+	}
+	last := path.Base(shared)
+	names := last == "**" || !anyName.MatchString(last)
+	return names && !glob.HasWildcard(g) && glob.Match(shared, g)
+}
+
+// anyName matches a segment of a glob in which no character is fixed.
+var anyName = regexp.MustCompile(`^(\*|\?|\[[^\]]*\])+$`)

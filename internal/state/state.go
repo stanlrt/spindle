@@ -9,10 +9,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
+	"github.com/stanlrt/spindle/internal/atomicfile"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/workspace"
 )
@@ -535,66 +535,19 @@ func absOr(p string) string {
 	return p
 }
 
-// WriteFileAtomic writes data to dir/name with mode 0644; see WriteFileAtomicMode.
+// WriteFileAtomic writes data to dir/name with mode 0644; see atomicfile.Write.
 func WriteFileAtomic(dir, name string, data []byte) error {
 	return WriteFileAtomicMode(dir, name, data, 0o644)
 }
 
 // TempMark is in the name of the temp files WriteFileAtomicMode leaves while
 // it writes; readers skip them.
-const TempMark = ".tmp-"
+const TempMark = atomicfile.TempMark
 
-// WriteFileAtomicMode writes data to dir/name through a temp file in the same
-// directory and a rename. The temp file gets perm before any data is written,
-// so the content is never wider than perm. On Windows the rename is retried
-// 3 times at 20 ms before the error is returned, because a reader may hold
-// the file open.
+// WriteFileAtomicMode is atomicfile.Write with this package's error prefix.
 func WriteFileAtomicMode(dir, name string, data []byte, perm os.FileMode) error {
-	tmp, err := os.CreateTemp(dir, name+TempMark+"*")
-	if err != nil {
-		return fmt.Errorf("state: write %s: %w", name, err)
-	}
-	tmpName := tmp.Name()
-	fail := func(err error) error {
-		tmp.Close()
-		os.Remove(tmpName)
-		return fmt.Errorf("state: write %s: %w", name, err)
-	}
-	if err := tmp.Chmod(perm); err != nil {
-		return fail(err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Sync(); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(tmpName)
-		return fmt.Errorf("state: write %s: %w", name, err)
-	}
-	if err := renameReplace(tmpName, filepath.Join(dir, name)); err != nil {
-		os.Remove(tmpName)
-		return fmt.Errorf("state: write %s: %w", name, err)
-	}
-	// Best effort: persist the rename. Directories cannot be synced on every platform.
-	if d, err := os.Open(dir); err == nil {
-		d.Sync()
-		d.Close()
+	if err := atomicfile.Write(dir, name, data, perm); err != nil {
+		return fmt.Errorf("state: %w", err)
 	}
 	return nil
-}
-
-// renameReplace renames from over to. Windows can refuse the rename while a
-// reader has the target open, so it retries before it gives up.
-func renameReplace(from, to string) error {
-	err := os.Rename(from, to)
-	if runtime.GOOS != "windows" {
-		return err
-	}
-	for i := 0; i < 3 && err != nil; i++ {
-		time.Sleep(20 * time.Millisecond)
-		err = os.Rename(from, to)
-	}
-	return err
 }

@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/stanlrt/spindle/internal/markdown"
 	"github.com/stanlrt/spindle/internal/model"
 )
 
@@ -156,11 +157,11 @@ func taskProse(t *Task) (string, string) {
 	lines := strings.Split(t.Section, "\n")
 	start := t.BlockLine - t.HeadingLine
 	if start >= 0 && start < len(lines) {
-		marker, _ := fenceOpen(strings.TrimLeft(lines[start], " "))
+		marker, _ := markdown.FenceOpen(strings.TrimLeft(lines[start], " "))
 		end := len(lines)
 		for i := start + 1; i < len(lines); i++ {
 			trimmed := strings.TrimLeft(strings.TrimSuffix(lines[i], "\r"), " ")
-			if marker != "" && isClosing(trimmed, marker) {
+			if marker != "" && markdown.FenceCloses(trimmed, marker) {
 				end = i + 1
 				break
 			}
@@ -173,14 +174,14 @@ func taskProse(t *Task) (string, string) {
 		trimmed := strings.TrimLeft(line, " ")
 		switch {
 		case marker != "":
-			if isClosing(trimmed, marker) {
+			if markdown.FenceCloses(trimmed, marker) {
 				marker = ""
 			}
 		case headingRE.MatchString(strings.TrimSuffix(line, "\r")):
 			heads = append(heads, line)
 			continue
 		default:
-			marker, _ = fenceOpen(trimmed)
+			marker, _ = markdown.FenceOpen(trimmed)
 		}
 		body = append(body, line)
 	}
@@ -199,13 +200,13 @@ func splitPreamble(pre string) (string, []string) {
 	for _, line := range strings.Split(pre, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if marker != "" {
-			if isClosing(strings.TrimLeft(line, " "), marker) {
+			if markdown.FenceCloses(strings.TrimLeft(line, " "), marker) {
 				marker = ""
 			}
 			prose = append(prose, line)
 			continue
 		}
-		if m, _ := fenceOpen(strings.TrimLeft(line, " ")); m != "" {
+		if m, _ := markdown.FenceOpen(strings.TrimLeft(line, " ")); m != "" {
 			marker = m
 			inTable = false
 			prose = append(prose, line)

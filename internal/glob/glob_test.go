@@ -60,10 +60,55 @@ func TestMatch(t *testing.T) {
 		{"app/[id]/page.tsx", "app/[id]/page.tsx", true},
 		{"app/[id]/page.tsx", "app/i/page.tsx", true},
 		{"app/[id]", "app/[id]/page.tsx", true},
+		// a class is negated by ! as well as by ^
+		{"a/[!x].go", "a/y.go", true},
+		{"a/[!x].go", "a/x.go", false},
+		{"a/[!x].go", "a/!.go", true},
+		{"a/[^x].go", "a/x.go", false},
+		{"a/[x!].go", "a/!.go", true},
+		{`a/\[!x].go`, "a/[!x].go", true},
+		{"x/[!-a]*", "x/]q", true},
+		{"x/[!-a]*", "x/Zz", true},
+		{"x/[!-a]*", "x/-z", false},
+		{"x/[!]a]", "x/z", true},
+		{"x/[!]a]", "x/]", false},
 	}
 	for _, tt := range tests {
 		if got := Match(tt.pattern, tt.path); got != tt.want {
 			t.Errorf("Match(%q, %q) = %v, want %v", tt.pattern, tt.path, got, tt.want)
+		}
+	}
+}
+
+func TestValid(t *testing.T) {
+	for pattern, want := range map[string]bool{
+		"":                 true,
+		"a/**/b*":          true,
+		"a/[!x]/[^x]":      true,
+		"a/[!-a]":          true,
+		"a/[]a]":           true,
+		"a/[a-z0-9_-]*":    true,
+		"a/[[:alpha:]]":    true,
+		`a/\[`:             true,
+		"a]":               true,
+		"a/[":              false,
+		"a/[x":             false,
+		"a/[!x":            false,
+		"a/[]":             false,
+		"a/[!]":            false,
+		"a/[^]":            false,
+		`a/[x\]`:           false,
+		`a\`:               false,
+		"a/[[:alpha:]":     false,
+		"a/[[:letters:]]":  false,
+		"a/[[::]]":         false,
+		"a/[x/y]":          false,
+		"a/[!]/b":          false,
+		"a/[a-":            false,
+		"a/[ok]/[!]a]/[!]": false,
+	} {
+		if got := Valid(pattern); got != want {
+			t.Errorf("Valid(%q) = %v, want %v", pattern, got, want)
 		}
 	}
 }
@@ -107,7 +152,8 @@ func TestPathspecMatchesGit(t *testing.T) {
 	testutil.GitEnv(t)
 
 	dir := t.TempDir()
-	files := []string{"sub", "sub.txt", "lib/a.go", "lib/x/b.md", "d/sub/z.go", "docs/a/x.txt", "docs/top.md", "README.md", "x/y/c.md", "ab/c", "a1", "a/b", "a/q/r/b", "x/y/c1.go", "app/[id]/page.tsx", "app/i/page.tsx"}
+	files := []string{"sub", "sub.txt", "lib/a.go", "lib/x/b.md", "d/sub/z.go", "docs/a/x.txt", "docs/top.md", "README.md", "x/y/c.md", "ab/c", "a1", "a/b", "a/q/r/b", "x/y/c1.go", "x/y/c!.go", "app/[id]/page.tsx", "app/i/page.tsx",
+		"x/y/c-.go", "x/y/c].go", "x/y/c[.go", "x/y/c^.go", "x/y/c:.go", "x/y/c_.go", "x/y/c .go", "x/y/ca.go", "x/y/cb.go", "x/y/cz.go", "x/y/cZ.go", "x/y/c[].go"}
 	for _, f := range files {
 		p := filepath.Join(dir, filepath.FromSlash(f))
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -124,7 +170,13 @@ func TestPathspecMatchesGit(t *testing.T) {
 		}
 	}
 
-	for _, pattern := range []string{"lib", "lib/", "sub", "docs/**", "**/*.md", "lib/**", "*.md", "", "a*", "a?", "a/**/b", "**", "x/**/c.md", "x/y/c?.go", "x/y/c[0-9].go", "d/sub", "docs", "app/[id]/page.tsx", "app/[id]"} {
+	for _, pattern := range []string{"lib", "lib/", "sub", "docs/**", "**/*.md", "lib/**", "*.md", "", "a*", "a?", "a/**/b", "**", "x/**/c.md", "x/y/c?.go", "x/y/c[0-9].go", "x/y/c[!0-9].go", "x/y/c[!!].go", "x/y/c[1!].go", "d/sub", "docs", "app/[id]/page.tsx", "app/[id]",
+		// a "]" or "-" at the start of a class is a member of it, and so is a "-" at its end or after a range
+		"x/y/c[!-a].go", "x/y/c[!]a].go", "x/y/c[^-a].go", "x/y/c[^]a].go", "x/y/c[-a].go", "x/y/c[]a].go", "x/y/c[]].go", "x/y/c[!]].go",
+		"x/y/c[a-].go", "x/y/c[!a-].go", "x/y/c[a-b-z].go", "x/y/c[z-a].go", "x/y/c[]-a].go", "x/y/c[Z-\\]].go", `x/y/c[\!a].go`, `x/y/c[!\]a].go`, `x/y/c[a\-z].go`,
+		// a "[" is a member too, unless it starts the name of a class
+		"x/y/c[[a].go", "x/y/c[[:a].go", "x/y/c[[:]].go",
+		"x/y/c[[:alpha:]].go", "x/y/c[![:alpha:]].go", "x/y/c[[:digit:]_-].go", "x/y/c[[:punct:]].go", "x/y/c[[:space:][:upper:]].go"} {
 		cmd := exec.Command("git", "-C", dir, "ls-files", "-z", "--", ToPathspec(pattern))
 		out, err := cmd.Output()
 		if err != nil {

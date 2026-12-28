@@ -26,11 +26,17 @@ func Match(pattern, p string) bool {
 	if p == base || strings.HasPrefix(p, base+"/") {
 		return true
 	}
-	if !strings.ContainsAny(pattern, `*?[\`) {
+	if !HasWildcard(pattern) {
 		return false
 	}
 	return matchSegments(split(pattern), split(p))
 }
+
+// wildcards are the characters that make a pattern more than a name.
+const wildcards = `*?[\`
+
+// HasWildcard reports whether pattern is more than the name of a file or folder.
+func HasWildcard(pattern string) bool { return strings.ContainsAny(pattern, wildcards) }
 
 func split(s string) []string {
 	if s == "" {
@@ -59,8 +65,11 @@ func matchSegments(pat, segs []string) bool {
 	if len(segs) == 0 {
 		return false
 	}
-	ok, err := path.Match(pat[0], segs[0])
-	if err != nil || !ok {
+	segment, ok := translate(pat[0])
+	if !ok {
+		return false
+	}
+	if ok, err := path.Match(segment, segs[0]); err != nil || !ok {
 		return false
 	}
 	return matchSegments(pat[1:], segs[1:])

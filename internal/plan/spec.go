@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/stanlrt/spindle/internal/markdown"
 )
 
 const specPrefix = "**Spec:**"
@@ -15,9 +17,6 @@ const specPrefix = "**Spec:**"
 // specPathPattern matches the rest of a **Spec:** line that opens with a
 // backticked path.
 var specPathPattern = regexp.MustCompile("^\\s*`([^`]+)`")
-
-// listItemPattern matches a Markdown list item at line start.
-var listItemPattern = regexp.MustCompile(`^(?:[-*] |\d+\. )`)
 
 // specPointer finds the first preamble line, outside fenced blocks, that
 // starts with **Spec:**. It returns the backticked path that follows the
@@ -81,61 +80,10 @@ func CheckSpec(repoRoot string, p *Plan, quick bool) []error {
 	if err != nil {
 		return []error{&Problem{Msg: fmt.Sprintf("spec %s: %v", p.SpecPath, err)}}
 	}
-	if line := openQuestion(string(src)); line > 0 {
+	if line := markdown.OpenQuestion(string(src)); line > 0 {
 		return []error{&Problem{Msg: fmt.Sprintf(
 			"%s:%d: open question in ## Open questions; the spec is not settled. Answer the questions and move them to ## Decisions, or remove the section",
 			p.SpecPath, line)}}
 	}
 	return nil
-}
-
-// openQuestion returns the 1-based line of the first list item inside an
-// ## Open questions section, or 0 when there is none. A section ends at the
-// next level-one or level-two heading. Lines inside fenced blocks are skipped.
-func openQuestion(src string) int {
-	var marker string
-	fenced, open := false, false
-	for i, raw := range strings.Split(src, "\n") {
-		line := strings.TrimSuffix(raw, "\r")
-		trimmed := strings.TrimLeft(line, " ")
-		indent := len(line) - len(trimmed)
-		if fenced {
-			if indent <= 3 && isClosing(trimmed, marker) {
-				fenced = false
-			}
-			continue
-		}
-		if indent <= 3 {
-			if m, _ := fenceOpen(trimmed); m != "" {
-				fenced, marker = true, m
-				continue
-			}
-		}
-		if strings.HasPrefix(line, "# ") || strings.HasPrefix(line, "## ") {
-			open = openQuestionsHeading(line)
-			continue
-		}
-		if open && listItemPattern.MatchString(line) {
-			return i + 1
-		}
-	}
-	return 0
-}
-
-// openQuestionsHeading reports whether a level-two heading opens the Open
-// questions section. The heading text is "Open questions", which may carry a
-// count or a colon after it, as in "## Open questions (2)" or "## Open
-// questions:". A level-one heading never opens it.
-func openQuestionsHeading(line string) bool {
-	t := strings.TrimSpace(line)
-	if !strings.HasPrefix(t, "## ") {
-		return false
-	}
-	text := strings.TrimSpace(t[len("## "):])
-	const name = "open questions"
-	if len(text) < len(name) || !strings.EqualFold(text[:len(name)], name) {
-		return false
-	}
-	rest := text[len(name):]
-	return rest == "" || strings.ContainsAny(rest[:1], " (:")
 }

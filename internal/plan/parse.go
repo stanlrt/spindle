@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/BurntSushi/toml"
+	"github.com/stanlrt/spindle/internal/markdown"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/tomlpos"
 )
@@ -294,7 +295,7 @@ func scan(name string, lines []string) ([]heading, []fence, error) {
 		line := strings.TrimSuffix(raw, "\r")
 		trimmed := strings.TrimLeft(line, " ")
 		if inFence {
-			if len(line)-len(trimmed) <= 3 && isClosing(trimmed, marker) {
+			if len(line)-len(trimmed) <= 3 && markdown.FenceCloses(trimmed, marker) {
 				open.contentEnd = i
 				fences = append(fences, open)
 				inFence = false
@@ -302,7 +303,7 @@ func scan(name string, lines []string) ([]heading, []fence, error) {
 			continue
 		}
 		if len(line)-len(trimmed) <= 3 {
-			if m, info := fenceOpen(trimmed); m != "" {
+			if m, info := markdown.FenceOpen(trimmed); m != "" {
 				inFence = true
 				marker = m
 				open = fence{start: i, info: info, contentStart: i + 1}
@@ -317,31 +318,6 @@ func scan(name string, lines []string) ([]heading, []fence, error) {
 		return nil, nil, errAt(name, open.start+1, "unclosed fenced block")
 	}
 	return headings, fences, nil
-}
-
-// fenceOpen reports the fence marker and info string when trimmed opens a
-// fence (``` or ~~~, three or more characters).
-func fenceOpen(trimmed string) (string, string) {
-	if !strings.HasPrefix(trimmed, "```") && !strings.HasPrefix(trimmed, "~~~") {
-		return "", ""
-	}
-	c := trimmed[0]
-	n := 0
-	for n < len(trimmed) && trimmed[n] == c {
-		n++
-	}
-	info := strings.TrimSpace(trimmed[n:])
-	if c == '`' && strings.Contains(info, "`") {
-		return "", "" // CommonMark: a backtick fence's info string has no backticks
-	}
-	return strings.Repeat(string(c), n), info
-}
-
-// isClosing reports whether trimmed closes a fence opened with marker: the
-// same character, at least as many of them, and nothing else.
-func isClosing(trimmed, marker string) bool {
-	t := strings.TrimRight(trimmed, " \t\r")
-	return len(t) >= len(marker) && strings.Trim(t, marker[:1]) == ""
 }
 
 // decodeBlock decodes a fenced TOML block into v. Syntax errors point at the
