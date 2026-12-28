@@ -383,8 +383,8 @@ Trunk is trusted first, then the harness, then the store.
 
 A report is a TOML file with fixed fields. A missing or empty field is refused by name; "None" is valid.
 
-- **Builder**, in `.spindle/report.toml`: `summary`; `[[evidence]]` for each `accept` entry, with its exact `rule` and a `proof`; `interface`, the exact names, signatures or formats that other work can use; `not_done`, what was asked for and is missing, with the reason; from PR 5 an answer to each finding.
-- **Reviewer:** `verdict`; an answer with evidence for each question; the rule, place and reason of each finding; `not_checked`.
+- **Builder**, in `.spindle/report.toml`: `summary`; `[[evidence]]` for each `accept` entry, with its exact `rule` and a `proof`; `interface`, the exact names, signatures or formats that other work can use; `not_done`, what was asked for and is missing, with the reason; from PR 5 an answer to each finding, `fixed` or `rebutted`, with its `rule`, `place` and a reason.
+- **Reviewer:** `verdict`, `pass` or `fail`; an answer with evidence for each question; the rule, place and reason of each finding; `not_checked`. Any finding means `fail`. Rule and place name a finding. Each answer that does not pass must be in the `questions` list of a finding. An answer counts only for the text that was asked.
 
 `serve` adds links to the raw records: the session transcript if there is one, the full output of each gate, and the reviewer's report. A link without a target is refused. Raw records may hold private data, so they stay in `records/` on this machine, also after cleanup. From PR 8 they are deleted after 90 days.
 
@@ -582,7 +582,7 @@ merge = "ask"
 **Recognition**
 
 - **By path.** A changed file that matches a glob gives the change that type. The setup skill proposes the globs, the user confirms.
-- **By the reviewer.** The end reviewer gets each `means` sentence and answers whether the change belongs to that type although no path matched. "Yes", "unsure" and a missing answer, as when the type was added after the review, add the type. The reviewer never removes one.
+- **By the reviewer.** The end reviewer gets each `means` sentence and answers whether the change belongs to that type although no path matched. "Yes", "unsure" and a missing answer, as when the type was added or its sentence changed after the review, add the type; the review itself stays current. The reviewer never removes one.
 - The policy is read from trunk on each pass: a branch cannot loosen it, and a new one frees a waiting task.
 
 **Defaults.** `login`, `payments`, `migrations` and `gates` ask. Every other change merges by itself once gates and review passed. A type without a `paths` line makes a change wait only by the reviewer's answer. `status` and `doctor` warn about the missing line. An empty list ends the warning.

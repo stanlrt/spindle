@@ -15,6 +15,9 @@ type Report struct {
 	Interface string
 	// NotDone says what was asked for and is missing, with the reason.
 	NotDone string
+	// Answers holds what the builder says about each finding of the last review.
+	// CheckAnswers compares them with the findings.
+	Answers []FindingAnswer
 }
 
 // Evidence is the proof for the accept rule with the same text.
@@ -32,12 +35,13 @@ func ParseReport(file string, data []byte, rules []string) (Report, []Problem) {
 	if !ok {
 		return r, c.problems
 	}
-	top.only([]string{"summary", "interface", "not_done", "evidence"})
+	top.only([]string{"summary", "interface", "not_done", "evidence", "answers"})
 	r.Summary, r.Interface, r.NotDone = top.text("summary"), top.text("interface"), top.text("not_done")
 	for _, e := range top.entries("evidence") {
 		e.only([]string{"rule", "proof"})
 		r.Evidence = append(r.Evidence, Evidence{Rule: e.text("rule"), Proof: e.text("proof")})
 	}
+	r.Answers = top.findingAnswers()
 	if c.mistyped {
 		return r, c.problems
 	}
@@ -45,6 +49,7 @@ func ParseReport(file string, data []byte, rules []string) (Report, []Problem) {
 	c.need("interface", r.Interface, `write the exact names, signatures or formats that other work can use, or "None"`)
 	c.need("not_done", r.NotDone, `write what was asked for and is missing, with the reason, or "None"`)
 	c.evidence(r.Evidence, rules)
+	c.resolutions(r.Answers)
 	return r, c.problems
 }
 
