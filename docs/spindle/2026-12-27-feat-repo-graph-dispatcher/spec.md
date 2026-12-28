@@ -261,9 +261,9 @@ Rows for one state and event are tried from top to bottom. "Active" stands for `
 | merging | `part_on_main` | a correction is undelivered | starting | merge trunk, send the text | 9 |
 | merging | `part_on_main` | else | merge_ready | merge trunk into the branch | 9 |
 | merging | `main_moved` | not on trunk | checking | new candidate | 5 |
-| blocked | `main_moved` | the reason is a broken main, or a swing and one of its gates or questions changed; no undelivered correction | checking | clear the rounds | 4 |
-| blocked | `main_moved` | the same reason, a correction is undelivered | starting | clear the rounds, send it | 4 |
-| blocked | `spec_changed` | blocked by a swing | starting | clear the rounds, send the change | 4 |
+| blocked | `main_moved` | the reason is a broken main, or a swing and one of its gates or questions changed; no undelivered correction | checking | clear the rounds of a swing | 4 |
+| blocked | `main_moved` | the same reason, a correction is undelivered | starting | clear the rounds of a swing, send it | 4 |
+| blocked | `spec_changed` | blocked by a swing, one of its checks or questions changed | starting | clear the rounds, send the change | 4 |
 | starting, building, blocked | `spec_changed` | else | same | queue the change as a message | |
 | checking, reviewing, merge_ready | `spec_changed` | | starting | stop gates and reviewer, send the change | |
 | any but done, cancelled | `closed_on_main` | closed as `done` | done | clean up | |
@@ -289,7 +289,7 @@ Every other pair, and every pair whose last row has a guard, stands in a hand-wr
 
 **Repeated failures.** What counts is the same gate, check or question failing again. The second failure goes to a fresh session, which gets the whole rule and each place where it broke, and must redesign, not patch. The third blocks the task, as do eight rounds.
 
-**Swing.** The record keeps, for each round, which rules failed, passed or were not judged. In a swing, rule A failed; later A passed and B failed; later A failed again and B did not. The task is blocked at once and shows every rule that failed in between.
+**Swing.** The record keeps, for each round, which rules failed, passed or were not judged. In a swing, rule A failed; later A passed and B failed; later A failed again and B passed. The task is blocked at once and shows every rule that failed in between. A conflict with a question may end at the third failure instead, because a failed gate stops the review.
 
 ### Correcting a running task
 
