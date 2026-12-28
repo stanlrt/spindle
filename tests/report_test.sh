@@ -291,6 +291,8 @@ metrics planted metrics $mod/config metrics
 metrics planted_darwin metrics $mod/plan metrics
 termwidth planted termwidth $mod/testutil testutil
 stamp planted stamp $mod/fuzz fuzz
+ask planted ask $mod/session/fake session-tests
+atomicfile planted atomicfile $mod/session/sessiontest session-tests
 EOF
   )
   while read -r dir file pkg path list; do

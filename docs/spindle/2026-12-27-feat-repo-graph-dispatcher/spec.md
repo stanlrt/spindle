@@ -383,7 +383,7 @@ Trunk is trusted first, then the harness, then the store.
 
 A report is a TOML file with fixed fields. A missing or empty field is refused by name; "None" is valid.
 
-- **Builder:** `summary`; `[[evidence]]` for each `accept` entry, with its exact `rule` and a `proof`; `interface`, the exact names, signatures or formats that other work can use; `not_done`, what was asked for and is missing, with the reason; from PR 5 an answer to each finding.
+- **Builder**, in `.spindle/report.toml`: `summary`; `[[evidence]]` for each `accept` entry, with its exact `rule` and a `proof`; `interface`, the exact names, signatures or formats that other work can use; `not_done`, what was asked for and is missing, with the reason; from PR 5 an answer to each finding.
 - **Reviewer:** `verdict`; an answer with evidence for each question; the rule, place and reason of each finding; `not_checked`.
 
 `serve` adds links to the raw records: the session transcript if there is one, the full output of each gate, and the reviewer's report. A link without a target is refused. Raw records may hold private data, so they stay in `records/` on this machine, also after cleanup. From PR 8 they are deleted after 90 days.
@@ -407,17 +407,17 @@ package session
 type Harness interface {
     Preflight(ctx context.Context, dir string) error // version, trust, permission, commit
     Start(ctx context.Context, l Launch) (Ref, error) // a setup fault is its own error type
-    Find(ctx context.Context, dir string) ([]Ref, error) // every live session in dir
+    Find(ctx context.Context, dir string) ([]Ref, error) // every live session in dir that the harness knows
     Observe(ctx context.Context, refs []Ref) (map[Ref]Observation, error)
-    Send(ctx context.Context, r Ref, text string) (Ref, error) // resumes a stopped session; may return a new id
-    Stop(ctx context.Context, r Ref) error // returns when it has ended
+    Send(ctx context.Context, r Ref, text string) (Ref, error) // only for a session that has ended; may return a new id
+    Stop(ctx context.Context, r Ref) error // returns when it has ended; nil if unknown; ErrInTerminal if a person runs it in a terminal
     OpenCommand(r Ref) string // printed for the user
     SessionID(getenv func(string) string) string // of the session that runs a command
     DecodeHook(event string, payload []byte) (HookInput, error) // session id, source, folder, background work
 }
 ```
 
-`Assignment` holds the task, worktree, branch, trunk and base commit, the attempt, the inputs (interfaces and approved files of what it needs) and the messages. `Launch` holds name, folder, prompt, model, permission mode and environment. `Ref` is the harness with its session id and the worktree. An `Observation` is `Working`, `Idle`, `NeedsInput`, `Ended` or `Missing`, with a detail text. `cmd/spindle` registers each adapter by name, and `attempt.json` tells commands and hooks which one to ask.
+`Assignment` holds the task, worktree, branch, trunk and base commit, the attempt, the inputs (interfaces and approved files of what it needs) and the messages. `Launch` holds name, folder, prompt, model, permission mode and environment. Model, permission mode and the harness's command limit are settings of the executor. The dispatcher writes the text for `Send`. `Ref` is the harness with its session id and the worktree, spelled as the caller gave it. An `Observation` is `Working`, `Idle`, `NeedsInput`, `Ended` or `Missing`, with a detail text. `cmd/spindle` registers each adapter by name, and `attempt.json` tells commands and hooks which one to ask.
 
 From PR 3, a harness without its own supervisor runs under spindle's job supervisor, which writes process id, session id and event stream to `.spindle/session/` in the worktree. `Find` and `Observe` read them there, also after a restart.
 
@@ -787,7 +787,7 @@ All limits come from one settings value and one clock, so tests can shorten them
 
 ### PR 2: real Claude Code sessions
 
-**Trials.** In a `--bg` session: the reported state while a background command runs and after the turn has ended; whether the Stop hook sees that command; whether the end of the command wakes the session; whether `--settings` and `--permission-mode` hold; the session id in commands; whether the session list shows the path of a linked worktree; when a resume starts a copy; how soon a new session is listed; whether a hook after a tool call can add text for the agent; what spindle sees when the login has expired, the network is gone or, once it happens, a usage limit is hit (in a separate configuration, never by logging the user out). Three more decide on unattended work:
+**Trials.** In a `--bg` session: the reported state while a background command runs and after the turn has ended; whether the Stop hook sees that command; whether the end of the command wakes the session; whether `--settings` and `--permission-mode` hold; the session id in commands; whether the session list shows the path of a linked worktree; when a resume starts a copy; how soon a new session is listed; whether a hook after a tool call can add text for the agent (`Harness` has no event for it yet); whether a resumed session keeps its model, permission mode and environment; how to pass a prompt over 128 KiB, the limit of Linux for one argument; what spindle sees when the login has expired, the network is gone or, once it happens, a usage limit is hit (in a separate configuration, never by logging the user out). Three more decide on unattended work:
 
 - Is a new linked worktree of a trusted repository trusted? The documentation says yes **[D]**. If not, the user trusts the `worktrees` folder once, and `doctor` asks for it before the first task.
 - Does the session id survive automatic compaction and `/clear`? If not, a hook proof with the current nonce whose source is `compact` or `clear` binds the new id.
@@ -834,7 +834,7 @@ The reason of `launch_failed` names `spindle doctor`.
 
 Scope: the extraction of `jobs`; the adapter on the job supervisor, and the fake's second form; hook trust.
 
-Trials: a commit in a linked worktree; hook and trust behaviour of `codex exec`; the session id in commands and in each hook; whether a hook can add text; whether the agent uses one long wait when asked.
+Trials: a commit in a linked worktree; hook and trust behaviour of `codex exec`; the session id in commands and in each hook; whether a hook can add text; whether the agent uses one long wait when asked; whether `Find` can see a session that a person started, without which `worktree_busy` cannot name it; how to tell a turn that ended well from a crash, because `Ended` means both where a session ends with its turn.
 
 **Done when:** the contract test, including a kill of `serve` right after a launch, passes on the real CLI; the live chain of PR 2 completes with Codex as builder; no cell of Codex for a feature built so far is `unknown`; the parity table justifies the missing five-second rule.
 

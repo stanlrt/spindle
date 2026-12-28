@@ -89,3 +89,12 @@ fuzz:
   listMode: lax
   deny:
     github.com/stanlrt/spindle/internal/fuzz$: only tests import fuzz
+
+# Package comments of internal/session/fake and internal/session/sessiontest:
+# "Only tests import it". The test of the fake uses both.
+session-tests:
+  files: ["$all", "!$test"]
+  listMode: lax
+  deny:
+    github.com/stanlrt/spindle/internal/session/fake: only tests import the fake harness
+    github.com/stanlrt/spindle/internal/session/sessiontest: only tests import sessiontest
