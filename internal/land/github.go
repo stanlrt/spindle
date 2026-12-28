@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"regexp"
 	"strings"
 	"time"
@@ -28,14 +30,14 @@ var _ Server = GitHub{}
 
 func (g GitHub) List(ctx context.Context, branch string) ([]PullRequest, error) {
 	// Without a limit, gh lists 30, and those from forks count too.
-	out, err := g.run(ctx, "", "list", "--state", "open", "--limit", "1000",
-		"--json", "headRefOid,isCrossRepository,url", "--head", branch)
+	out, err := g.pr(ctx, "", "list", "--state", "open", "--limit", "1000",
+		"--json", "headRefOid,isCrossRepository,url,title,body", "--head", branch)
 	if err != nil {
 		return nil, err
 	}
 	var rows []struct {
-		HeadRefOid, URL   string
-		IsCrossRepository bool
+		HeadRefOid, URL, Title, Body string
+		IsCrossRepository            bool
 	}
 	if err := json.Unmarshal([]byte(out), &rows); err != nil {
 		return nil, fmt.Errorf("land: output of gh pr list: %w", err)
@@ -43,21 +45,14 @@ func (g GitHub) List(ctx context.Context, branch string) ([]PullRequest, error) 
 	var open []PullRequest
 	for _, r := range rows {
 		if !r.IsCrossRepository {
-			open = append(open, PullRequest{Commit: r.HeadRefOid, URL: r.URL})
+			open = append(open, PullRequest{Commit: r.HeadRefOid, URL: r.URL, Title: r.Title, Body: r.Body})
 		}
 	}
 	return open, nil
 }
 
-// GitHub refuses longer texts. The commit has the whole text.
-const (
-	maxTitle = 256
-	maxBody  = 65536
-)
-
 func (g GitHub) Open(ctx context.Context, pr NewPullRequest) (string, error) {
-	out, err := g.run(ctx, cut(pr.Body, maxBody, "\n\n(cut here; the message of the commit has the whole text)"),
-		"create", "--base", pr.Base, "--head", pr.Branch, "--title", cut(pr.Title, maxTitle, "..."), "--body-file", "-")
+	out, err := g.pr(ctx, pr.Body, "create", "--base", pr.Base, "--head", pr.Branch, "--title", pr.Title, "--body-file", "-")
 	if err != nil {
 		return "", err
 	}
@@ -70,26 +65,46 @@ func (g GitHub) Open(ctx context.Context, pr NewPullRequest) (string, error) {
 	return url, nil
 }
 
-// cut shortens s to max characters, with end as the last of them.
-func cut(s string, max int, end string) string {
-	r := []rune(s)
-	if len(r) <= max {
-		return s
+// Edit makes one plain request, which touches nothing but the title and the text.
+// GitHub also takes it for a pull request that is closed, and answers with the
+// state.
+func (g GitHub) Edit(ctx context.Context, address, title, body string) (bool, error) {
+	input, err := json.Marshal(map[string]string{"title": title, "body": body})
+	if err != nil {
+		return false, err
 	}
-	return string(r[:max-len([]rune(end))]) + end
+	u, err := url.Parse(address)
+	if err != nil {
+		return false, fmt.Errorf("land: address of a pull request: %w", err)
+	}
+	repo, number := path.Split(u.Path) // "/owner/name/pull/" and the number
+	out, err := g.run(ctx, string(input), "api", "repos"+strings.TrimSuffix(repo, "/pull/")+"/pulls/"+number,
+		"--hostname", u.Host, "--method", "PATCH", "--input", "-")
+	if err != nil {
+		return false, err
+	}
+	var answer struct{ State string }
+	if err := json.Unmarshal([]byte(out), &answer); err != nil || answer.State == "" {
+		return false, fmt.Errorf("land: answer to the edit of %s has no state: %q", address, out)
+	}
+	return answer.State == "open", nil
 }
 
 func (g GitHub) Close(ctx context.Context, url string) error {
-	_, err := g.run(ctx, "", "close", url)
+	_, err := g.pr(ctx, "", "close", url)
 	return err
 }
 
 // ghNeedsLogin is the exit code of gh when nobody is logged in.
 const ghNeedsLogin = 4
 
-// run runs one of the gh pr commands.
-func (g GitHub) run(ctx context.Context, input, command string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "gh", append([]string{"pr", command, "--repo", g.Repo}, args...)...)
+// pr runs one of the gh pr commands.
+func (g GitHub) pr(ctx context.Context, input, command string, args ...string) (string, error) {
+	return g.run(ctx, input, append([]string{"pr", command, "--repo", g.Repo}, args...)...)
+}
+
+func (g GitHub) run(ctx context.Context, input string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "gh", args...)
 	cmd.Dir = g.Dir
 	cmd.Env = append(os.Environ(), "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1", "NO_COLOR=1")
 	cmd.Stdin = strings.NewReader(input)
@@ -107,19 +122,33 @@ func (g GitHub) run(ctx context.Context, input, command string, args ...string) 
 		return "", &trunk.RefusedError{Reason: "gh is not installed; install it from https://cli.github.com and run gh auth login"}
 	case errors.As(err, &exit) && exit.ExitCode() == ghNeedsLogin:
 		return "", &trunk.RefusedError{Reason: "gh is not logged in; run gh auth login"}
+	case ctx.Err() == nil && strings.HasSuffix(words, alreadyMerged):
+		return "", ErrMerged
 	case ctx.Err() == nil && answered(words):
 		return "", &trunk.RefusedError{Reason: words}
 	}
-	return "", fmt.Errorf("%w: gh pr %s: %w: %s", trunk.ErrNoAnswer, command, err, words)
+	return "", fmt.Errorf("%w: gh %s: %w: %s", trunk.ErrNoAnswer, strings.Join(args[:2], " "), err, words)
 }
 
+// alreadyMerged ends the words of gh about a pull request that it cannot close.
+// The title stands before them.
+const alreadyMerged = "can't be closed because it was already merged"
+
 var (
-	refusal = regexp.MustCompile(`GraphQL: |HTTP 4\d\d|already exists|known GitHub host`)
-	// passing marks answers that a later try may change.
-	passing = regexp.MustCompile(`(?i)HTTP 408|HTTP 429|rate limit|something went wrong|timed? ?out`)
+	refusal = regexp.MustCompile(`GraphQL: |HTTP 4\d\d|known GitHub host`)
+	// passing marks answers that a later try may change. The last line has those
+	// of a server that lags behind: it does not know the branch that was just
+	// pushed, or knows a pull request that it did not list.
+	passing = regexp.MustCompile(`(?i)HTTP 408|HTTP 429|rate limit|too quickly|something went wrong|timed? ?out|` +
+		`Head ref must be a branch|pull request .*already exists`)
+	branchName = regexp.MustCompile(regexp.QuoteMeta(trunk.CandidateBranch("")) + `\S*`)
 )
 
-// answered tells from the words of gh whether the server said no. gh has the
-// same exit code for that and for a server that cannot be reached. Unknown
-// words count as no answer, because trying again does no harm.
-func answered(words string) bool { return refusal.MatchString(words) && !passing.MatchString(words) }
+// answered tells from the words of gh whether the server said no for good. gh
+// has the same exit code for that and for a server that cannot be reached.
+// Unknown words count as no answer, because trying again does no harm. The name
+// of a branch is not among the words: a task may be called "timeout".
+func answered(words string) bool {
+	words = branchName.ReplaceAllString(words, "")
+	return refusal.MatchString(words) && !passing.MatchString(words)
+}

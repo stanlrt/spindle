@@ -26,28 +26,43 @@ type Published struct {
 	Ref string
 }
 
+// ErrMerged means that a person merged the pull request before it was closed.
+var ErrMerged = errors.New("the pull request is already merged")
+
 // Publisher shows candidates to people. Each call may be repeated after a
 // crash. An error is trunk.ErrNoAnswer when a later try may succeed. Else a
 // person must act: a *trunk.RefusedError, a *trunk.TakenError when somebody
 // else changed the published candidate, or a fault of the machine.
 type Publisher interface {
-	// Publish shows the candidate, in place of an earlier one of the task.
+	// Publish shows the candidate, in place of an earlier one of the task. A title
+	// that a person changed stays, and so does text outside the marks of spindle.
 	// Before a repeated call, the caller must see on trunk that the task is
 	// still open. After a merge, the call would publish the candidate again.
+	// After an interrupted call, always call it again, also when Lookup shows the
+	// candidate: the title and the text may still be those of the earlier one.
 	Publish(ctx context.Context, c Candidate) (ref string, err error)
 	// Lookup returns the published candidates of all tasks. A merged one is no
-	// longer among them. So a caller that finds one missing must fetch trunk
-	// after this call, to tell a merge from a rejection.
+	// longer among them, and one that was just published may not be among them yet.
+	// So a missing one proves nothing alone. It was closed without a merge only when
+	// two calls at least a minute apart, both started after Publish returned, miss
+	// it and a fetch of trunk after the second still shows the task as open.
+	// One that is there may still have the text of an earlier candidate, when
+	// Publish was interrupted.
 	Lookup(ctx context.Context) (map[string]Published, error)
 	// Withdraw makes sure that the candidate of a task can no longer be merged,
-	// also when an interrupted Publish still reaches the server.
+	// also when an interrupted Publish still reaches the server. The error is
+	// ErrMerged, perhaps joined with others, when a person was faster. The caller
+	// then fetches trunk, which shows the task as closed.
 	Withdraw(ctx context.Context, id string) error
 }
 
 // PullRequest is an open pull request from a branch of the repository itself.
 type PullRequest struct {
-	Commit string // the end of the branch
-	URL    string
+	// Commit is the end of the branch as the server lists it. For a moment after
+	// a push, that is still the commit before. Ask the remote for the true one.
+	Commit      string
+	URL         string
+	Title, Body string
 }
 
 // NewPullRequest is a pull request to open.
@@ -62,6 +77,10 @@ type Server interface {
 	// left out, because a stranger can give a branch any name.
 	List(ctx context.Context, branch string) ([]PullRequest, error)
 	Open(ctx context.Context, pr NewPullRequest) (url string, err error)
+	// Edit replaces the title and the text, and tells whether the pull request is
+	// open. List can still show one that was just closed.
+	Edit(ctx context.Context, url, title, body string) (open bool, err error)
+	// Close gives ErrMerged when the pull request is merged.
 	Close(ctx context.Context, url string) error
 }
 
@@ -74,50 +93,61 @@ type PullRequests struct {
 var _ Publisher = PullRequests{}
 
 // Publish pushes the candidate to the branch of its task and opens a pull
-// request if none is open.
+// request, or brings the text of the open one up to date.
 func (p PullRequests) Publish(ctx context.Context, c Candidate) (string, error) {
 	branch := trunk.CandidateBranch(c.ID)
 	if err := p.Trunk.PushBranch(ctx, branch, c.Commit); err != nil {
 		return "", err
 	}
-	if url, err := p.find(ctx, branch); url != "" || err != nil {
+	if url, err := p.update(ctx, branch, c); url != "" || err != nil {
 		return url, err
 	}
-	url, err := p.Server.Open(ctx, NewPullRequest{Branch: branch, Base: p.Trunk.Branch, Title: c.Title, Body: c.Body})
+	title, body := compose(PullRequest{}, c.Title, c.Body)
+	url, err := p.Server.Open(ctx, NewPullRequest{Branch: branch, Base: p.Trunk.Branch, Title: title, Body: body})
 	if err != nil {
 		// An earlier try that was interrupted may have arrived meanwhile, or
 		// this one arrived and its answer was lost.
-		if found, findErr := p.find(ctx, branch); findErr == nil && found != "" {
-			return found, nil
+		if found, updateErr := p.update(ctx, branch, c); found != "" {
+			return found, updateErr
 		}
 		return "", err
 	}
 	return url, nil
 }
 
-func (p PullRequests) find(ctx context.Context, branch string) (string, error) {
-	open, err := p.Server.List(ctx, branch)
-	if err != nil || len(open) == 0 {
+// update gives the open pull request of the branch the text of the candidate.
+// The address is empty when none is open. The edit is sent even when it changes
+// nothing, because only its answer tells the state for certain.
+func (p PullRequests) update(ctx context.Context, branch string, c Candidate) (string, error) {
+	listed, err := p.Server.List(ctx, branch)
+	if err != nil {
 		return "", err
 	}
-	return open[0].URL, nil
+	for _, pr := range listed {
+		title, body := compose(pr, c.Title, c.Body)
+		if open, err := p.Server.Edit(ctx, pr.URL, title, body); open || err != nil {
+			return pr.URL, err
+		}
+	}
+	return "", nil
 }
 
 // Lookup asks the remote once for the candidate branches, and the server once
-// for each of them. How many other pull requests there are does not matter.
+// for each of them. How many other pull requests there are does not matter. The
+// commits are those of the remote, because the server may still list older ones.
 func (p PullRequests) Lookup(ctx context.Context) (map[string]Published, error) {
 	candidates, err := p.Trunk.Candidates(ctx)
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]Published{}
-	for id := range candidates {
+	for id, commit := range candidates {
 		open, err := p.Server.List(ctx, trunk.CandidateBranch(id))
 		if err != nil {
 			return nil, err
 		}
 		if len(open) > 0 {
-			out[id] = Published{Commit: open[0].Commit, Ref: open[0].URL}
+			out[id] = Published{Commit: commit, Ref: open[0].URL}
 		}
 	}
 	return out, nil

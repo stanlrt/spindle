@@ -2,6 +2,7 @@
 package landtest
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -44,6 +45,10 @@ type Pull struct {
 	land.NewPullRequest
 	URL   string
 	State State
+	// Head is the commit at the end of the branch, and Listed the one before it.
+	Head, Listed string
+	// Late marks a closed pull request that List still shows.
+	Late bool
 	// Fork marks a pull request from a branch of another repository.
 	Fork bool
 }
@@ -65,7 +70,9 @@ func (s Server) Pulls() ([]Pull, error) {
 	return out, err
 }
 
-// List implements land.Server.
+// List implements land.Server. A real server lags behind a push for a moment.
+// This one never catches up: after a push, it lists the commit before. The
+// newest pull request comes first.
 func (s Server) List(ctx context.Context, branch string) ([]land.PullRequest, error) {
 	if err := s.up(ctx); err != nil {
 		return nil, err
@@ -73,17 +80,30 @@ func (s Server) List(ctx context.Context, branch string) ([]land.PullRequest, er
 	pulls, err := s.Pulls()
 	var out []land.PullRequest
 	for _, p := range pulls {
-		if p.State == Open && !p.Fork && p.Branch == branch {
-			out = append(out, land.PullRequest{Commit: s.tip(p.Branch), URL: p.URL})
+		if (p.State == Open || p.Late) && !p.Fork && p.Branch == branch {
+			out = append(out, land.PullRequest{Commit: p.Listed, URL: p.URL, Title: p.Title, Body: p.Body})
 		}
 	}
+	slices.Reverse(out)
 	return out, err
 }
 
+// tooLong is the refusal of a title or text above the limits of GitHub, or nil.
+func tooLong(title, body string) error {
+	if len([]rune(title)) > 256 || len([]rune(body)) > 65536 {
+		return &trunk.RefusedError{Reason: "the title or the text is too long"}
+	}
+	return nil
+}
+
 // Open implements land.Server. Like a real server, it refuses a branch that is
-// not there and a second pull request from the same branch.
+// not there and a second pull request from the same branch. Both may be the
+// server lagging behind, so a later try may succeed.
 func (s Server) Open(ctx context.Context, pr land.NewPullRequest) (string, error) {
 	if err := s.up(ctx); err != nil {
+		return "", err
+	}
+	if err := tooLong(pr.Title, pr.Body); err != nil {
 		return "", err
 	}
 	return s.open(Pull{NewPullRequest: pr})
@@ -98,15 +118,41 @@ func (s Server) open(p Pull) (string, error) {
 	p.State = Open
 	err := s.change(func(pulls []Pull) ([]Pull, error) {
 		if !p.Fork && (s.tip(p.Branch) == "" || s.tip(p.Base) == "") {
-			return nil, &trunk.RefusedError{Reason: "no such branch"}
+			return nil, fmt.Errorf("%w: the head must be a branch", trunk.ErrNoAnswer)
 		}
 		if slices.ContainsFunc(pulls, func(q Pull) bool { return q.State == Open && q.Branch == p.Branch && q.Fork == p.Fork }) {
-			return nil, &trunk.RefusedError{Reason: "a pull request for this branch already exists"}
+			return nil, fmt.Errorf("%w: a pull request for this branch already exists", trunk.ErrNoAnswer)
+		}
+		if !p.Fork {
+			p.Head = s.tip(p.Branch)
+			p.Listed = p.Head
 		}
 		p.URL = fmt.Sprintf("https://pulls.example/%d", len(pulls)+1)
 		return append(pulls, p), nil
 	})
 	return p.URL, err
+}
+
+// Edit implements land.Server. Like a real server, it also takes a new text for
+// a pull request that is closed or merged.
+func (s Server) Edit(ctx context.Context, url, title, body string) (open bool, err error) {
+	if err := cmp.Or(s.up(ctx), tooLong(title, body)); err != nil {
+		return false, err
+	}
+	err = s.settle(url, func(p *Pull) error {
+		p.Title, p.Body = title, body
+		open = p.State == Open
+		return nil
+	})
+	return open, err
+}
+
+// CloseLate is a person who closes the pull request, which List still shows.
+func (s Server) CloseLate(url string) error {
+	return s.settle(url, func(p *Pull) error {
+		p.State, p.Late = Closed, true
+		return nil
+	})
 }
 
 // Close implements land.Server.
@@ -116,7 +162,7 @@ func (s Server) Close(ctx context.Context, url string) error {
 	}
 	return s.settle(url, func(p *Pull) error {
 		if p.State == Merged {
-			return &trunk.RefusedError{Reason: "already merged"}
+			return land.ErrMerged
 		}
 		p.State = Closed
 		return nil
@@ -162,7 +208,7 @@ func (s Server) up(ctx context.Context) error {
 }
 
 // change reads the pull requests, closes those whose branch is gone, as a real
-// server does, and stores what f makes of them.
+// server does, notes pushes and stores what f makes of them.
 func (s Server) change(f func([]Pull) ([]Pull, error)) error {
 	unlock, err := flock.Lock(filepath.Join(s.Dir, "lock"), 30*time.Second)
 	if err != nil {
@@ -180,8 +226,16 @@ func (s Server) change(f func([]Pull) ([]Pull, error)) error {
 		return err
 	}
 	for i := range pulls {
-		if p := &pulls[i]; p.State == Open && !p.Fork && s.tip(p.Branch) == "" {
+		p := &pulls[i]
+		if p.State != Open || p.Fork {
+			continue
+		}
+		switch tip := s.tip(p.Branch); tip {
+		case p.Head:
+		case "":
 			p.State = Closed
+		default:
+			p.Listed, p.Head = p.Head, tip
 		}
 	}
 	if pulls, err = f(pulls); err != nil {

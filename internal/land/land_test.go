@@ -138,7 +138,7 @@ func TestPublishAndMerge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p := pulls[0].NewPullRequest; p != (land.NewPullRequest{Branch: "spindle-ready/a", Base: "main", Title: "Title of a", Body: "Body of a"}) {
+	if p := pulls[0]; p.Branch != "spindle-ready/a" || p.Base != "main" || p.Title != "Title of a" || !strings.Contains(p.Body, "\nBody of a\n") {
 		t.Errorf("pull request = %+v", p)
 	}
 	if got := s.lookup(); len(got) != 2 || got["a"] != (land.Published{Commit: a.Commit, Ref: refA}) || got["b"].Ref != refB {
@@ -162,11 +162,102 @@ func TestPublishAndMerge(t *testing.T) {
 func TestPublishNewCandidate(t *testing.T) {
 	s := newSite(t, "a")
 	first, second := s.candidate("a", "1\n"), s.candidate("a", "2\n")
+	second.Title, second.Body = "Second title", "Second body"
 	ref := s.publish(first)
 	if got := s.publish(second); got != ref || s.lookup()["a"].Commit != second.Commit {
 		t.Errorf("published as %s with %+v, want %s in %s", got, s.lookup(), second.Commit, ref)
 	}
+	s.wantText("Second title", "Second body")
 }
+
+// wantText checks what the only pull request says. It has one report at a time.
+func (s *site) wantText(title, body string) {
+	s.t.Helper()
+	pulls, err := s.server.Pulls()
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	if len(pulls) != 1 || pulls[0].Title != title || !strings.Contains(pulls[0].Body, body) || strings.Contains(pulls[0].Body, "Body of a") {
+		s.t.Errorf("pull requests = %+v, want one with %q and %q", pulls, title, body)
+	}
+}
+
+// TestPublishEndsBeforeEdit ends a Publish between the push and the edit. Lookup
+// then shows the new commit, although the text is old. So Publish must be called
+// again, and that puts it right.
+func TestPublishEndsBeforeEdit(t *testing.T) {
+	s := newSite(t, "a")
+	first, second := s.candidate("a", "1\n"), s.candidate("a", "2\n")
+	second.Title, second.Body = "Second title", "Second body"
+	s.publish(first)
+	s.Server = noEdit{s.server}
+	if _, err := s.Publish(context.Background(), second); !errors.Is(err, trunk.ErrNoAnswer) {
+		t.Fatalf("err = %v, want ErrNoAnswer", err)
+	}
+	s.Server = s.server
+	if got := s.lookup()["a"].Commit; got != second.Commit {
+		t.Errorf("published = %s, want %s", got, second.Commit)
+	}
+	s.publish(second)
+	s.wantText("Second title", "Second body")
+}
+
+// TestPublishAfterLateClosure has a pull request that a person just closed and
+// that the server still lists. Also the same candidate needs a new one.
+func TestPublishAfterLateClosure(t *testing.T) {
+	s := newSite(t, "a")
+	c := s.candidate("a", "a\n")
+	ref := s.publish(c)
+	if err := s.server.CloseLate(ref); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if got := s.publish(c); got == ref || s.states() != "closed open" || s.lookup()["a"].Ref != got {
+			t.Errorf("published as %s with %s, want a new pull request", got, s.states())
+		}
+	}
+}
+
+// TestPublishWithoutRoom has a person whose text fills the pull request.
+func TestPublishWithoutRoom(t *testing.T) {
+	s := newSite(t, "a")
+	first, second := s.candidate("a", "1\n"), s.candidate("a", "2\n")
+	ref := s.publish(first)
+	note := strings.Repeat("x", 65536)
+	if _, err := s.server.Edit(context.Background(), ref, "Mine", note); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.publish(second); got != ref {
+		t.Errorf("published as %s, want %s", got, ref)
+	}
+	s.wantText("Mine", note)
+}
+
+type noEdit struct{ landtest.Server }
+
+func (noEdit) Edit(context.Context, string, string, string) (bool, error) {
+	return false, trunk.ErrNoAnswer
+}
+
+// TestPublishBeforeListed has a server that does not list a new pull request
+// yet. That passes, so nobody must act.
+func TestPublishBeforeListed(t *testing.T) {
+	s := newSite(t, "a")
+	c := s.candidate("a", "a\n")
+	ref := s.publish(c)
+	s.Server = emptyList{s.server}
+	if _, err := s.Publish(context.Background(), c); !errors.Is(err, trunk.ErrNoAnswer) {
+		t.Errorf("err = %v, want ErrNoAnswer", err)
+	}
+	s.Server = s.server
+	if got := s.publish(c); got != ref || s.states() != "open" {
+		t.Errorf("published as %s with %s, want %s", got, s.states(), ref)
+	}
+}
+
+type emptyList struct{ landtest.Server }
+
+func (emptyList) List(context.Context, string) ([]land.PullRequest, error) { return nil, nil }
 
 // TestPublishAfterInterruption starts from each point at which a first try can
 // have ended.
@@ -195,18 +286,20 @@ func TestPublishAfterInterruption(t *testing.T) {
 	t.Run("the first opening arrives late", func(t *testing.T) {
 		s := newSite(t, "a")
 		s.Server = lateServer{s.server}
-		s.publish(s.candidate("a", "a\n"))
-		if s.states() != "open" {
-			t.Errorf("pull requests = %s, want one", s.states())
-		}
+		c := s.candidate("a", "a\n")
+		c.Body = "New body"
+		s.publish(c)
+		s.wantText(c.Title, c.Body)
 	})
 }
 
-// lateServer opens a pull request just before the caller does.
+// lateServer opens a pull request, with an older text, just before the caller.
 type lateServer struct{ landtest.Server }
 
 func (s lateServer) Open(ctx context.Context, pr land.NewPullRequest) (string, error) {
-	if _, err := s.Server.Open(ctx, pr); err != nil {
+	old := pr
+	old.Body = strings.Replace(pr.Body, "New body", "Body of a", 1)
+	if _, err := s.Server.Open(ctx, old); err != nil {
 		return "", err
 	}
 	return s.Server.Open(ctx, pr)
@@ -337,6 +430,42 @@ func TestMergedWithFixByAPerson(t *testing.T) {
 	if left != "" {
 		t.Errorf("left after the merge: %s", left)
 	}
+}
+
+// TestWithdrawDuringMerge has a person who merges after Withdraw looked for pull
+// requests. The server keeps the branch, or it would have closed them.
+func TestWithdrawDuringMerge(t *testing.T) {
+	ctx := context.Background()
+	s := newSite(t, "a")
+	ref := s.publish(s.candidate("a", "a\n"))
+	testutil.RunGit(t, s.server.Repo, "config", "receive.denyDeletes", "true")
+	s.Server = mergeAfterList{s.server, func() {
+		if err := s.server.Merge(ref); err != nil {
+			t.Error(err)
+		}
+	}}
+	if err := s.Withdraw(ctx, "a"); !errors.Is(err, land.ErrMerged) || errors.Is(err, trunk.ErrNoAnswer) {
+		t.Errorf("err = %v, want ErrMerged", err)
+	}
+	if state := s.state(); len(state.Closed) != 1 {
+		t.Errorf("trunk = %+v, want the closed task", state)
+	}
+	s.Server = s.server
+	testutil.RunGit(t, s.server.Repo, "config", "receive.denyDeletes", "false")
+	if err := s.Withdraw(ctx, "a"); err != nil {
+		t.Errorf("withdraw again: %v", err)
+	}
+}
+
+type mergeAfterList struct {
+	landtest.Server
+	merge func()
+}
+
+func (s mergeAfterList) List(ctx context.Context, branch string) ([]land.PullRequest, error) {
+	open, err := s.Server.List(ctx, branch)
+	s.merge()
+	return open, err
 }
 
 // TestLookupAsksOnlyForCandidates has other pull requests, which cost nothing.

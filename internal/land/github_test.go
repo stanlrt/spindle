@@ -40,11 +40,11 @@ func fakeGH(t *testing.T, script string) (g GitHub, args, input func() string) {
 }
 
 func TestGitHubList(t *testing.T) {
-	const rows = `[{"headRefOid":"c1","isCrossRepository":false,"url":"https://github.com/o/r/pull/1"},` +
+	const rows = `[{"headRefOid":"c1","isCrossRepository":false,"url":"https://github.com/o/r/pull/1","title":"T","body":"B"},` +
 		`{"headRefOid":"c2","isCrossRepository":true,"url":"https://github.com/o/r/pull/2"}]`
 	g, args, _ := fakeGH(t, "echo '"+rows+"'")
 	got, err := g.List(context.Background(), "spindle-ready/a")
-	if err != nil || len(got) != 1 || got[0] != (PullRequest{Commit: "c1", URL: "https://github.com/o/r/pull/1"}) {
+	if err != nil || len(got) != 1 || got[0] != (PullRequest{Commit: "c1", URL: "https://github.com/o/r/pull/1", Title: "T", Body: "B"}) {
 		t.Errorf("list = %+v, %v; want the one that is not from a fork", got, err)
 	}
 	if !strings.HasPrefix(args(), "pr\nlist\n--repo\ngithub.com/o/r\n--state\nopen\n") || !strings.HasSuffix(args(), "--head\nspindle-ready/a\n") {
@@ -52,7 +52,7 @@ func TestGitHubList(t *testing.T) {
 	}
 }
 
-func TestGitHubOpenAndClose(t *testing.T) {
+func TestGitHubOpenEditAndClose(t *testing.T) {
 	ctx := context.Background()
 	g, args, input := fakeGH(t, "echo; echo https://github.com/o/r/pull/3")
 	pr := NewPullRequest{Branch: "spindle-ready/a", Base: "main", Title: "--web `x`", Body: "Body\n$(x)"}
@@ -67,15 +67,18 @@ func TestGitHubOpenAndClose(t *testing.T) {
 		t.Errorf("args = %q, %v", args(), err)
 	}
 
-	pr.Title, pr.Body = strings.Repeat("ü", 300), strings.Repeat("é", 70000)
-	if _, err := g.Open(ctx, pr); err != nil {
-		t.Fatal(err)
+	g, args, input = fakeGH(t, `echo '{"state":"open"}'`)
+	if open, err := g.Edit(ctx, url, "--T", "B\n"); err != nil || !open || input() != `{"body":"B\n","title":"--T"}` ||
+		args() != "api\nrepos/o/r/pulls/3\n--hostname\ngithub.com\n--method\nPATCH\n--input\n-\n" {
+		t.Errorf("args = %q with input %q, open: %v, %v", args(), input(), open, err)
 	}
-	if n := len([]rune(input())); n != maxBody || !strings.HasSuffix(input(), "has the whole text)") {
-		t.Errorf("body has %d characters, want %d with a note", n, maxBody)
+	g, _, _ = fakeGH(t, `echo '{"state":"closed"}'`)
+	if open, err := g.Edit(ctx, url, "T", "B"); err != nil || open {
+		t.Errorf("open: %v, %v; want a closed one", open, err)
 	}
-	if !strings.Contains(args(), "\n"+strings.Repeat("ü", 253)+"...\n") {
-		t.Error("the title was not cut to 256 characters")
+	g, _, _ = fakeGH(t, "echo '{}'")
+	if _, err := g.Edit(ctx, url, "T", "B"); err == nil {
+		t.Error("an answer without a state counts as an answer")
 	}
 
 	g, _, _ = fakeGH(t, "echo nothing")
@@ -163,7 +166,12 @@ func TestGitHubErrors(t *testing.T) {
 		{"passing fault", "echo 'GraphQL: Something went wrong while executing your query' >&2; exit 1", false},
 		{"no right", "echo 'HTTP 403: Resource not accessible' >&2; exit 1", true},
 		{"bad request", "echo 'pull request create failed: GraphQL: No commits between main and x' >&2; exit 1", true},
-		{"opened by an earlier try", "echo 'a pull request for branch \"x\" into branch \"main\" already exists:' >&2; exit 1", true},
+		{"other bad request", "echo 'gh: Validation Failed (HTTP 422)' >&2; exit 1", true},
+		{"task with a telling name", "echo 'GraphQL: No commits between main and spindle-ready/timeout' >&2; exit 1", true},
+		// The server lags behind.
+		{"opened by an earlier try", "echo 'a pull request for branch \"x\" into branch \"main\" already exists:' >&2; exit 1", false},
+		{"opened meanwhile", "echo 'GraphQL: A pull request already exists for o:x. (createPullRequest)' >&2; exit 1", false},
+		{"branch just pushed", "echo \"GraphQL: Head sha can't be blank, Base sha can't be blank, No commits between main and x, Head ref must be a branch (createPullRequest)\" >&2; exit 1", false},
 		{"no GitHub remote", "echo 'none of the git remotes configured for this repository point to a known GitHub host' >&2; exit 1", true},
 		{"not logged in", "exit 4", true},
 	} {
@@ -176,6 +184,13 @@ func TestGitHubErrors(t *testing.T) {
 			}
 		})
 	}
+	t.Run("merged", func(t *testing.T) {
+		g, _, _ := fakeGH(t, "echo \"X Pull request o/r#1 (Fix HTTP 404 and timeout) can't be closed because it was already merged\" >&2; exit 1")
+		var refused *trunk.RefusedError
+		if err := g.Close(context.Background(), "u"); !errors.Is(err, ErrMerged) || errors.Is(err, trunk.ErrNoAnswer) || errors.As(err, &refused) {
+			t.Errorf("err = %v, want ErrMerged", err)
+		}
+	})
 	t.Run("gh is missing", func(t *testing.T) {
 		t.Setenv("PATH", t.TempDir())
 		var refused *trunk.RefusedError
