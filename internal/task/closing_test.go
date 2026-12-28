@@ -18,7 +18,9 @@ func TestClosingRoundTrip(t *testing.T) {
 	stub.Outcome, stub.SpecBlob = Cancelled, NoBlob
 	long := closingExample
 	long.TaskBlob = strings.Repeat("a", 64)
-	for _, c := range []Closing{closingExample, stub, long} {
+	damaged := stub
+	damaged.TaskBlob = NoBlob
+	for _, c := range []Closing{closingExample, stub, long, damaged} {
 		line, err := c.Line()
 		if err != nil {
 			t.Fatal(err)

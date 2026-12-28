@@ -97,3 +97,22 @@ func TestDefaultBranch(t *testing.T) {
 		}
 	})
 }
+
+// Git shortens refs/remotes/origin/main to "remotes/origin/main" when a local
+// branch is called "origin/main".
+func TestRemoteHeadBesideLookalikeBranch(t *testing.T) {
+	testutil.GitEnv(t)
+	dir := t.TempDir()
+	gitIn(t, dir, "init", "-q", "-b", "work")
+	gitIn(t, dir, "commit", "-q", "--allow-empty", "-m", "init")
+	gitIn(t, dir, "update-ref", "refs/remotes/origin/release/2", "HEAD")
+	gitIn(t, dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release/2")
+	gitIn(t, dir, "branch", "origin/release/2")
+	r, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if name, ok := r.RemoteHead(context.Background(), "origin"); !ok || name != "release/2" {
+		t.Errorf("RemoteHead = %q, %v; want release/2, true", name, ok)
+	}
+}

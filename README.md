@@ -7,6 +7,8 @@ implement, review and decide.
 
 ## Install
 
+Spindle needs git 2.41 or newer.
+
 Build from a checkout (needs Go; see `go.mod` for the version):
 
 ```sh

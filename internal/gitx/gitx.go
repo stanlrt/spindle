@@ -10,6 +10,8 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/stanlrt/spindle/internal/glob"
 )
@@ -48,19 +50,50 @@ func OpenCwd() (*Repo, string, error) {
 // Run runs git in r.Root with env appended to the process environment and
 // returns the raw stdout. On failure the error carries git's stderr.
 func (r *Repo) Run(ctx context.Context, env []string, args ...string) ([]byte, error) {
+	return r.RunInput(ctx, env, nil, args...)
+}
+
+// stopGrace is how long git may take to remove its lock files after ctx ends,
+// and how long a child that outlives git may keep the output open.
+const stopGrace = 5 * time.Second
+
+// RunInput is Run with input on stdin. On failure it still returns what git
+// wrote to stdout.
+func (r *Repo) RunInput(ctx context.Context, env []string, input []byte, args ...string) ([]byte, error) {
+	out, _, err := r.RunWarned(ctx, env, input, args...)
+	return out, err
+}
+
+// RunWarned is RunInput that also returns what git wrote to stderr, on one
+// line. Some commands skip a part of their work, say so there and succeed.
+func (r *Repo) RunWarned(ctx context.Context, env []string, input []byte, args ...string) (out []byte, warnings string, err error) {
 	if len(args) == 0 {
-		return nil, errors.New("gitx: Run needs a git subcommand")
+		return nil, "", errors.New("gitx: Run needs a git subcommand")
 	}
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = r.Root
-	cmd.Env = append(os.Environ(), env...)
+	// A replace ref makes git show other content for an object than the one that
+	// a push sends. No server knows of it, so spindle reads the real objects.
+	cmd.Env = append(append(os.Environ(), "GIT_NO_REPLACE_OBJECTS=1"), env...)
+	// A killed git leaves its lock files behind, and they would fail the next
+	// command. Where the signal is unknown, WaitDelay kills git.
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = stopGrace
+	if input != nil {
+		cmd.Stdin = bytes.NewReader(input)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, oneLine(stderr.String()))
+	err = cmd.Run()
+	warnings = oneLine(stderr.String())
+	if err != nil {
+		if ctx.Err() != nil {
+			err = fmt.Errorf("%w: %w", ctx.Err(), err)
+		}
+		err = fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, warnings)
 	}
-	return stdout.Bytes(), nil
+	return stdout.Bytes(), warnings, err
 }
 
 // oneLine collapses whitespace, newlines included, so an error stays on one line.
@@ -99,16 +132,21 @@ func (r *Repo) CurrentBranch(ctx context.Context) (string, error) {
 // remote, else the only remote, else "origin". ok is false when that ref is
 // unset.
 func (r *Repo) DefaultBranch(ctx context.Context) (name string, ok bool) {
-	remote := r.defaultRemote(ctx)
-	ref, err := r.Git(ctx, "symbolic-ref", "--quiet", "--short", "refs/remotes/"+remote+"/HEAD")
+	return r.RemoteHead(ctx, r.defaultRemote(ctx))
+}
+
+// RemoteHead returns the target of refs/remotes/<remote>/HEAD without the
+// "<remote>/" prefix. ok is false when that ref is unset.
+func (r *Repo) RemoteHead(ctx context.Context, remote string) (name string, ok bool) {
+	prefix := "refs/remotes/" + remote + "/"
+	// The full name, because git shortens it differently when a local branch is
+	// named after the remote one.
+	ref, err := r.Git(ctx, "symbolic-ref", "--quiet", prefix+"HEAD")
 	if err != nil {
 		return "", false
 	}
-	name = strings.TrimPrefix(ref, remote+"/")
-	if name == "" || name == ref {
-		return "", false
-	}
-	return name, true
+	name, ok = strings.CutPrefix(ref, prefix)
+	return name, ok && name != ""
 }
 
 // defaultRemote picks the remote whose HEAD names the default branch. The

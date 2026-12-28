@@ -138,7 +138,7 @@ The commit that lands a task also makes the **closing edit**: it deletes the fol
 2027-01-08	export-csv	done	<task.toml blob>	<spec.md blob>	Export reports as CSV
 ```
 
-Outcomes are `done` and `cancelled`, and from PR 9 `approved` and `reopened`. For `approved`, the id is `<task>/<name>`. `reopened` writes one line for the condition and one for the task. The last column is the title, for `reopened` the reason. A stub has `-` in place of the spec blob. A spindle that does not know an outcome asks for an update. In a clone with full history, `git show <blob>` still prints the closed spec.
+Outcomes are `done` and `cancelled`, and from PR 9 `approved` and `reopened`. For `approved`, the id is `<task>/<name>`. `reopened` writes one line for the condition and one for the task. The last column is the title, for `reopened` the reason. A stub has `-` in place of the spec blob. A cancelled task that had no `task.toml` has `-` in place of the task blob. A spindle that does not know an outcome asks for an update. In a clone with full history, `git show <blob>` still prints the closed spec.
 
 - A task is open when its folder is on trunk. Otherwise the last line for its id decides.
 - Each task writes only its own file, so two closings never conflict **[T]**.
@@ -146,7 +146,7 @@ Outcomes are `done` and `cancelled`, and from PR 9 `approved` and `reopened`. Fo
 
 ### Writing to trunk
 
-Agents write a task folder under the ignored `.spindle/drafts/<id>/`. `spindle task add <dir>...` validates it against current trunk, commits it on top of trunk without a checkout, and pushes. If git refuses the push because trunk moved **[T]**, the command fetches, validates again and retries, at most three times. If the server refuses direct pushes, the command pushes a branch, exits with 1 and prints how to open a pull request. Every command that commits to trunk does the same. `task add` refuses a folder that already lies under `docs/spindle/tasks/`, because such untracked files make the next `git pull` fail **[T]**.
+Agents write a task folder under the ignored `.spindle/drafts/<id>/`. `spindle task add <dir>...` validates it against current trunk, commits it on top of trunk without a checkout, and pushes. If git refuses the push because trunk moved **[T]**, the command fetches, validates again and retries, at most three times. If the server refuses direct pushes, the command pushes a branch, exits with 1 and prints how to open a pull request. Every command that commits to trunk does the same. No such commit, and no closing edit, changes a path that it was not asked to add or remove. Before the push, spindle compares the old tree with the new one, and otherwise refuses with the path and the reason, such as a symlink where it needs a folder. `task add` refuses a folder that already lies under `docs/spindle/tasks/`, because such untracked files make the next `git pull` fail **[T]**.
 
 The same command replaces the files of an open task. In `checking`, `reviewing` or `merge_ready` that discards finished checks, so it demands `--now`. It refuses in `merging`. New stub folders in a builder's branch are allowed and land with its work.
 
@@ -165,7 +165,7 @@ The graph is computed from trunk on each pass, never stored. Each open task has 
 
 An invalid file blocks only itself and its dependents. A need on a task is met when it is closed as `done`, a need on a condition when its last line is `approved`.
 
-- **Footprint.** A task in progress covers its `touches`, or everything if they became invalid on trunk, plus the files its branch has changed. In `blocked` or `merge_ready`, only the changed files count, so a waiting sweep does not stop the repository. Landed parts leave the footprint. What a glob under `shared` in `control.toml` covers completely, such as a lockfile, is left out.
+- **Footprint.** A task in progress covers its `touches`, or everything if they became invalid on trunk, plus the files its branch has changed. A branch without a commit in common with trunk may have changed everything. In `blocked` or `merge_ready`, only the changed files count, so a waiting sweep does not stop the repository. Landed parts leave the footprint. What a glob under `shared` in `control.toml` covers completely, such as a lockfile, is left out.
 - **Collision.** Files may not exist yet, so two globs collide when the fixed prefix of one contains that of the other. A glob that begins with a wildcard thus collides with everything. A changed file collides with a glob that matches it. Only starts are held, so nothing deadlocks. `task add --check` prints the collisions of a new task.
 - **Order.** Tasks that unblock the most open tasks, also through others, go first, then the lower id. Two ready tasks can collide, so the views are computed again after each start.
 - **Reservation.** When the first task in the order is held, later tasks that collide with it may not start, or a sweep would wait forever. This ends when a holder waits for a person.
@@ -732,7 +732,7 @@ PR 4 adds `remote_timeout = "60m"`, PR 5 `merge` and `types`.
 
 `workspace.Ensure` makes git ignore `.spindle/` in every new worktree. Worktrees sit outside the main checkout, or a harness would load instruction files of parent folders twice.
 
-`serve` and `task add` refuse a repository without a remote and print how to add one. A bare local repository is a remote, but until PR 5 a task closes only through a pull request that `gh` can open. If the remote's default branch is unknown, they print `git remote set-head <remote> --auto`.
+`serve` and `task add` refuse a git older than 2.41, the first one that knows `GIT_ATTR_SOURCE` **[D]**. They refuse a repository without a remote and print how to add one. A bare local repository is a remote, but until PR 5 a task closes only through a pull request that `gh` can open. If the remote's default branch is unknown, they print `git remote set-head <remote> --auto`.
 
 **Record**, `tasks/<id>.json`: schema, task and state; the reason, and the state it was blocked in; whether it holds a slot; attempt, nonce, when it was launched, end of the lease and bound session; branch, worktree, and the exit code and process group of the setup command; the blobs of the task and spec that the agent was told about; the accepted commit and the last claim consumed; the candidate with its base, its attempt and the reference that `land` returned; counts of launches, nudges, losses, leases and publishing tries; whether the next launch resumes or starts afresh, and the session to resume, until the next hook proof; the wish for `--now` with its blobs; every correction since the task started, with its time and whether it was delivered; other undelivered messages; the effects in progress. PR 4 adds the rounds with the result of each rule, PR 5 the approvals and the review with its key. An unknown schema is refused with the way out: finish on the old binary, or `task reply --fresh`.
 
@@ -749,7 +749,7 @@ PR 4 adds `remote_timeout = "60m"`, PR 5 `merge` and `types`.
 7. `MayFinish` agrees, and the report has every field.
 8. From PR 4: no gate in the branch turns `blocks` to `"yes"`. From PR 5: every finding has an answer.
 
-**Candidate.** Built as in "Review and merge", step 1. The commit message has the title, the id, the builder's commit and the report. `land` publishes it behind a small interface, `Publish`, `Lookup` and `Withdraw`, so the core does not know what a pull request is. The first implementation force-pushes the commit with a lease to `spindle-ready/<id>` and opens a pull request through `gh` if none is open; the tests use a fake. `Withdraw` closes the pull request and deletes that branch, so that an interrupted opening cannot succeed late. Both find the pull request by that branch. The builder's branch, `spindle/<id>`, stays untouched. An open pull request stays valid until its own files conflict with trunk.
+**Candidate.** Built as in "Review and merge", step 1. The commit message has the title, the id, the builder's commit and the report. `land` publishes it behind a small interface, `Publish`, `Lookup` and `Withdraw`, so the core does not know what a pull request is. The first implementation force-pushes the commit with a lease to `spindle-ready/<id>` and opens a pull request through `gh` if none is open; the tests use a fake. `Withdraw` closes the pull request and deletes that branch, so that an interrupted opening cannot succeed late. If a person pushed to that branch, `Publish` and `Withdraw` leave it as it is and name the commit, unless that commit is on trunk; `Withdraw` still closes the pull request. Both find the pull request by that branch. `gh` is told the repository that trunk is fetched from, which must be on github.com. A host name from the user's `ssh` settings that leads there also works. The builder's branch, `spindle/<id>`, stays untouched. An open pull request stays valid until its own files conflict with trunk.
 
 If the user merges the builder's branch by hand, the candidate still merges and then holds only the closing edit **[T]**. `status` asks for that merge.
 
@@ -825,7 +825,7 @@ The reason of `launch_failed` names `spindle doctor`.
 - give back the nudges that an outage used up, because rejected claims use the same two;
 - survive a restart of `serve`.
 
-**Doctor.** It checks git 2.38 or later for `merge-tree --write-tree`, `gh`, the variable, the settings that switch it or the hooks off, and folder trust.
+**Doctor.** It checks git 2.41 or later for `GIT_ATTR_SOURCE`, `gh`, the variable, the settings that switch it or the hooks off, and folder trust.
 
 **Done when:** every trial has a written answer, and each parity cell that it proves names its test; a live chain of two dependent tasks on a scratch repository completes when the user merges; one real task of this repository survives a kill of `serve`, can be opened by the user while it runs, and is built; the contract test passes on the real CLI; in an interactive session, a 10-second command of the main agent returns control within 6 seconds, and its end wakes the agent; a session in an untrusted folder is refused with the fix; after an outage as the trials showed it, the blocked tasks go on without a reply, and two bad tasks alone cause a bounded number of starts.
 
@@ -925,7 +925,7 @@ Scope: use spindle there as its owner would, when the user is ready.
 - **Commands and landings push straight to trunk when the server allows it.** Pull requests for task files would delay the dispatch.
 - **A repository needs a remote.**
 
-**Earlier roadmap items.** Worktree executor and GitHub integration: PR 1, 4 and 5. Other harnesses: PR 3 and 10. Policy profiles: PR 1, 5, 10 and 11. The finishing skill is replaced by landing in the core. Gate detection for a new repository, the debugging and test-first skills and UI checks: PR 12. Task tree view: text in PR 1. In the backlog, not dropped: repositories without a remote, an HTML view, a state machine for jobs, classification of rulings, estimates, cost budget, push notifications, SARIF, signed releases, removal of the legacy setup, other forges, sessions on remote machines, Cursor and OpenCode.
+**Earlier roadmap items.** Worktree executor and GitHub integration: PR 1, 4 and 5. Other harnesses: PR 3 and 10. Policy profiles: PR 1, 5, 10 and 11. The finishing skill is replaced by landing in the core. Gate detection for a new repository, the debugging and test-first skills and UI checks: PR 12. Task tree view: text in PR 1. In the backlog, not dropped: repositories without a remote, an HTML view, a state machine for jobs, classification of rulings, estimates, cost budget, push notifications, SARIF, signed releases, removal of the legacy setup, other forges, GitHub Enterprise, sessions on remote machines, Cursor and OpenCode.
 
 ## Out of scope
 

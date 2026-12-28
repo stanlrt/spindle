@@ -27,7 +27,8 @@ const (
 	fixVersion = "update spindle"
 )
 
-// NoBlob stands in the spec.md column of a task that was closed as a stub.
+// NoBlob stands for a file that the closed task did not have: spec.md for a stub,
+// and task.toml for a damaged task, which can only be cancelled.
 const NoBlob = "-"
 
 const dateLayout = "2006-01-02"
@@ -37,8 +38,7 @@ type Closing struct {
 	Date    time.Time // only the day counts
 	ID      string
 	Outcome Outcome
-	// TaskBlob and SpecBlob are the git blobs of the deleted files. SpecBlob
-	// is NoBlob for a stub.
+	// TaskBlob and SpecBlob are the git blobs of the deleted files, or NoBlob.
 	TaskBlob, SpecBlob string
 	Title              string
 }
@@ -49,7 +49,8 @@ type ClosedFile struct {
 	Data []byte
 }
 
-func (f ClosedFile) path() string { return "docs/spindle/closed/" + f.ID + ".tsv" }
+// Path is the place of the file in the repository.
+func (f ClosedFile) Path() string { return "docs/spindle/closed/" + f.ID + ".tsv" }
 
 // Line renders c with its final newline. It fails when Closings could not
 // read the line back.
@@ -76,7 +77,7 @@ func (f ClosedFile) read() ([]Closing, *Problem) {
 	for line := range strings.Lines(string(f.Data)) {
 		c, key, rule := f.parse(strings.TrimSuffix(line, "\n"))
 		if rule != "" {
-			p := &Problem{File: f.path(), Line: len(out) + 1, Key: key, Rule: rule, Fix: fixDamage}
+			p := &Problem{File: f.Path(), Line: len(out) + 1, Key: key, Rule: rule, Fix: fixDamage}
 			if slices.Contains(laterOutcomes, c.Outcome) {
 				p.Fix = fixVersion
 			}
@@ -85,7 +86,7 @@ func (f ClosedFile) read() ([]Closing, *Problem) {
 		out = append(out, c)
 	}
 	if len(out) == 0 {
-		return nil, &Problem{File: f.path(), Key: "line", Rule: "is missing", Fix: fixDamage}
+		return nil, &Problem{File: f.Path(), Key: "line", Rule: "is missing", Fix: fixDamage}
 	}
 	return out, nil
 }
@@ -109,7 +110,7 @@ func (f ClosedFile) parse(line string) (c Closing, key, rule string) {
 		return c, "id", fmt.Sprintf("%q does not match the file name", c.ID)
 	case c.Outcome != Done && c.Outcome != Cancelled:
 		return c, "outcome", fmt.Sprintf("%q is neither %s nor %s", c.Outcome, Done, Cancelled)
-	case !blobPattern.MatchString(c.TaskBlob):
+	case !blobPattern.MatchString(c.TaskBlob) && (c.TaskBlob != NoBlob || c.Outcome != Cancelled):
 		return c, "task.toml blob", fmt.Sprintf("%q is not a git object id", c.TaskBlob)
 	case c.SpecBlob != NoBlob && !blobPattern.MatchString(c.SpecBlob):
 		return c, "spec.md blob", fmt.Sprintf("%q is not a git object id", c.SpecBlob)

@@ -3,10 +3,13 @@ package gitx
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stanlrt/spindle/internal/glob"
 	"github.com/stanlrt/spindle/internal/testutil"
@@ -377,5 +380,64 @@ func TestDiffQuietErrorPath(t *testing.T) {
 	same, err := r.DiffQuiet(context.Background(), "no-such-rev", "HEAD")
 	if err == nil || same {
 		t.Errorf("DiffQuiet with a bad revision = %v, %v; want an error", same, err)
+	}
+}
+
+func TestRunInput(t *testing.T) {
+	r := newRepo(t)
+	ctx := context.Background()
+	want := testutil.RunGit(t, r.Root, "rev-parse", "HEAD:a.txt")
+	out, err := r.RunInput(ctx, nil, []byte("alpha\n"), "hash-object", "--stdin")
+	if err != nil || strings.TrimSpace(string(out)) != want {
+		t.Errorf("hash-object = %q, %v; want %s", out, err, want)
+	}
+	// diff exits with 1 when the files differ, and its output still counts.
+	out, err = r.RunInput(ctx, nil, nil, "diff", "--no-index", "--name-only", "a.txt", "sub/b.md")
+	if err == nil || !strings.Contains(string(out), "b.md") {
+		t.Errorf("failed command: out %q, err %v; want both", out, err)
+	}
+}
+
+// A git that ends with its context must take its lock files along, or the next
+// command in the repository fails.
+func TestEndedRunLeavesNoLock(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("windows cannot ask a process to end")
+	}
+	r := newRepo(t)
+	writeFile(t, filepath.Join(r.Root, "a.txt"), "changed\n")
+	// git commit -a holds the lock of the index while the editor runs. The
+	// editor ends when its file is gone.
+	open := filepath.Join(t.TempDir(), "open")
+	env := []string{"GIT_EDITOR=touch '" + open + "'; while [ -e '" + open + "' ]; do sleep 0.02; done; :"}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.Run(ctx, env, "commit", "-a")
+		done <- err
+	}()
+	exists := func(path string) bool { _, err := os.Stat(path); return err == nil }
+	waitFor(t, "the editor", func() bool { return exists(open) })
+	lock := filepath.Join(r.Root, ".git", "index.lock")
+	if !exists(lock) {
+		t.Fatal("git holds no lock; the test proves nothing")
+	}
+	cancel()
+	waitFor(t, "the end of the lock", func() bool { return !exists(lock) })
+	if err := os.Remove(open); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v, want the end of the context", err)
+	}
+}
+
+func waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); !ok(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("waited too long for %s", what)
+		}
 	}
 }

@@ -1,0 +1,400 @@
+package land_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stanlrt/spindle/internal/gitx"
+	"github.com/stanlrt/spindle/internal/land"
+	"github.com/stanlrt/spindle/internal/land/landtest"
+	"github.com/stanlrt/spindle/internal/task"
+	"github.com/stanlrt/spindle/internal/testutil"
+	"github.com/stanlrt/spindle/internal/trunk"
+)
+
+// site is a clone, its remote and the pull requests of that remote.
+type site struct {
+	t      *testing.T
+	dir    string
+	trunk  *trunk.Trunk
+	server landtest.Server
+	land.PullRequests
+}
+
+func newSite(t *testing.T, tasks ...string) *site {
+	t.Helper()
+	testutil.GitEnv(t)
+	remote, dir := filepath.Join(t.TempDir(), "remote.git"), filepath.Join(t.TempDir(), "clone")
+	testutil.RunGit(t, t.TempDir(), "init", "-q", "--bare", "-b", "main", remote)
+	seed := t.TempDir()
+	testutil.RunGit(t, seed, "init", "-q", "-b", "main")
+	testutil.RunGit(t, seed, "commit", "-q", "--allow-empty", "-m", "init")
+	testutil.RunGit(t, seed, "push", "-q", remote, "main")
+	testutil.RunGit(t, seed, "clone", "-q", remote, dir)
+	repo, err := gitx.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, err := trunk.Open(context.Background(), repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := landtest.Server{Dir: t.TempDir(), Repo: remote}
+	s := &site{t: t, dir: dir, trunk: tr, server: server, PullRequests: land.PullRequests{Trunk: tr, Server: server}}
+	var drafts []trunk.Draft
+	for _, id := range tasks {
+		drafts = append(drafts, trunk.Draft{ID: id, Files: []trunk.File{{Path: "docs/spindle/tasks/" + id + "/task.toml", Data: []byte("title = \"T\"\n")}}})
+	}
+	if len(drafts) > 0 {
+		if _, err := tr.Commit(context.Background(), func(trunk.State) (trunk.Change, error) { return trunk.Add("add", drafts...), nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return s
+}
+
+func (s *site) state() trunk.State {
+	s.t.Helper()
+	ctx := context.Background()
+	if err := s.trunk.Fetch(ctx); err != nil {
+		s.t.Fatal(err)
+	}
+	tips, err := s.trunk.Tips(ctx)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	state, err := s.trunk.Read(ctx, tips.Trunk)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return state
+}
+
+// candidate is the candidate of a task whose builder wrote one file.
+func (s *site) candidate(id, content string) land.Candidate {
+	s.t.Helper()
+	state := s.state()
+	wt := filepath.Join(s.t.TempDir(), "wt")
+	testutil.RunGit(s.t, s.dir, "worktree", "add", "-q", "--detach", wt, state.Commit)
+	if err := os.WriteFile(filepath.Join(wt, id+".txt"), []byte(content), 0o644); err != nil {
+		s.t.Fatal(err)
+	}
+	testutil.RunGit(s.t, wt, "add", "-A")
+	testutil.RunGit(s.t, wt, "commit", "-q", "-m", "work")
+	work := testutil.RunGit(s.t, wt, "rev-parse", "HEAD")
+	commit, err := s.trunk.Candidate(context.Background(), state, trunk.Claim{ID: id, Commit: work, Date: time.Now(), Message: id})
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return land.Candidate{ID: id, Commit: commit, Title: "Title of " + id, Body: "Body of " + id}
+}
+
+func (s *site) publish(c land.Candidate) string {
+	s.t.Helper()
+	ref, err := s.Publish(context.Background(), c)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return ref
+}
+
+func (s *site) lookup() map[string]land.Published {
+	s.t.Helper()
+	got, err := s.Lookup(context.Background())
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return got
+}
+
+// states returns the states of all pull requests in one line.
+func (s *site) states() string {
+	s.t.Helper()
+	pulls, err := s.server.Pulls()
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	var out []string
+	for _, p := range pulls {
+		out = append(out, string(p.State))
+	}
+	return strings.Join(out, " ")
+}
+
+func TestPublishAndMerge(t *testing.T) {
+	s := newSite(t, "a", "b")
+	a, b := s.candidate("a", "a\n"), s.candidate("b", "b\n")
+	refA, refB := s.publish(a), s.publish(b)
+	if again := s.publish(a); again != refA || s.states() != "open open" {
+		t.Errorf("published again as %s with %s, want %s", again, s.states(), refA)
+	}
+	pulls, err := s.server.Pulls()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := pulls[0].NewPullRequest; p != (land.NewPullRequest{Branch: "spindle-ready/a", Base: "main", Title: "Title of a", Body: "Body of a"}) {
+		t.Errorf("pull request = %+v", p)
+	}
+	if got := s.lookup(); len(got) != 2 || got["a"] != (land.Published{Commit: a.Commit, Ref: refA}) || got["b"].Ref != refB {
+		t.Errorf("published = %+v", got)
+	}
+
+	// Both land, and the second one was not built again.
+	for _, ref := range []string{refA, refB} {
+		if err := s.server.Merge(ref); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := s.lookup(); len(got) != 0 {
+		t.Errorf("published = %+v, want nothing after the merges", got)
+	}
+	if state := s.state(); len(state.Folders) != 0 || len(state.Closed) != 2 {
+		t.Errorf("trunk = %+v, want two closed tasks", state)
+	}
+}
+
+func TestPublishNewCandidate(t *testing.T) {
+	s := newSite(t, "a")
+	first, second := s.candidate("a", "1\n"), s.candidate("a", "2\n")
+	ref := s.publish(first)
+	if got := s.publish(second); got != ref || s.lookup()["a"].Commit != second.Commit {
+		t.Errorf("published as %s with %+v, want %s in %s", got, s.lookup(), second.Commit, ref)
+	}
+}
+
+// TestPublishAfterInterruption starts from each point at which a first try can
+// have ended.
+func TestPublishAfterInterruption(t *testing.T) {
+	ctx := context.Background()
+	t.Run("only pushed", func(t *testing.T) {
+		s := newSite(t, "a")
+		c := s.candidate("a", "a\n")
+		if err := s.server.SetDown(true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Publish(ctx, c); !errors.Is(err, trunk.ErrNoAnswer) {
+			t.Fatalf("err = %v, want ErrNoAnswer", err)
+		}
+		if err := s.server.SetDown(false); err != nil {
+			t.Fatal(err)
+		}
+		if len(s.lookup()) != 0 {
+			t.Fatal("published without a server")
+		}
+		s.publish(c)
+		if s.states() != "open" {
+			t.Errorf("pull requests = %s, want one", s.states())
+		}
+	})
+	t.Run("the first opening arrives late", func(t *testing.T) {
+		s := newSite(t, "a")
+		s.Server = lateServer{s.server}
+		s.publish(s.candidate("a", "a\n"))
+		if s.states() != "open" {
+			t.Errorf("pull requests = %s, want one", s.states())
+		}
+	})
+}
+
+// lateServer opens a pull request just before the caller does.
+type lateServer struct{ landtest.Server }
+
+func (s lateServer) Open(ctx context.Context, pr land.NewPullRequest) (string, error) {
+	if _, err := s.Server.Open(ctx, pr); err != nil {
+		return "", err
+	}
+	return s.Server.Open(ctx, pr)
+}
+
+// TestForkIsNotOurs checks that a pull request of a stranger, whose branch has
+// the name of ours, is never taken for the candidate.
+func TestForkIsNotOurs(t *testing.T) {
+	s := newSite(t, "a")
+	stranger, err := s.server.OpenFork(land.NewPullRequest{Branch: trunk.CandidateBranch("a"), Base: "main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.lookup(); len(got) != 0 {
+		t.Errorf("published = %+v, want nothing", got)
+	}
+	if ref := s.publish(s.candidate("a", "a\n")); ref == stranger {
+		t.Error("the pull request of a stranger counts as published")
+	}
+	if err := s.Withdraw(context.Background(), "a"); err != nil || s.states() != "open closed" {
+		t.Errorf("pull requests = %s, %v; want only ours closed", s.states(), err)
+	}
+}
+
+func TestWithdraw(t *testing.T) {
+	ctx := context.Background()
+	s := newSite(t, "a", "b")
+	c := s.candidate("a", "a\n")
+	s.publish(c)
+	s.publish(s.candidate("b", "b\n"))
+	for range 2 {
+		if err := s.Withdraw(ctx, "a"); err != nil || s.states() != "closed open" {
+			t.Errorf("pull requests = %s, %v; want only the first closed", s.states(), err)
+		}
+	}
+	// An opening that was on its way cannot succeed any more.
+	if _, err := s.server.Open(ctx, land.NewPullRequest{Branch: trunk.CandidateBranch("a"), Base: "main"}); err == nil {
+		t.Error("a pull request was opened after the withdrawal")
+	}
+	s.publish(c)
+	if s.states() != "closed open open" {
+		t.Errorf("pull requests = %s, want a new one", s.states())
+	}
+	if err := s.server.SetDown(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Withdraw(ctx, "a"); !errors.Is(err, trunk.ErrNoAnswer) {
+		t.Errorf("err = %v, want ErrNoAnswer", err)
+	}
+}
+
+// TestWithdrawBeforeLateOpening has an interrupted Publish whose request reaches
+// the server right after Withdraw looked for pull requests.
+func TestWithdrawBeforeLateOpening(t *testing.T) {
+	ctx := context.Background()
+	s := newSite(t, "a")
+	c := s.candidate("a", "a\n")
+	branch := trunk.CandidateBranch("a")
+	if err := s.trunk.PushBranch(ctx, branch, c.Commit); err != nil {
+		t.Fatal(err)
+	}
+	late := &lateOpening{Server: s.server, pr: land.NewPullRequest{Branch: branch, Base: "main"}}
+	s.Server = late
+	if err := s.Withdraw(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if late.err == nil || s.states() != "" {
+		t.Errorf("the late request gave %v and the pull requests %q, want none", late.err, s.states())
+	}
+}
+
+// lateOpening opens a pull request right after the first look.
+type lateOpening struct {
+	landtest.Server
+	pr  land.NewPullRequest
+	err error
+}
+
+func (s *lateOpening) List(ctx context.Context, branch string) ([]land.PullRequest, error) {
+	open, err := s.Server.List(ctx, branch)
+	_, s.err = s.Server.Open(ctx, s.pr)
+	return open, err
+}
+
+// TestFixByAPerson has a commit that a person pushed to the pull request. It
+// stays, and nobody can merge it by accident after a withdrawal.
+func TestFixByAPerson(t *testing.T) {
+	ctx := context.Background()
+	s := newSite(t, "a")
+	first, second := s.candidate("a", "1\n"), s.candidate("a", "2\n")
+	s.publish(first)
+	branch := trunk.CandidateBranch("a")
+	fix := testutil.RunGit(t, s.server.Repo, "commit-tree", "-p", first.Commit, "-m", "fix", first.Commit+"^{tree}")
+	testutil.RunGit(t, s.server.Repo, "update-ref", "refs/heads/"+branch, fix)
+	if got := s.lookup()["a"].Commit; got != fix {
+		t.Errorf("published = %s, want the fix %s", got, fix)
+	}
+	var taken *trunk.TakenError
+	if _, err := s.Publish(ctx, second); !errors.As(err, &taken) || taken.Commit != fix {
+		t.Errorf("publish: err = %v, want one that names %s", err, fix)
+	}
+	if err := s.Withdraw(ctx, "a"); !errors.As(err, &taken) || s.states() != "closed" {
+		t.Errorf("withdraw: %v with %s, want a closed pull request and the reason", err, s.states())
+	}
+	if got := testutil.RunGit(t, s.server.Repo, "rev-parse", branch); got != fix {
+		t.Errorf("branch = %s, want %s", got, fix)
+	}
+}
+
+// TestMergedWithFixByAPerson has a pull request that was merged together with
+// the commit of a person. Its task is done, so nothing may wait for anybody.
+func TestMergedWithFixByAPerson(t *testing.T) {
+	s := newSite(t, "a")
+	c := s.candidate("a", "1\n")
+	ref := s.publish(c)
+	branch := trunk.CandidateBranch("a")
+	fix := testutil.RunGit(t, s.server.Repo, "commit-tree", "-p", c.Commit, "-m", "fix", c.Commit+"^{tree}")
+	testutil.RunGit(t, s.server.Repo, "update-ref", "refs/heads/"+branch, fix)
+	if err := s.server.Merge(ref); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := s.Withdraw(context.Background(), "a"); err != nil || s.states() != "merged" {
+			t.Errorf("withdraw: %v with %s, want a merged pull request and no error", err, s.states())
+		}
+	}
+	left := testutil.RunGit(t, s.server.Repo, "for-each-ref", "refs/heads/"+branch) + testutil.RunGit(t, s.dir, "for-each-ref", "refs/spindle")
+	if left != "" {
+		t.Errorf("left after the merge: %s", left)
+	}
+}
+
+// TestLookupAsksOnlyForCandidates has other pull requests, which cost nothing.
+func TestLookupAsksOnlyForCandidates(t *testing.T) {
+	s := newSite(t, "a", "b")
+	a := s.candidate("a", "a\n")
+	ref := s.publish(a)
+	testutil.RunGit(t, s.dir, "push", "-q", "origin", a.Commit+":refs/heads/other", a.Commit+":refs/heads/"+trunk.CandidateBranch("b"))
+	if _, err := s.server.Open(context.Background(), land.NewPullRequest{Branch: "other", Base: "main"}); err != nil {
+		t.Fatal(err)
+	}
+	asked := &countingServer{Server: s.server}
+	s.Server = asked
+	if got := s.lookup(); len(got) != 1 || got["a"] != (land.Published{Commit: a.Commit, Ref: ref}) {
+		t.Errorf("published = %+v, want only a", got)
+	}
+	slices.Sort(asked.branches)
+	if want := []string{trunk.CandidateBranch("a"), trunk.CandidateBranch("b")}; !slices.Equal(asked.branches, want) {
+		t.Errorf("asked for %q, want %q", asked.branches, want)
+	}
+}
+
+type countingServer struct {
+	landtest.Server
+	branches []string
+}
+
+func (s *countingServer) List(ctx context.Context, branch string) ([]land.PullRequest, error) {
+	s.branches = append(s.branches, branch)
+	return s.Server.List(ctx, branch)
+}
+
+// TestWithdrawKeepsBranch has a server that lets nobody delete branches.
+func TestWithdrawKeepsBranch(t *testing.T) {
+	s := newSite(t, "a")
+	s.publish(s.candidate("a", "a\n"))
+	testutil.RunGit(t, s.server.Repo, "config", "receive.denyDeletes", "true")
+	var refused *trunk.RefusedError
+	if err := s.Withdraw(context.Background(), "a"); !errors.As(err, &refused) || s.states() != "closed" {
+		t.Errorf("pull requests = %s, %v; want a closed one and the refusal", s.states(), err)
+	}
+}
+
+func TestDescribe(t *testing.T) {
+	got := land.Describe(task.Task{ID: "a", Accept: []task.Accept{
+		{Rule: "Rows survive", Check: "$SPINDLE_CHECKS/rows.sh"},
+		{Rule: "It is fast", Gate: "speed"},
+		{Rule: "Order holds", Question: "Which test\nproves it?"},
+	}}, "abc", task.Report{
+		Summary: "Adds it.\n", Interface: "func A()", NotDone: "None",
+		Evidence: []task.Evidence{{Rule: "Order holds", Proof: "TestOrder\nin a_test"}, {Rule: "Rows survive", Proof: "ran it"}, {Rule: "It is fast", Proof: "1 ms"}},
+	})
+	want := "Task: a\nBuilt from: abc\n\nAdds it.\n\n## Conditions\n\n" +
+		"- Rows survive\n  - Check, not run by spindle: `$SPINDLE_CHECKS/rows.sh`\n  - Evidence of the builder: ran it\n" +
+		"- It is fast\n  - Gate, not run by spindle: `speed`\n  - Evidence of the builder: 1 ms\n" +
+		"- Order holds\n  - Question for the reviewer: Which test\n    proves it?\n  - Evidence of the builder: TestOrder\n    in a_test\n" +
+		"\n## Interface\n\nfunc A()\n\n## Not done\n\nNone\n"
+	if got != want {
+		t.Errorf("text =\n%s\nwant\n%s", got, want)
+	}
+}
