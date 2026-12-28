@@ -26,7 +26,7 @@ import (
 //     still pending, that file's pending base, and the current tree for the
 //     rest (inheritedBase); its commit, promotion check and review package
 //     then see the inherited work as its own;
-//   - the leaf's commit retires the pending entries of its files
+//   - the leaf's commit retires the pending entries of the files it owns
 //     (retirePending), so a later leaf starts from the committed tree.
 
 // releaseOrphans hands the uncommitted work of every item that is not a leaf
@@ -152,21 +152,25 @@ func (p *pass) narrowedFiles(pl *plan.Plan) map[model.TaskID][]string {
 }
 
 // keepNarrowed settles the files a plan edit took from writing leaves: each
-// file of narrowed, and each kept file that another leaf of pl now declares
-// (it leaves Kept). Such a file holds the leaf's work when it changed since
-// the leaf's BaseTree and still differs from HEAD (uncommitted, at tree), or
-// when a writer step of the leaf runs: that step may still write it, and
-// its result is then dropped (the plan changed its task). A file that holds
-// the leaf's work goes to:
+// file of narrowed, and each kept file that another uncommitted leaf of pl
+// now declares (it leaves Kept). Such a file holds the leaf's work when it
+// changed since the leaf's BaseTree and still differs from HEAD
+// (uncommitted, at tree), or when a writer step of the leaf runs: that step
+// may still write it, and its result is then dropped (the plan changed its
+// task). A file that holds the leaf's work goes to:
 //
-//   - the leaf's Kept, when no other leaf of pl declares it; the leaf's
-//     commit then takes it with its declared files;
-//   - PendingBases, mapped to the leaf's BaseTree, when another leaf of pl
-//     declares it and is not writing yet; that leaf inherits it. A leaf
-//     that already writes keeps its own BaseTree, as for orphaned work.
+//   - the leaf's Kept, when no other uncommitted leaf of pl declares it; the
+//     leaf's commit then takes it with its declared files (S11.5). A
+//     committed leaf never writes again, so it cannot take the file;
+//   - PendingBases, mapped to the leaf's BaseTree, when another uncommitted
+//     leaf of pl declares it and is not writing yet; that leaf inherits it. A
+//     leaf that already writes keeps its own BaseTree, as for orphaned work.
 func (p *pass) keepNarrowed(pl *plan.Plan, narrowed map[model.TaskID][]string, tree string, uncommitted []string) error {
 	claimant := func(id model.TaskID, f string) (model.TaskID, bool) {
 		for _, oid := range pl.Leaves() {
+			if o := p.rs.Items[oid]; o != nil && o.Committed {
+				continue
+			}
 			if oid != id && slices.Contains(pl.Tasks[oid].Files, f) {
 				return oid, true
 			}
@@ -363,7 +367,7 @@ func (p *pass) treeEntry(tree, path string) (string, error) {
 	return "", nil
 }
 
-// retirePending ends the pending ownership of files: a leaf declaring them
+// retirePending ends the pending ownership of files: the leaf that owns them
 // has committed.
 func (p *pass) retirePending(files []string) {
 	for _, f := range files {

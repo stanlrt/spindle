@@ -58,8 +58,11 @@ type engineBackend struct {
 	writes, questions, answers, jobs int
 	// queue holds the violations Next found; the next Snapshot returns them.
 	queue []oracle.Violation
-	// matches caches MatchesReview per commit sha.
-	matches map[string]bool
+	// refused holds the undeclared files a replan could not declare; the
+	// next Snapshot returns them.
+	refused []string
+	// matches caches what matchesReview found per commit sha.
+	matches map[string]reviewMatch
 	// mtime is the last modification time the backend gave a file.
 	mtime time.Time
 	// asked holds the human steps Ask was tried for and not yet answered.
@@ -88,10 +91,16 @@ func fuzzPinGitDates(t *testing.T) {
 // newEngineBackend starts a plan-mode run of sc in a fresh repo.
 func newEngineBackend(t *testing.T, sc fuzz.Scenario) *engineBackend {
 	t.Helper()
+	return newEngineBackendWith(t, fuzz.ConfigText, sc)
+}
+
+// newEngineBackendWith is newEngineBackend with another spindle.toml.
+func newEngineBackendWith(t *testing.T, cfg string, sc fuzz.Scenario) *engineBackend {
+	t.Helper()
 	fuzzAskBudget(t)
 	fuzzPinGitDates(t)
 	e := newEnv(t)
-	e.write("spindle.toml", fuzz.ConfigText)
+	e.write("spindle.toml", cfg)
 	planPath := e.write("plan.md", sc.PlanText())
 	e.git("add", "spindle.toml", "plan.md")
 	e.git("commit", "-q", "-m", "fuzz plan")
@@ -122,7 +131,7 @@ func wrapEnv(e *env, sc fuzz.Scenario) *engineBackend {
 		e.t.Fatal(err)
 	}
 	return &engineBackend{e: e, sc: sc, start: e.clock, store: st, repo: repo, planPath: rs.PlanPath,
-		qdir: e.t.TempDir(), last: map[string]string{}, matches: map[string]bool{}, asked: map[string]bool{}}
+		qdir: e.t.TempDir(), last: map[string]string{}, matches: map[string]reviewMatch{}, asked: map[string]bool{}}
 }
 
 // runEngineScript runs one engine-level episode: the scenario and then the
@@ -348,11 +357,14 @@ func (b *engineBackend) finishAgent(ctx context.Context, s model.Step, o fuzz.Ou
 			if it := rs.Items[task]; it != nil {
 				reason = it.Replan
 			}
-			if sc, ok := b.sc.Declare(task, replanFiles(reason)); ok {
+			files := replanFiles(reason)
+			if sc, ok := b.sc.Declare(task, files); ok {
 				if err := b.writeFile(b.planPath, sc.PlanText()); err != nil {
 					return err
 				}
 				b.sc = sc
+			} else {
+				b.refused = append(b.refused, files...)
 			}
 		}
 		return Done(ctx, b.root(), s.ID, o.Status, DoneOpts{}, opts)
@@ -384,6 +396,47 @@ func (b *engineBackend) finishAgent(ctx context.Context, s model.Step, o fuzz.Ou
 		return err
 	}
 	return Done(ctx, b.root(), s.ID, "", DoneOpts{}, opts)
+}
+
+// LateReport writes a pass at the report path the agent of s was given, and
+// runs done for the live step with that report, with no file, and with every
+// other report of the step that lies in the run's reports directory.
+func (b *engineBackend) LateReport(s model.Step) ([]string, error) {
+	if s.Report == "" {
+		return nil, fmt.Errorf("%s has no report path", s.ID)
+	}
+	if err := os.WriteFile(s.Report, []byte("+++\nstatus = \"pass\"\n+++\n\nlate\n"), 0o644); err != nil {
+		return nil, err
+	}
+	rs, err := b.store.Load()
+	if err != nil {
+		return nil, err
+	}
+	rec := rs.Steps[s.ID]
+	if rec == nil {
+		return nil, fmt.Errorf("%s has no live record", s.ID)
+	}
+	files, err := filepath.Glob(filepath.Join(filepath.Dir(s.Report), state.FileName(s.ID, 1)+"*.md"))
+	if err != nil {
+		return nil, err
+	}
+	own := b.store.ReportPath(rec.ID, rec.Attempt)
+	var accepted []string
+	for _, f := range append([]string{""}, files...) {
+		if f == own && f != s.Report {
+			continue
+		}
+		if err := Done(context.Background(), b.root(), s.ID, "", DoneOpts{ReportFile: f}, b.e.opts()); err != nil {
+			continue
+		}
+		how := "with no --file"
+		if f != "" {
+			how = "with --file " + filepath.Base(f)
+		}
+		accepted = append(accepted, "the report of an interrupted agent, "+how+",")
+		break
+	}
+	return accepted, nil
 }
 
 // replanFiles is the file list after "undeclared files: " in a replan
@@ -521,8 +574,12 @@ func (b *engineBackend) Snapshot(done bool) (fuzz.Snapshot, error) {
 	if err != nil {
 		return fuzz.Snapshot{}, err
 	}
-	snap := fuzz.Snapshot{Run: rs, Plan: pl, Cfg: cfg, Extra: b.queue}
-	b.queue = nil
+	hash, err := planHash(rs.PlanPath)
+	if err != nil {
+		return fuzz.Snapshot{}, err
+	}
+	snap := fuzz.Snapshot{Run: rs, Plan: pl, EditHeld: hash != rs.PlanHash, Cfg: cfg, Refused: b.refused, Extra: b.queue}
+	b.queue, b.refused = nil, nil
 
 	enc, err := json.MarshalIndent(rs, "", "  ")
 	if err != nil {
@@ -534,6 +591,11 @@ func (b *engineBackend) Snapshot(done bool) (fuzz.Snapshot, error) {
 	}
 	for _, id := range sortedKeys(rs.Steps) {
 		r := rs.Steps[id]
+		if own := b.store.ReportPath(r.ID, r.Attempt); !state.Archived(id) && r.State == state.StepDone &&
+			r.Kind == model.StepKindAgent && r.Report != "" && r.Report != own {
+			snap.Extra = append(snap.Extra, oracle.Violation{Invariant: oracle.OwnReport, Step: id,
+				Detail: "its result came from " + filepath.Base(r.Report)})
+		}
 		// A human step is asked after the Snapshot of the pass that emits
 		// it, so an empty Question counts only once Ask was tried.
 		if state.Archived(id) || r.State != state.StepRunning || !strings.HasPrefix(id, "human/") {
@@ -623,16 +685,28 @@ func (b *engineBackend) commits(ctx context.Context, rs *state.RunState, pl *pla
 			if err != nil {
 				return nil, err
 			}
-			cs = append(cs, oracle.Commit{Task: task, SHA: sha, MatchesReview: m})
+			cs = append(cs, oracle.Commit{Task: task, SHA: sha, MatchesReview: m.same, Unreviewed: m.unreviewed})
 		}
 	}
 	slices.Reverse(cs)
 	return cs, nil
 }
 
-// matchesReview reports whether commit sha holds the reviewed content of
-// leaf t's files. A leaf with no review record never matches.
-func (b *engineBackend) matchesReview(ctx context.Context, rs *state.RunState, t *plan.Task, sha string) (bool, error) {
+// reviewMatch is how a task commit compares with the task's passing review.
+type reviewMatch struct {
+	// same: the commit holds the content of the reviewed tree, in the files
+	// the leaf declares and in every file the commit takes.
+	same bool
+	// unreviewed lists the files the commit takes that the review package
+	// did not show.
+	unreviewed []string
+}
+
+// matchesReview compares commit sha of leaf t with the leaf's review: its tree
+// and the package its reviewer read. The tree is a snapshot of the whole
+// repository, so equal content does not show that the reviewer saw a file. A
+// leaf with no review record never matches.
+func (b *engineBackend) matchesReview(ctx context.Context, rs *state.RunState, t *plan.Task, sha string) (reviewMatch, error) {
 	if m, ok := b.matches[sha]; ok {
 		return m, nil
 	}
@@ -645,16 +719,40 @@ func (b *engineBackend) matchesReview(ctx context.Context, rs *state.RunState, t
 			}
 		}
 	}
-	m := false
+	out, err := b.repo.Run(ctx, nil, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", sha)
+	if err != nil {
+		return reviewMatch{}, err
+	}
+	taken := strings.FieldsFunc(string(out), func(r rune) bool { return r == 0 })
+	m := reviewMatch{unreviewed: taken}
 	if rv != nil && rv.Tree != "" {
-		same, err := b.repo.DiffQuiet(ctx, rv.Tree, sha, lit(t.Files)...)
-		if err != nil {
-			return false, err
+		if m.same, err = b.repo.DiffQuiet(ctx, rv.Tree, sha, lit(append(slices.Clone(t.Files), taken...))...); err != nil {
+			return reviewMatch{}, err
 		}
-		m = same
+		pkg, err := os.ReadFile(b.store.PackagePath(key, rv.Attempt))
+		if err != nil {
+			return reviewMatch{}, err
+		}
+		shown := packageFiles(string(pkg))
+		m.unreviewed = slices.DeleteFunc(taken, func(f string) bool { return shown[f] })
 	}
 	b.matches[sha] = m
 	return m, nil
+}
+
+// packageFiles is the set of files a review package shows a diff of. The fuzz
+// files have no space in their names.
+func packageFiles(pkg string) map[string]bool {
+	out := map[string]bool{}
+	for _, line := range strings.Split(pkg, "\n") {
+		rest, ok := strings.CutPrefix(line, "diff --git a/")
+		if !ok {
+			continue
+		}
+		from, to, _ := strings.Cut(rest, " b/")
+		out[from], out[to] = true, true
+	}
+	return out
 }
 
 // lost lists the written paths that HEAD lacks or holds with content other

@@ -134,7 +134,7 @@ func TestDriverNarrowedFileNotRewritten(t *testing.T) {
 	fix := model.Step{ID: "task-1.1/fix-1", Kind: model.StepKindAgent, Role: model.RoleFixer, Task: "1.1",
 		Statuses: []model.Status{model.StatusDone}}
 	d := NewDriver(NewSource(nil), Benign)
-	d.log("1.1", []string{"b.txt", "a.txt"})
+	d.Wrote("1.1", "b.txt", "a.txt")
 	if o := d.Outcome(fix, p); !slices.Equal(o.Writes, []string{"b.txt"}) {
 		t.Errorf("writes %v, want [b.txt]", o.Writes)
 	}
@@ -172,26 +172,13 @@ func TestDriverBetween(t *testing.T) {
 	// Amnesia skipped (byte 0), drop rolls 99, Intn(1) picks 1.1.
 	d := NewDriver(NewSource([]byte{0, 99, 0}), EngineAlphabet)
 	d.writes = map[model.TaskID][]string{"1.1": {"a.txt"}}
-	if m := d.Between(p, run, cfg); m.Kind != MutDrop || m.Task != "1.1" || !slices.Equal(m.Features, []string{"drop", "drop-orphan"}) ||
+	if m := d.Between(p, run, cfg); m.Kind != MutDrop || m.Task != "1.1" || !slices.Equal(m.Features, []string{"drop"}) ||
 		!slices.Equal(m.Paths, []string{"a.txt"}) {
 		t.Errorf("drop = %+v", m)
 	}
 	if len(d.Features()) != 0 {
 		t.Errorf("Between noted %v", d.Features())
 	}
-	// c.txt is declared only by 2.1, which is committed: nobody adopts it.
-	d = NewDriver(NewSource([]byte{0, 99, 0}), EngineAlphabet)
-	d.writes = map[model.TaskID][]string{"1.1": {"c.txt"}}
-	if m := d.Between(p, run, cfg); !slices.Equal(m.Features, []string{"drop", "drop-orphan"}) {
-		t.Errorf("drop of a write held only by a committed leaf = %+v", m)
-	}
-	// An uncommitted leaf that declares the write holds it.
-	d = NewDriver(NewSource([]byte{0, 99, 0}), EngineAlphabet)
-	d.writes = map[model.TaskID][]string{"1.1": {"c.txt"}}
-	if m := d.Between(p, &state.RunState{Items: map[model.TaskID]*state.ItemState{}}, cfg); !slices.Equal(m.Features, []string{"drop"}) {
-		t.Errorf("drop of a write held by an open leaf = %+v", m)
-	}
-
 	// Amnesia, drop skipped; narrow rolls 99 and picks 2.1.
 	open := &state.RunState{Items: map[model.TaskID]*state.ItemState{}}
 	// Narrow removes the leaf's last file, so that file is its path.

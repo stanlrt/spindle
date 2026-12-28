@@ -78,6 +78,10 @@ func TestCheckCommitsAndDone(t *testing.T) {
 	if !has(got, DoubleCommit) || !has(got, ReviewedCommit) {
 		t.Errorf("CheckCommits = %v", got)
 	}
+	got = CheckCommits([]Commit{{Task: "1.1", SHA: "a", MatchesReview: true, Unreviewed: []string{"a.txt", "c.txt"}}})
+	if len(got) != 1 || got[0].Invariant != ReviewedCommit || !strings.HasSuffix(got[0].Detail, "did not cover: a.txt, c.txt") {
+		t.Errorf("a commit with unreviewed files: %v", got)
+	}
 	o := obs(graph.Decision{Done: true}, map[model.TaskID]*state.ItemState{"1.1": {Committed: true}})
 	if got := CheckDone(o, []string{"c.txt"}); !has(got, TerminalPhase) || !has(got, LostWork) {
 		t.Errorf("CheckDone = %v", got)
@@ -182,8 +186,8 @@ func TestCheckSortedAndFormat(t *testing.T) {
 	if vs := CheckDone(obs(graph.Decision{Done: true}, map[model.TaskID]*state.ItemState{"1.1": {Committed: true}, "2.1": {Committed: true}}), nil); len(vs) != 0 {
 		t.Errorf("clean CheckDone = %v", vs)
 	}
-	if n := len(Invariants()); n != 19 {
-		t.Errorf("Invariants() has %d ids, want 19", n)
+	if n := len(Invariants()); n != 20 {
+		t.Errorf("Invariants() has %d ids, want 20", n)
 	}
 }
 
@@ -222,11 +226,35 @@ func TestCheckAcceptedFailStopPath(t *testing.T) {
 		o.Run.Steps["gate/lint"] = rec("gate/lint", state.StepDone, model.StatusFail)
 		return o
 	}
+	// ledger keys a finding of final/review in state st: what the review
+	// reported, after the answers so far.
+	ledger := func(st string, o Observation) Observation {
+		o.Run.Findings = append(o.Run.Findings, state.Finding{ID: "f4", Severity: "important", Report: "final/review", State: st})
+		return o
+	}
+	waveAnswer := func(recs ...*state.StepRecord) Observation {
+		return build("gate/lint", append(recs, failed(), answer(graph.ActionWave, false, 3*time.Minute))...)
+	}
 	cases := []struct {
 		name string
 		o    Observation
 		want string // "" means no violation
 	}{
+		// A stop answer accepted the finding; a later answer about a red gate
+		// replaced the live record and granted one more wave.
+		{"accepted in the ledger, later wave answer", ledger(state.FindingAccepted, waveAnswer()), ""},
+		{"accepted in the ledger beside an open one", withOpen("important", "final/review", ledger(state.FindingAccepted, waveAnswer())), GatesAfterReviews},
+		{"fixed in the ledger only, wave answer", ledger(state.FindingFixed, waveAnswer()), GatesAfterReviews},
+		{"accepted in the ledger, stale review", func() Observation {
+			o := ledger(state.FindingAccepted, waveAnswer())
+			o.Stale["final/review"] = true
+			return o
+		}(), GatesAfterReviews},
+		{"accepted in the ledger, later done wave", func() Observation {
+			w := rec("final/fix-1", state.StepDone, model.StatusDone)
+			w.Ended = t0.Add(5 * time.Minute)
+			return ledger(state.FindingAccepted, waveAnswer(w))
+		}(), GatesAfterReviews},
 		{"stop after the review", build("gate/lint", failed(), answer(graph.ActionStop, false, time.Minute)), ""},
 		{"accept with no action", build("finish", failed(), answer("", true, time.Minute)), ""},
 		{"stop with an open minor", withOpen("minor", "final/review", build("gate/lint", failed(), answer(graph.ActionStop, false, time.Minute))), ""},
@@ -268,5 +296,50 @@ func TestCheckAcceptedFailStopPath(t *testing.T) {
 	got := CheckDecision(redGate(build("finish", failed(), answer(graph.ActionStop, false, time.Minute))))
 	if s := fmt.Sprint(got); !strings.Contains(s, "gate/lint is not a current pass") || strings.Contains(s, "final/review") {
 		t.Errorf("red gate after stop: %v", got)
+	}
+}
+
+// TestCheckUnseenEdits: finish is not clean while an accepted failed final
+// review stands for edits that a later, not done wave made.
+func TestCheckUnseenEdits(t *testing.T) {
+	committed := map[model.TaskID]*state.ItemState{"1.1": {Committed: true}, "2.1": {Committed: true}}
+	t0 := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	at := func(id string, st model.Status, min int, tree string) *state.StepRecord {
+		r := rec(id, state.StepDone, st)
+		r.Ended, r.Tree = t0.Add(time.Duration(min)*time.Minute), tree
+		return r
+	}
+	build := func(recs ...*state.StepRecord) Observation {
+		o := obs(ready("finish"), committed, recs...)
+		o.Run.Mode = "plan"
+		o.Run.Findings = []state.Finding{{ID: "f1", Severity: "important", Report: "final/review", State: state.FindingAccepted}}
+		return o
+	}
+	const want = "finish-clean finish: final/review was accepted and has not seen the edits of final/fix-1"
+	for _, c := range []struct {
+		name string
+		o    Observation
+		want string
+	}{
+		{"no later wave", build(at("final/fix-1", model.StatusBlockedContext, 0, "t0"), at("final/review", model.StatusFail, 1, "t1")), ""},
+		{"later wave with edits", build(at("final/review", model.StatusFail, 1, "t1"), at("final/fix-1", model.StatusBlockedContext, 5, "t2")), want},
+		{"the answer came after the wave", build(at("final/review", model.StatusFail, 1, "t1"), at("final/fix-1", model.StatusBlockedContext, 5, "t2"),
+			at(graph.HumanFixWavesStep, model.StatusAnswered, 6, "t2")), ""},
+		{"the answer came before the wave", build(at("final/review", model.StatusFail, 1, "t1"), at(graph.HumanFixWavesStep, model.StatusAnswered, 4, "t1"),
+			at("final/fix-1", model.StatusBlockedContext, 5, "t2")), want},
+		{"later wave without edits", build(at("final/review", model.StatusFail, 1, "t1"), at("final/fix-1", model.StatusBlockedContext, 5, "t1")), ""},
+		{"archived later wave", func() Observation {
+			o := build(at("final/review", model.StatusFail, 1, "t1"))
+			w := at("final/fix-1", "", 5, "t2")
+			w.State = state.StepStale
+			o.Run.Steps["final/fix-1"+state.ArchiveMarker+"1"] = w
+			return o
+		}(), want},
+		{"a passed review is not judged", build(at("final/review", model.StatusPass, 1, "t1"), at("final/fix-1", model.StatusBlockedContext, 5, "t2")), ""},
+	} {
+		got := CheckDecision(c.o)
+		if (c.want == "" && len(got) > 0) || (c.want != "" && (len(got) != 1 || got[0].String() != c.want)) {
+			t.Errorf("%s: got %v, want %q", c.name, got, c.want)
+		}
 	}
 }

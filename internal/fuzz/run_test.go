@@ -2,7 +2,10 @@ package fuzz
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,6 +22,10 @@ type stub struct {
 	i        int
 	advanced time.Duration
 	items    map[model.TaskID]*state.ItemState
+	// late lists the steps whose old agent reported; accepts is what
+	// LateReport says the engine took.
+	late    []model.Step
+	accepts []string
 }
 
 func (s *stub) Next() (graph.Decision, error) {
@@ -30,6 +37,10 @@ func (s *stub) Finish(model.Step, Outcome) error { return nil }
 func (s *stub) Advance(d time.Duration)          { s.advanced += d }
 func (s *stub) Mutate(Mutation) (bool, error)    { return false, nil }
 func (s *stub) Level() string                    { return oracle.LevelGraph }
+func (s *stub) LateReport(old model.Step) ([]string, error) {
+	s.late = append(s.late, old)
+	return s.accepts, nil
+}
 func (s *stub) Snapshot(bool) (Snapshot, error) {
 	p := &plan.Plan{Tasks: map[model.TaskID]*plan.Task{"1.1": {ID: "1.1", Files: []string{"a.txt"}},
 		"2.1": {ID: "2.1", Files: []string{"a.txt"}}}, Order: []model.TaskID{"1.1", "2.1"}}
@@ -88,6 +99,214 @@ func TestRunBudget(t *testing.T) {
 	}
 }
 
+// A script that holds one step back in every pass ends no episode: the
+// passes the harness spends count neither as a stall nor for the budget, and
+// the step comes back after maxHeld of them.
+func TestRunHeldStepIsNoStall(t *testing.T) {
+	hold := slices.Repeat([]byte{'G'}, 1000)
+	b := &rig{stub: stub{ds: []graph.Decision{{Waiting: []string{"x: running"}}}}}
+	d := NewDriver(NewSource(hold), Benign)
+	d.Adopt(model.Step{ID: "x", Kind: model.StepKindFinish})
+	r := Run(b, d, 5)
+	if !slices.Equal(b.finished, []string{"x"}) || r.Passes != maxHeld+5 {
+		t.Fatalf("finished %v after %d passes, violations %v; want x finished and %d passes", b.finished, r.Passes, r.Violations, maxHeld+5)
+	}
+}
+
+// interruptible is a stub whose run holds the given plan-review records.
+type interruptible struct {
+	stub
+	recs []map[string]*state.StepRecord
+}
+
+func (s *interruptible) Snapshot(done bool) (Snapshot, error) {
+	snap, err := s.stub.Snapshot(done)
+	snap.Run.Steps = s.recs[min(s.i-1, len(s.recs)-1)]
+	return snap, err
+}
+
+// A plan review the engine archived while it ran may be ready again while the
+// harness holds the old one (S17.4). A review that is still live, one that
+// ended before it was archived, and any other step may not.
+func TestRunInterruptedPlanReview(t *testing.T) {
+	t0 := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	rec := func(st state.StepState, min int) *state.StepRecord {
+		return &state.StepRecord{State: st, Started: t0.Add(time.Duration(min) * time.Minute)}
+	}
+	for _, c := range []struct {
+		name, id string
+		second   map[string]state.StepState
+		want     string
+	}{
+		{"archived while it ran", "plan-review", map[string]state.StepState{"plan-review@r1": state.StepStale}, ""},
+		{"still live", "plan-review", nil, oracle.DoubleDispatch},
+		{"archived after it ended", "plan-review", map[string]state.StepState{"plan-review@r1": state.StepDone}, oracle.DoubleDispatch},
+		{"another step", "task-1.1/implement", map[string]state.StepState{"task-1.1/implement@r1": state.StepStale}, oracle.DoubleDispatch},
+	} {
+		s := model.Step{ID: c.id, Kind: model.StepKindAgent}
+		again := map[string]*state.StepRecord{c.id: rec(state.StepRunning, 5)}
+		for k, st := range c.second {
+			again[k] = rec(st, 1)
+		}
+		b := &interruptible{stub: stub{ds: []graph.Decision{ready(s), ready(s), {Done: true}}},
+			recs: []map[string]*state.StepRecord{{c.id: rec(state.StepRunning, 1)}, again}}
+		// The script holds the step back, so the harness still holds it.
+		r := Run(b, NewDriver(NewSource(slices.Repeat([]byte{'G'}, 100)), Benign), 10)
+		if got := first(r); got != c.want {
+			t.Errorf("%s: violations %v, want %q", c.name, r.Violations, c.want)
+		}
+	}
+}
+
+// The agent of an interrupted plan review is not the agent of the new one: it
+// reports once on its own report path, the harness holds the new step, and
+// a report the engine takes from it is a violation.
+func TestRunInterruptedReviewReportsLate(t *testing.T) {
+	t0 := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	step := func(report string) model.Step {
+		return model.Step{ID: "plan-review", Kind: model.StepKindAgent, Report: report}
+	}
+	rec := func(st state.StepState, min int) *state.StepRecord {
+		return &state.StepRecord{State: st, Started: t0.Add(time.Duration(min) * time.Minute)}
+	}
+	for _, accepts := range [][]string{nil, {"the old report"}} {
+		b := &interruptible{stub: stub{ds: []graph.Decision{ready(step("old")), ready(step("new")), {Waiting: []string{"x"}}}, accepts: accepts},
+			recs: []map[string]*state.StepRecord{{"plan-review": rec(state.StepRunning, 1)},
+				{"plan-review": rec(state.StepRunning, 5), "plan-review@r1": rec(state.StepStale, 1)}}}
+		d := NewDriver(NewSource(slices.Repeat([]byte{'G'}, 100)), Benign)
+		r := Run(b, d, 1)
+		if len(b.late) != 1 || b.late[0].Report != "old" {
+			t.Fatalf("late reports %v, want one of the old agent", b.late)
+		}
+		if accepted := first(r) == oracle.OwnReport; accepted != (accepts != nil) {
+			t.Errorf("accepts %v: violations %v", accepts, r.Violations)
+		}
+	}
+}
+
+// noteOrphans labels a pending path only when a plan edit left it with no leaf
+// to commit it, and never when the engine should have placed it. It decides at
+// that edit: what a leaf commits later excuses nothing.
+func TestNoteOrphans(t *testing.T) {
+	type files = map[model.TaskID][]string
+	type items = map[model.TaskID]*state.ItemState
+	snap := func(f files, it items) Snapshot {
+		p := &plan.Plan{Tasks: map[model.TaskID]*plan.Task{}}
+		for _, id := range []model.TaskID{"1.1", "2.1", "3.1"} {
+			if fs, ok := f[id]; ok {
+				p.Tasks[id] = &plan.Task{ID: id, Files: fs}
+				p.Order = append(p.Order, id)
+			}
+		}
+		return Snapshot{Plan: p, Run: &state.RunState{Items: it, PendingBases: map[string]string{"a.txt": "t"}}}
+	}
+	held := func(s Snapshot) Snapshot { s.EditHeld = true; return s }
+	retired := func(s Snapshot) Snapshot { s.Run.PendingBases = nil; return s }
+	both := files{"1.1": {"b.txt"}, "2.1": {"a.txt", "b.txt"}}
+	owned := snap(both, nil)
+	first := snap(files{"1.1": {"b.txt", "a.txt"}}, nil)
+	narrowed := files{"1.1": {"b.txt"}, "2.1": {"b.txt"}}
+	one := files{"1.1": {"b.txt"}}
+	committed := func(id model.TaskID) items { return items{id: {Committed: true}} }
+	for _, c := range []struct {
+		name string
+		// drop notes a.txt as a dropped leaf's file, writer wrote it last,
+		// running holds a writer step briefed with it, started had its
+		// implement step ready.
+		drop                     bool
+		writer, running, started model.TaskID
+		snaps                    []Snapshot
+		want, undeclared, handed bool
+	}{
+		{name: "an uncommitted leaf declares it", drop: true, snaps: []Snapshot{owned}},
+		{name: "its leaf was narrowed", drop: true, snaps: []Snapshot{owned, snap(narrowed, nil)}, want: true},
+		{name: "its leaf was dropped", drop: true, snaps: []Snapshot{owned, snap(one, nil)}, want: true},
+		{name: "narrowed twice, the writer committed before", writer: "1.1",
+			snaps: []Snapshot{first, owned, snap(both, committed("1.1")), snap(narrowed, committed("1.1"))}, want: true},
+		{name: "narrowed twice, the writer committed in the same pass", writer: "1.1",
+			snaps: []Snapshot{first, owned, snap(narrowed, committed("1.1"))}, handed: true},
+		{name: "narrowed twice, the writer is still open", writer: "1.1", snaps: []Snapshot{first, owned, snap(narrowed, nil)}, handed: true},
+		{name: "the open writer commits later without it", writer: "1.1",
+			snaps: []Snapshot{first, owned, snap(narrowed, nil), snap(narrowed, committed("1.1"))}, handed: true},
+		{name: "handed on, and its new leaf had started", writer: "1.1", started: "2.1",
+			snaps: []Snapshot{first, owned, snap(narrowed, nil)}},
+		{name: "the open writer still owned it", writer: "1.1", snaps: []Snapshot{first, snap(one, nil)}},
+		{name: "the open writer loses it and commits later", writer: "1.1",
+			snaps: []Snapshot{first, snap(one, nil), snap(one, committed("1.1"))}},
+		{name: "the open writer loses it and is dropped later", writer: "1.1",
+			snaps: []Snapshot{first, snap(one, nil), snap(files{"2.1": {"b.txt"}}, nil)}, want: true},
+		{name: "the writer committed while the edit was held", writer: "1.1",
+			snaps: []Snapshot{first, owned, held(snap(narrowed, nil)), held(snap(narrowed, committed("1.1"))), snap(narrowed, committed("1.1"))}, want: true},
+		{name: "its leaf was dropped while the writer runs", drop: true, running: "1.1",
+			snaps: []Snapshot{first, owned, snap(one, nil), snap(one, committed("1.1"))}, handed: true},
+		{name: "an open leaf wrote it last and never declared it", drop: true, writer: "1.1",
+			snaps: []Snapshot{owned, snap(one, nil), snap(one, committed("1.1"))}, undeclared: true},
+		{name: "a dropped leaf wrote it last", drop: true, writer: "2.1", snaps: []Snapshot{owned, snap(one, nil)}, want: true},
+		{name: "a dropped leaf had started on it", drop: true, writer: "1.1", started: "2.1", snaps: []Snapshot{first, owned, snap(one, nil)}, want: true},
+		{name: "its leaf committed without it", drop: true, snaps: []Snapshot{owned, snap(both, committed("2.1"))}},
+		{name: "its leaf committed without it and was narrowed", drop: true,
+			snaps: []Snapshot{owned, snap(both, committed("2.1")), snap(narrowed, committed("2.1"))}},
+		{name: "handed to a committed leaf", snaps: []Snapshot{snap(both, committed("2.1"))}},
+		{name: "dropped while a committed leaf declares it", drop: true, snaps: []Snapshot{snap(both, committed("2.1"))}, want: true},
+		{name: "a leaf keeps it", drop: true, snaps: []Snapshot{snap(one, items{"1.1": {Kept: []string{"a.txt"}}})}},
+		{name: "an orphan that a leaf owns again", drop: true, snaps: []Snapshot{owned, snap(one, nil), owned}},
+		{name: "an orphan that is pending no more", drop: true, snaps: []Snapshot{owned, snap(one, nil), retired(snap(one, nil))}},
+	} {
+		d := NewDriver(NewSource(nil), Benign)
+		e := newEpisode(nil, d)
+		if c.drop {
+			d.NotePaths(FeatDrop, "a.txt")
+		}
+		if c.writer != "" {
+			d.Wrote(c.writer, "a.txt")
+		}
+		if c.running != "" {
+			id := "task-" + string(c.running) + "/implement"
+			d.Adopt(model.Step{ID: id, Kind: model.StepKindAgent, Task: c.running})
+			e.briefed[id] = []string{"a.txt"}
+		}
+		d.dispatched[c.started] = true
+		for _, s := range c.snaps {
+			e.noteOrphans(s)
+		}
+		if got := slices.Contains(d.FeaturePaths()[FeatDropOrphan], "a.txt"); got != c.want {
+			t.Errorf("%s: orphan %v, want %v", c.name, got, c.want)
+		}
+		if got := slices.Contains(d.FeaturePaths()[FeatUndeclaredOrphan], "a.txt"); got != c.undeclared {
+			t.Errorf("%s: undeclared orphan %v, want %v", c.name, got, c.undeclared)
+		}
+		if got := slices.Contains(d.FeaturePaths()[FeatHandedOrphan], "a.txt"); got != c.handed {
+			t.Errorf("%s: handed orphan %v, want %v", c.name, got, c.handed)
+		}
+	}
+}
+
+func TestReadSeeds(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "seeds.txt")
+	for _, c := range []struct {
+		src  string
+		want [][]int
+	}{
+		{"# head\n3 1\n\n2 # tail\n", [][]int{{3, 1, 2}}},
+		{"# head\n# more\n\n# one\n3\n1\n\n # two\n2\n", [][]int{{3, 1}, {2}}},
+		{"# only a comment\n", nil},
+		{"1 x\n", nil},
+		{"1 0\n", nil},
+		{"4 5\n4\n", nil},
+	} {
+		if err := os.WriteFile(p, []byte(c.src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		got, err := ReadSeeds(p)
+		if !slices.EqualFunc(got, c.want, slices.Equal) || (err == nil) != (c.want != nil) {
+			t.Errorf("ReadSeeds(%q) = %v, %v; want %v", c.src, got, err, c.want)
+		}
+	}
+	if _, err := ReadSeeds(p + ".missing"); err == nil {
+		t.Error("a missing list must be an error")
+	}
+}
+
 func TestRunFilterAndSeeds(t *testing.T) {
 	k, err := oracle.ParseKnownFailing("k1 | stuck | drop | * | - | ref\n")
 	if err != nil {
@@ -128,6 +347,59 @@ func TestRunFilterAndSeeds(t *testing.T) {
 	})
 	if want := []string{t.Name() + "/seed=1000", t.Name() + "/seed=1001"}; !slices.Equal(names, want) {
 		t.Errorf("subtests %v, want %v", names, want)
+	}
+}
+
+// Every run says how many seeds passed only through the known-failing list, in
+// a file too, since a passing go test prints no log.
+func TestSeedsReportWhatTheyExcuse(t *testing.T) {
+	k, err := oracle.ParseKnownFailing("k1 | stuck | drop | * | - | ref\nk2 | file-mutex | - | * | - | ref\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "out")
+	t.Setenv("SPINDLE_FUZZ_OUT", dir)
+	stuck := oracle.Violation{Invariant: oracle.Stuck, Step: "human/stuck", Detail: "x"}
+	n := 0
+	Seeds(t, 4, 0, k, func(*testing.T, []byte) Result {
+		n++
+		r := Result{Features: []string{"drop"}}
+		if n > 1 {
+			r.Violations = []oracle.Violation{stuck, {Invariant: oracle.Stuck, Step: "human/stuck", Detail: "y"}}
+		}
+		if n == 4 {
+			r.Violations = append(r.Violations, oracle.Violation{Invariant: oracle.FileMutex})
+		}
+		return r
+	})
+	got, err := os.ReadFile(filepath.Join(dir, t.Name()+"-known.txt"))
+	want := t.Name() + ": 4 seeds, 3 (75.0%) met a known failure: k1 3 (75.0%), k2 1 (25.0%)\n"
+	if err != nil || string(got) != want {
+		t.Errorf("report %q, %v; want %q", got, err, want)
+	}
+	if got, want := newTally().String(), "0 seeds, 0 (0.0%) met a known failure"; got != want {
+		t.Errorf("empty tally %q, want %q", got, want)
+	}
+}
+
+func TestTallyLimit(t *testing.T) {
+	c := func(seeds, known int) *tally { return &tally{seeds: seeds, known: map[string]int{"W1-a": known}} }
+	for _, tc := range []struct {
+		name  string
+		c     *tally
+		limit string
+		want  string
+	}{
+		{"at the limit", c(200, 70), "35", ""},
+		{"over the limit", c(200, 71), "35", "W1-a excused 71 of 200 seeds"},
+		{"too few seeds to judge", c(199, 199), "35", ""},
+		{"no number", c(0, 0), "x", "not a percentage"},
+		{"no percentage", c(0, 0), "101", "not a percentage"},
+	} {
+		err := tc.c.overLimit(tc.limit)
+		if (err == nil) != (tc.want == "") || (err != nil && !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("%s: %v, want %q", tc.name, err, tc.want)
+		}
 	}
 }
 
@@ -275,11 +547,44 @@ func (a *accepting) Mutate(Mutation) (bool, error) { return true, nil }
 func TestRunNotesMutationPaths(t *testing.T) {
 	// Pass 2 draws a drop (99) of leaf 1.1 (0), which wrote a.txt.
 	d := NewDriver(NewSource([]byte{99, 0}), Alphabet{Drop: true})
-	d.log("1.1", []string{"a.txt"})
+	d.Wrote("1.1", "a.txt")
 	b := &accepting{stub{ds: []graph.Decision{{Waiting: []string{"x: running"}}, {Done: true}}, items: map[model.TaskID]*state.ItemState{}}}
 	r := Run(b, d, 10)
 	if !slices.Equal(r.Features, []string{FeatDrop}) || !slices.Equal(r.FeaturePaths[FeatDrop], []string{"a.txt"}) {
 		t.Fatalf("features %v, paths %v", r.Features, r.FeaturePaths)
+	}
+}
+
+// An endless run names the replans it repeats only when the plan consultant
+// asked for each step that is ready.
+func TestRunNamesConsultantReplanLoop(t *testing.T) {
+	replan := func(id, reason string) model.Step {
+		return model.Step{ID: id, Kind: model.StepKindAgent, Role: model.RoleController, Reason: reason,
+			Statuses: []model.Status{model.StatusReplanned}}
+	}
+	a := replan("task-1.1/replan", "consultant")
+	for _, c := range []struct {
+		name string
+		last graph.Decision
+		want bool
+	}{
+		{"consultant", ready(a), true},
+		{"consultant, then a pass that only waits", graph.Decision{Waiting: []string{"task-1.1/replan: running"}}, true},
+		{"consultant beside the review it interrupts", ready(a, model.Step{ID: "plan-review", Kind: model.StepKindAgent}), true},
+		{"another reason", ready(replan("task-1.1/replan", "undeclared files: x")), false},
+		{"another step too", ready(a, model.Step{ID: "final/review", Kind: model.StepKindAgent}), false},
+		{"another replan too", ready(a, replan("task-2.1/replan", "undeclared files: x")), false},
+	} {
+		r := Run(&rig{stub: stub{ds: []graph.Decision{ready(a), c.last}}}, NewDriver(NewSource(nil), Benign), 5)
+		if first(r) != oracle.Termination {
+			t.Fatalf("%s: violations %v, want termination", c.name, r.Violations)
+		}
+		if got := strings.HasSuffix(r.Violations[0].Detail, "; "+oracle.ReplanMarker+a.ID); got != c.want {
+			t.Errorf("%s: detail %q", c.name, r.Violations[0].Detail)
+		}
+		if !slices.Equal(r.FeaturePaths[FeatConsultantReplan], []string{a.ID}) {
+			t.Errorf("%s: noted %v, want %s", c.name, r.FeaturePaths, a.ID)
+		}
 	}
 }
 

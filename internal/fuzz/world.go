@@ -982,7 +982,7 @@ func (w *World) chased(target string, status model.Status) {
 	case model.StatusStopped:
 		w.archive(target)
 	case model.StatusAnswered:
-		t.Deadline = w.now.Add(time.Duration(w.cfg.Deadlines.AgentMinutes) * time.Minute)
+		t.Deadline = graph.ChaseDeadline(w.cfg, w.now)
 	case model.StatusDone, model.StatusDoneWithConcerns, model.StatusBlockedContext,
 		model.StatusBlockedReasoning, model.StatusBlockedDesign, model.StatusNeedsContext,
 		model.StatusPass, model.StatusPassMinor, model.StatusFail, model.StatusFixed,
@@ -1038,6 +1038,10 @@ func (w *World) Ask(s model.Step) error {
 		Started: w.stamp(), Question: q, Attempt: 1}
 	return nil
 }
+
+// LateReport does nothing: no plan edit reaches the World, so it interrupts no
+// step.
+func (w *World) LateReport(model.Step) ([]string, error) { return nil, nil }
 
 // Mutate applies amnesia (the harness forgets; the world keeps its records)
 // and advance. The engine-level kinds are not applied.

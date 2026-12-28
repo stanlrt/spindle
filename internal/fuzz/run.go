@@ -3,6 +3,7 @@ package fuzz
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,13 +24,18 @@ import (
 type Snapshot struct {
 	Run  *state.RunState
 	Plan *plan.Plan
-	Cfg  *config.Config
+	// EditHeld reports that Plan has an edit the engine has not adopted yet.
+	EditHeld bool
+	Cfg      *config.Config
 	// Stale maps a step id to whether its record is stale.
 	Stale map[string]bool
 	// Commits lists every task commit of the run.
 	Commits []oracle.Commit
 	// Lost lists, at done, the paths whose last written content is not in HEAD.
 	Lost []string
+	// Refused lists the undeclared files that replans since the last
+	// Snapshot could not declare for their task.
+	Refused []string
 	// Extra holds the violations the backend found itself.
 	Extra []oracle.Violation
 }
@@ -42,6 +48,11 @@ type Backend interface {
 	Ask(s model.Step) error
 	// Finish reports outcome o for step s.
 	Finish(s model.Step, o Outcome) error
+	// LateReport lets the agent of s report after the engine interrupted s
+	// and issued it again: it writes the report of that agent and offers it,
+	// and every older report of the step, as the result of the new step. It
+	// returns what the engine accepted; a refusal is right.
+	LateReport(s model.Step) (accepted []string, err error)
 	// Advance moves the clock by d.
 	Advance(d time.Duration)
 	// Mutate applies m and reports whether it did.
@@ -102,6 +113,12 @@ const (
 	maxHumans = 9
 	// holdBack is the chance in 100 that an in-flight step waits a pass.
 	holdBack = 30
+	// maxHeld is how many passes in a row the harness may hold one step
+	// back, so an episode stays bounded. A random script almost never
+	// reaches it.
+	maxHeld = 10
+	// consultantReason is the reason of a replan the plan consultant asked for.
+	consultantReason = "consultant"
 	// stuckStep is the step a stuck run ends at.
 	stuckStep = "human/stuck"
 )
@@ -112,12 +129,24 @@ const ScriptLen = 512
 // The features the driver and the loop note. A known-failing entry names
 // them, so a typo would silently stop it matching.
 const (
-	FeatAmnesia    = "amnesia"
-	FeatDrop       = "drop"
+	FeatAmnesia = "amnesia"
+	FeatDrop    = "drop"
+	// FeatDropOrphan is noted when a plan edit leaves a changed path that no
+	// leaf can commit: a drop, or a narrow of the leaf that waited for it.
+	// Only noteOrphans notes it.
 	FeatDropOrphan = "drop-orphan"
-	FeatNarrow     = "narrow"
-	FeatGitFault   = "git-fault"
-	FeatUndeclared = "undeclared"
+	// FeatUndeclaredOrphan is noted instead when an open leaf that never
+	// declared the path wrote it last: the engine took the write for the work
+	// of the leaf that lost the path.
+	FeatUndeclaredOrphan = "undeclared-orphan"
+	// FeatHandedOrphan is noted instead when the path waited for a leaf that
+	// had not started, and an open leaf wrote it before a plan edit gave it
+	// away: the work never goes back to that leaf, whose review may not have
+	// covered it.
+	FeatHandedOrphan = "handed-orphan"
+	FeatNarrow       = "narrow"
+	FeatGitFault     = "git-fault"
+	FeatUndeclared   = "undeclared"
 	// FeatUndeclaredFix is noted with FeatUndeclared when the undeclared
 	// file is a task fixer's.
 	FeatUndeclaredFix = "undeclared-fix"
@@ -136,6 +165,12 @@ const (
 	// chase is still out, so the chase reports on a step that already
 	// finished.
 	FeatResultUnderChase = "result-under-chase"
+	// FeatUndeclaredRefused is noted when a replan for undeclared files
+	// cannot declare them, for example because another leaf declares one.
+	FeatUndeclaredRefused = "undeclared-refused"
+	// FeatConsultantReplan is noted, with the step as its path, when a replan
+	// the plan consultant asked for finishes: the harness keeps the plan.
+	FeatConsultantReplan = "consultant-replan"
 )
 
 // episode is the loop state of one Run.
@@ -145,13 +180,38 @@ type episode struct {
 	r      Result
 	seen   map[string]bool
 	humans int
+	// begun maps an adopted step to the start time of its record.
+	begun map[string]time.Time
+	// held counts the passes in a row each in-flight step was held back.
+	held map[string]int
+	// owners maps a pending path to the uncommitted leaves that declared or
+	// kept it when a pass last saw one (noteOrphans).
+	owners map[string][]model.TaskID
+	// verdicts maps a pending path that lost its last owner to what
+	// noteOrphans decided about it then.
+	verdicts map[string]verdict
+	// owned holds the paths each leaf ever declared or kept.
+	owned map[model.TaskID]map[string]bool
+	// committed holds what the pass before saw committed (noteCommitted).
+	committed map[model.TaskID]bool
+	// briefed maps an adopted writer step to the files its task declared when
+	// it was ready.
+	briefed map[string][]string
+}
+
+func newEpisode(b Backend, d *Driver) *episode {
+	return &episode{b: b, d: d, seen: map[string]bool{}, begun: map[string]time.Time{}, held: map[string]int{},
+		owners: map[string][]model.TaskID{}, verdicts: map[string]verdict{}, owned: map[model.TaskID]map[string]bool{},
+		committed: map[model.TaskID]bool{}, briefed: map[string][]string{}}
 }
 
 // Run drives b with d until the run is done, stuck, waits on too many
 // humans, fails, or spends its budget of maxPasses passes. It checks the
-// invariants after every pass.
+// invariants after every pass. A pass in which the harness only held steps
+// back counts neither for the budget nor as a stall: the engine can do
+// nothing but wait for them.
 func Run(b Backend, d *Driver, maxPasses int) Result {
-	e := &episode{b: b, d: d, seen: map[string]bool{}}
+	e := newEpisode(b, d)
 	e.r.Level = b.Level()
 	e.r.End = e.loop(maxPasses)
 	e.r.Features = d.Features()
@@ -162,10 +222,14 @@ func Run(b Backend, d *Driver, maxPasses int) Result {
 // loop runs the passes and returns how the episode ended.
 func (e *episode) loop(maxPasses int) End {
 	var last Snapshot
+	// lastDec is the last decision with a ready step: the last pass of the
+	// budget may only finish a step an earlier pass made ready.
+	var lastDec graph.Decision
 	var prevKey string
-	streak := 0
-	for pass := 1; pass <= maxPasses; pass++ {
+	streak, counted := 0, 0
+	for pass := 1; counted < maxPasses; pass++ {
 		e.r.Passes = pass
+		counted++
 		// last is empty until a pass returns a snapshot (pass 1 may drop).
 		if pass >= 2 && last.Plan != nil && last.Run != nil {
 			if m := e.d.Between(last.Plan, last.Run, last.Cfg); m.Kind != "" {
@@ -203,6 +267,13 @@ func (e *episode) loop(maxPasses int) End {
 			return e.fail(oracle.RunStep, "snapshot", err)
 		}
 		last = snap
+		if len(dec.Ready) > 0 {
+			lastDec = dec
+		}
+		if len(snap.Refused) > 0 {
+			e.d.NotePaths(FeatUndeclaredRefused, snap.Refused...)
+		}
+		e.noteOrphans(snap)
 		obs := oracle.Observation{Decision: dec, Run: snap.Run, Plan: snap.Plan, Cfg: snap.Cfg, Stale: snap.Stale}
 		e.add(oracle.CheckDecision(obs)...)
 		e.add(oracle.CheckCommits(snap.Commits)...)
@@ -226,7 +297,7 @@ func (e *episode) loop(maxPasses int) End {
 		if end, over := e.dispatch(dec, snap); over {
 			return end
 		}
-		finished, end, over := e.finishInflight(snap)
+		finished, heldBack, end, over := e.finishInflight(snap)
 		if over {
 			return end
 		}
@@ -239,6 +310,8 @@ func (e *episode) loop(maxPasses int) End {
 		switch {
 		case finished:
 			streak = 0
+		case heldBack:
+			counted--
 		case key == prevKey:
 			streak++
 		default:
@@ -246,14 +319,35 @@ func (e *episode) loop(maxPasses int) End {
 		}
 		prevKey = key
 		if streak >= stallPasses {
-			e.add(oracle.Violation{Invariant: oracle.Termination, Step: oracle.RunStep,
-				Detail: fmt.Sprintf("no progress in %d passes; last trace %q", stallPasses, e.lastTrace())})
+			e.addTermination(fmt.Sprintf("no progress in %d passes", stallPasses), dec)
 			return EndBudget
 		}
 	}
-	e.add(oracle.Violation{Invariant: oracle.Termination, Step: oracle.RunStep,
-		Detail: fmt.Sprintf("pass cap %d reached; last trace %q", maxPasses, e.lastTrace())})
+	e.addTermination(fmt.Sprintf("pass cap %d reached", maxPasses), lastDec)
 	return EndBudget
+}
+
+// addTermination adds a termination violation: why, the last trace and, when
+// every ready step of decision last is a replan the plan consultant asked
+// for, those steps after oracle.ReplanMarker. A plan review beside them is part
+// of the same loop: each replan interrupts it, and the review resumes when the
+// plan is kept (S17.4). A known-failing entry matches only the steps listed
+// there, so no other endless loop passes as this one.
+func (e *episode) addTermination(why string, last graph.Decision) {
+	detail := fmt.Sprintf("%s; last trace %q", why, e.lastTrace())
+	var replans []string
+	other := false
+	for _, a := range last.Ready {
+		if _, replan := graph.TaskReplanID(a.Step.ID); replan && a.Step.Reason == consultantReason {
+			replans = append(replans, a.Step.ID)
+		} else if a.Step.ID != graph.PlanReviewStep {
+			other = true
+		}
+	}
+	if len(replans) > 0 && !other {
+		detail += "; " + oracle.ReplanMarker + strings.Join(sortedCopy(replans), ", ")
+	}
+	e.add(oracle.Violation{Invariant: oracle.Termination, Step: oracle.RunStep, Detail: detail})
 }
 
 // dispatch takes the ready steps of dec in order. It first checks
@@ -265,7 +359,7 @@ func (e *episode) dispatch(dec graph.Decision, snap Snapshot) (End, bool) {
 		s := a.Step
 		switch s.Kind {
 		case model.StepKindAgent, model.StepKindHuman, model.StepKindControl, model.StepKindFinish:
-			if e.d.started[s.ID] {
+			if e.d.started[s.ID] && !e.interrupted(s.ID, snap.Run) {
 				e.add(oracle.Violation{Invariant: oracle.DoubleDispatch, Step: s.ID, Detail: "ready while already started"})
 			}
 		case model.StepKindAuto, model.StepKindCommand:
@@ -306,9 +400,217 @@ func (e *episode) dispatch(dec graph.Decision, snap Snapshot) (End, bool) {
 				return e.fail(s.ID, "ask", err), true
 			}
 		}
+		if e.holds(s.ID) && e.interrupted(s.ID, snap.Run) {
+			if err := e.replace(s); err != nil {
+				return e.fail(s.ID, "late report", err), true
+			}
+		}
 		e.d.Adopt(s)
+		if snap.Plan != nil && snap.Plan.Tasks[s.Task] != nil {
+			e.briefed[s.ID] = slices.Clone(snap.Plan.Tasks[s.Task].Files)
+		}
+		if snap.Run != nil && snap.Run.Steps[s.ID] != nil {
+			e.begun[s.ID] = snap.Run.Steps[s.ID].Started
+		}
 	}
 	return "", false
+}
+
+// replace puts step s in the place of the interrupted one the harness holds.
+// The old agent is a separate one: it still ends its review of the old plan
+// and reports, before the agent of s does. The engine must take nothing of it
+// as the result of s (core spec 3.6 rule 4). No draw decides when the old
+// agent reports, so the rest of a script means the same with and without it.
+func (e *episode) replace(s model.Step) error {
+	i := slices.IndexFunc(e.d.inflight, func(o model.Step) bool { return o.ID == s.ID })
+	old := e.d.inflight[i]
+	e.d.inflight[i] = s
+	accepted, err := e.b.LateReport(old)
+	for _, what := range accepted {
+		e.add(oracle.Violation{Invariant: oracle.OwnReport, Step: s.ID, Detail: "took " + what + " as its result"})
+	}
+	return err
+}
+
+// interrupted reports that id is the plan review and that the engine
+// archived the record the harness holds while it ran: a replan interrupts a
+// running plan review and the review is issued again as a new record (S17.4,
+// the reviewing row of edit-step-started). No other step may be ready while
+// the harness holds it.
+func (e *episode) interrupted(id string, run *state.RunState) bool {
+	begun, ok := e.begun[id]
+	if id != graph.PlanReviewStep || !ok || run == nil {
+		return false
+	}
+	for k, r := range run.Steps {
+		if state.Archived(k) && state.Unarchived(k) == id && r.State == state.StepStale && r.Started.Equal(begun) {
+			return true
+		}
+	}
+	return false
+}
+
+// verdict is what noteOrphans decided about a path with no owner: the leaves
+// that should have taken it, and the feature that labels it when there is none.
+type verdict struct {
+	holders []model.TaskID
+	feature string
+}
+
+// noteOrphans labels each pending path that plan edits left with no leaf to
+// commit it, whatever their order. It decides once, at the first pass that
+// sees the path with no uncommitted leaf that declares or keeps it: a path
+// that some leaf should have taken then (judgeOrphan) gets no
+// label, also when that leaf commits later without it. Only a further plan
+// edit that drops every such leaf makes the path an orphan after all. A path
+// that a leaf owns again, or that is no longer pending, loses its label and
+// its history. An edit the engine still holds decides nothing: it adopts the
+// edit in a later pass.
+func (e *episode) noteOrphans(snap Snapshot) {
+	if snap.Run == nil || snap.Plan == nil {
+		return
+	}
+	defer e.noteCommitted(snap.Run)
+	e.noteOwned(snap)
+	if snap.EditHeld {
+		return
+	}
+	forget := func(p string) {
+		if v, ok := e.verdicts[p]; ok {
+			e.d.dropPath(v.feature, p)
+			delete(e.verdicts, p)
+		}
+	}
+	pending := func(p string) bool { _, ok := snap.Run.PendingBases[p]; return ok }
+	for p := range e.verdicts {
+		if !pending(p) {
+			forget(p)
+		}
+	}
+	maps.DeleteFunc(e.owners, func(p string, _ []model.TaskID) bool { return !pending(p) })
+	for p := range snap.Run.PendingBases {
+		var owners []model.TaskID
+		for _, id := range snap.Plan.Leaves() {
+			if it := snap.Run.Items[id]; (it == nil || !it.Committed) && owns(snap, id, p) {
+				owners = append(owners, id)
+			}
+		}
+		if len(owners) > 0 {
+			e.owners[p] = owners
+			forget(p)
+			continue
+		}
+		v, decided := e.verdicts[p]
+		if !decided {
+			v = e.judgeOrphan(p, snap)
+		}
+		v.holders = slices.DeleteFunc(slices.Clone(v.holders), func(id model.TaskID) bool {
+			return !slices.Contains(snap.Plan.Leaves(), id)
+		})
+		e.verdicts[p] = v
+		if len(v.holders) == 0 {
+			e.d.NotePaths(v.feature, p)
+		}
+	}
+}
+
+// owns reports that leaf id declares path p or keeps it (S11.5).
+func owns(snap Snapshot, id model.TaskID, p string) bool {
+	it := snap.Run.Items[id]
+	return slices.Contains(snap.Plan.Tasks[id].Files, p) || (it != nil && slices.Contains(it.Kept, p))
+}
+
+// noteOwned adds what each leaf declares and keeps now to what it ever owned.
+func (e *episode) noteOwned(snap Snapshot) {
+	for _, id := range snap.Plan.Leaves() {
+		if e.owned[id] == nil {
+			e.owned[id] = map[string]bool{}
+		}
+		for _, f := range snap.Plan.Tasks[id].Files {
+			e.owned[id][f] = true
+		}
+		if it := snap.Run.Items[id]; it != nil {
+			for _, f := range it.Kept {
+				e.owned[id][f] = true
+			}
+		}
+	}
+}
+
+// judgeOrphan decides about pending path p when a plan edit left it with no
+// owner. These leaves should have taken it:
+//
+//   - a leaf that owned p until it committed, and left p behind;
+//   - the leaf that last wrote p, or whose running writer step was briefed
+//     with it, when it was uncommitted before the edit: it keeps its own work
+//     (S11.5);
+//   - a leaf that had started and owned p, in the same way, when an open leaf
+//     wrote p before it;
+//   - a committed leaf that declares p, when no leaf that owned or wrote p was
+//     dropped: the engine handed p to a leaf that never writes again.
+//
+// None of them holds p when a dropped leaf owned it and had started, or wrote
+// it last: p may then hold the dropped work, which no other task commits. An
+// open leaf that wrote p last and never owned it keeps nothing either: S11.5 is
+// about files a leaf declared. That orphan has another cause, so it gets
+// another label (FeatUndeclaredOrphan). So does p when an earlier edit had
+// taken it from the open writer and only leaves that never started owned it
+// since: the engine does not give it back (FeatHandedOrphan).
+func (e *episode) judgeOrphan(p string, snap Snapshot) verdict {
+	drop := func(holders ...model.TaskID) verdict { return verdict{holders: holders, feature: FeatDropOrphan} }
+	leaves := snap.Plan.Leaves()
+	gone := func(id model.TaskID) bool { return !slices.Contains(leaves, id) }
+	owners := e.owners[p]
+	var out []model.TaskID
+	for _, id := range owners {
+		if it := snap.Run.Items[id]; !gone(id) && it != nil && it.Committed {
+			out = append(out, id)
+		}
+	}
+	last := e.d.lastWriter[p]
+	switch {
+	case len(out) > 0:
+		return drop(out...)
+	case last != "" && gone(last):
+		return drop()
+	case last != "" && !e.committed[last] && !e.owned[last][p]:
+		return verdict{feature: FeatUndeclaredOrphan}
+	case slices.ContainsFunc(owners, func(id model.TaskID) bool { return gone(id) && e.d.dispatched[id] }):
+		return drop()
+	}
+	for _, id := range leaves {
+		briefed := slices.ContainsFunc(e.d.inflight, func(s model.Step) bool {
+			return s.Task == id && isWriterStep(s.ID) && slices.Contains(e.briefed[s.ID], p)
+		})
+		if !e.committed[id] && (id == last || briefed) {
+			out = append(out, id)
+		}
+	}
+	if len(out) > 0 && len(owners) > 0 && !slices.ContainsFunc(owners, func(id model.TaskID) bool { return slices.Contains(out, id) }) {
+		started := slices.DeleteFunc(slices.Clone(owners), func(id model.TaskID) bool { return !e.d.dispatched[id] })
+		if len(started) == 0 {
+			return verdict{feature: FeatHandedOrphan}
+		}
+		return drop(started...)
+	}
+	if len(out) > 0 || len(owners) > 0 || slices.Contains(e.d.paths[FeatDrop], p) {
+		return drop(out...)
+	}
+	for _, id := range leaves {
+		if owns(snap, id, p) {
+			out = append(out, id)
+		}
+	}
+	return drop(out...)
+}
+
+// noteCommitted records which items are committed. noteOrphans reads it at
+// the next pass, where it tells what was committed before that pass adopted
+// a plan edit: a pass can adopt an edit and then commit.
+func (e *episode) noteCommitted(run *state.RunState) {
+	for id, it := range run.Items {
+		e.committed[id] = it != nil && it.Committed
+	}
 }
 
 // checkMutex adds a file-mutex violation for every dispatched leaf that is
@@ -347,12 +649,19 @@ func (e *episode) checkMutex(step string, leaf model.TaskID, snap Snapshot) {
 }
 
 // finishInflight finishes each in-flight step that is not held back. It
-// reports whether any step finished.
-func (e *episode) finishInflight(snap Snapshot) (finished bool, end End, over bool) {
+// reports whether any step finished and whether any was held back.
+func (e *episode) finishInflight(snap Snapshot) (finished, heldBack bool, end End, over bool) {
 	for _, s := range slices.Clone(e.d.inflight) {
-		if !e.holds(s.ID) || e.d.src.Chance(holdBack) {
+		if !e.holds(s.ID) {
 			continue
 		}
+		// The draw comes first, so the cap does not shift later draws.
+		if e.d.src.Chance(holdBack) && e.held[s.ID] < maxHeld {
+			e.held[s.ID]++
+			heldBack = true
+			continue
+		}
+		delete(e.held, s.ID)
 		o := e.d.Outcome(s, snap.Plan)
 		e.release(s.ID)
 		if o.Lost {
@@ -363,10 +672,10 @@ func (e *episode) finishInflight(snap Snapshot) (finished bool, end End, over bo
 		}
 		err := e.b.Finish(s, o)
 		if errors.Is(err, ErrUnsupported) {
-			return finished, EndUnsupported, true
+			return finished, heldBack, EndUnsupported, true
 		}
 		if err != nil && !errors.Is(err, ErrDropped) {
-			return finished, e.fail(s.ID, "finish", err), true
+			return finished, heldBack, e.fail(s.ID, "finish", err), true
 		}
 		if err == nil && e.d.started["chase/"+s.ID] {
 			// Only the result that landed under the chase: the writes
@@ -381,6 +690,9 @@ func (e *episode) finishInflight(snap Snapshot) (finished bool, end End, over bo
 		}
 		if _, ok := graph.TaskReplanID(s.ID); err == nil && ok && o.Status == model.StatusReplanned {
 			e.d.Note(FeatTaskReplan)
+			if s.Reason == consultantReason {
+				e.d.NotePaths(FeatConsultantReplan, s.ID)
+			}
 		}
 		delete(e.d.started, s.ID)
 		finished = finished || err == nil
@@ -389,7 +701,7 @@ func (e *episode) finishInflight(snap Snapshot) (finished bool, end End, over bo
 			e.release(target)
 		}
 	}
-	return finished, "", false
+	return finished, heldBack, "", false
 }
 
 // holds reports whether id is in flight.
@@ -495,14 +807,12 @@ func MustLoadKnown(t testing.TB, path string) oracle.KnownFailing {
 
 // Seeds runs n subtests seed=s..s+n-1, each judging run on Script(seed,
 // ScriptLen). s is SeedStart, so a scheduled run can try fresh seeds. A
-// limit > 0 stops the loop once that much time has passed. When
-// SPINDLE_FUZZ_OUT is set, a seed with a fresh violation writes its script
-// there as <test name>-seed-<n>. Seeds returns how many seeds noted each
-// feature.
+// limit > 0 stops the loop once that much time has passed. Seeds returns how
+// many seeds noted each feature. It reports what the known-failing list excused
+// (tally.report).
 func Seeds(t *testing.T, n int, limit time.Duration, k oracle.KnownFailing, run func(*testing.T, []byte) Result) map[string]int {
 	t.Helper()
-	hits := map[string]int{}
-	name := strings.ReplaceAll(t.Name(), "/", "_")
+	c := newTally()
 	start := time.Now()
 	first, err := SeedStart()
 	if err != nil {
@@ -514,26 +824,185 @@ func Seeds(t *testing.T, n int, limit time.Duration, k oracle.KnownFailing, run 
 			t.Logf("time limit %v reached before seed %d", limit, seed)
 			break
 		}
-		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
-			script := Script(uint64(seed), ScriptLen)
-			r := run(t, script)
-			for _, f := range r.Features {
-				hits[f]++
-			}
-			Judge(t, r, k)
-			if _, fresh := Filter(r, k); len(fresh) > 0 {
-				if out := os.Getenv("SPINDLE_FUZZ_OUT"); out != "" {
-					path := filepath.Join(out, fmt.Sprintf("%s-seed-%d", name, seed))
-					if err := WriteCorpus(path, script); err != nil {
-						t.Error(err)
-					} else {
-						t.Logf("script written to %s", path)
-					}
+		judgeSeed(t, seed, k, run, c)
+	}
+	c.report(t)
+	if v := os.Getenv("SPINDLE_FUZZ_KNOWN_MAX"); v != "" {
+		if err := c.overLimit(v); err != nil {
+			t.Error(err)
+		}
+	}
+	return c.hits
+}
+
+// tally counts what the seeds of one test did.
+type tally struct {
+	seeds int
+	// hits counts the seeds that noted each feature, known those that each
+	// known-failing entry excused a violation of, excused those that at least
+	// one entry did.
+	hits, known map[string]int
+	excused     int
+}
+
+func newTally() *tally { return &tally{hits: map[string]int{}, known: map[string]int{}} }
+
+// add counts one episode.
+func (c *tally) add(r Result, k oracle.KnownFailing) {
+	c.seeds++
+	for _, f := range r.Features {
+		c.hits[f]++
+	}
+	ids := map[string]bool{}
+	for _, v := range r.Violations {
+		for _, id := range k.Match(v, r.Facts()) {
+			ids[id] = true
+		}
+	}
+	for id := range ids {
+		c.known[id]++
+	}
+	if len(ids) > 0 {
+		c.excused++
+	}
+}
+
+// String is one line: how many seeds ran, how many of them met a known failure,
+// and how many each known-failing entry excused.
+func (c *tally) String() string {
+	share := func(n int) string { return fmt.Sprintf("%d (%.1f%%)", n, 100*float64(n)/float64(max(c.seeds, 1))) }
+	out := fmt.Sprintf("%d seeds, %s met a known failure", c.seeds, share(c.excused))
+	for i, id := range slices.Sorted(maps.Keys(c.known)) {
+		sep := ", "
+		if i == 0 {
+			sep = ": "
+		}
+		out += sep + id + " " + share(c.known[id])
+	}
+	return out
+}
+
+// limitSeeds is the fewest seeds a share is judged on.
+const limitSeeds = 200
+
+// overLimit returns an error when one known-failing entry excused more than
+// limit percent of the seeds. A defect can hide behind an entry that matches
+// it; a share that rises is its only sign.
+func (c *tally) overLimit(limit string) error {
+	m, err := strconv.Atoi(limit)
+	if err != nil || m <= 0 || m > 100 {
+		return fmt.Errorf("fuzz: SPINDLE_FUZZ_KNOWN_MAX=%q is not a percentage", limit)
+	}
+	if c.seeds < limitSeeds {
+		return nil
+	}
+	for _, id := range slices.Sorted(maps.Keys(c.known)) {
+		if n := c.known[id]; 100*n > m*c.seeds {
+			return fmt.Errorf("known-failing entry %s excused %d of %d seeds, more than %d%%: look for a new defect it hides", id, n, c.seeds, m)
+		}
+	}
+	return nil
+}
+
+// report logs the tally. A passing go test prints no log, so with
+// SPINDLE_FUZZ_OUT set it also writes the line to <test name>-known.txt there,
+// and the nightly workflow shows it on a green run too.
+func (c *tally) report(t *testing.T) {
+	t.Helper()
+	line := t.Name() + ": " + c.String()
+	t.Log(line)
+	out := os.Getenv("SPINDLE_FUZZ_OUT")
+	if out == "" {
+		return
+	}
+	if err := os.MkdirAll(out, 0o755); err != nil {
+		t.Error(err)
+		return
+	}
+	if err := os.WriteFile(filepath.Join(out, strings.ReplaceAll(t.Name(), "/", "_")+"-known.txt"), []byte(line+"\n"), 0o644); err != nil {
+		t.Error(err)
+	}
+}
+
+// Replay runs one subtest per seed of the regression list at path, as Seeds
+// runs a range. It ignores SPINDLE_FUZZ_SEED_START and the budgets. With
+// -short it runs only the first seed of each group of the list.
+func Replay(t *testing.T, path string, k oracle.KnownFailing, run func(*testing.T, []byte) Result) {
+	t.Helper()
+	groups, err := ReadSeeds(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newTally()
+	for _, seeds := range groups {
+		if testing.Short() {
+			seeds = seeds[:1]
+		}
+		for _, seed := range seeds {
+			judgeSeed(t, seed, k, run, c)
+		}
+	}
+	c.report(t)
+}
+
+// judgeSeed runs the subtest of one seed and counts it in c. When SPINDLE_FUZZ_OUT is set, a seed with a fresh violation writes
+// its script there as <test name>-seed-<n>.
+func judgeSeed(t *testing.T, seed int, k oracle.KnownFailing, run func(*testing.T, []byte) Result, c *tally) {
+	name := strings.ReplaceAll(t.Name(), "/", "_")
+	t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+		script := Script(uint64(seed), ScriptLen)
+		r := run(t, script)
+		c.add(r, k)
+		Judge(t, r, k)
+		if _, fresh := Filter(r, k); len(fresh) > 0 {
+			if out := os.Getenv("SPINDLE_FUZZ_OUT"); out != "" {
+				path := filepath.Join(out, fmt.Sprintf("%s-seed-%d", name, seed))
+				if err := WriteCorpus(path, script); err != nil {
+					t.Error(err)
+				} else {
+					t.Logf("script written to %s", path)
 				}
 			}
-		})
+		}
+	})
+}
+
+// ReadSeeds reads a list of seeds split by white space, in groups. A # starts a
+// comment that runs to the end of its line, and a line that holds only a
+// comment ends the group before it. An empty list, a repeated seed and a word
+// that is not a positive integer are errors.
+func ReadSeeds(path string) ([][]int, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
 	}
-	return hits
+	var out [][]int
+	open := false
+	seen := map[int]bool{}
+	for i, line := range strings.Split(string(b), "\n") {
+		line, _, comment := strings.Cut(line, "#")
+		if comment && strings.TrimSpace(line) == "" {
+			open = false
+		}
+		for _, w := range strings.Fields(line) {
+			n, err := strconv.Atoi(w)
+			if err != nil || n <= 0 {
+				return nil, fmt.Errorf("%s:%d: %q is not a seed", path, i+1, w)
+			}
+			if seen[n] {
+				return nil, fmt.Errorf("%s:%d: seed %d is listed twice", path, i+1, n)
+			}
+			seen[n] = true
+			if !open {
+				out, open = append(out, nil), true
+			}
+			out[len(out)-1] = append(out[len(out)-1], n)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("%s: no seeds", path)
+	}
+	return out, nil
 }
 
 // SeedStart is the first seed Seeds runs: SPINDLE_FUZZ_SEED_START, or 1

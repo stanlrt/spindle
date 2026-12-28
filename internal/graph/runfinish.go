@@ -155,6 +155,32 @@ func (c *runCtx) adopting() bool {
 	return slices.ContainsFunc(c.effects, func(e RunEffect) bool { return e.Kind == RunEffectAdoptPlan })
 }
 
+// finishHeld reports work that finish waits for, and writes a wait line for
+// each running step of it: an agent step (also one of a task the plan
+// dropped), a control step, or a plan review that a late edit opened and that
+// this pass emits. A running agent can still write to the tree, so no result
+// covers the tree that finish would merge (core spec 3.4, 3.6 rule 4). The
+// chase ends a step whose agent is gone (control). A step that has no deadline
+// (deadlines.agent_minutes = 0) is chased here once it ran as long as an
+// answered chase allows, so finish never waits without end. Human steps never
+// hold finish. The root activity runs before this one, so c.ready holds the
+// control steps of the pass.
+func (c *runCtx) finishHeld() bool {
+	held := c.active(statePlanAgent) && c.planReviewDue()
+	held = held || slices.ContainsFunc(c.ready, func(a Action) bool { return a.Step.Kind == model.StepKindControl })
+	for _, id := range sortedIDs(c.in.Run.Steps) {
+		r := c.in.Run.Steps[id]
+		if r.State == state.StepRunning && (r.Kind == model.StepKindAgent || r.Kind == model.StepKindControl) {
+			c.wait(id + ": running")
+			held = true
+			if r.Kind == model.StepKindAgent && r.Deadline.IsZero() && c.in.Now.After(ChaseDeadline(c.in.Cfg, r.Started)) {
+				c.emit(chase(id, id+" holds finish and has no deadline"))
+			}
+		}
+	}
+	return held
+}
+
 // uncommittedLeaf reports a leaf of the adopted plan that has not committed.
 func (c *runCtx) uncommittedLeaf() bool {
 	p := c.adoptingPlan()
@@ -328,8 +354,8 @@ var (
 			c.emit(c.command(id, "", g.Cmd))
 		}
 	}}
-	fsaActReady = runAction{Name: "finish with statuses merged, abandoned", Fn: func(c *runCtx) {
-		if !c.mainActive() {
+	fsaActReady = runAction{Name: "finish with statuses merged, abandoned, once no agent or control step is ready or runs", Fn: func(c *runCtx) {
+		if !c.mainActive() || c.finishHeld() {
 			return
 		}
 		c.emit(Action{Step: model.Step{ID: StepFinish, Kind: model.StepKindFinish,

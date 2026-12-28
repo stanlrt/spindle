@@ -412,11 +412,13 @@ func (c *runCtx) fixMove(id model.TaskID, t *plan.Task, it state.ItemState, inpu
 
 // capMove handles a spent ladder or round cap: the first
 // hit goes to the consultant; a hit after the consultant gave guidance, or
-// after a human answered, goes to the human with again as the reason.
+// after a human answered, goes to the human with again as the reason. While
+// that human question is open its record runs, and the leaf waits for the
+// answer (S17.7, needs-human): it never goes back to the consultant.
 func (c *runCtx) capMove(id model.TaskID, inputs []string, again string) writerMove {
 	cons := c.rec(TaskStep(id, "consultant"))
 	h := c.rec(HumanTaskStep("consultant", id))
-	if (cons != nil && cons.State == state.StepDone && cons.Status == model.StatusGuidance) || (h != nil && h.State == state.StepDone) {
+	if (cons != nil && cons.State == state.StepDone && cons.Status == model.StatusGuidance) || (h != nil && (h.State == state.StepDone || h.State == state.StepRunning)) {
 		return writerMove{human: HumanTaskStep("consultant", id), reason: again, capAgain: true}
 	}
 	return writerMove{consultant: true, inputs: inputs}

@@ -40,3 +40,25 @@ func TestEngineProperty(t *testing.T) {
 		}
 	}
 }
+
+// replayList replays the engine seeds of testdata/<name>.
+func replayList(t *testing.T, name string) {
+	t.Helper()
+	fuzz.Replay(t, filepath.Join(testdataDir, name), fuzz.MustLoadKnown(t, filepath.Join(testdataDir, "known-failing.txt")),
+		func(t *testing.T, script []byte) fuzz.Result { return runEngineScript(t, script, false) })
+}
+
+// TestEngineRegressionSeeds replays engine seeds that once failed a nightly
+// run: the seeds of the last failing night and at least one of each other
+// cause.
+func TestEngineRegressionSeeds(t *testing.T) { replayList(t, "regression-seeds.txt") }
+
+// TestEngineRegressionSeedsNightly replays the other seeds that once failed a
+// nightly run. They take minutes, so only the nightly workflow runs them: it
+// sets SPINDLE_FUZZ_REPLAY.
+func TestEngineRegressionSeedsNightly(t *testing.T) {
+	if os.Getenv("SPINDLE_FUZZ_REPLAY") == "" {
+		t.Skip("SPINDLE_FUZZ_REPLAY is not set")
+	}
+	replayList(t, "regression-seeds-nightly.txt")
+}

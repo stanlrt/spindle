@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/graph"
@@ -39,6 +40,7 @@ const (
 	CheckWrites       = "check-writes"
 	CheckBlocks       = "check-blocks"
 	CheckAsk          = "check-ask"
+	OwnReport         = "own-report"
 )
 
 // RunStep is the Step of a violation about the run as a whole.
@@ -48,7 +50,7 @@ const RunStep = "-"
 func Invariants() []string {
 	return []string{NonEmpty, ReadyXorWaiting, DoubleDispatch, FileMutex, GatesAfterReviews,
 		FinishClean, HumanVisible, HumanQuestion, DoubleCommit, ReviewedCommit, LostWork,
-		TerminalPhase, RoundTrip, Termination, Stuck, PassError, CheckWrites, CheckBlocks, CheckAsk}
+		TerminalPhase, RoundTrip, Termination, Stuck, PassError, CheckWrites, CheckBlocks, CheckAsk, OwnReport}
 }
 
 // Violation is one broken invariant.
@@ -74,10 +76,13 @@ type Observation struct {
 
 // Commit is one task commit the harness saw. MatchesReview reports that
 // the commit holds exactly the reviewed content of the leaf's files.
+// Unreviewed lists the files the commit takes that the package of the passing
+// review did not show: a task never commits a file its review did not cover.
 type Commit struct {
 	Task          model.TaskID
 	SHA           string
 	MatchesReview bool
+	Unreviewed    []string
 }
 
 const (
@@ -124,6 +129,9 @@ func CheckDecision(o Observation) []Violation {
 			for _, why := range gateBlockers(o) {
 				add(FinishClean, id, "%s", why)
 			}
+			for _, why := range unseenEdits(o) {
+				add(FinishClean, id, "%s", why)
+			}
 			for _, rid := range liveIDs(o.Run) {
 				if o.Run.Steps[rid].State == state.StepRunning && !strings.HasPrefix(rid, humanPrefix) && rid != finishStep {
 					add(FinishClean, id, "%s is running", rid)
@@ -155,6 +163,10 @@ func CheckCommits(cs []Commit) []Violation {
 		if !c.MatchesReview {
 			out = append(out, Violation{Invariant: ReviewedCommit, Step: commitStep(c.Task),
 				Detail: fmt.Sprintf("commit %s does not hold the reviewed content", c.SHA)})
+		}
+		if len(c.Unreviewed) > 0 {
+			out = append(out, Violation{Invariant: ReviewedCommit, Step: commitStep(c.Task),
+				Detail: fmt.Sprintf("commit %s takes files its review did not cover: %s", c.SHA, strings.Join(c.Unreviewed, ", "))})
 		}
 	}
 	for _, task := range order {
@@ -225,9 +237,6 @@ func cleanRefactor(o Observation) bool {
 	if r == nil || r.State != state.StepDone || (r.Status != model.StatusPass && r.Status != model.StatusPassMinor) {
 		return false
 	}
-	doneWave := func(f *state.StepRecord) bool {
-		return f.State == state.StepDone && (f.Status == model.StatusDone || f.Status == model.StatusDoneWithConcerns)
-	}
 	waveAfter := false
 	for k, f := range o.Run.Steps {
 		id, _, _ := strings.Cut(k, state.ArchiveMarker)
@@ -247,10 +256,7 @@ func cleanRefactor(o Observation) bool {
 	if !waveAfter {
 		return false
 	}
-	key := r.Report
-	if key == "" {
-		key = r.ID
-	}
+	key := findingKey(r)
 	if slices.Contains(o.Run.MinorFindings, key) {
 		return false
 	}
@@ -285,11 +291,16 @@ func cleanRefactor(o Observation) bool {
 }
 
 // acceptedFail reports a current failed final review that the S17.5 stop
-// path accepted: a human/fix-waves answer of stop (or accept with no action)
-// ended after the review, and no critical or important finding of a current
-// failed final review is open. It reads the entries of every such review,
-// not only this one's: an echoed id moves its entry to the latest report.
-// Gates never take this path (D17).
+// path accepted. The stop answer turns every open finding into an accepted
+// one, and only it does, so a review whose critical and important findings
+// are settled in the ledger, at least one of them accepted, was accepted: a
+// later human/fix-waves answer, about a red gate, replaces the live answer
+// record and revokes nothing. Only a later wave that ended done asks for a
+// new review. A review with no such entry needs the live answer: stop (or accept with no action) ended after the review, and no
+// critical or important finding of a current failed final review is open.
+// That reads the entries of every such review, not only this one's: an
+// echoed id moves its entry to the latest report. Gates never take this path
+// (D17).
 func acceptedFail(o Observation, id string) bool {
 	r := liveRec(o.Run, id)
 	if r == nil || r.State != state.StepDone || r.Status != model.StatusFail {
@@ -297,6 +308,9 @@ func acceptedFail(o Observation, id string) bool {
 	}
 	if stale, known := o.Stale[id]; known && stale {
 		return false
+	}
+	if acceptedInLedger(o, r) {
+		return true
 	}
 	h := liveRec(o.Run, graph.HumanFixWavesStep)
 	if h == nil || h.State != state.StepDone || h.Status != model.StatusAnswered || !h.Ended.After(r.Ended) {
@@ -307,12 +321,84 @@ func acceptedFail(o Observation, id string) bool {
 	}
 	keys := failedReviewKeys(o)
 	for _, f := range o.Run.Findings {
-		if f.State == state.FindingOpen && keys[f.Report] &&
-			(f.Severity == string(report.SeverityCritical) || f.Severity == string(report.SeverityImportant)) {
+		if f.State == state.FindingOpen && keys[f.Report] && severe(f) {
 			return false
 		}
 	}
 	return true
+}
+
+// doneWave reports a fix wave that did the work: done or done-with-concerns.
+func doneWave(f *state.StepRecord) bool {
+	return f.State == state.StepDone && (f.Status == model.StatusDone || f.Status == model.StatusDoneWithConcerns)
+}
+
+// wavesAfter lists the fix wave records, live and archived, that ended after
+// t, by end time.
+func wavesAfter(o Observation, t time.Time) []*state.StepRecord {
+	var out []*state.StepRecord
+	for k, w := range o.Run.Steps {
+		if strings.HasPrefix(state.Unarchived(k), finalFix) && w.State != state.StepRunning && w.Ended.After(t) {
+			out = append(out, w)
+		}
+	}
+	slices.SortFunc(out, func(a, b *state.StepRecord) int { return a.Ended.Compare(b.Ended) })
+	return out
+}
+
+// acceptedInLedger reports that no critical or important ledger entry of
+// review r is open, at least one is accepted, and no wave ended done after r.
+func acceptedInLedger(o Observation, r *state.StepRecord) bool {
+	if slices.ContainsFunc(wavesAfter(o, r.Ended), doneWave) {
+		return false
+	}
+	accepted := false
+	for _, f := range o.Run.Findings {
+		if f.Report != findingKey(r) || !severe(f) {
+			continue
+		}
+		if f.State == state.FindingOpen {
+			return false
+		}
+		accepted = accepted || f.State == state.FindingAccepted
+	}
+	return accepted
+}
+
+// unseenEdits lists each accepted failed final review that a fix wave
+// outdated after the last human/fix-waves answer, without a re-review: the
+// wave ended not done and left a tree the review did not run on (core spec
+// 3.6 rule 4). The human accepted the findings before those edits existed.
+func unseenEdits(o Observation) []string {
+	var out []string
+	for _, id := range []string{finalReview, finalRefactor} {
+		if !acceptedFail(o, id) {
+			continue
+		}
+		r := liveRec(o.Run, id)
+		since := r.Ended
+		if h := liveRec(o.Run, graph.HumanFixWavesStep); h != nil && h.Ended.After(since) {
+			since = h.Ended
+		}
+		waves := slices.DeleteFunc(wavesAfter(o, since), doneWave)
+		if n := len(waves); n > 0 && waves[n-1].Tree != "" && waves[n-1].Tree != r.Tree {
+			out = append(out, fmt.Sprintf("%s was accepted and has not seen the edits of %s", id, waves[n-1].ID))
+		}
+	}
+	return out
+}
+
+// severe reports a critical or important finding.
+func severe(f state.Finding) bool {
+	return f.Severity == string(report.SeverityCritical) || f.Severity == string(report.SeverityImportant)
+}
+
+// findingKey is the ledger key of review r: its report path, else its step id.
+func findingKey(r *state.StepRecord) string {
+	if r.Report != "" {
+		return r.Report
+	}
+	return r.ID
 }
 
 // failedReviewKeys returns the ledger keys (report path, else step id) of
@@ -328,11 +414,7 @@ func failedReviewKeys(o Observation) map[string]bool {
 		if stale, known := o.Stale[id]; known && stale {
 			continue
 		}
-		if r.Report != "" {
-			keys[r.Report] = true
-		} else {
-			keys[r.ID] = true
-		}
+		keys[findingKey(r)] = true
 	}
 	return keys
 }

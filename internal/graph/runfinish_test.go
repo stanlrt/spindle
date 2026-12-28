@@ -473,6 +473,51 @@ func TestFinishRegionStaleGateGoesBack(t *testing.T) {
 	}
 }
 
+// A plan review that a late edit opened holds finish: its emission, its run,
+// and no longer than that.
+func TestFinishRegionWaitsForAnOpenPlanReview(t *testing.T) {
+	h := gatesInput(t, 0, model.StatusPass)
+	h.set(statePlan, statePlanAgent)
+	delete(h.in.Run.Steps, PlanReviewStep)
+	h.pass()
+	h.wantIn(stateMainFinishingReady)
+	if got := ids(h.c.ready); !slices.Equal(got, []string{PlanReviewStep}) {
+		t.Fatalf("ready = %v, want [plan-review]", got)
+	}
+	h.in.Run.Steps[PlanReviewStep] = running(PlanReviewStep, model.StepKindAgent)
+	h.in.Run.Steps[PlanReviewStep].Deadline = h.in.Now.Add(time.Minute)
+	h.pass()
+	if got := ids(h.c.ready); len(got) > 0 || !slices.Contains(h.c.waiting, "plan-review: running") {
+		t.Fatalf("while the review runs: ready = %v, waiting = %v", got, h.c.waiting)
+	}
+	h.in.Run.Steps[PlanReviewStep] = rec(PlanReviewStep, model.StatusPass, 40)
+	h.pass()
+	if got := ids(h.c.ready); !slices.Equal(got, []string{StepFinish}) {
+		t.Fatalf("after the review: ready = %v, want [finish]", got)
+	}
+}
+
+// With deadlines.agent_minutes = 0 a plan review that holds finish has no
+// deadline. It is chased once it ran 30 minutes, so finish has a way out.
+func TestFinishRegionChasesAReviewWithoutDeadline(t *testing.T) {
+	h := gatesInput(t, 0, model.StatusPass)
+	h.in.Cfg.Deadlines.AgentMinutes = 0
+	h.set(statePlan, statePlanAgent)
+	r := running(PlanReviewStep, model.StepKindAgent)
+	h.in.Run.Steps[PlanReviewStep] = r
+	r.Started = h.in.Now.Add(-30 * time.Minute)
+	h.pass()
+	h.wantIn(stateMainFinishingReady)
+	if got := ids(h.c.ready); len(got) > 0 {
+		t.Fatalf("after 30 minutes: ready = %v, want a wait", got)
+	}
+	r.Started = r.Started.Add(-time.Second)
+	h.pass()
+	if got := ids(h.c.ready); !slices.Equal(got, []string{ChaseStep(PlanReviewStep)}) {
+		t.Fatalf("later: ready = %v, want the chase of the review", got)
+	}
+}
+
 func TestFinishRegionDirtyClears(t *testing.T) {
 	for _, stuck := range []bool{false, true} {
 		t.Run(fmt.Sprintf("liveness stuck=%v", stuck), func(t *testing.T) {

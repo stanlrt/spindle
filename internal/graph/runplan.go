@@ -77,6 +77,12 @@ func (c *runCtx) active(st string) bool { return c.chart != nil && chart.In(c.ch
 // review returns the stored plan-review episode.
 func (c *runCtx) review() *state.ReviewEpisode { return &c.chart.Review }
 
+// planReviewDue reports that plan.reviewing.agent emits plan-review: no plan
+// commit failed, the size check is over and every leaf passes it.
+func (c *runCtx) planReviewDue() bool {
+	return !c.planCommitFailed() && !c.active(stateMainPlanningChecking) && c.sizeOK()
+}
+
 // planCommitFailed reports In(plancommit.failed): while it holds, the main
 // and plan activities emit nothing (S17.2).
 func (c *runCtx) planCommitFailed() bool { return c.active(statePlancommitFailed) }
@@ -499,7 +505,7 @@ const invalidNotePrefix = "plan: edit not adopted: "
 // The activities of the plan regions (S17.2).
 var (
 	plaActAgent = runAction{Name: "plan-review", Fn: func(c *runCtx) {
-		if c.planCommitFailed() || c.active(stateMainPlanningChecking) || !c.sizeOK() {
+		if !c.planReviewDue() {
 			return
 		}
 		// A running record of this episode turns into a wait line: emit

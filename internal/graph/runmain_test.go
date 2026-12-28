@@ -587,7 +587,10 @@ func TestMainRegionPhaseLedger(t *testing.T) {
 func TestLivenessInFlightNothingWaitingNoFlap(t *testing.T) {
 	isolate(t)
 	in := executingInput()
-	put(&in, running("task-9/implement", model.StepKindAgent))
+	// Its deadline is ahead: with none it would be chased (control).
+	r := running("task-9/implement", model.StepKindAgent)
+	r.Deadline = in.Now.Add(time.Hour)
+	put(&in, r)
 	h := executingAt(t, in)
 	h.pass()
 	h.wantIn(stateLivenessStuck)

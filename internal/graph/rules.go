@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/jobs"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/pathclass"
@@ -479,8 +480,11 @@ func allFiles(p *plan.Plan) []string {
 	return slices.Compact(out)
 }
 
-// control lists the jobs and agent steps that need a chase. The engine
-// stops stale jobs itself, before Decide (R5).
+// control lists the jobs and agent steps that need a chase: a step past its
+// deadline and, when deadlines.agent_minutes sets none, at once a step of a
+// task the plan dropped. The engine drops the result of such a step, but
+// checks and finish wait while it runs, and nothing else would end it. The
+// engine stops stale jobs itself, before Decide (R5).
 func (w *walker) control() {
 	in := w.in
 	for _, j := range in.Jobs {
@@ -504,11 +508,46 @@ func (w *walker) control() {
 	}
 	for _, id := range sortedIDs(in.Run.Steps) {
 		r := in.Run.Steps[id]
-		if r.State == state.StepRunning && r.Kind == model.StepKindAgent && !r.Deadline.IsZero() && in.Now.After(r.Deadline) {
-			w.emit(Action{Step: model.Step{ID: ChaseStep(id), Kind: model.StepKindControl, Statuses: stoppedOrAnswered,
-				Reason: fmt.Sprintf("%s is past its deadline", id)}})
+		if r.State != state.StepRunning || r.Kind != model.StepKindAgent {
+			continue
+		}
+		switch {
+		case !r.Deadline.IsZero() && in.Now.After(r.Deadline):
+			w.emit(chase(id, id+" is past its deadline"))
+		case r.Deadline.IsZero() && w.taskDropped(r):
+			w.emit(chase(id, "the plan no longer has the task of "+id+"; stop its agent"))
 		}
 	}
+}
+
+// taskDropped reports that r is a step of a task that is no leaf of the plan
+// any more. The replan step of a task is none: it is the step that changes the
+// plan.
+func (w *walker) taskDropped(r *state.StepRecord) bool {
+	if _, replan := TaskReplanID(r.ID); replan || !IsTaskStep(r.ID) || w.in.Plan == nil {
+		return false
+	}
+	t := w.in.Plan.Tasks[r.Task]
+	return t == nil || len(t.Children) > 0
+}
+
+// chase is the control step that asks after the agent of running step id.
+func chase(id, reason string) Action {
+	return Action{Step: model.Step{ID: ChaseStep(id), Kind: model.StepKindControl, Statuses: stoppedOrAnswered, Reason: reason}}
+}
+
+// unboundedChaseMinutes is how long an agent that answered a chase has when
+// deadlines.agent_minutes sets no deadline.
+const unboundedChaseMinutes = 30
+
+// ChaseDeadline is the deadline of a step whose agent answered a chase at now.
+// It is never zero: a step that was chased once is chased again.
+func ChaseDeadline(cfg *config.Config, now time.Time) time.Time {
+	m := cfg.Deadlines.AgentMinutes
+	if m <= 0 {
+		m = unboundedChaseMinutes
+	}
+	return now.Add(time.Duration(m) * time.Minute)
 }
 
 // planReviewPassed reports that the plan review is finished: it passed, it

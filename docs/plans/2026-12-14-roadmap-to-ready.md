@@ -274,10 +274,13 @@ they also appear in section 7.
 9. **Turn findings in code that will be replaced into tests, not fixes.**
    Until the statechart lands, a graph or engine bug found by the fuzzer,
    dogfooding or W4 becomes a stall fixture or a fuzz seed. Record it in
-   `internal/engine/testdata/known-failing.txt`, which a test reads, so the
-   list can only shrink. Fix it in the old code only if it blocks merging
+   `internal/engine/testdata/known-failing.txt`, which a test reads, so a
+   fixed defect leaves the list. Fix it in the old code only if it blocks merging
    engine-core or blocks dogfooding. W1 round 3 is the one exception,
-   because it gates the merge.
+   because it gates the merge. Since the statechart landed (2026-12-28), a
+   find is fixed at its cause and its seed joins a regression list. A line
+   joins the known-failing list only for a defect that waits for a design
+   decision or a later stage, with its cause and a pinned scenario.
 10. **Keep fuzzing within the load budget.** Locally run `go test
     -fuzz=. -fuzztime=30s -parallel=1` under `flock /tmp/go-heavy.lock`,
     with `GOFLAGS=-p=1 GOMAXPROCS=2`. Long fuzz runs (10 minutes or more)

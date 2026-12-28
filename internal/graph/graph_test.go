@@ -590,6 +590,33 @@ func TestDecideFinal(t *testing.T) {
 				t.Errorf("finish = %+v", s)
 			}
 		}},
+		{"a running step of a dropped task holds finish", func(in *Input) {
+			allPass(in, 20, "final/review", "final/refactor", "gate/lint", "gate/unit")
+			r := running("task-9/implement", model.StepKindAgent)
+			r.Deadline = at(180)
+			put(in, r)
+		}, nil, []string{"task-9/implement: running"}, nil},
+		{"a running step of a dropped task with no deadline is chased at once", func(in *Input) {
+			allPass(in, 20, "final/review", "final/refactor", "gate/lint", "gate/unit")
+			r := running("task-9/implement", model.StepKindAgent)
+			r.Task = "9"
+			put(in, r)
+		}, []string{"chase/task-9/implement"}, nil, func(t *testing.T, d Decision) {
+			s := find(t, d, "chase/task-9/implement").Step
+			if s.Kind != model.StepKindControl || !slices.Equal(s.Statuses, stoppedOrAnswered) || s.Reason != "the plan no longer has the task of task-9/implement; stop its agent" {
+				t.Errorf("chase = %+v", s)
+			}
+		}},
+		{"the chase of a running step holds finish", func(in *Input) {
+			allPass(in, 20, "final/review", "final/refactor", "gate/lint", "gate/unit")
+			r := running("task-9/implement", model.StepKindAgent)
+			r.Deadline = at(60)
+			put(in, r)
+		}, []string{"chase/task-9/implement"}, nil, nil},
+		{"an open question does not hold finish", func(in *Input) {
+			allPass(in, 20, "final/review", "final/refactor", "gate/lint", "gate/unit")
+			put(in, running("human/q1", model.StepKindHuman))
+		}, []string{"finish"}, nil, nil},
 		{"dirty tree blocks finish", func(in *Input) {
 			allPass(in, 20, "final/review", "final/refactor", "gate/lint", "gate/unit")
 			in.DirtyPaths = []string{"x.go", "y.go"}

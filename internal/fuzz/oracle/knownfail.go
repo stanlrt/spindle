@@ -103,11 +103,12 @@ func ParseKnownFailing(src string) (KnownFailing, error) {
 // is f.Level, every feature of it is in f.Features, and its detail is "*"
 // or a substring of "<step>: <detail>" of v.
 //
-// A stuck violation that lists its uncommitted paths is scoped further: an
-// entry matches only when its features' paths in f.Paths hold one of those
-// paths, and the violation matches at all only when the matching entries'
-// paths together hold every one of them. So a fault in one task cannot mask
-// a stuck run another task caused.
+// A violation that lists its subjects is scoped further: the uncommitted paths
+// of a stuck run, and the replan steps an endless run repeats. An entry matches
+// only when its features' paths in f.Paths hold one of the subjects, and the
+// violation matches at all only when the matching entries' paths together hold
+// every one of them. So a fault in one task cannot mask a stuck or endless run
+// another task caused.
 func (k KnownFailing) Match(v Violation, f Facts) []string {
 	var matched []KnownEntry
 	text := v.Step + ": " + v.Detail
@@ -123,7 +124,7 @@ func (k KnownFailing) Match(v Violation, f Facts) []string {
 		}
 		matched = append(matched, e)
 	}
-	paths := uncommittedPaths(v)
+	paths := subjects(v)
 	var ids []string
 	covered := map[string]bool{}
 	for _, e := range matched {
@@ -152,16 +153,27 @@ func (k KnownFailing) Match(v Violation, f Facts) []string {
 	return ids
 }
 
-// uncommittedMarker precedes the path list in a stuck violation's detail.
-const uncommittedMarker = "uncommitted paths: "
+const (
+	// uncommittedMarker precedes the path list in a stuck violation's detail.
+	uncommittedMarker = "uncommitted paths: "
+	// ReplanMarker precedes the step list in the detail of a termination
+	// violation whose last pass had only consultant replans ready.
+	ReplanMarker = "consultant replan ready again: "
+)
 
-// uncommittedPaths returns the paths a stuck violation lists after
-// "uncommitted paths: ", or nil for any other violation.
-func uncommittedPaths(v Violation) []string {
-	if v.Invariant != Stuck {
+// subjects returns what a stuck violation lists after uncommittedMarker and a
+// termination violation after ReplanMarker, or nil for any other violation.
+func subjects(v Violation) []string {
+	marker := ""
+	switch v.Invariant {
+	case Stuck:
+		marker = uncommittedMarker
+	case Termination:
+		marker = ReplanMarker
+	default:
 		return nil
 	}
-	_, rest, ok := strings.Cut(v.Detail, uncommittedMarker)
+	_, rest, ok := strings.Cut(v.Detail, marker)
 	if !ok || rest == "" {
 		return nil
 	}

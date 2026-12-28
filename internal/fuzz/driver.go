@@ -87,6 +87,8 @@ type Driver struct {
 	inflight []model.Step
 	// writes logs the files each task wrote.
 	writes map[model.TaskID][]string
+	// lastWriter maps a file to the task that wrote it last.
+	lastWriter map[string]model.TaskID
 	// features is the set of noted features.
 	features map[string]bool
 	// paths maps a noted feature to the paths its faults left unowned.
@@ -106,6 +108,7 @@ func NewDriver(src *Source, a Alphabet) *Driver {
 		src:        src,
 		a:          a,
 		writes:     map[model.TaskID][]string{},
+		lastWriter: map[string]model.TaskID{},
 		features:   map[string]bool{},
 		paths:      map[string][]string{},
 		drawn:      map[model.TaskID][]string{},
@@ -128,6 +131,13 @@ func (d *Driver) NotePaths(feature string, paths ...string) {
 		if !slices.Contains(d.paths[feature], p) {
 			d.paths[feature] = append(d.paths[feature], p)
 		}
+	}
+}
+
+// dropPath takes path back from feature. The feature stays noted.
+func (d *Driver) dropPath(feature, path string) {
+	if slices.Contains(d.paths[feature], path) {
+		d.paths[feature] = slices.DeleteFunc(slices.Clone(d.paths[feature]), func(p string) bool { return p == path })
 	}
 }
 
@@ -245,7 +255,7 @@ func (d *Driver) Outcome(s model.Step, p *plan.Plan) Outcome {
 			if files := d.targetFiles(target, p); len(files) > 0 {
 				o.Writes = files
 				d.Note(FeatStoppedWrite)
-				d.log(d.targetTask(target), files)
+				d.Wrote(d.targetTask(target), files...)
 			}
 		}
 	case model.StepKindFinish:
@@ -295,7 +305,7 @@ func (d *Driver) agent(s model.Step, p *plan.Plan) Outcome {
 	o.Lost = d.a.Lost && d.src.Chance(3)
 	o.Late = !o.Lost && d.a.Late && d.src.Chance(3)
 	if !o.Lost {
-		d.log(s.Task, o.Writes)
+		d.Wrote(s.Task, o.Writes...)
 		if fresh {
 			f := o.Writes[len(o.Writes)-1]
 			d.drawn[s.Task] = append(d.drawn[s.Task], f)
@@ -421,12 +431,14 @@ func isWriterStep(id string) bool {
 	return last == "implement" || strings.HasPrefix(last, "fix-")
 }
 
-// log appends files to task's write log.
-func (d *Driver) log(task model.TaskID, files []string) {
+// Wrote logs that task wrote files. Outcome logs its own writes; a scenario
+// that finishes steps by hand logs them itself.
+func (d *Driver) Wrote(task model.TaskID, files ...string) {
 	if task == "" || len(files) == 0 {
 		return
 	}
 	for _, f := range files {
+		d.lastWriter[f] = task
 		if !slices.Contains(d.writes[task], f) {
 			d.writes[task] = append(d.writes[task], f)
 		}
@@ -449,11 +461,14 @@ func (d *Driver) Between(p *plan.Plan, run *state.RunState, cfg *config.Config) 
 		}
 		if len(open) > 0 && d.src.Chance(8) {
 			id := open[d.src.Intn(len(open))]
-			m := Mutation{Kind: MutDrop, Task: id, Features: []string{FeatDrop}, Paths: slices.Clone(d.writes[id])}
-			if d.orphans(p, run, id) {
-				m.Features = append(m.Features, FeatDropOrphan)
+			// A pending file that only waited for this leaf loses its owner too.
+			paths := slices.Clone(d.writes[id])
+			for _, f := range p.Tasks[id].Files {
+				if _, ok := run.PendingBases[f]; ok && !slices.Contains(paths, f) {
+					paths = append(paths, f)
+				}
 			}
-			return m
+			return Mutation{Kind: MutDrop, Task: id, Features: []string{FeatDrop}, Paths: paths}
 		}
 	}
 	if d.a.Narrow {
@@ -477,22 +492,4 @@ func (d *Driver) Between(p *plan.Plan, run *state.RunState, cfg *config.Config) 
 		return Mutation{Kind: MutAdvance, By: idleAdvance(cfg)}
 	}
 	return Mutation{}
-}
-
-// orphans reports whether dropped wrote a file no other uncommitted leaf
-// declares. A committed leaf never adopts pending work, so it holds nothing.
-func (d *Driver) orphans(p *plan.Plan, run *state.RunState, dropped model.TaskID) bool {
-	for _, f := range d.writes[dropped] {
-		held := false
-		for _, id := range p.Leaves() {
-			if it := run.Items[id]; id == dropped || (it != nil && it.Committed) {
-				continue
-			}
-			held = held || slices.Contains(p.Tasks[id].Files, f)
-		}
-		if !held {
-			return true
-		}
-	}
-	return false
 }

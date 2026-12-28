@@ -12,6 +12,7 @@ import (
 	"github.com/stanlrt/spindle/internal/fuzz/oracle"
 	"github.com/stanlrt/spindle/internal/graph"
 	"github.com/stanlrt/spindle/internal/model"
+	"github.com/stanlrt/spindle/internal/report"
 	"github.com/stanlrt/spindle/internal/state"
 )
 
@@ -67,6 +68,35 @@ type pin struct {
 	seed bool
 }
 
+// planEdit rewrites the plan to the scenario to once step after is done.
+type planEdit struct {
+	after string
+	to    fuzz.Scenario
+}
+
+// editedBackend makes edits in order, each before the first pass that sees
+// its step done.
+type editedBackend struct {
+	*engineBackend
+	edits []planEdit
+}
+
+func (b *editedBackend) Next() (graph.Decision, error) {
+	if len(b.edits) > 0 {
+		rs, err := b.store.Load()
+		if err != nil {
+			return graph.Decision{}, err
+		}
+		if r := rs.Steps[b.edits[0].after]; r != nil && r.State == state.StepDone {
+			if err := b.writeFile(b.planPath, b.edits[0].to.PlanText()); err != nil {
+				return graph.Decision{}, err
+			}
+			b.sc, b.edits = b.edits[0].to, b.edits[1:]
+		}
+	}
+	return b.engineBackend.Next()
+}
+
 // driveTo finishes every ready step of b benignly, with the outcomes in
 // override for their steps, until each override has run. It fails t when
 // an override never becomes ready.
@@ -104,12 +134,6 @@ var pinned = map[string]pin{
 		e.dropTask2(func() { e.write("c.txt", "C\n") }, r3parent("3"), r3leaf("3.1", "a.txt"))
 		return autopilot(e, faults{fuzz.FeatDrop: {"c.txt"}, fuzz.FeatDropOrphan: {"c.txt"}})
 	}},
-	"W1-N1": {run: func(t *testing.T) fuzz.Result {
-		e := newEnv(t)
-		dropTo(e, func() { e.write("b.txt", "B\n"); e.write("c.txt", "C\n") })
-		e.agentDone(e.next(), "plan-review", reviewPass)
-		return autopilot(e, faults{fuzz.FeatUndeclared: {"c.txt"}, fuzz.FeatDrop: {"b.txt", "c.txt"}})
-	}},
 	"W1-N2": {run: func(t *testing.T) fuzz.Result {
 		e := newEnv(t)
 		dropTo(e, func() { e.write("a.txt", "x\n") })
@@ -125,6 +149,91 @@ var pinned = map[string]pin{
 		}
 		e.agentDone(d, "plan-review", reviewPass)
 		return autopilot(e, faults{fuzz.FeatDrop: {"a.txt"}, fuzz.FeatGitFault: nil})
+	}},
+	// The stop answer accepts the failed final/review. The gate then fails,
+	// and the wave for it ends blocked after it wrote b.txt, a file the
+	// review did not cite.
+	"accepted-review": {run: func(t *testing.T) fuzz.Result {
+		b := newEngineBackend(t, fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: []fuzz.TaskSpec{{ID: "1.1", Files: []string{"a.txt", "b.txt"}}}})
+		for _, o := range []map[string]fuzz.Outcome{
+			{"final/review": {Status: model.StatusFail, Severity: report.SeverityImportant}},
+			{"final/fix-1": {Status: model.StatusBlockedContext}},
+			{"human/fix-waves": {Status: model.StatusAnswered, Accept: true}},
+			{"gate/lint": {Exit: 1}},
+			{"final/fix-1": {Status: model.StatusBlockedContext, Writes: []string{"b.txt"}}},
+		} {
+			driveTo(t, b, o)
+		}
+		d := fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign)
+		d.Note(fuzz.FeatFixWavesStop)
+		return fuzz.Run(b, d, enginePasses)
+	}},
+	// The consultant asks for a replan and the replan keeps the plan.
+	"consultant-replan": {run: func(t *testing.T) fuzz.Result {
+		b := newEngineBackend(t, fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: []fuzz.TaskSpec{{ID: "1.1", Files: []string{"a.txt"}}}})
+		driveTo(t, b, map[string]fuzz.Outcome{"task-1.1/implement": {Status: model.StatusBlockedDesign, Writes: []string{"a.txt"}}})
+		driveTo(t, b, map[string]fuzz.Outcome{"task-1.1/consultant": {Status: model.StatusReplan}})
+		return fuzz.Run(b, fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign), 30)
+	}},
+	// Task 1.1 writes d.txt undeclared and ends blocked, so nothing checks its
+	// writes. Task 1.2 ends done: the promote check finds d.txt, blames task
+	// 1.2, and its replan declares d.txt. Then the plan drops task 1.2.
+	"undeclared-orphan": {run: func(t *testing.T) fuzz.Result {
+		b := newEngineBackend(t, fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: []fuzz.TaskSpec{
+			{ID: "1.1", Files: []string{"c.txt"}}, {ID: "1.2", Files: []string{"b.txt"}}}})
+		d, err := b.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		finishPlanReview(t, b, d)
+		first := readyStep(t, b, "task-1.1/implement")
+		_, rs := b.e.rs()
+		second := rs.Steps["task-1.2/implement"]
+		if second == nil {
+			t.Fatal("task-1.2/implement does not run beside task-1.1/implement")
+		}
+		dr := fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign)
+		dr.Wrote("1.1", "c.txt", "d.txt")
+		if err := b.Finish(first, fuzz.Outcome{Status: model.StatusBlockedReasoning, Writes: []string{"c.txt", "d.txt"}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Finish(model.Step{ID: second.ID, Kind: second.Kind, Role: second.Role, Task: second.Task}, fuzz.Outcome{Status: model.StatusDone}); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Finish(readyStep(t, b, "task-1.2/replan"), fuzz.Outcome{Status: model.StatusReplanned}); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(b.sc.Leaves[1].Files, "d.txt") {
+			t.Fatalf("leaves %+v, want d.txt declared for task 1.2", b.sc.Leaves)
+		}
+		if ok, err := b.Mutate(fuzz.Mutation{Kind: fuzz.MutDrop, Task: "1.2"}); err != nil || !ok {
+			t.Fatalf("drop: %v %v", ok, err)
+		}
+		return fuzz.Run(b, adoptRunning(b, dr), enginePasses)
+	}},
+	// Task 1.1 writes a.txt, a plan edit gives a.txt to task 2.1, and after the
+	// review of task 1.1 a second edit drops task 2.1, which never started.
+	// The edits come within the episode, since its history decides the label.
+	"handed-orphan": {run: func(t *testing.T) fuzz.Result {
+		one := fuzz.TaskSpec{ID: "1.1", Files: []string{"b.txt"}}
+		b := &editedBackend{engineBackend: newEngineBackend(t, leavesPlan(fuzz.TaskSpec{ID: "1.1", Files: []string{"b.txt", "a.txt"}})), edits: []planEdit{
+			{after: "task-1.1/implement", to: leavesPlan(one, fuzz.TaskSpec{ID: "2.1", Files: []string{"b.txt", "a.txt"}})},
+			{after: "task-1.1/review", to: leavesPlan(one)},
+		}}
+		r := fuzz.Run(b, fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign), enginePasses)
+		if len(b.edits) > 0 {
+			t.Fatalf("edits not made: %+v", b.edits)
+		}
+		return r
+	}},
+	// Task 1.1 writes c.txt undeclared, its replan declares it, and it
+	// commits. Task 2.1 then writes c.txt too: its replan cannot declare a
+	// file task 1.1 declares.
+	"undeclared-refused": {run: func(t *testing.T) fuzz.Result {
+		b := newEngineBackend(t, benignTwoLeaf)
+		driveTo(t, b, map[string]fuzz.Outcome{"task-1.1/implement": {Status: model.StatusDone, Writes: []string{"a.txt", "c.txt"}}})
+		driveTo(t, b, map[string]fuzz.Outcome{"task-2.1/implement": {Status: model.StatusDone, Writes: []string{"a.txt", "b.txt", "c.txt"}}})
+		return fuzz.Run(b, fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign), enginePasses)
 	}},
 }
 

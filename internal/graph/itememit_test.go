@@ -496,3 +496,23 @@ func TestFireItemEventKeepsKernelNote(t *testing.T) {
 		t.Fatalf("note effects = %v, want the kernel error", notes)
 	}
 }
+
+// A leaf that hits its cap again after a human answered asks the human once
+// more, and waits while that question is open (S17.7, needs-human): it does
+// not go back to the consultant.
+func TestCapAgainWaitsForTheOpenHumanQuestion(t *testing.T) {
+	in := baseInput()
+	setItem(&in, "1", state.ItemState{Tier: 1, BaseTree: "t0"})
+	human := rec("human/consultant-1", model.StatusAnswered, 30)
+	human.Kind = model.StepKindHuman
+	put(&in, rec("task-1/consultant", model.StatusNeedsHuman, 20), human,
+		rec("task-1/implement", model.StatusBlockedDesign, 40))
+	if d := Decide(in); !slices.Equal(ids(d.Ready), []string{"human/consultant-1"}) {
+		t.Fatalf("after the second cap hit: ready %v, waiting %v", ids(d.Ready), d.Waiting)
+	}
+	put(&in, running("human/consultant-1", model.StepKindHuman))
+	d := Decide(in)
+	if len(d.Ready) > 0 || !slices.Contains(d.Waiting, "human/consultant-1: waiting for answer") {
+		t.Fatalf("while the question is open: ready %v, waiting %v", ids(d.Ready), d.Waiting)
+	}
+}

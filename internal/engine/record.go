@@ -83,10 +83,14 @@ func (p *pass) markRunning(d *graph.Decision) error {
 		}
 		if prev != nil {
 			rec.Attempt = prev.Attempt + 1
-			if live == nil && s.ID == graph.PlanReviewStep && p.plainPathsFree(s.ID) {
+			if live == nil && s.ID == graph.PlanReviewStep && prev.State != state.StepStale && p.plainPathsFree(s.ID) {
 				// The chart archives a plan review with its files renamed to
 				// the episode names (D33): a new plan-review record starts
 				// at attempt 1 when no file holds the plain attempt-1 names.
+				// After a review that was archived while it ran, the attempt
+				// goes on instead: that agent can still write its report, and
+				// a new attempt has another report path, so the late report
+				// never counts as this review's (core spec 3.6 rule 4).
 				rec.Attempt = 1
 			}
 			// The previous attempt's facts must not answer for this one:
@@ -248,6 +252,9 @@ func (p *pass) writeBrief(a *graph.Action, rec *state.StepRecord, tree string) e
 		if impl := p.implementerReport(s.Task); impl != "" {
 			parts = append(parts, "## Implementer report\n\n"+impl)
 		}
+		if it := p.rs.Items[s.Task]; it != nil && len(it.Kept) > 0 {
+			parts = append(parts, keptSection(it.Kept))
+		}
 	}
 	if s.Role != model.RoleController {
 		parts = append(parts, searchSection(p.cfg.HarnessCaps(p.cfg.Harness).NestedSearch))
@@ -260,7 +267,7 @@ func (p *pass) writeBrief(a *graph.Action, rec *state.StepRecord, tree string) e
 			if it := p.rs.Items[s.Task]; it != nil && it.BaseTree != "" {
 				opts.Base, opts.FirstParent = it.BaseTree, false
 			}
-			opts.Paths = lit(task.Files)
+			opts.Paths = lit(keptFiles(task, p.rs.Items[s.Task]))
 		}
 		commit, err := review.BaseCommit(p.ctx, p.repo, opts.Base)
 		if err != nil {
@@ -423,6 +430,14 @@ func openFindingsSection(open []string) string {
 	return "## Open findings\n\nFix every finding below. Minors are in scope.\n\n- " + strings.Join(open, "\n- ")
 }
 
+// keptSection is the task review brief's `## Kept files` section: the files a
+// plan edit took from the task while they held its work. The task's commit
+// takes them, so its review covers them (S11.5).
+func keptSection(kept []string) string {
+	return "## Kept files\n\nA plan edit removed these files from the task after it changed them. " +
+		"This task still commits them, so review their changes too.\n\n- " + strings.Join(kept, "\n- ")
+}
+
 // implementerReport is the report path of task's implement step (R10), as
 // the live record gives it or as the store names it for its attempt; ""
 // when the task has no implement record.
@@ -475,6 +490,35 @@ func Done(ctx context.Context, repoRoot, stepID string, status model.Status, opt
 	return err
 }
 
+// checkReportFile refuses a file of the run's reports directory that is not
+// the report of rec's own attempt. Every other file there is the report of
+// another step or attempt, under its plain name or its episode name (D33), and
+// is about the tree and the plan of that attempt (core spec 3.6 rule 4). It
+// compares resolved paths, so a link to such a report is refused too. A file
+// outside the directory is accepted.
+func (p *pass) checkReportFile(rec *state.StepRecord, path string) error {
+	own := p.store.ReportPath(rec.ID, rec.Attempt)
+	dir := resolvePath(filepath.Dir(own))
+	real := resolvePath(path)
+	rel, err := filepath.Rel(dir, real)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || rel == filepath.Base(own) {
+		return nil
+	}
+	return fmt.Errorf("%s is not the report of attempt %d of %s, which reports to %s", path, rec.Attempt, rec.ID, own)
+}
+
+// resolvePath is path with every link followed. For a file that does not
+// exist it resolves the directory; a path it cannot resolve stays as it is.
+func resolvePath(path string) string {
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		return real
+	}
+	if dir, err := filepath.EvalSymlinks(filepath.Dir(path)); err == nil {
+		return filepath.Join(dir, filepath.Base(path))
+	}
+	return path
+}
+
 // ErrResultDropped is returned by Done when the plan changed the step's task
 // while the step ran: the result is not applied and the step is emitted again.
 var ErrResultDropped = errors.New("result dropped: the plan changed its task; the step will be emitted again")
@@ -511,6 +555,9 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 			reportPath = p.store.ReportPath(rec.ID, rec.Attempt)
 		}
 		reportPath, _ = filepath.Abs(reportPath)
+		if err := p.checkReportFile(rec, reportPath); err != nil {
+			return err
+		}
 		if rep, err = report.ParseFileFor(reportPath, rec.Role, rec.Statuses); err != nil {
 			return err
 		}
@@ -1045,9 +1092,13 @@ func (p *pass) chased(target string, status model.Status) {
 	switch status {
 	case model.StatusStopped:
 		p.archive(target)
+		if graph.IsTaskStep(target) && p.plan != nil && p.plan.Tasks[t.Task] == nil {
+			p.note(target, t.Task, "%s stopped by chase; the plan no longer has its task", target)
+			break
+		}
 		p.note(target, t.Task, "%s stopped by chase; it is emitted again", target)
 	case model.StatusAnswered:
-		t.Deadline = p.now.Add(time.Duration(p.cfg.Deadlines.AgentMinutes) * time.Minute)
+		t.Deadline = graph.ChaseDeadline(p.cfg, p.now)
 	case model.StatusDone, model.StatusDoneWithConcerns, model.StatusBlockedContext,
 		model.StatusBlockedReasoning, model.StatusBlockedDesign, model.StatusNeedsContext,
 		model.StatusPass, model.StatusPassMinor, model.StatusFail, model.StatusFixed,

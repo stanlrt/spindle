@@ -755,6 +755,17 @@ in `after` order that declares a file with pending changes commits them,
 and its task review covers them; a pending file no child declares falls
 under `human/orphan-files`.
 
+Change of 2026-12-28 (pending user review). The task review covers the kept
+files as well as the declared ones, since the commit takes both. A file that
+the edit gives to another uncommitted leaf is not kept: it is that leaf's from
+then on. When a later edit leaves it with no leaf, it falls under the human
+stop above. It never goes back to the first leaf, whose review may have started
+without it: a handed file is never committed on a
+review that did not cover it. Open: an edit that adds an already written file
+to a task whose review has started or passed can still put that file into the
+commit unreviewed (D12 keeps the result). So can a write to a declared file
+while its review runs.
+
 ## S12. Job tags and tests
 
 Main spec: §3.5. Closes gap 43.
@@ -996,7 +1007,7 @@ diff), as today.
 
 | State | Kind | Entry / exit | Activity (steps it wants) |
 |---|---|---|---|
-| `run` | parallel | – | control steps (job chase, agent chase) and pending-question waits, every pass, unchanged. Recorded exception: these stay an activity in chart-1 because the job lifecycle (A2) is its own human-reviewed PR (roadmap §6.1); the D1 chase rule already ignores a chase whose target is not running |
+| `run` | parallel | – | control steps (job chase, agent chase) and pending-question waits, every pass, unchanged. Recorded exception: these stay an activity in chart-1 because the job lifecycle (A2) is its own human-reviewed PR (roadmap §6.1); the D1 chase rule already ignores a chase whose target is not running. Change of 2026-12-28 (pending user review): with `deadlines.agent_minutes = 0` a running step has no deadline, so a step of a task the plan dropped gets its agent chase at once; checks and `finish` wait for such a step and nothing else would end it. Any other running agent step without a deadline that holds `finish` (a plan review) is chased once it ran 30 minutes. After `answered` a step is chased again in 30 minutes |
 | `main.planning` | compound: `checking` (initial), `reviewing`, `scheduling` | entry and exit log the phase | – |
 | `main.planning.checking` | atomic | – | `size-check` auto until done; then `task-<id>/replan` for each leaf that fails its size check (unchanged) |
 | `main.planning.reviewing` | atomic | – | none: waits for `In(plan.approved)` |
@@ -1009,7 +1020,7 @@ diff), as today.
 | `main.final.escalated` | atomic | entry: write the engine question of `human/fix-waves` for this attempt (S17.5) | `human/fix-waves` with `Actions`: `wave`, `stop` when the cause is review findings; `wave`, `abandon` when a red gate is among the causes |
 | `main.gates` | atomic | entry and exit log the phase | every gate that is not current |
 | `main.finishing` | compound: `ready` (initial), `dirty`, `abandon` | entry: `Chart.GatesHead = Input.Head`; entry and exit log the phase | – |
-| `main.finishing.ready` | atomic | – | `finish` with statuses `merged`, `abandoned` |
+| `main.finishing.ready` | atomic | – | `finish` with statuses `merged`, `abandoned`; while an agent or control step is ready or runs (a step of a task the plan dropped, a plan review that a late edit opened), a wait line for each running one instead: such an agent can still write to the tree that `finish` would merge (core spec §3.4, §3.6 rule 4). Human steps do not hold `finish` |
 | `main.finishing.dirty` | atomic | exit: archive the running `human/stuck` record, ledger `stuck cleared` | `human/stuck` with today's text (`every check is green but the tree has uncommitted paths: ...`) |
 | `main.finishing.abandon` | atomic | – | `finish` with the status `abandoned` only |
 | `main.finished` | final | entry logs the phase | – |
@@ -1093,7 +1104,7 @@ declares it, and it has no `schema` trait (D12).
 | `approved` | `plan-edited(structural)` | – | `reviewing` | adopt |
 | `approved` | `edit-step-started` | – | `editing` | – |
 | `editing` | `plan-edited` | – | `editing` (internal) | hold (G24, G51) |
-| `editing` | `edit-step-done` | plan unchanged and valid; episode interrupted | `reviewing.agent` | ledger `replan kept the plan; done steps stay`; the interrupted episode resumes with its round (a new `plan-review` record) |
+| `editing` | `edit-step-done` | plan unchanged and valid; episode interrupted | `reviewing.agent` | ledger `replan kept the plan; done steps stay`; the interrupted episode resumes with its round (a new `plan-review` record at the next attempt, D33) |
 | `editing` | `edit-step-done` | plan unchanged and valid; not interrupted; `Review.Episode == 0` | `unreviewed` | ledger `replan kept the plan; done steps stay` (G56) |
 | `editing` | `edit-step-done` | plan unchanged and valid; not interrupted; `Review.Episode > 0` | `approved` | the same ledger line |
 | `editing` | `edit-step-done` | plan changed and valid; `Review.Episode == 0` | `unreviewed` | adopt once; archive the replanned task's records; ledger `replanned task <id>`; `PlanReviews = 0`; recompute the start tier of a kept leaf that has not started writing; set mode `plan` when the adopted plan has more than one leaf (all as today) |
@@ -1288,12 +1299,16 @@ reads of `checks()` become condition rows:
 | `implementing` | `context-cap` | context rounds over the cap | `needs-human` | `human/context-<id>` |
 | `fixing` | `cap-again` | cap hit again after guidance | `needs-human` | `human/consultant-<id>` |
 | `needs-human` | `answered` | the human answered `human/consultant-<id>` or `human/context-<id>` after the cap hit, so the activity emits a fresh writer (today's `leaf()`) | `implementing` | – |
+| `consulting` | `answered` | the same, for a cap hit from `implementing`, whose stored phase stays `consulting` | `implementing` | – |
 | `reviewing`, `committing` | `check-stale` | – | `checking` | – |
 | `committing` | `review-stale` | – | `reviewing` | – |
 | `implementing`, `fixing`, `checking`, `reviewing`, `consulting` | `step-lost` (a chase stopped the step and archived it) | – | same state (self-transition) | the activity emits the step again |
 
 Ignored: every state ignores the condition events it has no row for;
 `committed` ignores every event.
+
+A repeated cap hit asks `human/consultant-<id>` again. The leaf waits while
+that question is open: it does not go back to the consultant.
 
 Human task steps carry no task, so `Apply` never routes their records and
 the lifecycle row `needs-human` to `pending` on `human-answered` does not
@@ -1542,8 +1557,8 @@ shared file as today; `committing` emits `parent-<id>/commit`;
   `TestReplanArchivesRunningPlanReview/running` sets up the D2 case with a
   plan review that runs when the replan starts (an edit during the replan
   is now held and starts no review, S8.7), and the review after the
-  replan is a new record at attempt 1 whose archived predecessor's files
-  were renamed (D33); the subtest also asserts that the edit made during
+  replan is a new record at the next attempt (D33, change of 2026-12-28)
+  whose archived predecessor's files were renamed; the subtest also asserts that the edit made during
   the replan emits no `plan-review` and logs no `plan-drift` before the
   replan's `done`; `internal/engine/pass_gaps_test.go`
   `TestPassGapsParentCheckCollectedWithBrokenPlan` expects the `plan:`
@@ -1564,7 +1579,11 @@ shared file as today; `committing` emits `parent-<id>/commit`;
   to 3, so the ceiling keeps their expected ids. Any other changed
   expectation is a defect unless a decision here names it.
 - `known-failing.txt` loses `check-ask-finish` in the leaf that fixes it.
-  W1-a, W1-N1 and W1-N2 stay (chart-2, and W1-N2 needs a replay).
+  W1-a, W1-N1 and W1-N2 stay (chart-2, and W1-N2 needs a replay). Since
+  2026-12-28 W1-N1 is split by the leaf that wrote the pending path: what the
+  dropped leaf wrote is W1-a, declared or not, and what an open leaf wrote
+  undeclared is `undeclared-orphan`. What an open leaf wrote and an edit then
+  gave to a leaf that lost it before it started is `handed-orphan`.
 - `docs/diagrams/item-lifecycle.d2` changes (the new item rows; it is the
   diagram golden of `TestItemLifecycleD2Golden`), and
   `docs/diagrams/run-chart.d2` and `docs/diagrams/parent-lifecycle.d2` are
@@ -1579,7 +1598,8 @@ shared file as today; `committing` emits `parent-<id>/commit`;
   `internal/fuzz/oracle` `finalBlockers` accepts a current failed final
   review once a `human/fix-waves` `stop` answer (or `accept` with no
   action) ended after it and no critical or important finding is open
-  (S17.5); a red gate is never accepted; `internal/engine/chart_test.go`
+  (S17.5; the ledger's `accepted` state shows it, since a later answer about
+  a red gate replaces the answer record); a red gate is never accepted; `internal/engine/chart_test.go`
   `TestRunEffects*` keep the stored chart and its `Pass` and expect keys
   relative to it, since `Decide` now writes keyed phase lines (S17.8); the
   replay test calls `next` once to settle before it reads the base `Pass`,
@@ -1852,8 +1872,19 @@ does) after renaming the brief and report files of every attempt of that
 episode to `<name>__e<episode>`; a running one interrupted by a replan
 is archived with its files renamed to `<name>__e<episode>i<k>` (k counts
 the episode's interruptions), so a resumed episode's later rename never
-targets them; a rename never replaces an existing file (D2). Attempt 1 of the new episode
-reuses the plain paths and no report is overwritten. Alternative: continue attempts across episodes
+targets them; a rename never replaces an existing file (D2). A new episode of
+a run whose plan reviews were never interrupted starts at attempt 1 and reuses
+the plain paths; no report is overwritten. Change of 2026-12-28 (pending user
+review): after a review that a replan archived while it ran, the attempt
+number goes on, in the resumed episode and in every later one, since the
+archived record stays. So no later review reuses the report path of an
+interrupted agent, which can still write its report there; with a reused
+attempt `done plan-review` took that report, on the old plan, as the result of
+the new review (core spec §3.6 rule 4). `done` also refuses every `--file` in
+the run's reports directory but the report of the running attempt: the plain
+and the episode names of earlier attempts, the report of another step, and a
+link to one of them.
+Alternative: continue attempts across episodes
 and change `plan-drift/expected.txt`. Reason: it closes F15 and keeps the
 pinned stall expectation unchanged.
 

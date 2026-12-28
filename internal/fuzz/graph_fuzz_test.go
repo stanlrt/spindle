@@ -134,31 +134,49 @@ func recoveredPhases(t *testing.T, run *state.RunState, cfg *config.Config, pl *
 // graphSeeds is fixed per PR; measured to keep the package within budget.
 const graphSeeds = 800
 
+// phaseCounts sums what the phase checks of several episodes did.
+type phaseCounts struct{ checked, skipped, exempt int }
+
+// runPhaseChecked runs one graph-level episode over script with the D5 phase
+// property checked after every Apply, and adds its counts to n.
+func runPhaseChecked(t *testing.T, script []byte, n *phaseCounts) Result {
+	t.Helper()
+	cfg := worldConfig(t)
+	src := NewSource(script)
+	sc := GenScenario(src, graphLeaves)
+	pm := &phaseMachine{t: t, moved: map[model.TaskID]bool{}}
+	w, err := NewWorld(pm, cfg, sc, GraphStart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := Run(w, NewDriver(src, GraphAlphabet), graphPasses)
+	n.checked, n.skipped, n.exempt = n.checked+pm.checked, n.skipped+pm.skipped, n.exempt+pm.exempt
+	return r
+}
+
 func TestGraphProperty(t *testing.T) {
 	n, limit, err := Budget(graphSeeds, graphSeeds/5, testing.Short())
 	if err != nil {
 		t.Fatal(err)
 	}
-	var checked, skipped, exempt int
-	run := func(t *testing.T, script []byte) Result {
-		cfg := worldConfig(t)
-		src := NewSource(script)
-		sc := GenScenario(src, graphLeaves)
-		pm := &phaseMachine{t: t, moved: map[model.TaskID]bool{}}
-		w, err := NewWorld(pm, cfg, sc, GraphStart)
-		if err != nil {
-			t.Fatal(err)
-		}
-		r := Run(w, NewDriver(src, GraphAlphabet), graphPasses)
-		checked, skipped, exempt = checked+pm.checked, skipped+pm.skipped, exempt+pm.exempt
-		return r
-	}
-	hits := Seeds(t, n, limit, MustLoadKnown(t, knownPath), run)
-	t.Logf("phase checks over %d seeds: %d checked, %d skipped (no recovered phase), %d exempt", n, checked, skipped, exempt)
+	var c phaseCounts
+	hits := Seeds(t, n, limit, MustLoadKnown(t, knownPath), func(t *testing.T, script []byte) Result {
+		return runPhaseChecked(t, script, &c)
+	})
+	t.Logf("phase checks over %d seeds: %d checked, %d skipped (no recovered phase), %d exempt", n, c.checked, c.skipped, c.exempt)
 	t.Logf("feature hits over %d seeds: %v", n, hits)
 	// The World corpus reaches the S17.10 stop path (TestStopPathDiverges was
 	// deleted; TestGraphProperty only logs hits).
 	if hits[FeatFixWavesStop] == 0 {
 		t.Errorf("no seed reaches the stop path (%s)", FeatFixWavesStop)
 	}
+}
+
+// TestGraphRegressionSeeds replays every seed of TestGraphProperty that once
+// failed a nightly run.
+func TestGraphRegressionSeeds(t *testing.T) {
+	var c phaseCounts
+	Replay(t, "testdata/regression-seeds.txt", MustLoadKnown(t, knownPath), func(t *testing.T, script []byte) Result {
+		return runPhaseChecked(t, script, &c)
+	})
 }

@@ -1,14 +1,20 @@
 package engine
 
 import (
+	"context"
+	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stanlrt/spindle/internal/fuzz"
+	"github.com/stanlrt/spindle/internal/fuzz/oracle"
 	"github.com/stanlrt/spindle/internal/graph"
 	"github.com/stanlrt/spindle/internal/model"
+	"github.com/stanlrt/spindle/internal/plan"
 	"github.com/stanlrt/spindle/internal/state"
 )
 
@@ -125,6 +131,388 @@ func TestW1bNarrowedFileGoesToTheLeafThatDeclaresIt(t *testing.T) {
 	files := strings.Fields(b.e.git("show", "--name-only", "--format=", rs.Items["2.1"].CommitSHA))
 	if !slices.Equal(files, []string{"a.txt"}) {
 		t.Fatalf("task 2.1 commit holds %v, want [a.txt]", files)
+	}
+}
+
+// A narrowed file that only a committed leaf declares stays with the narrowed
+// leaf: the committed leaf never writes again, so it cannot commit the work
+// (S11.5).
+func TestW1bNarrowedFileStaysWhenItsOtherLeafCommitted(t *testing.T) {
+	sc := fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: []fuzz.TaskSpec{
+		{ID: "1.1", Files: []string{"a.txt"}}, {ID: "2.1", Files: []string{"b.txt", "a.txt"}}}}
+	b := newEngineBackend(t, sc)
+	driveTo(t, b, map[string]fuzz.Outcome{
+		"task-2.1/implement": {Status: model.StatusDone, Writes: []string{"b.txt", "a.txt"}},
+	})
+	if _, rs := b.e.rs(); rs.Items["1.1"] == nil || !rs.Items["1.1"].Committed {
+		t.Fatalf("item 1.1 = %+v, want committed before task 2.1 is narrowed", rs.Items["1.1"])
+	}
+	if ok, err := b.Mutate(fuzz.Mutation{Kind: fuzz.MutNarrow, Task: "2.1"}); err != nil || !ok {
+		t.Fatalf("narrow: %v %v", ok, err)
+	}
+	mustFinishClean(t, b, fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign), "a.txt", "b.txt")
+	_, rs := b.e.rs()
+	files := strings.Fields(b.e.git("show", "--name-only", "--format=", rs.Items["2.1"].CommitSHA))
+	if !slices.Equal(files, []string{"a.txt", "b.txt"}) {
+		t.Fatalf("task 2.1 commit holds %v, want [a.txt b.txt]", files)
+	}
+	if !b.e.hasLedger(state.KindNote, "task 2.1 keeps a.txt until it commits") {
+		t.Fatal("ledger lacks the keep note")
+	}
+}
+
+// leavesPlan is the scenario of a plan with leaves ls.
+func leavesPlan(ls ...fuzz.TaskSpec) fuzz.Scenario {
+	return fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: ls}
+}
+
+// handedBeforeReview drives a run to the point where the review of task 1.1
+// is ready with a package that holds only b.txt: the task wrote a.txt too, and
+// a plan edit then gave a.txt to the new task 2.1, which waits for b.txt. It
+// returns the driver, which knows what task 1.1 wrote, and the review.
+func handedBeforeReview(t *testing.T) (*engineBackend, *fuzz.Driver, model.Step) {
+	t.Helper()
+	b := newEngineBackend(t, leavesPlan(fuzz.TaskSpec{ID: "1.1", Files: []string{"b.txt", "a.txt"}}))
+	driveTo(t, b, map[string]fuzz.Outcome{
+		"task-1.1/implement": {Status: model.StatusDone, Writes: []string{"b.txt", "a.txt"}},
+	})
+	replanTo(t, b, leavesPlan(fuzz.TaskSpec{ID: "1.1", Files: []string{"b.txt"}}, fuzz.TaskSpec{ID: "2.1", Files: []string{"b.txt", "a.txt"}}))
+	d, err := b.Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, rs := b.e.rs(); rs.PendingBases["a.txt"] == "" {
+		t.Fatalf("pending %v, want a.txt handed to task 2.1", rs.PendingBases)
+	}
+	finishPlanReview(t, b, d)
+	dr := fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign)
+	dr.Wrote("1.1", "b.txt", "a.txt")
+	for range 5 {
+		if d, err = b.Next(); err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range d.Ready {
+			if a.Step.ID == "task-1.1/review" {
+				pkg, err := os.ReadFile(b.store.PackagePath(a.Step.ID, 1))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if shown := packageFiles(string(pkg)); len(shown) != 1 || !shown["b.txt"] {
+					t.Fatalf("the review package shows %v, want b.txt only", shown)
+				}
+				return b, dr, a.Step
+			}
+			if err := b.Finish(a.Step, dr.Outcome(a.Step, nil)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	t.Fatalf("task-1.1/review never ready: %v", d.Ready)
+	return nil, nil, model.Step{}
+}
+
+// An edit gives a.txt of task 1.1 to the new task 2.1, and the review of task
+// 1.1 starts with b.txt only. A second edit then takes a.txt from task 2.1 or
+// drops that task. Nobody reviewed a.txt, so the commit of task 1.1 leaves it
+// out, and the run asks a human about it.
+func TestW1bHandedFileIsNeverCommittedUnreviewed(t *testing.T) {
+	one := fuzz.TaskSpec{ID: "1.1", Files: []string{"b.txt"}}
+	for name, second := range map[string]fuzz.Scenario{
+		"narrowed": leavesPlan(one, fuzz.TaskSpec{ID: "2.1", Files: []string{"b.txt"}}),
+		"dropped":  leavesPlan(one),
+	} {
+		t.Run(name, func(t *testing.T) {
+			b, d, _ := handedBeforeReview(t)
+			replanTo(t, b, second)
+			r := fuzz.Run(b, adoptRunning(b, d), enginePasses)
+			if r.End != fuzz.EndStuck || len(r.Violations) != 1 || !strings.HasSuffix(r.Violations[0].Detail, "uncommitted paths: a.txt") {
+				t.Fatalf("end %s, violations %v; want only the human question for a.txt", r.End, r.Violations)
+			}
+			_, rs := b.e.rs()
+			if q := rs.Steps[graph.HumanStuckStep]; q == nil || q.State != state.StepRunning || q.Kind != model.StepKindHuman {
+				t.Errorf("%s = %+v, want an open human step", graph.HumanStuckStep, q)
+			}
+			files := strings.Fields(b.e.git("show", "--name-only", "--format=", rs.Items["1.1"].CommitSHA))
+			if !slices.Equal(files, []string{"b.txt"}) {
+				t.Errorf("task 1.1 commit holds %v, want [b.txt]", files)
+			}
+		})
+	}
+}
+
+// matchesReview tells a file the reviewer never saw from one it did, although
+// the reviewed tree holds both with the content of the commit.
+func TestMatchesReviewNamesUnreviewedFiles(t *testing.T) {
+	b, _, rv := handedBeforeReview(t)
+	if err := b.Finish(rv, fuzz.Outcome{Status: model.StatusPass}); err != nil {
+		t.Fatal(err)
+	}
+	pl, err := plan.ParseFile(b.planPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		files, want []string
+	}{{[]string{"b.txt"}, nil}, {[]string{"b.txt", "a.txt"}, []string{"a.txt"}}} {
+		b.e.git(append([]string{"add", "--"}, c.files...)...)
+		b.e.git("commit", "-q", "-m", "by hand")
+		_, rs := b.e.rs()
+		m, err := b.matchesReview(context.Background(), rs, pl.Tasks["1.1"], b.e.git("rev-parse", "HEAD"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !m.same || !slices.Equal(m.unreviewed, c.want) {
+			t.Errorf("commit of %v: %+v, want the reviewed content and unreviewed %v", c.files, m, c.want)
+		}
+		b.e.git("reset", "-q", "--soft", "HEAD~1")
+		b.e.git("reset", "-q")
+	}
+}
+
+// readyStep runs passes, finishing no step, until id is ready.
+func readyStep(t *testing.T, b *engineBackend, id string) model.Step {
+	t.Helper()
+	var last graph.Decision
+	for range 5 {
+		d, err := b.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range d.Ready {
+			if a.Step.ID == id {
+				return a.Step
+			}
+		}
+		last = d
+	}
+	t.Fatalf("%s never ready: ready %v, waiting %v", id, last.Ready, last.Waiting)
+	return model.Step{}
+}
+
+// adoptRunning gives d every agent step that runs in b.
+func adoptRunning(b *engineBackend, d *fuzz.Driver) *fuzz.Driver {
+	_, rs := b.e.rs()
+	for _, id := range sortedKeys(rs.Steps) {
+		if r := rs.Steps[id]; r.State == state.StepRunning && r.Kind == model.StepKindAgent {
+			d.Adopt(model.Step{ID: r.ID, Kind: r.Kind, Role: r.Role, Task: r.Task, Statuses: r.Statuses})
+		}
+	}
+	return d
+}
+
+// A leaf that started writing took the file it was handed over. When the plan
+// drops it, the file may hold its work, so the file stays pending and the run
+// stops for a human (S11.5): the leaf that handed the file on never commits
+// the work of the dropped task.
+func TestW1bFileOfAStartedReceiverStaysPending(t *testing.T) {
+	one := fuzz.TaskSpec{ID: "1.1", Files: []string{"b.txt"}}
+	for name, wrote := range map[string]bool{"it wrote the file": true, "it has not written yet": false} {
+		t.Run(name, func(t *testing.T) {
+			b := newEngineBackend(t, leavesPlan(fuzz.TaskSpec{ID: "1.1", Files: []string{"b.txt", "a.txt"}}))
+			driveTo(t, b, map[string]fuzz.Outcome{
+				"task-1.1/implement": {Status: model.StatusDone, Writes: []string{"b.txt", "a.txt"}},
+			})
+			replanTo(t, b, leavesPlan(one, fuzz.TaskSpec{ID: "2.1", Files: []string{"a.txt"}}))
+			d, err := b.Next()
+			if err != nil {
+				t.Fatal(err)
+			}
+			finishPlanReview(t, b, d)
+			impl := readyStep(t, b, "task-2.1/implement")
+			if _, rs := b.e.rs(); rs.Items["1.1"].Committed {
+				t.Fatalf("item 1.1 = %+v, want it open", rs.Items["1.1"])
+			}
+			if wrote {
+				if err := b.Finish(impl, fuzz.Outcome{Status: model.StatusDone, Writes: []string{"a.txt"}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			replanTo(t, b, leavesPlan(one))
+			r := fuzz.Run(b, adoptRunning(b, fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign)), enginePasses)
+			if r.End != fuzz.EndStuck || len(r.Violations) != 1 || !strings.HasSuffix(r.Violations[0].Detail, "uncommitted paths: a.txt") {
+				t.Fatalf("end %s, violations %v; want a stop for a.txt", r.End, r.Violations)
+			}
+			if _, fresh := fuzz.Filter(r, fuzz.MustLoadKnown(t, filepath.Join(testdataDir, "known-failing.txt"))); len(fresh) > 0 {
+				t.Errorf("fresh violations %v, want the orphan of W1-a", fresh)
+			}
+			_, rs := b.e.rs()
+			files := strings.Fields(b.e.git("show", "--name-only", "--format=", rs.Items["1.1"].CommitSHA))
+			if !slices.Equal(files, []string{"b.txt"}) {
+				t.Fatalf("task 1.1 commit holds %v, want [b.txt]", files)
+			}
+		})
+	}
+}
+
+// With deadlines.agent_minutes = 0 no step has a deadline. The running step of a
+// dropped task still does not hold the checks and finish for ever: it is chased
+// at once, again some time after its agent answered, and stopped ends the wait.
+func TestDroppedStepWithoutDeadlineIsChased(t *testing.T) {
+	one := fuzz.TaskSpec{ID: "1.1", Files: []string{"b.txt"}}
+	b := newEngineBackendWith(t, fuzz.ConfigText+"[deadlines]\nagent_minutes = 0\n",
+		fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: []fuzz.TaskSpec{one, {ID: "2.1", Files: []string{"a.txt"}}}})
+	d, err := b.Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	finishPlanReview(t, b, d)
+	readyStep(t, b, "task-2.1/implement")
+	replanTo(t, b, fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: []fuzz.TaskSpec{one}})
+	benign := fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign)
+	const dropped, chase = "task-2.1/implement", "chase/task-2.1/implement"
+	// drive runs passes, finishing every step but the dropped one, until its
+	// chase or finish is ready.
+	drive := func() string {
+		t.Helper()
+		var trace []string
+		for range 30 {
+			d, err := b.Next()
+			if err != nil {
+				t.Fatal(err)
+			}
+			snap, err := b.Snapshot(false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var steps []model.Step
+			for _, a := range d.Ready {
+				if a.Step.ID == chase || a.Step.Kind == model.StepKindFinish {
+					return a.Step.ID
+				}
+				if a.Step.Kind != model.StepKindAgent {
+					steps = append(steps, a.Step)
+				}
+			}
+			for _, id := range sortedKeys(snap.Run.Steps) {
+				if r := snap.Run.Steps[id]; id != dropped && r.State == state.StepRunning && r.Kind == model.StepKindAgent {
+					steps = append(steps, model.Step{ID: r.ID, Kind: r.Kind, Role: r.Role, Task: r.Task, Statuses: r.Statuses})
+				}
+			}
+			for _, s := range steps {
+				if err := b.Finish(s, benign.Outcome(s, snap.Plan)); err != nil {
+					t.Fatalf("finish %s: %v", s.ID, err)
+				}
+			}
+			trace = append(trace, fmt.Sprint(oracle.ReadyIDs(d), d.Waiting))
+		}
+		t.Fatalf("neither the chase nor finish became ready: %v", trace)
+		return ""
+	}
+	if id := drive(); id != chase {
+		t.Fatalf("%s is ready, want %s", id, chase)
+	}
+	b.e.mustDone(chase, model.StatusAnswered, DoneOpts{})
+	if d, err := b.Next(); err != nil || slices.Contains(oracle.ReadyIDs(d), chase) {
+		t.Fatalf("after the answer: ready %v, %v; want no new chase yet", oracle.ReadyIDs(d), err)
+	}
+	b.Advance(time.Hour)
+	if id := drive(); id != chase {
+		t.Fatalf("%s is ready, want a second %s", id, chase)
+	}
+	b.e.mustDone(chase, model.StatusStopped, DoneOpts{})
+	if id := drive(); id != graph.StepFinish {
+		t.Fatalf("%s is ready, want finish", id)
+	}
+	if !b.e.hasLedger(state.KindNote, "task-2.1/implement stopped by chase; the plan no longer has its task") {
+		t.Error("ledger lacks the stop note")
+	}
+}
+
+// The review of a task covers the files it keeps: its commit takes them.
+func TestW1bReviewPackageHoldsKeptFiles(t *testing.T) {
+	b, _ := narrowAfterImplement(t, []string{"b.txt", "a.txt"})
+	d, err := b.Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	finishPlanReview(t, b, d)
+	d, err = b.Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	benign := fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign)
+	var rv *model.Step
+	for pass := 0; pass < 10 && rv == nil; pass++ {
+		for _, a := range d.Ready {
+			if a.Step.ID == "task-1.1/review" {
+				rv = &a.Step
+				continue
+			}
+			if err := b.Finish(a.Step, benign.Outcome(a.Step, nil)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if rv == nil {
+			if d, err = b.Next(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if rv == nil {
+		t.Fatal("task-1.1/review never became ready")
+	}
+	brief, err := os.ReadFile(rv.Brief)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := os.ReadFile(b.store.PackagePath(rv.ID, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(brief), "## Kept files") || !strings.Contains(string(brief), "\n- a.txt\n") {
+		t.Errorf("brief does not name the kept a.txt:\n%s", brief)
+	}
+	if !strings.Contains(string(pkg), "diff --git a/a.txt b/a.txt") {
+		t.Errorf("review package lacks the diff of the kept a.txt:\n%s", pkg)
+	}
+}
+
+// A pending file of a dropped leaf never goes to another writing leaf, not
+// even to one that declared it in an earlier plan and started from the same
+// tree.
+func TestW1bOrphanStaysPending(t *testing.T) {
+	one := fuzz.TaskSpec{ID: "1.1", Files: []string{"b.txt"}}
+	b := newEngineBackend(t, leavesPlan(fuzz.TaskSpec{ID: "1.1", Files: []string{"b.txt", "a.txt"}}, fuzz.TaskSpec{ID: "2.1", Files: []string{"c.txt"}}))
+	// Before any leaf starts, a.txt moves from task 1.1 to task 2.1.
+	replanTo(t, b, leavesPlan(one, fuzz.TaskSpec{ID: "2.1", Files: []string{"c.txt", "a.txt"}}))
+	driveTo(t, b, map[string]fuzz.Outcome{
+		"task-2.1/implement": {Status: model.StatusBlockedContext, Writes: []string{"c.txt", "a.txt"}},
+		"task-1.1/implement": {Status: model.StatusBlockedContext, Writes: []string{"b.txt"}},
+	})
+	_, rs := b.e.rs()
+	if rs.Items["1.1"].BaseTree != rs.Items["2.1"].BaseTree {
+		t.Fatal("the two leaves must start from one tree")
+	}
+	replanTo(t, b, leavesPlan(one))
+	if _, err := b.Next(); err != nil {
+		t.Fatal(err)
+	}
+	_, rs = b.e.rs()
+	if it := rs.Items["1.1"]; len(it.Kept) > 0 || rs.PendingBases["a.txt"] == "" {
+		t.Fatalf("item 1.1 keeps %v, pending %v; want a.txt pending only", it.Kept, rs.PendingBases)
+	}
+}
+
+// A task that inherited a pending file and keeps it after a narrow commits it,
+// and the commit ends the pending entry.
+func TestW1bCommitRetiresAKeptPendingFile(t *testing.T) {
+	two := fuzz.TaskSpec{ID: "2.1", Files: []string{"b.txt", "a.txt"}}
+	b := newEngineBackend(t, leavesPlan(fuzz.TaskSpec{ID: "1.1", Files: []string{"a.txt"}}, two))
+	driveTo(t, b, map[string]fuzz.Outcome{"task-1.1/implement": {Status: model.StatusBlockedContext, Writes: []string{"a.txt"}}})
+	replanTo(t, b, leavesPlan(two))
+	driveTo(t, b, map[string]fuzz.Outcome{"task-2.1/implement": {Status: model.StatusDone, Writes: []string{"b.txt", "a.txt"}}})
+	replanTo(t, b, leavesPlan(fuzz.TaskSpec{ID: "2.1", Files: []string{"b.txt"}}))
+	d, err := b.Next()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, rs := b.e.rs(); !slices.Equal(rs.Items["2.1"].Kept, []string{"a.txt"}) || rs.PendingBases["a.txt"] == "" {
+		t.Fatalf("item 2.1 = %+v, pending %v; want a.txt kept and pending", rs.Items["2.1"], rs.PendingBases)
+	}
+	finishPlanReview(t, b, d)
+	mustFinishClean(t, b, adoptRunning(b, fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign)), "a.txt", "b.txt")
+	if _, rs := b.e.rs(); len(rs.PendingBases) > 0 {
+		t.Fatalf("pending %v after the commit of task 2.1", rs.PendingBases)
 	}
 }
 

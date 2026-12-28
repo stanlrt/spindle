@@ -359,7 +359,7 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 			sha = p.priorCommit(tid)
 		}
 		it.Kept = nil
-		p.retirePending(t.Files)
+		p.retirePending(files)
 		p.afterCommit(rec, id, tid, sha, done, subject)
 		rec.Round = it.Rounds
 		p.sha = sha

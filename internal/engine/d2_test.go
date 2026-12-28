@@ -96,12 +96,13 @@ func TestReplanArchivesRunningPlanReview(t *testing.T) {
 		if !e.hasLedger(state.KindReplan, "replanned task 1") {
 			t.Error("the changed plan was not adopted by the replan")
 		}
-		// After the replan the review is a new record at attempt 1; the
+		// After the replan the review is a new record at the next attempt, so
+		// it never shares a report path with the interrupted one; the
 		// archived record's files carry the episode names (D33).
-		e.step(e.next(), "plan-review")
+		fresh := e.step(e.next(), "plan-review")
 		_, rs = e.rs()
-		if r := rs.Steps["plan-review"]; r.Attempt != 1 {
-			t.Errorf("plan-review after the replan: attempt %d, want 1", r.Attempt)
+		if r := rs.Steps["plan-review"]; r.Attempt != 2 || fresh.Report == pr.Report {
+			t.Errorf("plan-review after the replan: attempt %d, report %s; want attempt 2 with its own report", r.Attempt, fresh.Report)
 		}
 		suffix := fmt.Sprintf("__e%di1.md", ep)
 		for _, path := range []string{st.BriefPath("plan-review", 1), st.ReportPath("plan-review", 1)} {
@@ -134,6 +135,60 @@ func TestReplanArchivesRunningPlanReview(t *testing.T) {
 			}
 		}
 	})
+}
+
+// The agent of an interrupted plan review can report after the review was
+// issued again. It read the old plan, so its report never passes the new
+// review: not under its own path, and not handed over with --file (core spec
+// 3.6 rule 4). Nor does any other report of an earlier review, under its
+// episode name or through a link. The new review's own report does.
+func TestInterruptedPlanReviewReportIsNotTheNewOne(t *testing.T) {
+	e := newEnv(t)
+	e.write("spindle.toml", "[thresholds]\nmax_diff_lines = 2\n")
+	e.startPlan(three("")...)
+	s1 := e.step(e.next(), "task-1/implement")
+	e.write("a.txt", "1\n2\n3\n4\n")
+	e.reportFor(s1, writerDone)
+	e.mustDone("task-1/implement", "", DoneOpts{})
+	editPlan(t, e)
+	d := e.next()
+	e.step(d, "task-1/replan")
+	old := e.step(d, "plan-review")
+	appendTo(t, filepath.Join(e.root, "plan.md"), "\nMore.\n")
+	e.mustDone("task-1/replan", model.StatusReplanned, DoneOpts{})
+	fresh := e.step(e.next(), "plan-review")
+
+	e.reportFor(old, reviewPass)
+	reports := filepath.Dir(old.Report)
+	refused := []DoneOpts{{}, {ReportFile: old.Report}}
+	// The names an episode rename gives the reports of a finished and of an
+	// interrupted review (D33), and the report of another step.
+	for _, name := range []string{"plan-review__e1.md", "plan-review__e1i1.md", "task-1__implement.md"} {
+		path := filepath.Join(reports, name)
+		if err := os.WriteFile(path, []byte(reviewPass), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(t.TempDir(), "report.md")
+		if err := os.Symlink(path, link); err != nil {
+			t.Fatal(err)
+		}
+		refused = append(refused, DoneOpts{ReportFile: path}, DoneOpts{ReportFile: link})
+	}
+	for _, opts := range refused {
+		if err := e.done("plan-review", "", opts); err == nil {
+			t.Fatalf("done with %+v took the report of the interrupted review", opts)
+		}
+		_, rs := e.rs()
+		if r := rs.Steps["plan-review"]; r == nil || r.State != state.StepRunning {
+			t.Fatalf("plan-review = %+v, want still running", r)
+		}
+	}
+	e.reportFor(fresh, reviewPass)
+	e.mustDone("plan-review", "", DoneOpts{})
+	_, rs := e.rs()
+	if !slices.Contains(rs.Chart.Config, "plan.approved") {
+		t.Errorf("after the new review: config %v, want plan.approved", rs.Chart.Config)
+	}
 }
 
 func TestReplanSamePlanKeepsDone(t *testing.T) {
