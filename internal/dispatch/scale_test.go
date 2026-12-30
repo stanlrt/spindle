@@ -1259,8 +1259,8 @@ func writeScaleTaskFolder(tb testing.TB, parent string, t scaleTask) string {
 	if t.Hotspot != "" {
 		touches = append(touches, strconv.Quote(t.Hotspot))
 	}
-	tomlText := fmt.Sprintf("title = \"Task %s\"\nneeds = [%s]\ntouches = [%s]\n\n[[accept]]\nrule = \"it works\"\ncheck = \"true\"\ndeliverable = true\n",
-		t.ID, strings.Join(needs, ", "), strings.Join(touches, ", "))
+	tomlText := fmt.Sprintf("title = \"Task %s\"\nneeds = [%s]\ntouches = [%s]\n\n[[accept]]\nrule = \"it works\"\ncheck = \"test -f pkg/%s.txt\"\ndeliverable = true\n",
+		t.ID, strings.Join(needs, ", "), strings.Join(touches, ", "), t.ID)
 	if err := scaleWriteFile(filepath.Join(dir, "task.toml"), tomlText); err != nil {
 		tb.Fatal(err)
 	}
