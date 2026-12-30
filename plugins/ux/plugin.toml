@@ -1,0 +1,8 @@
+name = "ux"
+version = "0.1.0"
+api_version = 1
+description = "UI and UX spec sections, accessibility and state review questions, and review skills"
+matches = ["**/*.tsx", "**/*.jsx", "**/*.css", "**/*.scss", "**/*.html", "**/*.vue", "**/*.svelte"]
+
+[commands]
+enrich = "bin/enrich"

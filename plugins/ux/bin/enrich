@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Enrich hook for Spindle's ux plugin."""
+
+import json
+import sys
+
+
+def main():
+    _ = json.load(sys.stdin)
+    resp = {
+        "spec_sections": [
+            {
+                "heading": "UX States and Accessibility",
+                "body": (
+                    "Specify empty, loading, error, and populated states explicitly. "
+                    "Ensure keyboard navigation, visible focus indicators, semantic labels, "
+                    "sufficient color contrast, and responsive behavior across narrow and wide viewports."
+                ),
+            }
+        ],
+        "review_questions": [
+            {
+                "question": "Are all interactive controls keyboard-accessible with visible focus indicators and semantic labels?",
+                "inputs": ["**/*.tsx", "**/*.jsx", "**/*.html", "**/*.vue", "**/*.svelte"],
+                "source": "ux",
+            },
+            {
+                "question": "How does the interface behave for empty data, loading latency, and recoverable error states?",
+                "inputs": ["**/*.tsx", "**/*.jsx", "**/*.vue", "**/*.svelte"],
+                "source": "ux",
+            },
+            {
+                "question": "Does the layout remain usable without horizontal overflow or clipped controls on narrow and wide viewports?",
+                "inputs": ["**/*.css", "**/*.scss", "**/*.tsx", "**/*.jsx", "**/*.html"],
+                "source": "ux",
+            },
+        ],
+        "skills": [
+            {
+                "name": "ux-review",
+                "path": "skills/ux-review.md",
+                "description": "Review accessibility, empty/error states, and responsive layout",
+            }
+        ],
+    }
+    sys.stdout.write(json.dumps(resp) + "\n")
+
+
+if __name__ == "__main__":
+    main()

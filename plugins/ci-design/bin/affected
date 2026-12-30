@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Go affected-target language adapter for Spindle's ci-design plugin."""
+
+import json
+import os
+import posixpath
+import shlex
+import shutil
+import subprocess
+import sys
+
+
+def clean_reason(text):
+    cleaned = "".join(
+        " " if (ord(ch) < 32 or ord(ch) == 127 or ch in ("\u2028", "\u2029")) else ch
+        for ch in str(text)
+    )
+    return " ".join(cleaned.split())
+
+
+def emit(obj):
+    if "reason" in obj and obj["reason"] is not None:
+        obj["reason"] = clean_reason(obj["reason"])
+    sys.stdout.write(json.dumps(obj) + "\n")
+
+
+def resolve_go_bin():
+    found = shutil.which("go")
+    if found:
+        return found
+    candidates = []
+    goroot = os.environ.get("GOROOT")
+    if goroot:
+        candidates.append(os.path.join(goroot, "bin", "go"))
+    candidates.extend([
+        "/usr/local/go/bin/go",
+        os.path.expanduser("~/.local/go/bin/go"),
+    ])
+    for candidate in candidates:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def parse_json_stream(text):
+    decoder = json.JSONDecoder()
+    idx = 0
+    n = len(text)
+    items = []
+    while idx < n:
+        while idx < n and text[idx].isspace():
+            idx += 1
+        if idx >= n:
+            break
+        obj, end = decoder.raw_decode(text, idx)
+        items.append(obj)
+        idx = end
+    return items
+
+
+def normalize_changed_path(raw):
+    if not isinstance(raw, str):
+        return None
+    s = raw.replace("\\", "/")
+    if not s or s.startswith("/"):
+        return None
+    p = posixpath.normpath(s)
+    if p in ("", ".", "..") or p.startswith("../") or p.startswith("/"):
+        return None
+    return p
+
+
+def is_module_manifest(p):
+    manifests = ("go.mod", "go.sum", "go.work", "go.work.sum")
+    if p in manifests:
+        return True
+    return any(p.endswith("/" + name) for name in manifests)
+
+
+def main():
+    try:
+        req = json.load(sys.stdin)
+    except Exception as exc:
+        emit({"full": True, "reason": f"invalid request JSON: {exc}"})
+        return
+
+    repo_root = req.get("repo_root", "")
+    changed = req.get("changed_paths") or []
+    if not repo_root or not os.path.isdir(repo_root):
+        emit({"full": True, "reason": "repo_root is unavailable"})
+        return
+
+    go_changed = []
+    for raw in changed:
+        p = normalize_changed_path(raw)
+        if p is None:
+            emit({"full": True, "reason": f"changed path outside repository: {raw}"})
+            return
+        if is_module_manifest(p):
+            emit({"full": True, "reason": f"module manifest changed: {p}"})
+            return
+        if p.endswith(".go"):
+            go_changed.append(p)
+
+    if not go_changed:
+        emit({"targets": [], "commands": [], "reason": "no Go source files changed"})
+        return
+
+    go_bin = resolve_go_bin()
+    if not go_bin:
+        emit({"full": True, "reason": "go toolchain unavailable"})
+        return
+
+    try:
+        proc = subprocess.run(
+            [go_bin, "list", "-json", "./..."],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        emit({"full": True, "reason": f"go toolchain unavailable: {exc}"})
+        return
+
+    if proc.returncode != 0:
+        msg = (proc.stderr or proc.stdout or "go list failed").strip().splitlines()
+        summary = msg[0] if msg else "go list failed"
+        emit({"full": True, "reason": f"go list failed: {summary}"})
+        return
+
+    try:
+        pkgs = parse_json_stream(proc.stdout)
+    except Exception as exc:
+        emit({"full": True, "reason": f"could not parse go list output: {exc}"})
+        return
+
+    real_root = os.path.realpath(repo_root)
+    dir_to_import = {}
+    import_to_rel = {}
+    reverse_deps = {}
+
+    for pkg in pkgs:
+        imp = pkg.get("ImportPath", "")
+        pkg_dir = pkg.get("Dir", "")
+        if not imp or not pkg_dir:
+            continue
+        rel = os.path.relpath(os.path.realpath(pkg_dir), real_root).replace(os.sep, "/")
+        if rel == ".":
+            rel_pat = "."
+        elif rel.startswith("../"):
+            continue
+        else:
+            rel_pat = "./" + rel
+        dir_to_import[rel] = imp
+        import_to_rel[imp] = rel_pat
+        reverse_deps.setdefault(imp, set())
+
+    for pkg in pkgs:
+        imp = pkg.get("ImportPath", "")
+        if imp not in import_to_rel:
+            continue
+        dep_list = set(pkg.get("Imports") or [])
+        dep_list.update(pkg.get("TestImports") or [])
+        dep_list.update(pkg.get("XTestImports") or [])
+        for dep in dep_list:
+            if dep in import_to_rel:
+                reverse_deps.setdefault(dep, set()).add(imp)
+
+    seeds = set()
+    for p in go_changed:
+        pkg_dir = posixpath.dirname(p)
+        if pkg_dir == "":
+            pkg_dir = "."
+        imp = dir_to_import.get(pkg_dir)
+        if not imp:
+            emit({"full": True, "reason": f"changed Go file outside known package graph: {p}"})
+            return
+        seeds.add(imp)
+
+    affected = set()
+    stack = list(seeds)
+    while stack:
+        cur = stack.pop()
+        if cur in affected:
+            continue
+        affected.add(cur)
+        for dependent in reverse_deps.get(cur, ()):
+            if dependent not in affected:
+                stack.append(dependent)
+
+    targets = sorted(import_to_rel[imp] for imp in affected)
+    if not targets:
+        emit({"full": True, "reason": "no affected targets resolved"})
+        return
+
+    quoted_targets = " ".join(shlex.quote(t) for t in targets)
+    emit({
+        "targets": targets,
+        "commands": ["go test " + quoted_targets],
+    })
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,339 @@
+// Package plugin loads, validates, selects, and runs declarative plugins for
+// spindle. A plugin is a versioned folder with a plugin.toml manifest and
+// executable commands that exchange JSON over stdin and stdout.
+//
+// This package is core and knows no language, package manager, test runner,
+// CI vendor, or model name. Plugins may emit only pure declarative outputs
+// (spec sections, review questions, gate templates with plants, skills,
+// affected targets, CI snippets, and proposed DAG tasks); they cannot request
+// state transitions, store writes, blocking gate approvals, or landing actions.
+package plugin
+
+import (
+	"errors"
+	"fmt"
+	"maps"
+	"path"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/BurntSushi/toml"
+
+	"github.com/stanlrt/spindle/internal/tomlpos"
+	"github.com/stanlrt/spindle/internal/tomlread"
+)
+
+// ManifestFile is the manifest filename expected inside each plugin folder.
+const ManifestFile = "plugin.toml"
+
+// CurrentAPIVersion is the only plugin protocol API version supported by this
+// release.
+const CurrentAPIVersion = 1
+
+// Problem is one validation failure and its remediation.
+type Problem = tomlread.Problem
+
+// CommandKind identifies one declarative hook command in [commands].
+type CommandKind string
+
+const (
+	// CommandEnrich returns declarative spec sections, review questions, gate
+	// templates, skills, CI snippets, and proposed tasks.
+	CommandEnrich CommandKind = "enrich"
+	// CommandAffected returns affected targets/commands for changed paths, or
+	// requests a full fallback.
+	CommandAffected CommandKind = "affected"
+	// CommandProposeFastTiers inspects measured full-suite runtime and
+	// configured fast tiers to optionally propose a DAG task.
+	CommandProposeFastTiers CommandKind = "propose_fast_tiers"
+)
+
+// Manifest is the parsed, validated contents of plugin.toml.
+type Manifest struct {
+	Name        string
+	Version     string
+	APIVersion  int
+	Description string
+	Matches     []string
+	Commands    Commands
+}
+
+// Commands holds optional relative executable paths within a plugin folder.
+type Commands struct {
+	Enrich           string
+	Affected         string
+	ProposeFastTiers string
+}
+
+// Path returns the configured relative command path for kind, if present.
+func (c Commands) Path(kind CommandKind) string {
+	switch kind {
+	case CommandEnrich:
+		return c.Enrich
+	case CommandAffected:
+		return c.Affected
+	case CommandProposeFastTiers:
+		return c.ProposeFastTiers
+	}
+	return ""
+}
+
+const maxNameLength = 60
+
+var (
+	namePattern   = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
+	semverPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$`)
+	bareTOMLKey   = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+)
+
+// ParseManifest parses and strictly validates a plugin.toml manifest.
+// All validation problems are collected and returned together.
+func ParseManifest(file string, data []byte) (Manifest, []Problem) {
+	return ParseManifestForFolder("", file, data)
+}
+
+// ParseManifestForFolder parses plugin.toml and, when folderName is non-empty,
+// requires that the declared manifest name matches the containing folder name.
+func ParseManifestForFolder(folderName, file string, data []byte) (Manifest, []Problem) {
+	c := &tomlread.File{Name: file}
+	var values map[string]toml.Primitive
+	md, err := toml.Decode(string(data), &values)
+	if err != nil {
+		pos, ok := tomlpos.Locate(err)
+		if !ok {
+			pos.Msg = err.Error()
+		}
+		c.RefuseAt(pos.Line, "syntax", pos.Msg, "write valid TOML")
+		return Manifest{}, c.Problems
+	}
+
+	knownTop := []string{"name", "version", "api_version", "description", "matches", "commands"}
+	for _, key := range slices.Sorted(maps.Keys(values)) {
+		if !slices.Contains(knownTop, key) {
+			c.RefuseAt(primitiveLine(&md, values[key]), formatTOMLKey("", key), "is not a known key", "remove it, or use one of "+strings.Join(knownTop, ", "))
+		}
+	}
+
+	var m Manifest
+
+	nameMistyped := false
+	if raw, ok := values["name"]; ok {
+		var s string
+		if md.PrimitiveDecode(raw, &s) != nil {
+			nameMistyped = true
+			c.Mistyped = true
+			c.RefuseAt(primitiveLine(&md, raw), "name", "is not a string", "write it in quotes")
+		} else {
+			m.Name = s
+			checkSingleLine(c, "name", s)
+			if !tomlread.Blank(s) && (!namePattern.MatchString(s) || len(s) > maxNameLength) {
+				c.Refuse("name", fmt.Sprintf("%q is not kebab-case with at most %d characters", s, maxNameLength), `use lowercase letters, digits, and hyphens, for example "ci-design"`)
+			}
+		}
+	}
+	if !nameMistyped {
+		c.Need("name", m.Name, `set name to the plugin folder's kebab-case name`)
+	}
+	if folderName != "" && m.Name != "" && m.Name != folderName {
+		c.Refuse("name", fmt.Sprintf("%q does not match folder name %q", m.Name, folderName), fmt.Sprintf("set name = %q or rename the folder to %q", folderName, m.Name))
+	}
+
+	versionMistyped := false
+	if raw, ok := values["version"]; ok {
+		var s string
+		if md.PrimitiveDecode(raw, &s) != nil {
+			versionMistyped = true
+			c.Mistyped = true
+			c.RefuseAt(primitiveLine(&md, raw), "version", "is not a string", `write a semver string like "0.1.0"`)
+		} else {
+			m.Version = s
+			checkSingleLine(c, "version", s)
+			if !tomlread.Blank(s) && !semverPattern.MatchString(s) {
+				c.Refuse("version", fmt.Sprintf("%q is not valid semver", s), `write a semantic version like "0.1.0"`)
+			}
+		}
+	}
+	if !versionMistyped {
+		c.Need("version", m.Version, `write a semantic version like "0.1.0"`)
+	}
+
+	if raw, ok := values["api_version"]; ok {
+		var v int64
+		if md.PrimitiveDecode(raw, &v) != nil {
+			c.Mistyped = true
+			c.RefuseAt(primitiveLine(&md, raw), "api_version", "is not an integer", fmt.Sprintf("write api_version = %d", CurrentAPIVersion))
+		} else if v != int64(CurrentAPIVersion) {
+			c.RefuseAt(primitiveLine(&md, raw), "api_version", fmt.Sprintf("%d is not supported (want %d)", v, CurrentAPIVersion), fmt.Sprintf("set api_version = %d or update spindle", CurrentAPIVersion))
+		} else {
+			m.APIVersion = int(v)
+		}
+	} else {
+		c.Refuse("api_version", "is missing", fmt.Sprintf("set api_version = %d", CurrentAPIVersion))
+	}
+
+	descMistyped := false
+	if raw, ok := values["description"]; ok {
+		var s string
+		if md.PrimitiveDecode(raw, &s) != nil {
+			descMistyped = true
+			c.Mistyped = true
+			c.RefuseAt(primitiveLine(&md, raw), "description", "is not a string", "write a one-line description in quotes")
+		} else {
+			m.Description = s
+			checkSingleLine(c, "description", s)
+		}
+	}
+	if !descMistyped {
+		c.Need("description", m.Description, "write a short one-line description of the plugin")
+	}
+
+	if raw, ok := values["matches"]; ok {
+		var globs []string
+		if md.PrimitiveDecode(raw, &globs) != nil {
+			c.Mistyped = true
+			c.RefuseAt(primitiveLine(&md, raw), "matches", "is not a list of strings", `write it like ["**/*.ext"]`)
+		} else {
+			m.Matches = globs
+			if len(globs) == 0 {
+				c.Refuse("matches", "is empty", `list at least one file glob, or "**" for all files`)
+			}
+			for _, g := range globs {
+				checkSingleLine(c, "matches", g)
+				c.Glob("matches", g, "the files the plugin applies to")
+			}
+		}
+	} else {
+		c.Refuse("matches", "is missing", `list at least one file glob, or "**" for all files`)
+	}
+
+	if raw, ok := values["commands"]; ok {
+		var cmdMap map[string]toml.Primitive
+		if md.PrimitiveDecode(raw, &cmdMap) != nil {
+			c.Mistyped = true
+			c.RefuseAt(primitiveLine(&md, raw), "commands", "is not a table", "write command paths under [commands]")
+		} else {
+			m.Commands = parseCommands(c, &md, cmdMap)
+		}
+	}
+
+	return m, c.Problems
+}
+
+func parseCommands(c *tomlread.File, md *toml.MetaData, cmdMap map[string]toml.Primitive) Commands {
+	known := []string{
+		string(CommandEnrich),
+		string(CommandAffected),
+		string(CommandProposeFastTiers),
+	}
+	for _, key := range slices.Sorted(maps.Keys(cmdMap)) {
+		if !slices.Contains(known, key) {
+			c.RefuseAt(primitiveLine(md, cmdMap[key]), formatTOMLKey("commands", key), "is not a known key", "remove it, or use one of "+strings.Join(known, ", "))
+		}
+	}
+
+	readCmd := func(kind CommandKind) string {
+		key := string(kind)
+		raw, ok := cmdMap[key]
+		if !ok {
+			return ""
+		}
+		fullKey := formatTOMLKey("commands", key)
+		var s string
+		if md.PrimitiveDecode(raw, &s) != nil {
+			c.Mistyped = true
+			c.RefuseAt(primitiveLine(md, raw), fullKey, "is not a string", "write a relative path inside the plugin folder")
+			return ""
+		}
+		checkSingleLine(c, fullKey, s)
+		checkRelativePluginPath(c, fullKey, s)
+		return s
+	}
+
+	return Commands{
+		Enrich:           readCmd(CommandEnrich),
+		Affected:         readCmd(CommandAffected),
+		ProposeFastTiers: readCmd(CommandProposeFastTiers),
+	}
+}
+
+func checkRelativePluginPath(c *tomlread.File, key, p string) {
+	checkRelativePath(c, key, p, "the plugin folder")
+}
+
+func checkRelativePath(c *tomlread.File, key, p, container string) {
+	if tomlread.Blank(p) {
+		c.Refuse(key, "is empty", "write a relative path inside "+container+", or remove the key")
+		return
+	}
+	if strings.TrimSpace(p) != p {
+		c.Refuse(key, fmt.Sprintf("%q starts or ends with whitespace", p), fmt.Sprintf("write %q", strings.TrimSpace(p)))
+		return
+	}
+	if strings.Contains(p, `\`) {
+		c.Refuse(key, fmt.Sprintf("%q holds a backslash", p), `use "/" as the path separator`)
+		return
+	}
+	if strings.HasPrefix(p, "/") || filepath.IsAbs(p) {
+		c.Refuse(key, fmt.Sprintf("%q must be relative to %s", p, container), "write a relative path inside "+container)
+		return
+	}
+	if strings.HasSuffix(p, "/") {
+		c.Refuse(key, fmt.Sprintf("%q names a directory, not a file", p), "name the file inside "+container)
+		return
+	}
+	clean := path.Clean(p)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || !filepath.IsLocal(filepath.FromSlash(p)) {
+		c.Refuse(key, fmt.Sprintf("%q escapes %s", p, container), `write a clean relative path without ".."`)
+		return
+	}
+	if clean != p {
+		c.Refuse(key, fmt.Sprintf("%q is not a clean relative path", p), fmt.Sprintf("write %q", clean))
+	}
+}
+
+func checkSingleLine(c *tomlread.File, key, v string) {
+	checkNoControl(c, key, v, func(r rune) bool {
+		return unicode.IsControl(r) || r == '\u2028' || r == '\u2029'
+	}, "write it as one line of plain text")
+}
+
+func checkPlainText(c *tomlread.File, key, v string) {
+	normalized := strings.ReplaceAll(v, "\r\n", "\n")
+	checkNoControl(c, key, normalized, func(r rune) bool {
+		return unicode.IsControl(r) && r != '\t' && r != '\n'
+	}, "remove control characters")
+}
+
+func checkNoControl(c *tomlread.File, key, v string, bad func(rune) bool, fix string) {
+	if i := strings.IndexFunc(v, bad); i >= 0 {
+		r, _ := utf8.DecodeRuneInString(v[i:])
+		c.Refuse(key, fmt.Sprintf("holds the character %U, which is not allowed here", r), fix)
+	}
+}
+
+func formatTOMLKey(prefix, name string) string {
+	if !bareTOMLKey.MatchString(name) {
+		name = strconv.Quote(name)
+	}
+	if prefix == "" {
+		return name
+	}
+	return prefix + "." + name
+}
+
+type posLocator struct{}
+
+func (*posLocator) UnmarshalTOML(any) error { return errors.New("located") }
+
+func primitiveLine(md *toml.MetaData, raw toml.Primitive) int {
+	var pe toml.ParseError
+	if errors.As(md.PrimitiveDecode(raw, &posLocator{}), &pe) {
+		return pe.Position.Line
+	}
+	return 0
+}

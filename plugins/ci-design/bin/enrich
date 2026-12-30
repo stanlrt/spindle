@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Enrich hook for Spindle's ci-design plugin."""
+
+import json
+import os
+import subprocess
+import sys
+
+
+def sanitize_gate_names(raw_gates):
+    cleaned = []
+    for item in raw_gates or []:
+        text = "".join(
+            " " if (ord(ch) < 32 or ord(ch) == 127 or ch in ("\u2028", "\u2029")) else ch
+            for ch in str(item)
+        )
+        text = " ".join(text.split())
+        if text:
+            cleaned.append(text)
+    return cleaned
+
+
+def build_ci_workflow(configured_gates):
+    lines = [
+        "name: spindle-gates",
+        "",
+        "on:",
+        "  push:",
+        "  pull_request:",
+        "",
+        "jobs:",
+        "  landing-gates:",
+        "    runs-on: ubuntu-latest",
+        "    steps:",
+        "      - uses: actions/checkout@v4",
+        "      - uses: actions/setup-go@v5",
+        "        with:",
+        "          go-version-file: go.mod",
+        "      - name: Run landing gates",
+        "        run: spindle gate run --tier full",
+    ]
+    if configured_gates:
+        lines.append("      # Landing gates covered: " + ", ".join(configured_gates))
+    return "\n".join(lines) + "\n"
+
+
+def resolve_propose_bin():
+    plugin_dir = os.environ.get("SPINDLE_PLUGIN_DIR", "")
+    if plugin_dir:
+        candidate = os.path.join(plugin_dir, "bin", "propose-fast-tiers")
+        if os.path.isfile(candidate):
+            return candidate
+    fallback = os.path.join(os.path.dirname(os.path.abspath(__file__)), "propose-fast-tiers")
+    if os.path.isfile(fallback):
+        return fallback
+    return ""
+
+
+def main():
+    req = json.load(sys.stdin)
+    gate_runtime = req.get("gate_runtime") or {}
+    configured_gates = sanitize_gate_names(gate_runtime.get("configured_gates"))
+
+    vet_gate_toml = (
+        'rule = "Go packages pass go vet without diagnostics"\n'
+        'source = "ci-design plugin template"\n'
+        'owner = "maintainer"\n'
+        'cmd = "go vet ./..."\n'
+        'inputs = ["**/*.go", "go.mod"]\n'
+        'versions = "go version"\n'
+        'budget = "60s"\n'
+        'when = "edit"\n'
+        'blocks = "proposed"\n'
+    )
+
+    plant_script = (
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "mkdir -p spindle_plant_vet\n"
+        "cat > spindle_plant_vet/plant.go <<'EOF'\n"
+        "package spindleplantvet\n"
+        "import \"fmt\"\n"
+        "func Broken() { fmt.Printf(\"%d\", \"not-an-int\") }\n"
+        "EOF\n"
+    )
+
+    resp = {
+        "spec_sections": [
+            {
+                "heading": "CI and Gate Parity",
+                "body": (
+                    "Keep CI aligned with landing verification by running "
+                    "`spindle gate run --tier full`. Use fast tiers (`edited` and `affected`) "
+                    "for inner-loop feedback without relaxing landing gates."
+                ),
+            }
+        ],
+        "review_questions": [
+            {
+                "question": "Are new Go packages and checks covered by the repository's landing gates and CI workflow?",
+                "inputs": ["**/*.go", "go.mod"],
+                "source": "ci-design",
+            }
+        ],
+        "gate_templates": [
+            {
+                "name": "go-vet",
+                "gate_toml": vet_gate_toml,
+                "plants": [
+                    {
+                        "name": "broken-printf",
+                        "files": [
+                            {
+                                "path": "run",
+                                "data": plant_script,
+                                "exec": True,
+                            }
+                        ],
+                    }
+                ],
+            }
+        ],
+        "skills": [
+            {
+                "name": "ci-design",
+                "path": "skills/ci-design.md",
+                "description": "Design fast gate tiers and landing-parity CI workflows",
+            },
+            {
+                "name": "debugging",
+                "path": "skills/debugging.md",
+                "description": "Systematic root-cause debugging before proposing fixes",
+            },
+            {
+                "name": "test-first",
+                "path": "skills/test-first.md",
+                "description": "Write failing tests and planted checks before implementation",
+            },
+        ],
+        "ci_snippets": [
+            {
+                "name": "spindle-gates-ci",
+                "format": "github-actions",
+                "path": ".github/workflows/spindle-gates.yml",
+                "content": build_ci_workflow(configured_gates),
+                "gates": configured_gates if configured_gates else ["full"],
+            }
+        ],
+    }
+
+    if gate_runtime:
+        propose_bin = resolve_propose_bin()
+        if propose_bin:
+            ft_req = {
+                "api_version": req.get("api_version", 1),
+                "repo_root": req.get("repo_root", ""),
+                "full_duration_seconds": gate_runtime.get("full_duration_seconds", 0),
+                "threshold_seconds": gate_runtime.get("threshold_seconds", 60),
+                "has_edited_tier": bool(gate_runtime.get("has_edited_tier")),
+                "has_affected_tier": bool(gate_runtime.get("has_affected_tier")),
+                "configured_gates": configured_gates,
+            }
+            try:
+                proc = subprocess.run(
+                    [propose_bin],
+                    input=json.dumps(ft_req),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    ft_resp = json.loads(proc.stdout)
+                    if isinstance(ft_resp, dict) and ft_resp.get("proposed_task"):
+                        resp["proposed_tasks"] = [ft_resp["proposed_task"]]
+            except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                pass
+
+    sys.stdout.write(json.dumps(resp) + "\n")
+
+
+if __name__ == "__main__":
+    main()

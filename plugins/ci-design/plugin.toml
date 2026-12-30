@@ -1,0 +1,10 @@
+name = "ci-design"
+version = "0.1.0"
+api_version = 1
+description = "Go affected-target adapter, gate templates, CI snippets, and fast-tier DAG task proposals"
+matches = ["go.mod", "go.sum", "**/go.mod", "**/go.sum", "go.work", "go.work.sum", "**/*.go"]
+
+[commands]
+enrich = "bin/enrich"
+affected = "bin/affected"
+propose_fast_tiers = "bin/propose-fast-tiers"
