@@ -1,0 +1,9 @@
+mail-report: Send a report by mail every week
+
+state:        waits for other tasks
+needs:        export-csv (waits for you), export-pdf (waiting)
+
+commands:
+  spindle status mail-report
+  spindle task add <dir>
+  spindle task cancel mail-report

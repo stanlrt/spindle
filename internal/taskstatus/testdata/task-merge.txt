@@ -1,0 +1,13 @@
+dark-mode: Offer a dark theme
+
+state:        finished, waits for you to merge its pull request
+session:      claude-code 5e55-dark-mode
+worktree:     /work/app.spindle/dark-mode
+branch:       spindle/dark-mode
+pull request: https://github.com/example/app/pull/41
+
+commands:
+  spindle status dark-mode
+  spindle task reply dark-mode "<text>" [--fresh]
+  spindle task add --now <dir>
+  spindle task cancel dark-mode

@@ -1,0 +1,11 @@
+old-cleanup: Remove the old importer
+
+state:        invalid, so it cannot start
+problems:     > docs/spindle/tasks/old-cleanup/task.toml: needs: "no-such-task" is no open or closed
+              > task; add that task first, or remove the need
+needs:        no-such-task (not open)
+
+commands:
+  spindle status old-cleanup
+  spindle task add <dir>
+  spindle task cancel old-cleanup

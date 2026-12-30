@@ -1,0 +1,23 @@
+3 open: 1 in progress, 2 invalid; 2 closed tasks wait for you
+
+waiting on you:
+  old-job
+    > the cleanup left something behind: the worktree /work/app.spindle/old-job has changes that are
+    > in no commit
+    to clean up again:
+    spindle task cancel old-job
+  old-note
+    > a correction came too late and is not part of what landed: use tabs
+    to drop the correction:
+    spindle task cancel old-note
+
+in progress:
+  publishing  finished, its pull request comes next; the last try failed · Show the work
+
+invalid files:
+  the first of 2 problems; see all: spindle status broken
+  > docs/spindle/tasks/broken/task.toml: needs: "gone" is no open or closed task; add that task
+  > first, or remove the need
+  1 task cannot start because of these
+
+also: 1 task closed, the cleanup is under way

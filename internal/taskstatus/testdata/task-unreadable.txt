@@ -1,0 +1,8 @@
+f-lost: Read an old record
+
+state:        waits for you; its record cannot be read
+reason:       > its schema is 9, and this spindle knows only 1
+
+commands:
+  spindle status f-lost
+  spindle task reply f-lost "<text>" --fresh

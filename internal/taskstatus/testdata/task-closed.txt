@@ -1,0 +1,9 @@
+old-job
+
+state:        closed, but something is left for you
+reason:       > the cleanup left something behind: the worktree /work/app.spindle/old-job has
+              > changes that are in no commit
+
+commands:
+  spindle status old-job
+  spindle task cancel old-job

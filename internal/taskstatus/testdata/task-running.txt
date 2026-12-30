@@ -1,0 +1,13 @@
+import-json: Import reports from JSON
+
+state:        working for 2h 10m, last progress 4m ago
+session:      claude-code 5e55-import-json
+open it:      claude attach 5e55-import-json
+worktree:     /work/app.spindle/import-json
+branch:       spindle/import-json
+
+commands:
+  spindle status import-json
+  spindle task reply import-json "<text>" [[--fresh] --now]
+  spindle task add [--now] <dir>
+  spindle task cancel import-json

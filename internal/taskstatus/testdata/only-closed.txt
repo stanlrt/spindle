@@ -1,0 +1,14 @@
+0 open; 2 closed tasks wait for you
+
+waiting on you:
+  old-job
+    > the cleanup left something behind: the worktree /work/app.spindle/old-job has changes that are
+    > in no commit
+    to clean up again:
+    spindle task cancel old-job
+  old-note
+    > a correction came too late and is not part of what landed: use tabs
+    to drop the correction:
+    spindle task cancel old-note
+
+also: 1 task closed, the cleanup is under way
