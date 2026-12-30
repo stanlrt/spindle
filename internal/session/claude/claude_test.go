@@ -10,8 +10,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/stanlrt/spindle/internal/session"
 	"github.com/stanlrt/spindle/internal/session/sessiontest"
@@ -24,6 +27,7 @@ func TestMain(m *testing.M) {
 	if filepath.Base(os.Args[0]) == "claude" {
 		os.Exit(standIn(os.Args[1:]))
 	}
+	closeOnExecExtraFDs()
 	if os.Getenv(sessiontest.LaunchEnv) == "" && os.Getenv(liveEnv) != "1" {
 		// The tests must see neither the user's configuration nor the session
 		// that runs them.
@@ -511,11 +515,19 @@ func TestStopWaitsForAProcessThatStarts(t *testing.T) {
 	s.until("the session is busy", func() bool { return s.row(r.ID).Status == "busy" })
 	x := s.row(r.ID)
 	x.PID, x.Status, x.StartedAt = 0, "", time.Now().UnixMilli()
-	if err := update(func(j *jobs) { j.Entries[0].Row = x }); err != nil {
+	if err := updateFile(s.jobsFile(), func(j *jobs) { j.Entries[0].Row = x }); err != nil {
 		t.Fatal(err)
 	}
-	time.AfterFunc(300*time.Millisecond, func() {
-		_ = update(func(j *jobs) { j.Entries[0].Row.PID, j.Entries[0].Row.Status = j.Entries[0].Process, "busy" })
+	jobsPath := s.jobsFile()
+	done := make(chan struct{})
+	timer := time.AfterFunc(300*time.Millisecond, func() {
+		defer close(done)
+		_ = updateFile(jobsPath, func(j *jobs) { j.Entries[0].Row.PID, j.Entries[0].Row.Status = j.Entries[0].Process, "busy" })
+	})
+	t.Cleanup(func() {
+		if !timer.Stop() {
+			<-done
+		}
 	})
 	if err := s.harness.Stop(t.Context(), r); err != nil {
 		t.Error(err) // The stand-in also reports a stop without a process.
@@ -962,6 +974,124 @@ func TestOpenCommand(t *testing.T) {
 			t.Errorf("got %q, want %q", got, want)
 		}
 	}
+}
+
+// TestStandInCleanupNoLeakedProcessesOrLockFDs is a regression test verifying
+// that stand-in-service and stand-in-session processes never outlive test
+// cleanup (including in a TestCopyIsNoResume-style flow) and never inherit
+// non-stdio lock file descriptors (such as an outer `flock` lock fd).
+func TestStandInCleanupNoLeakedProcessesOrLockFDs(t *testing.T) {
+	t.Run("copy-is-no-resume cleanup", func(t *testing.T) {
+		var servicePID int
+		var sessionPIDs []int
+		var allPIDs []int
+
+		t.Run("inner", func(t *testing.T) {
+			s := newScene(t)
+			r := s.start(session.Launch{Prompt: "work"})
+			if err := s.harness.Stop(t.Context(), r); err != nil {
+				t.Fatal(err)
+			}
+			h := s.wrapped(`if [ "$1" = --resume ]; then ` + otherCaller + ` > /dev/null; ` + s.rewrite("") + `; fi`)
+			if next, err := h.Send(t.Context(), r, "work"); err == nil || next != (session.Ref{}) {
+				t.Fatalf("Send returned %+v and %v, want an error", next, err)
+			}
+			s.quiet(r)
+
+			j := s.jobs()
+			servicePID = j.Process
+			if servicePID <= 0 || !pidAlive(servicePID) {
+				t.Fatalf("expected live stand-in-service PID before cleanup, got %d", servicePID)
+			}
+			for _, e := range j.Entries {
+				if e.Process > 0 {
+					sessionPIDs = append(sessionPIDs, e.Process)
+				}
+			}
+			if len(sessionPIDs) == 0 || !pidAlive(sessionPIDs[0]) {
+				t.Fatalf("expected live stand-in-session PID before cleanup, got %v", sessionPIDs)
+			}
+			seen := map[int]bool{}
+			for _, pid := range append(append(slices.Clone(j.Tracked), readPIDs(s.config)...), servicePID) {
+				if pid > 0 && !seen[pid] {
+					seen[pid] = true
+					allPIDs = append(allPIDs, pid)
+				}
+			}
+		})
+
+		ourPGID, _ := syscall.Getpgid(0)
+		for _, pid := range allPIDs {
+			if pidOrGroupAlive(pid, ourPGID) {
+				t.Errorf("stand-in process/group %d remained alive after cleanup (service=%d sessions=%v)", pid, servicePID, sessionPIDs)
+			}
+		}
+	})
+
+	t.Run("no inherited lock fd", func(t *testing.T) {
+		lockPath := filepath.Join(t.TempDir(), "outer.lock")
+		lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		closed := false
+		t.Cleanup(func() {
+			if !closed {
+				_ = lockFile.Close()
+			}
+		})
+		if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			t.Fatalf("acquire outer flock: %v", err)
+		}
+		// Simulate flock(1), which clears FD_CLOEXEC so the immediate child inherits it.
+		if _, err := unix.FcntlInt(lockFile.Fd(), unix.F_SETFD, 0); err != nil {
+			t.Fatalf("clear FD_CLOEXEC on outer lock: %v", err)
+		}
+
+		var tracked []int
+		t.Run("inner", func(t *testing.T) {
+			s := newScene(t)
+			r := s.start(session.Launch{Prompt: "work"})
+			j := s.jobs()
+			if j.Process <= 0 || !pidAlive(j.Process) {
+				t.Fatalf("expected live stand-in-service, got %d", j.Process)
+			}
+			var sessionPID int
+			for _, e := range j.Entries {
+				if e.Row.SessionID == r.ID {
+					sessionPID = e.Process
+				}
+			}
+			if sessionPID <= 0 || !pidAlive(sessionPID) {
+				t.Fatalf("expected live stand-in-session, got %d", sessionPID)
+			}
+			tracked = append(tracked, j.Process, sessionPID)
+
+			// Drop the lock in this test process while stand-in-service and
+			// stand-in-session are STILL RUNNING. If either inherited the fd,
+			// the probe flock below fails with EWOULDBLOCK.
+			if err := lockFile.Close(); err != nil {
+				t.Fatal(err)
+			}
+			closed = true
+
+			probe, err := os.OpenFile(lockPath, os.O_RDWR, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer probe.Close()
+			if err := syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+				t.Fatalf("outer lock still held while stand-in daemons are running (inherited fd leak): %v", err)
+			}
+		})
+
+		ourPGID, _ := syscall.Getpgid(0)
+		for _, pid := range tracked {
+			if pidOrGroupAlive(pid, ourPGID) {
+				t.Errorf("stand-in process/group %d remained alive after cleanup", pid)
+			}
+		}
+	})
 }
 
 func (s *scene) start(l session.Launch) session.Ref {
