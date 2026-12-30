@@ -123,3 +123,58 @@ func TestJobsHoldNoInheritedDescriptor(t *testing.T) {
 		t.Errorf("lock still held while the job runs: %v", err)
 	}
 }
+
+// TestSupervisePlainCLI exercises the real `spindle __supervise --plain <dir> <id>`
+// binary entrypoint used by supervised harness sessions (internal/session/codex),
+// verifying it completes cleanly without writing costs.jsonl.
+func TestSupervisePlainCLI(t *testing.T) {
+	repo := t.TempDir()
+	home := t.TempDir()
+	env := append(os.Environ(), asSpindleEnv+"=1", "HOME="+home, "XDG_CONFIG_HOME="+home,
+		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	git := exec.Command("git", "init", "-q", repo)
+	git.Env = env
+	if out, err := git.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v: %s", err, out)
+	}
+
+	jDir := filepath.Join(repo, ".git", "spindle", "codex", "cli-test", "jobs")
+	if err := os.MkdirAll(jDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := jobs.Options{
+		SupervisorCommand: func(dir, id string) (*exec.Cmd, error) {
+			cmd := exec.Command(exe, "__supervise", "--plain", dir, id)
+			cmd.Env = env
+			return cmd, nil
+		},
+	}
+	job, err := opts.Start(jDir, "codex-cli-test", "codex", []string{"true", "secret prompt"}, repo, "", 0)
+	if err != nil {
+		t.Fatalf("jobs.Start: %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		j, err := jobs.Get(jDir, job.ID)
+		if err == nil && !jobs.Alive(j) && j.Ended != nil {
+			if j.ExitCode == nil || *j.ExitCode != 0 {
+				t.Fatalf("plain supervised job exited %+v, want 0", j)
+			}
+			if j.QueuedAt != nil {
+				t.Errorf("plain supervised job was queued: %v", j.QueuedAt)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("plain supervised job %s did not finish", job.ID)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".spindle", "history", "costs.jsonl")); !os.IsNotExist(err) {
+		t.Errorf("costs.jsonl must not be written by __supervise --plain: %v", err)
+	}
+}

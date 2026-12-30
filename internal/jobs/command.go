@@ -35,8 +35,10 @@ func (o *Options) RunCommand() cli.Command {
 	}
 }
 
-// SuperviseCommand is the hidden `__supervise <jobs-dir> <id>` command that
-// `spindle run` uses to start a job's supervisor.
+// SuperviseCommand is the hidden `__supervise [--plain] <jobs-dir> <id>`
+// command that `spindle run` uses to start a job's supervisor. `--plain` runs
+// a zero-Options supervisor without admission, idle watch or cost recording
+// (used for supervised harness sessions).
 func (o *Options) SuperviseCommand() cli.Command {
 	return cli.Command{
 		Name:   superviseName,
@@ -74,9 +76,17 @@ func (o *Options) LogsCommand() cli.Command {
 
 func (o *Options) superviseMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	MarkCloseOnExec()
+	plain := false
+	if len(args) > 0 && args[0] == "--plain" {
+		plain = true
+		args = args[1:]
+	}
 	if len(args) != 2 {
-		fmt.Fprintf(stderr, "usage: spindle %s <jobs-dir> <id>\n", superviseName)
+		fmt.Fprintf(stderr, "usage: spindle %s [--plain] <jobs-dir> <id>\n", superviseName)
 		return 2
+	}
+	if plain {
+		return (&Options{}).Supervise(ctx, args[0], args[1])
 	}
 	return o.Supervise(ctx, args[0], args[1])
 }
