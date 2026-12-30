@@ -54,10 +54,18 @@ func (c *call) say(format string, args ...any) { fmt.Fprintf(c.stdout, format+"\
 
 // open finds the repository around the present folder.
 func (c *call) open() (*dispatch.Repo, error) {
+	return c.openAt(".")
+}
+
+// openAt finds the repository around dir.
+func (c *call) openAt(dir string) (*dispatch.Repo, error) {
 	if c.options.Log == nil {
 		c.options.Log = func(line string) { fmt.Fprintln(c.stderr, "spindle: "+line) }
 	}
-	return dispatch.Open(c.ctx, ".", c.options)
+	if strings.TrimSpace(dir) == "" {
+		dir = "."
+	}
+	return dispatch.Open(c.ctx, dir, c.options)
 }
 
 // The usage of each command.

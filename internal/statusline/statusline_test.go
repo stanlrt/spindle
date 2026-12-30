@@ -179,3 +179,83 @@ func TestSplitWord(t *testing.T) {
 		}
 	}
 }
+
+func TestFallbackSegment(t *testing.T) {
+	var seenDir string
+	fb := func(_ context.Context, dir string, _ func(string) (string, bool)) string {
+		seenDir = dir
+		return "spindle: 2 building · 1 review"
+	}
+
+	// No legacy run: fallback renders using sessionDir.
+	sessionDir := t.TempDir()
+	var out bytes.Buffer
+	code := RunWithFallback(context.Background(), nil, strings.NewReader(`{"dir":"`+sessionDir+`"}`),
+		&out, &bytes.Buffer{}, lookupOf(nil), t.TempDir(), fakeSessionDir, fb)
+	if code != 0 || out.String() != "spindle: 2 building · 1 review\n" || seenDir != sessionDir {
+		t.Fatalf("fallback: code=%d out=%q seenDir=%q", code, out.String(), seenDir)
+	}
+
+	// Legacy run takes precedence over fallback.
+	legacyRoot := runRoot(t)
+	out.Reset()
+	called := false
+	code = RunWithFallback(context.Background(), nil, strings.NewReader(`{"dir":"`+legacyRoot+`"}`),
+		&out, &bytes.Buffer{}, lookupOf(map[string]string{"COLUMNS": "40", "NO_COLOR": "1"}), t.TempDir(), fakeSessionDir,
+		func(_ context.Context, _ string, _ func(string) (string, bool)) string {
+			called = true
+			return "should-not-run"
+		})
+	if code != 0 || called || !anySpinnerFrame(out.String(), "%s 40%% ●1\n") {
+		t.Fatalf("legacy precedence: code=%d called=%v out=%q", code, called, out.String())
+	}
+
+	// Empty fallback prints nothing.
+	out.Reset()
+	code = RunWithFallback(context.Background(), nil, strings.NewReader(""),
+		&out, &bytes.Buffer{}, lookupOf(nil), t.TempDir(), nil,
+		func(_ context.Context, _ string, _ func(string) (string, bool)) string { return "" })
+	if code != 0 || out.Len() != 0 {
+		t.Fatalf("empty fallback: code=%d out=%q", code, out.String())
+	}
+}
+
+func TestWrapCommand(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix shell")
+	}
+	fb := func(_ context.Context, _ string, _ func(string) (string, bool)) string {
+		return "spindle: ready"
+	}
+
+	// Appends fallback segment to explicit --wrap-command output.
+	var out bytes.Buffer
+	code := RunWithFallback(context.Background(), []string{"--wrap-command", "printf 'user line\\n'"},
+		strings.NewReader("{}"), &out, &bytes.Buffer{}, lookupOf(nil), t.TempDir(), nil, fb)
+	if code != 0 || out.String() != "user line\x1b[0m spindle: ready\n" {
+		t.Fatalf("wrap-command with segment: code=%d out=%q", code, out.String())
+	}
+
+	// Passes through wrapped output unchanged when no spindle segment exists.
+	out.Reset()
+	code = RunWithFallback(context.Background(), []string{"--wrap-command", "printf 'user only\\n'"},
+		strings.NewReader("{}"), &out, &bytes.Buffer{}, lookupOf(nil), t.TempDir(), nil, nil)
+	if code != 0 || out.String() != "user only\n" {
+		t.Fatalf("wrap-command without segment: code=%d out=%q", code, out.String())
+	}
+
+	// Recursive spindle statusline command shows segment alone.
+	out.Reset()
+	code = RunWithFallback(context.Background(), []string{"--wrap-command", "spindle statusline"},
+		strings.NewReader("{}"), &out, &bytes.Buffer{}, lookupOf(nil), t.TempDir(), nil, fb)
+	if code != 0 || out.String() != "spindle: ready\n" {
+		t.Fatalf("recursive wrap-command: code=%d out=%q", code, out.String())
+	}
+
+	// --wrapped and --wrap-command are mutually exclusive.
+	code = RunWithFallback(context.Background(), []string{"--wrapped", "--settings", "/abs/s.json", "--wrap-command", "echo hi"},
+		strings.NewReader(""), &bytes.Buffer{}, &bytes.Buffer{}, lookupOf(nil), t.TempDir(), nil, nil)
+	if code != 2 {
+		t.Fatalf("mutually exclusive flags: code=%d, want 2", code)
+	}
+}

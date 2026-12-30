@@ -1716,3 +1716,94 @@ mobile-sim = "simctl"
 		}
 	})
 }
+
+func TestCIDesignCrossStackAndWorkflowEnrichment(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	pluginsDir, err := filepath.Abs(filepath.Join("..", "..", "plugins"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl := fmt.Sprintf(`max_tasks = 2
+
+[profiles.big]
+harness = "fake"
+
+[plugins]
+dirs = [%q]
+`, filepath.ToSlash(pluginsDir))
+
+	t.Run("non-Go repo CI/build changes enrich cleanly without Go templates and fail closed on affected", func(t *testing.T) {
+		t.Parallel()
+		w := newWorld(t, controlFile, ctrl,
+			"package.json", `{"name":"demo-web","scripts":{"test":"echo ok"}}`+"\n",
+			".github/workflows/ci.yml", "name: ci\n",
+		)
+		r := w.open()
+		tr, err := r.openTrunk(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err := r.readView(ctx, tr, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		res, _, _ := r.enrichForPaths(ctx, v, []string{".github/workflows/ci.yml", "package.json"})
+		if len(res.Warnings) != 0 {
+			t.Fatalf("ci-design non-Go enrich warnings: %v", res.Warnings)
+		}
+		if !slices.Equal(res.Invoked, []string{"ci-design"}) {
+			t.Fatalf("Invoked = %v, want [ci-design]", res.Invoked)
+		}
+		if len(res.GateTemplates) != 0 {
+			t.Errorf("non-Go repo should not emit go-vet gate template, got %+v", res.GateTemplates)
+		}
+		if len(res.ReviewQuestions) != 1 || !strings.Contains(res.ReviewQuestions[0].Question.Question, "CI workflows") {
+			t.Errorf("unexpected non-Go review questions: %+v", res.ReviewQuestions)
+		}
+		if len(res.CISnippets) != 1 || strings.Contains(res.CISnippets[0].Snippet.Content, "setup-go") {
+			t.Errorf("non-Go CI snippet should omit setup-go: %+v", res.CISnippets)
+		}
+
+		aff, warns := r.affectedByPlugins(ctx, r.main, v.control.Plugins, []string{"package.json", ".github/workflows/ci.yml"})
+		if len(warns) != 0 || len(aff.Warnings) != 0 {
+			t.Fatalf("non-Go affected warnings: warns=%v aff.Warnings=%v", warns, aff.Warnings)
+		}
+		if !aff.FullFallback {
+			t.Fatalf("expected FullFallback for non-Go CI/build change, got %+v", aff)
+		}
+	})
+
+	t.Run("Go repo editing only .github/workflows/ci.yml emits CI review question", func(t *testing.T) {
+		t.Parallel()
+		files := append([]string{
+			controlFile, ctrl,
+			".github/workflows/ci.yml", "name: ci\n",
+		}, syntheticGoRepoFiles()...)
+		w := newWorld(t, files...)
+		r := w.open()
+		tr, err := r.openTrunk(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err := r.readView(ctx, tr, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		res, _, _ := r.enrichForPaths(ctx, v, []string{".github/workflows/ci.yml"})
+		if len(res.Warnings) != 0 {
+			t.Fatalf("Go repo workflow enrich warnings: %v", res.Warnings)
+		}
+		if !slices.Equal(res.Invoked, []string{"ci-design"}) {
+			t.Fatalf("Invoked = %v, want [ci-design]", res.Invoked)
+		}
+		if len(res.ReviewQuestions) != 1 || !strings.Contains(res.ReviewQuestions[0].Question.Question, "CI workflows") {
+			t.Fatalf("Go repo editing only .github/workflows/ci.yml must emit CI workflow review question, got %+v", res.ReviewQuestions)
+		}
+		if !slices.Contains(res.ReviewQuestions[0].Question.Inputs, ".github/workflows/**") {
+			t.Errorf("CI review question inputs missing .github/workflows/**: %v", res.ReviewQuestions[0].Question.Inputs)
+		}
+	})
+}

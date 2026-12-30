@@ -542,6 +542,12 @@ func fillLimits(l Limits) Limits {
 // Store holds the records of the tasks.
 func (r *Repo) Store() *lifecycle.Store { return r.store }
 
+// HasControl reports whether docs/spindle/control.toml exists in this checkout.
+func (r *Repo) HasControl() bool {
+	_, err := os.Stat(filepath.Join(r.here, "docs", "spindle", "control.toml"))
+	return err == nil
+}
+
 func (r *Repo) openTrunk(ctx context.Context) (*trunk.Trunk, error) {
 	return trunk.Open(ctx, r.git())
 }

@@ -3,6 +3,7 @@
 
 import json
 import os
+import posixpath
 import subprocess
 import sys
 
@@ -20,7 +21,7 @@ def sanitize_gate_names(raw_gates):
     return cleaned
 
 
-def build_ci_workflow(configured_gates):
+def build_ci_workflow(configured_gates, include_go_setup=True):
     lines = [
         "name: spindle-gates",
         "",
@@ -33,15 +34,44 @@ def build_ci_workflow(configured_gates):
         "    runs-on: ubuntu-latest",
         "    steps:",
         "      - uses: actions/checkout@v4",
-        "      - uses: actions/setup-go@v5",
-        "        with:",
-        "          go-version-file: go.mod",
+    ]
+    if include_go_setup:
+        lines.extend([
+            "      - uses: actions/setup-go@v5",
+            "        with:",
+            "          go-version-file: go.mod",
+        ])
+    lines.extend([
         "      - name: Run landing gates",
         "        run: spindle gate run --tier full",
-    ]
+    ])
     if configured_gates:
         lines.append("      # Landing gates covered: " + ", ".join(configured_gates))
     return "\n".join(lines) + "\n"
+
+
+def normalize_rel_path(raw):
+    p = str(raw).replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    p = posixpath.normpath(p)
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def is_go_path(raw):
+    p = normalize_rel_path(raw)
+    base = posixpath.basename(p)
+    return p.endswith(".go") or base in ("go.mod", "go.sum", "go.work", "go.work.sum")
+
+
+def is_ci_or_build_path(raw):
+    p = normalize_rel_path(raw)
+    base = posixpath.basename(p)
+    if base in ("package.json", "turbo.json", "Cargo.toml", "Makefile"):
+        return True
+    return p.startswith(".github/workflows/") or p.startswith("scripts/")
 
 
 def resolve_propose_bin():
@@ -58,8 +88,18 @@ def resolve_propose_bin():
 
 def main():
     req = json.load(sys.stdin)
+    repo_root = req.get("repo_root", "")
+    changed_paths = req.get("changed_paths") or []
     gate_runtime = req.get("gate_runtime") or {}
     configured_gates = sanitize_gate_names(gate_runtime.get("configured_gates"))
+
+    has_go_changes = any(is_go_path(p) for p in changed_paths)
+    has_go_repo = bool(repo_root) and (
+        os.path.isfile(os.path.join(repo_root, "go.mod"))
+        or os.path.isfile(os.path.join(repo_root, "go.work"))
+    )
+    is_go = has_go_changes or has_go_repo
+    has_ci_changes = any(is_ci_or_build_path(p) for p in changed_paths)
 
     vet_gate_toml = (
         'rule = "Go packages pass go vet without diagnostics"\n'
@@ -84,6 +124,48 @@ def main():
         "EOF\n"
     )
 
+    review_questions = []
+    if is_go and (has_go_changes or not has_ci_changes):
+        review_questions.append({
+            "question": "Are new Go packages and checks covered by the repository's landing gates and CI workflow?",
+            "inputs": ["**/*.go", "go.mod"],
+            "source": "ci-design",
+        })
+    if has_ci_changes or not is_go:
+        review_questions.append({
+            "question": "Are CI workflows, build scripts, and fast/full verification tiers aligned with the repository's landing gates?",
+            "inputs": [
+                ".github/workflows/**",
+                "package.json",
+                "**/package.json",
+                "turbo.json",
+                "Cargo.toml",
+                "**/Cargo.toml",
+                "Makefile",
+                "scripts/**",
+            ],
+            "source": "ci-design",
+        })
+
+    gate_templates = []
+    if is_go:
+        gate_templates.append({
+            "name": "go-vet",
+            "gate_toml": vet_gate_toml,
+            "plants": [
+                {
+                    "name": "broken-printf",
+                    "files": [
+                        {
+                            "path": "run",
+                            "data": plant_script,
+                            "exec": True,
+                        }
+                    ],
+                }
+            ],
+        })
+
     resp = {
         "spec_sections": [
             {
@@ -106,31 +188,8 @@ def main():
                 ),
             },
         ],
-        "review_questions": [
-            {
-                "question": "Are new Go packages and checks covered by the repository's landing gates and CI workflow?",
-                "inputs": ["**/*.go", "go.mod"],
-                "source": "ci-design",
-            }
-        ],
-        "gate_templates": [
-            {
-                "name": "go-vet",
-                "gate_toml": vet_gate_toml,
-                "plants": [
-                    {
-                        "name": "broken-printf",
-                        "files": [
-                            {
-                                "path": "run",
-                                "data": plant_script,
-                                "exec": True,
-                            }
-                        ],
-                    }
-                ],
-            }
-        ],
+        "review_questions": review_questions,
+        "gate_templates": gate_templates,
         "skills": [
             {
                 "name": "ci-design",
@@ -158,7 +217,7 @@ def main():
                 "name": "spindle-gates-ci",
                 "format": "github-actions",
                 "path": ".github/workflows/spindle-gates.yml",
-                "content": build_ci_workflow(configured_gates),
+                "content": build_ci_workflow(configured_gates, include_go_setup=is_go),
                 "gates": configured_gates if configured_gates else ["full"],
             }
         ],

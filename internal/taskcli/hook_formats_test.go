@@ -336,3 +336,321 @@ func strconvQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
 }
+
+// initSpindleRepo creates a git repository with a bare remote, docs/spindle/control.toml,
+// and optionally an open task committed on main so Board() reports a non-empty greeting.
+func initSpindleRepo(t *testing.T, withOpenTask bool) string {
+	t.Helper()
+	top := t.TempDir()
+	remote := filepath.Join(top, "remote.git")
+	seed := filepath.Join(top, "seed")
+	repo := filepath.Join(top, "repo")
+	testutil.RunGit(t, top, "init", "-q", "--bare", "-b", "main", remote)
+	testutil.RunGit(t, top, "init", "-q", "-b", "main", seed)
+	writeTestFile(t, filepath.Join(seed, "docs/spindle/control.toml"), "[profiles.big]\nharness = \"claude\"\n")
+	if withOpenTask {
+		writeTestFile(t, filepath.Join(seed, "docs/spindle/tasks/demo/task.toml"), "title = \"Demo task\"\n")
+		writeTestFile(t, filepath.Join(seed, "docs/spindle/tasks/demo/spec.md"), "# Demo\n")
+	}
+	testutil.RunGit(t, seed, "add", "-A")
+	testutil.RunGit(t, seed, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init")
+	testutil.RunGit(t, seed, "push", "-q", remote, "main")
+	testutil.RunGit(t, top, "clone", "-q", remote, repo)
+	return repo
+}
+
+func TestHookSessionStartZeroInstallAllFormats(t *testing.T) {
+	t.Run("claude control.toml only without CLAUDE_PLUGIN_ROOT injects using-spindle", func(t *testing.T) {
+		t.Setenv("CLAUDE_PLUGIN_ROOT", "")
+		repo := initSpindleRepo(t, false)
+		t.Chdir(repo)
+		code, out, errs := runHookWithHarnesses(t, `{"hook_event_name":"SessionStart","session_id":"s1"}`, "session-start")
+		if code != ok || errs != "" {
+			t.Fatalf("exit=%d out=%q err=%q", code, out, errs)
+		}
+		if !strings.HasPrefix(out, "# Using spindle") || strings.Contains(out, "name: using-spindle") {
+			t.Errorf("unexpected output:\n%s", out)
+		}
+	})
+
+	t.Run("claude control.toml only with CLAUDE_PLUGIN_ROOT stays silent to avoid duplication", func(t *testing.T) {
+		t.Setenv("CLAUDE_PLUGIN_ROOT", "/opt/spindle-plugin")
+		repo := initSpindleRepo(t, false)
+		t.Chdir(repo)
+		code, out, errs := runHookWithHarnesses(t, `{"hook_event_name":"SessionStart","session_id":"s1"}`, "session-start")
+		if code != ok || out != "" || errs != "" {
+			t.Fatalf("exit=%d out=%q err=%q, want quiet exit 0", code, out, errs)
+		}
+	})
+
+	t.Run("claude with open task prepends using-spindle only when CLAUDE_PLUGIN_ROOT is empty", func(t *testing.T) {
+		repo := initSpindleRepo(t, true)
+		t.Chdir(repo)
+
+		t.Setenv("CLAUDE_PLUGIN_ROOT", "")
+		code, out, errs := runHookWithHarnesses(t, `{"hook_event_name":"SessionStart","session_id":"s1"}`, "session-start")
+		if code != ok || errs != "" {
+			t.Fatalf("no plugin root: exit=%d err=%q", code, errs)
+		}
+		if !strings.HasPrefix(out, "# Using spindle") || !strings.Contains(out, "\n\n1 open:") || !strings.Contains(out, "demo") {
+			t.Errorf("no plugin root: want skill + blank line + greeting, got:\n%s", out)
+		}
+
+		t.Setenv("CLAUDE_PLUGIN_ROOT", "/opt/spindle-plugin")
+		code, out, errs = runHookWithHarnesses(t, `{"hook_event_name":"SessionStart","session_id":"s1"}`, "session-start")
+		if code != ok || errs != "" {
+			t.Fatalf("with plugin root: exit=%d err=%q", code, errs)
+		}
+		if strings.Contains(out, "# Using spindle") || !strings.Contains(out, "demo") {
+			t.Errorf("with plugin root: want greeting only, got:\n%s", out)
+		}
+	})
+
+	t.Run("claude plain git repo without control.toml or tasks stays silent", func(t *testing.T) {
+		t.Setenv("CLAUDE_PLUGIN_ROOT", "")
+		plain := initNudgeRepo(t)
+		t.Chdir(plain)
+		code, out, errs := runHookWithHarnesses(t, `{"hook_event_name":"SessionStart","session_id":"s1"}`, "session-start")
+		if code != ok || out != "" || errs != "" {
+			t.Fatalf("plain repo: exit=%d out=%q err=%q", code, out, errs)
+		}
+	})
+
+	t.Run("agy injects using-spindle and greeting on SessionStart, resets on PreInvocation, and skips subagents", func(t *testing.T) {
+		repo := initSpindleRepo(t, false)
+		t.Chdir(repo)
+
+		// SessionStart emits injectSteps with using-spindle for root conversation.
+		code, out, errs := runHookWithHarnesses(t, `{"conversationId":"c1","rootConversationId":"c1","hookEventName":"SessionStart"}`, "--format", "agy", "session-start")
+		if code != ok || errs != "" {
+			t.Fatalf("agy SessionStart: exit=%d out=%q err=%q", code, out, errs)
+		}
+		var inj agyInjectOutput
+		if err := json.Unmarshal([]byte(out), &inj); err != nil {
+			t.Fatalf("decode injectSteps %q: %v", out, err)
+		}
+		if len(inj.InjectSteps) != 1 || !strings.HasPrefix(inj.InjectSteps[0].SystemMessage.SystemMessage, "# Using spindle") {
+			t.Fatalf("unexpected agy injectSteps: %+v", inj)
+		}
+
+		// Subagent SessionStart (rootConversationId != conversationId) returns {}.
+		code, out, errs = runHookWithHarnesses(t, `{"conversationId":"sub-1","rootConversationId":"c1","hookEventName":"SessionStart"}`, "--format", "agy", "session-start")
+		if code != ok || strings.TrimSpace(out) != "{}" || errs != "" {
+			t.Fatalf("agy subagent SessionStart: exit=%d out=%q err=%q, want {}", code, out, errs)
+		}
+
+		// Outside a task worktree, PreInvocation invocationNum == 0 returns {}
+		// (resets nudge counter, never re-injects using-spindle).
+		code, out, errs = runHookWithHarnesses(t, `{"conversationId":"c1","rootConversationId":"c1","hookEventName":"PreInvocation","invocationNum":0}`, "--format", "agy", "session-start")
+		if code != ok || strings.TrimSpace(out) != "{}" || errs != "" {
+			t.Fatalf("agy outside-task PreInvocation num=0: exit=%d out=%q err=%q, want {}", code, out, errs)
+		}
+
+		// PreInvocation invocationNum > 0 returns {}.
+		code, out, errs = runHookWithHarnesses(t, `{"conversationId":"c1","rootConversationId":"c1","hookEventName":"PreInvocation","invocationNum":1}`, "--format", "agy", "session-start")
+		if code != ok || strings.TrimSpace(out) != "{}" || errs != "" {
+			t.Fatalf("agy PreInvocation num=1: exit=%d out=%q err=%q", code, out, errs)
+		}
+
+		// With an open task, agy injects both using-spindle and the board greeting on SessionStart.
+		busyRepo := initSpindleRepo(t, true)
+		t.Chdir(busyRepo)
+		code, out, errs = runHookWithHarnesses(t, `{"conversationId":"c2","hookEventName":"SessionStart"}`, "session-start")
+		if code != ok || errs != "" {
+			t.Fatalf("agy busy SessionStart: exit=%d out=%q err=%q", code, out, errs)
+		}
+		inj = agyInjectOutput{}
+		if err := json.Unmarshal([]byte(out), &inj); err != nil {
+			t.Fatalf("decode busy injectSteps %q: %v", out, err)
+		}
+		if len(inj.InjectSteps) != 1 {
+			t.Fatalf("unexpected busy injectSteps: %+v", inj)
+		}
+		msg := inj.InjectSteps[0].SystemMessage.SystemMessage
+		if !strings.HasPrefix(msg, "# Using spindle") || !strings.Contains(msg, "demo") {
+			t.Errorf("agy busy systemMessage missing skill or greeting:\n%s", msg)
+		}
+	})
+
+	t.Run("codex emits using-spindle and greeting in spindle repo", func(t *testing.T) {
+		repo := initSpindleRepo(t, false)
+		t.Chdir(repo)
+		code, out, errs := runHookWithHarnesses(t, `{"session_id":"s1","hook_event_name":"SessionStart"}`, "--format", "codex", "session-start")
+		if code != ok || errs != "" {
+			t.Fatalf("codex control-only: exit=%d err=%q", code, errs)
+		}
+		if !strings.HasPrefix(out, "# Using spindle") || strings.Contains(out, "name: using-spindle") {
+			t.Errorf("codex control-only unexpected out:\n%s", out)
+		}
+
+		busyRepo := initSpindleRepo(t, true)
+		t.Chdir(busyRepo)
+		code, out, errs = runHookWithHarnesses(t, `{"session_id":"s1","hook_event_name":"SessionStart"}`, "--format", "codex", "session-start")
+		if code != ok || errs != "" {
+			t.Fatalf("codex busy: exit=%d err=%q", code, errs)
+		}
+		if !strings.HasPrefix(out, "# Using spindle") || !strings.Contains(out, "\n\n1 open:") || !strings.Contains(out, "demo") {
+			t.Errorf("codex busy unexpected out:\n%s", out)
+		}
+	})
+
+	t.Run("stdin cwd opens target repo from unrelated OS working directory across all formats", func(t *testing.T) {
+		t.Setenv("CLAUDE_PLUGIN_ROOT", "")
+		repo := initSpindleRepo(t, true)
+		unrelatedDir := t.TempDir()
+		t.Chdir(unrelatedDir)
+
+		// Agy: OS cwd is unrelated, stdin cwd points to repo.
+		code, out, errs := runHookWithHarnesses(t,
+			`{"conversationId":"c-cwd","cwd":`+strconvQuote(repo)+`,"hookEventName":"SessionStart"}`,
+			"--format", "agy", "session-start",
+		)
+		if code != ok || errs != "" {
+			t.Fatalf("agy cwd: exit=%d out=%q err=%q", code, out, errs)
+		}
+		var inj agyInjectOutput
+		if err := json.Unmarshal([]byte(out), &inj); err != nil || len(inj.InjectSteps) != 1 || !strings.Contains(inj.InjectSteps[0].SystemMessage.SystemMessage, "demo") {
+			t.Fatalf("agy cwd did not open target repo: %q", out)
+		}
+
+		// Claude: OS cwd is unrelated, stdin cwd points to repo.
+		code, out, errs = runHookWithHarnesses(t,
+			`{"session_id":"s-cwd","cwd":`+strconvQuote(repo)+`,"hook_event_name":"SessionStart"}`,
+			"session-start",
+		)
+		if code != ok || errs != "" || !strings.HasPrefix(out, "# Using spindle") || !strings.Contains(out, "demo") {
+			t.Fatalf("claude cwd: exit=%d out=%q err=%q", code, out, errs)
+		}
+
+		// Codex: OS cwd is unrelated, stdin cwd points to repo.
+		code, out, errs = runHookWithHarnesses(t,
+			`{"session_id":"s-cwd","cwd":`+strconvQuote(repo)+`,"hook_event_name":"SessionStart"}`,
+			"--format", "codex", "session-start",
+		)
+		if code != ok || errs != "" || !strings.HasPrefix(out, "# Using spindle") || !strings.Contains(out, "demo") {
+			t.Fatalf("codex cwd: exit=%d out=%q err=%q", code, out, errs)
+		}
+	})
+}
+
+func TestHookAgyAndCodexNudgeAdvisory(t *testing.T) {
+	t.Setenv(nudgeTokensEnv, "")
+	t.Setenv("SPINDLE_ROLE", "")
+	repo := initNudgeRepo(t)
+	writeTestFile(t, filepath.Join(repo, "docs/spindle/control.toml"), "[profiles.big]\nnudge_tokens = 100\n")
+	bigBody := strings.Repeat("a", 500)
+
+	t.Run("agy post-tool-use emits overwriteResult, respects subagents, and resets on PreInvocation num=0", func(t *testing.T) {
+		// Reading docs/spindle/** does not trigger nudge -> {}.
+		code, out, errs := runHookWithHarnesses(t,
+			`{"conversationId":"agy-orch-1","rootConversationId":"agy-orch-1","cwd":`+strconvQuote(repo)+`,"hookEventName":"PostToolUse","toolCall":{"name":"read_file","args":{"Path":`+strconvQuote(filepath.Join(repo, "docs/spindle/control.toml"))+`}},"result":`+strconvQuote(bigBody)+`}`,
+			"post-tool-use",
+		)
+		if code != ok || strings.TrimSpace(out) != "{}" || errs != "" {
+			t.Fatalf("agy docs read: exit=%d out=%q err=%q", code, out, errs)
+		}
+
+		// Subagent PostToolUse (conversationId != rootConversationId) is skipped -> {}.
+		code, out, errs = runHookWithHarnesses(t,
+			`{"conversationId":"agy-sub-1","rootConversationId":"agy-orch-1","cwd":`+strconvQuote(repo)+`,"hookEventName":"PostToolUse","toolCall":{"name":"read_file","args":{"Path":`+strconvQuote(filepath.Join(repo, "internal/app/main.go"))+`}},"result":`+strconvQuote(bigBody)+`}`,
+			"post-tool-use",
+		)
+		if code != ok || strings.TrimSpace(out) != "{}" || errs != "" {
+			t.Fatalf("agy subagent read: exit=%d out=%q err=%q, want {}", code, out, errs)
+		}
+
+		// Reading product code exceeding threshold with explicit "result" string emits overwriteResult.
+		code, out, errs = runHookWithHarnesses(t,
+			`{"conversationId":"agy-orch-1","rootConversationId":"agy-orch-1","cwd":`+strconvQuote(repo)+`,"hookEventName":"PostToolUse","toolCall":{"name":"read_file","args":{"Path":`+strconvQuote(filepath.Join(repo, "internal/app/main.go"))+`}},"result":`+strconvQuote(bigBody)+`}`,
+			"post-tool-use",
+		)
+		if code != ok || errs != "" {
+			t.Fatalf("agy product read: exit=%d out=%q err=%q", code, out, errs)
+		}
+		var ow agyPostToolUseOutput
+		if err := json.Unmarshal([]byte(out), &ow); err != nil {
+			t.Fatalf("decode agy overwriteResult %q: %v", out, err)
+		}
+		if strings.Contains(out, `"injectSteps"`) {
+			t.Fatalf("agy PostToolUse must not emit injectSteps: %q", out)
+		}
+		if !strings.HasPrefix(ow.OverwriteResult, bigBody+"\n\n") || !strings.Contains(ow.OverwriteResult, "Orchestrator advisory") {
+			t.Fatalf("unexpected agy overwriteResult: %q", ow.OverwriteResult)
+		}
+
+		// Second product read in same turn stays silent ({}).
+		code, out, errs = runHookWithHarnesses(t,
+			`{"conversationId":"agy-orch-1","rootConversationId":"agy-orch-1","cwd":`+strconvQuote(repo)+`,"hookEventName":"PostToolUse","toolCall":{"name":"read_file","args":{"Path":"internal/app/other.go"}},"result":`+strconvQuote(bigBody)+`}`,
+			"--format", "agy", "post-tool-use",
+		)
+		if code != ok || strings.TrimSpace(out) != "{}" || errs != "" {
+			t.Fatalf("agy second read: exit=%d out=%q err=%q", code, out, errs)
+		}
+
+		// Mid-turn user-prompt-submit with invocationNum > 0 must NOT reset counter.
+		code, out, errs = runHookWithHarnesses(t,
+			`{"conversationId":"agy-orch-1","rootConversationId":"agy-orch-1","cwd":`+strconvQuote(repo)+`,"hookEventName":"PreInvocation","invocationNum":1}`,
+			"--format", "agy", "user-prompt-submit",
+		)
+		if code != ok || strings.TrimSpace(out) != "{}" || errs != "" {
+			t.Fatalf("agy mid-turn user-prompt-submit: exit=%d out=%q err=%q", code, out, errs)
+		}
+		code, out, errs = runHookWithHarnesses(t,
+			`{"conversationId":"agy-orch-1","rootConversationId":"agy-orch-1","cwd":`+strconvQuote(repo)+`,"hookEventName":"PostToolUse","toolCall":{"name":"read_file","args":{"Path":"internal/app/still-same-turn.go"}},"result":`+strconvQuote(bigBody)+`}`,
+			"--format", "agy", "post-tool-use",
+		)
+		if code != ok || strings.TrimSpace(out) != "{}" || errs != "" {
+			t.Fatalf("agy read after mid-turn PreInvocation num=1 should stay silent: exit=%d out=%q err=%q", code, out, errs)
+		}
+
+		// PreInvocation with invocationNum == 0 via session-start outside task worktree
+		// resets the per-message counter and returns {} (never re-injects).
+		code, out, errs = runHookWithHarnesses(t,
+			`{"conversationId":"agy-orch-1","rootConversationId":"agy-orch-1","cwd":`+strconvQuote(repo)+`,"hookEventName":"PreInvocation","invocationNum":0}`,
+			"--format", "agy", "session-start",
+		)
+		if code != ok || strings.TrimSpace(out) != "{}" || errs != "" {
+			t.Fatalf("agy PreInvocation num=0 reset: exit=%d out=%q err=%q", code, out, errs)
+		}
+
+		// After reset, another large product read triggers overwriteResult again.
+		code, out, errs = runHookWithHarnesses(t,
+			`{"conversationId":"agy-orch-1","rootConversationId":"agy-orch-1","cwd":`+strconvQuote(repo)+`,"hookEventName":"PostToolUse","toolCall":{"name":"read_file","args":{"Path":"internal/app/third.go"}},"result":`+strconvQuote(bigBody)+`}`,
+			"--format", "agy", "post-tool-use",
+		)
+		if code != ok || errs != "" || !strings.Contains(out, `"overwriteResult"`) {
+			t.Fatalf("agy read after PreInvocation num=0 reset: exit=%d out=%q err=%q", code, out, errs)
+		}
+
+		// When stdin omits "result", PostToolUse emits {} so tool output is never clobbered.
+		code, out, errs = runHookWithHarnesses(t,
+			`{"conversationId":"agy-orch-nores","rootConversationId":"agy-orch-nores","cwd":`+strconvQuote(repo)+`,"hookEventName":"PostToolUse","toolCall":{"name":"read_file","args":{"Path":"internal/app/nores.go"}},"bytes":500}`,
+			"--format", "agy", "post-tool-use",
+		)
+		if code != ok || strings.TrimSpace(out) != "{}" || errs != "" {
+			t.Fatalf("agy missing result must emit {}: exit=%d out=%q err=%q", code, out, errs)
+		}
+	})
+
+	t.Run("codex post-tool-use and user-prompt-submit steer and reset", func(t *testing.T) {
+		code, out, errs := runHookWithHarnesses(t,
+			`{"session_id":"codex-orch-1","cwd":`+strconvQuote(repo)+`,"tool_name":"Read","tool_input":{"file_path":`+strconvQuote(filepath.Join(repo, "internal/app/main.go"))+`},"tool_response":`+strconvQuote(bigBody)+`}`,
+			"--format", "codex", "post-tool-use",
+		)
+		if code != ok || errs != "" {
+			t.Fatalf("codex product read: exit=%d out=%q err=%q", code, out, errs)
+		}
+		if msg := decodePostToolUseContext(t, out); !strings.Contains(msg, "Orchestrator advisory") {
+			t.Errorf("unexpected codex nudge message: %q", msg)
+		}
+
+		// UserPromptSubmit resets cleanly and stays silent.
+		code, out, errs = runHookWithHarnesses(t,
+			`{"session_id":"codex-orch-1","cwd":`+strconvQuote(repo)+`}`,
+			"--format", "codex", "user-prompt-submit",
+		)
+		if code != ok || out != "" || errs != "" {
+			t.Fatalf("codex user-prompt-submit: exit=%d out=%q err=%q", code, out, errs)
+		}
+	})
+}

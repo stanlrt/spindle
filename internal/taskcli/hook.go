@@ -23,6 +23,7 @@ import (
 	"github.com/stanlrt/spindle/internal/session"
 	"github.com/stanlrt/spindle/internal/taskstatus"
 	"github.com/stanlrt/spindle/internal/workspace"
+	"github.com/stanlrt/spindle/skills"
 )
 
 const (
@@ -113,7 +114,7 @@ func (c *call) hook() int {
 		c.hookPostToolUse(payload)
 		return ok
 	}
-	r, err := c.open()
+	r, err := c.openForHook(payload)
 	if errors.As(err, new(*exec.ExitError)) {
 		return ok // git says that this is no repository
 	}
@@ -124,7 +125,8 @@ func (c *call) hook() int {
 	case session.HookStart:
 		text, err := r.SessionStart(c.ctx, payload)
 		if errors.Is(err, dispatch.ErrNoTask) {
-			text, err = c.greeting(r)
+			includeSkill := os.Getenv("CLAUDE_PLUGIN_ROOT") == ""
+			text, err = c.outsideTaskSessionStart(r, includeSkill)
 			if err != nil {
 				return c.failHook(err)
 			}
@@ -193,9 +195,42 @@ type agySystemMessage struct {
 	SystemMessage string `json:"systemMessage"`
 }
 
+type agyPostToolUseOutput struct {
+	OverwriteResult string `json:"overwriteResult"`
+}
+
 type hookDecisionOutput struct {
 	Decision string `json:"decision"`
 	Reason   string `json:"reason,omitempty"`
+}
+
+func isAgySubagent(convID, rootConvID string) bool {
+	conv := strings.TrimSpace(convID)
+	root := strings.TrimSpace(rootConvID)
+	return root != "" && root != conv
+}
+
+// openForHook opens the repository named by stdin payload's "cwd" field when
+// present and pointing to an existing directory, falling back to ".".
+func (c *call) openForHook(payload []byte) (*dispatch.Repo, error) {
+	return c.openAt(extractHookCwd(payload))
+}
+
+func extractHookCwd(payload []byte) string {
+	var doc struct {
+		Cwd string `json:"cwd"`
+	}
+	if len(bytes.TrimSpace(payload)) == 0 || json.Unmarshal(payload, &doc) != nil {
+		return "."
+	}
+	candidate := strings.TrimSpace(doc.Cwd)
+	if candidate == "" {
+		return "."
+	}
+	if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+		return candidate
+	}
+	return "."
 }
 
 func (c *call) writeJSON(v any) {
@@ -208,19 +243,27 @@ func (c *call) writeJSON(v any) {
 // always exiting 0 so normal agy sessions are never disrupted.
 func (c *call) hookAgy(event string, payload []byte) int {
 	switch event {
-	case hookPostToolUse, hookUserPromptSubmit:
-		fmt.Fprintln(c.stdout, `{}`)
+	case hookUserPromptSubmit:
+		c.hookAgyUserPromptSubmit(payload)
+		return ok
+	case hookPostToolUse:
+		c.hookAgyPostToolUse(payload)
 		return ok
 	case session.HookStart:
 		var meta struct {
-			HookEventName string `json:"hookEventName"`
-			InvocationNum int    `json:"invocationNum"`
+			HookEventName      string `json:"hookEventName"`
+			InvocationNum      int    `json:"invocationNum"`
+			ConversationID     string `json:"conversationId"`
+			RootConversationID string `json:"rootConversationId"`
+			Cwd                string `json:"cwd"`
+			AgentID            string `json:"agentId"`
 		}
-		if json.Unmarshal(payload, &meta) == nil && meta.HookEventName == "PreInvocation" && meta.InvocationNum > 0 {
+		_ = json.Unmarshal(payload, &meta)
+		if meta.HookEventName == "PreInvocation" && meta.InvocationNum > 0 {
 			fmt.Fprintln(c.stdout, `{}`)
 			return ok
 		}
-		r, err := c.open()
+		r, err := c.openForHook(payload)
 		if err != nil {
 			if !errors.As(err, new(*exec.ExitError)) {
 				fmt.Fprintf(c.stderr, "spindle: %v\n", err)
@@ -229,10 +272,30 @@ func (c *call) hookAgy(event string, payload []byte) int {
 			return ok
 		}
 		text, err := r.SessionStart(c.ctx, payload)
-		if err != nil {
-			if !errors.Is(err, dispatch.ErrNoTask) {
-				fmt.Fprintf(c.stderr, "spindle: %v\n", err)
+		if errors.Is(err, dispatch.ErrNoTask) {
+			// On agy, PreInvocation (invocationNum == 0) fires on every new
+			// user prompt/wakeup (including right after SessionStart on Turn 1).
+			// Outside a task worktree, reset the per-message nudge counter and
+			// do not re-inject using-spindle/greeting (which belong on SessionStart).
+			if meta.HookEventName == "PreInvocation" {
+				if strings.TrimSpace(meta.AgentID) == "" && !isAgySubagent(meta.ConversationID, meta.RootConversationID) {
+					if sid := strings.TrimSpace(meta.ConversationID); sid != "" {
+						if tracker, _, _, ok := c.openNudgeTracker(meta.Cwd); ok {
+							_ = tracker.OnUserMessage(sid)
+						}
+					}
+				}
+				fmt.Fprintln(c.stdout, `{}`)
+				return ok
 			}
+			if strings.TrimSpace(meta.AgentID) != "" || isAgySubagent(meta.ConversationID, meta.RootConversationID) {
+				fmt.Fprintln(c.stdout, `{}`)
+				return ok
+			}
+			text, err = c.outsideTaskSessionStart(r, true)
+		}
+		if err != nil {
+			fmt.Fprintf(c.stderr, "spindle: %v\n", err)
 			fmt.Fprintln(c.stdout, `{}`)
 			return ok
 		}
@@ -247,7 +310,7 @@ func (c *call) hookAgy(event string, payload []byte) int {
 		})
 		return ok
 	case session.HookPreToolUse:
-		r, err := c.open()
+		r, err := c.openForHook(payload)
 		if err != nil {
 			if !errors.As(err, new(*exec.ExitError)) {
 				fmt.Fprintf(c.stderr, "spindle: %v\n", err)
@@ -276,7 +339,7 @@ func (c *call) hookAgy(event string, payload []byte) int {
 		fmt.Fprintln(c.stdout, `{"decision":"allow"}`)
 		return ok
 	case session.HookStop:
-		r, err := c.open()
+		r, err := c.openForHook(payload)
 		if err != nil {
 			if !errors.As(err, new(*exec.ExitError)) {
 				fmt.Fprintf(c.stderr, "spindle: %v\n", err)
@@ -346,10 +409,14 @@ func agyNeedsWaitCap(payload []byte) bool {
 // PreToolUse refusals.
 func (c *call) hookCodex(event string, payload []byte) int {
 	switch event {
-	case hookPostToolUse, hookUserPromptSubmit:
+	case hookUserPromptSubmit:
+		c.hookUserPromptSubmit(payload)
+		return ok
+	case hookPostToolUse:
+		c.hookPostToolUse(payload)
 		return ok
 	}
-	r, err := c.open()
+	r, err := c.openForHook(payload)
 	if err != nil {
 		if !errors.As(err, new(*exec.ExitError)) {
 			fmt.Fprintf(c.stderr, "spindle: %v\n", err)
@@ -359,10 +426,11 @@ func (c *call) hookCodex(event string, payload []byte) int {
 	switch event {
 	case session.HookStart:
 		text, err := r.SessionStart(c.ctx, payload)
+		if errors.Is(err, dispatch.ErrNoTask) {
+			text, err = c.outsideTaskSessionStart(r, true)
+		}
 		if err != nil {
-			if !errors.Is(err, dispatch.ErrNoTask) {
-				fmt.Fprintf(c.stderr, "spindle: %v\n", err)
-			}
+			fmt.Fprintf(c.stderr, "spindle: %v\n", err)
 			return ok
 		}
 		fmt.Fprint(c.stdout, text)
@@ -807,6 +875,31 @@ func extractHookCommand(payload []byte) string {
 	return doc.Command
 }
 
+// outsideTaskSessionStart builds the SessionStart context for a session running
+// outside a task worktree. When includeSkill is true and the repository uses
+// Spindle (either via docs/spindle/control.toml or an active board greeting),
+// it prepends the embedded using-spindle skill.
+func (c *call) outsideTaskSessionStart(r *dispatch.Repo, includeSkill bool) (string, error) {
+	greeting, err := c.greeting(r)
+	if err != nil {
+		return "", err
+	}
+	if !includeSkill {
+		return greeting, nil
+	}
+	if greeting == "" && !r.HasControl() {
+		return "", nil
+	}
+	skill := skills.UsingSpindle()
+	if skill == "" {
+		return greeting, nil
+	}
+	if greeting == "" {
+		return skill + "\n", nil
+	}
+	return skill + "\n\n" + greeting, nil
+}
+
 // greeting tells a session outside the task worktrees what waits while no serve
 // runs.
 func (c *call) greeting(r *dispatch.Repo) (string, error) {
@@ -815,6 +908,178 @@ func (c *call) greeting(r *dispatch.Repo) (string, error) {
 		return "", err
 	}
 	return taskstatus.Overview(b.Input), nil
+}
+
+type agyNudgePayload struct {
+	HookEventName      string `json:"hookEventName"`
+	InvocationNum      int    `json:"invocationNum"`
+	ConversationID     string `json:"conversationId"`
+	RootConversationID string `json:"rootConversationId"`
+	Cwd                string `json:"cwd"`
+	AgentID            string `json:"agentId"`
+	ToolCall           struct {
+		Name string          `json:"name"`
+		Args json.RawMessage `json:"args"`
+	} `json:"toolCall"`
+	Result       json.RawMessage `json:"result"`
+	ToolResponse json.RawMessage `json:"toolResponse"`
+	ToolResult   json.RawMessage `json:"toolResult"`
+	Bytes        int             `json:"bytes"`
+}
+
+func decodeJSONString(raw json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", false
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+func (c *call) hookAgyUserPromptSubmit(payload []byte) {
+	var doc agyNudgePayload
+	if len(bytes.TrimSpace(payload)) == 0 || json.Unmarshal(payload, &doc) != nil {
+		fmt.Fprintln(c.stdout, `{}`)
+		return
+	}
+	if doc.InvocationNum > 0 || strings.TrimSpace(doc.AgentID) != "" || isAgySubagent(doc.ConversationID, doc.RootConversationID) {
+		fmt.Fprintln(c.stdout, `{}`)
+		return
+	}
+	if sessionID := strings.TrimSpace(doc.ConversationID); sessionID != "" {
+		if tracker, _, _, ok := c.openNudgeTracker(doc.Cwd); ok {
+			_ = tracker.OnUserMessage(sessionID)
+		}
+	}
+	fmt.Fprintln(c.stdout, `{}`)
+}
+
+func (c *call) hookAgyPostToolUse(payload []byte) {
+	var doc agyNudgePayload
+	if len(bytes.TrimSpace(payload)) == 0 || json.Unmarshal(payload, &doc) != nil {
+		fmt.Fprintln(c.stdout, `{}`)
+		return
+	}
+	if strings.TrimSpace(doc.AgentID) != "" || isAgySubagent(doc.ConversationID, doc.RootConversationID) {
+		fmt.Fprintln(c.stdout, `{}`)
+		return
+	}
+	sessionID := strings.TrimSpace(doc.ConversationID)
+	if sessionID == "" {
+		fmt.Fprintln(c.stdout, `{}`)
+		return
+	}
+	obs, ok := agyObservationFromPayload(doc)
+	if !ok {
+		fmt.Fprintln(c.stdout, `{}`)
+		return
+	}
+	tracker, repoRoot, workDir, ok := c.openNudgeTracker(doc.Cwd)
+	if !ok {
+		fmt.Fprintln(c.stdout, `{}`)
+		return
+	}
+	if obs.Path != "" {
+		if !filepath.IsAbs(obs.Path) {
+			obs.Path = filepath.Join(workDir, obs.Path)
+		}
+		obs.Path = resolvePathForRepo(repoRoot, obs.Path)
+	} else {
+		switch strings.ToLower(strings.TrimSpace(doc.ToolCall.Name)) {
+		case "grep_search", "find_by_name", "list_dir", "glob", "grep":
+			obs.Path = resolvePathForRepo(repoRoot, workDir)
+		}
+	}
+	decision, err := tracker.OnObservation(sessionID, obs)
+	if err != nil || !decision.Steer || decision.Message == "" {
+		fmt.Fprintln(c.stdout, `{}`)
+		return
+	}
+	// PostToolUse on agy accepts only {} or {"overwriteResult": "<string>"} under
+	// strict protojson. Only emit overwriteResult when stdin explicitly carried a
+	// "result" string so tool output is never clobbered.
+	resultStr, hasResult := decodeJSONString(doc.Result)
+	if !hasResult {
+		fmt.Fprintln(c.stdout, `{}`)
+		return
+	}
+	c.writeJSON(agyPostToolUseOutput{
+		OverwriteResult: resultStr + "\n\n" + decision.Message,
+	})
+}
+
+func agyObservationFromPayload(doc agyNudgePayload) (nudge.Observation, bool) {
+	var args struct {
+		Path          string `json:"Path"`
+		PathLower     string `json:"path"`
+		FilePath      string `json:"file_path"`
+		TargetFile    string `json:"TargetFile"`
+		SearchPath    string `json:"SearchPath"`
+		DirectoryPath string `json:"DirectoryPath"`
+		CommandLine   string `json:"CommandLine"`
+		Command       string `json:"command"`
+	}
+	if len(doc.ToolCall.Args) > 0 {
+		_ = json.Unmarshal(doc.ToolCall.Args, &args)
+	}
+	filePath := firstNonEmpty(args.Path, args.PathLower, args.FilePath, args.TargetFile, args.SearchPath, args.DirectoryPath)
+	command := firstNonEmpty(args.CommandLine, args.Command)
+	respRaw := firstNonEmptyJSON(doc.Result, doc.ToolResponse, doc.ToolResult)
+	switch strings.ToLower(strings.TrimSpace(doc.ToolCall.Name)) {
+	case "read_file", "view_file", "view_file_outline", "view_code_item", "grep_search", "find_by_name", "list_dir", "read", "glob", "grep":
+		return nudge.Observation{
+			Kind:    nudge.ObsRead,
+			Path:    filePath,
+			Content: extractResponseText(respRaw),
+			Bytes:   doc.Bytes,
+		}, true
+	case "run_command", "bash":
+		return nudge.Observation{
+			Kind:    nudge.ObsCommand,
+			Command: command,
+			Content: extractResponseText(respRaw),
+			Bytes:   doc.Bytes,
+		}, true
+	case "search_web", "read_url_content", "webfetch", "websearch":
+		return nudge.Observation{
+			Kind:    nudge.ObsWeb,
+			Content: extractResponseText(respRaw),
+			Bytes:   doc.Bytes,
+		}, true
+	case "edit_file", "write_file", "replace_file_content", "multi_replace_file_content", "edit", "write":
+		return nudge.Observation{
+			Kind: nudge.ObsEdit,
+			Path: filePath,
+		}, true
+	case "invoke_subagent", "agent", "task":
+		return nudge.Observation{
+			Kind: nudge.ObsDelegate,
+		}, true
+	default:
+		return nudge.Observation{}, false
+	}
+}
+
+func firstNonEmptyJSON(values ...json.RawMessage) json.RawMessage {
+	for _, raw := range values {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			return trimmed
+		}
+	}
+	return nil
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 func (c *call) failHook(err error) int {

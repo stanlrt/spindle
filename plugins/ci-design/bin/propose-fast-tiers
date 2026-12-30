@@ -2,10 +2,11 @@
 """Fast-tier DAG task proposal hook for Spindle's ci-design plugin."""
 
 import json
+import os
 import sys
 
 
-def build_fast_tier_task(full_seconds, threshold_seconds):
+def build_fast_tier_task(full_seconds, threshold_seconds, include_go_template=True):
     spec = (
         "# Add fast edited and affected gate tiers\n\n"
         f"Measured full gate runtime is {full_seconds:.1f}s, which exceeds the "
@@ -43,6 +44,25 @@ def build_fast_tier_task(full_seconds, threshold_seconds):
         "EOF\n"
     )
 
+    gate_templates = []
+    if include_go_template:
+        gate_templates.append({
+            "name": "go-vet",
+            "gate_toml": vet_gate_toml,
+            "plants": [
+                {
+                    "name": "broken-printf",
+                    "files": [
+                        {
+                            "path": "run",
+                            "data": plant_script,
+                            "exec": True,
+                        }
+                    ],
+                }
+            ],
+        })
+
     return {
         "id": "add-fast-gate-tiers",
         "title": "Add fast edited and affected gate tiers",
@@ -50,7 +70,7 @@ def build_fast_tier_task(full_seconds, threshold_seconds):
         "spec": spec,
         "accept": [
             {
-                "rule": "spindle gate run --tier edited and --tier affected run scoped Go checks",
+                "rule": "spindle gate run --tier edited and --tier affected run scoped checks",
                 "check": "$SPINDLE_CHECKS/fast-tiers.sh",
                 "budget": "60s",
                 "deliverable": True,
@@ -60,24 +80,7 @@ def build_fast_tier_task(full_seconds, threshold_seconds):
                 "question": "Where does docs/spindle/control.toml keep full verification authoritative, and are any new gates marked blocks = proposed pending human approval?",
             },
         ],
-        "gate_templates": [
-            {
-                "name": "go-vet",
-                "gate_toml": vet_gate_toml,
-                "plants": [
-                    {
-                        "name": "broken-printf",
-                        "files": [
-                            {
-                                "path": "run",
-                                "data": plant_script,
-                                "exec": True,
-                            }
-                        ],
-                    }
-                ],
-            }
-        ],
+        "gate_templates": gate_templates,
     }
 
 
@@ -102,8 +105,13 @@ def main():
         }) + "\n")
         return
 
+    repo_root = req.get("repo_root", "")
+    include_go_template = not repo_root or (
+        os.path.isfile(os.path.join(repo_root, "go.mod"))
+        or os.path.isfile(os.path.join(repo_root, "go.work"))
+    )
     sys.stdout.write(json.dumps({
-        "proposed_task": build_fast_tier_task(full_seconds, threshold_seconds),
+        "proposed_task": build_fast_tier_task(full_seconds, threshold_seconds, include_go_template=include_go_template),
         "reason": f"full gate runtime ({full_seconds:.1f}s) exceeds threshold ({threshold_seconds:.1f}s) with no fast tier configured",
     }) + "\n")
 

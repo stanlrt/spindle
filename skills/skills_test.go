@@ -210,3 +210,32 @@ func TestMetricsIsReachable(t *testing.T) {
 		}
 	}
 }
+
+func TestUsingSpindleEmbedded(t *testing.T) {
+	got := UsingSpindle()
+	if got == "" {
+		t.Fatal("UsingSpindle() returned empty string")
+	}
+	if strings.HasPrefix(got, "---") {
+		t.Errorf("UsingSpindle() still has leading front matter delimiter:\n%s", got)
+	}
+	if strings.Contains(got, "name: using-spindle") {
+		t.Errorf("UsingSpindle() still contains front matter metadata:\n%s", got)
+	}
+	if !strings.HasPrefix(got, "# Using spindle") {
+		t.Errorf("UsingSpindle() does not start with heading:\n%s", got)
+	}
+
+	// Edge cases for stripFrontMatter.
+	for _, tc := range []struct {
+		name, in, want string
+	}{
+		{"crlf front matter", "---\r\nname: demo\r\n---\r\n\r\n# Body\r\n", "# Body"},
+		{"no front matter", "\n# Just body\n", "# Just body"},
+		{"horizontal rule in body", "---\nname: demo\n---\n\n# Body\n\n---\n\nMore\n", "# Body\n\n---\n\nMore"},
+	} {
+		if stripped := stripFrontMatter(tc.in); stripped != tc.want {
+			t.Errorf("%s: stripFrontMatter = %q, want %q", tc.name, stripped, tc.want)
+		}
+	}
+}

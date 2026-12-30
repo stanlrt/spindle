@@ -77,6 +77,15 @@ def is_module_manifest(p):
     return any(p.endswith("/" + name) for name in manifests)
 
 
+def is_ci_or_build_manifest(p):
+    base = posixpath.basename(p)
+    if base in ("package.json", "turbo.json", "Cargo.toml", "Makefile"):
+        return True
+    if p.startswith(".github/workflows/") or p.startswith("scripts/"):
+        return True
+    return False
+
+
 def main():
     try:
         req = json.load(sys.stdin)
@@ -98,6 +107,9 @@ def main():
             return
         if is_module_manifest(p):
             emit({"full": True, "reason": f"module manifest changed: {p}"})
+            return
+        if is_ci_or_build_manifest(p):
+            emit({"full": True, "reason": f"CI/build configuration changed: {p}"})
             return
         if p.endswith(".go"):
             go_changed.append(p)

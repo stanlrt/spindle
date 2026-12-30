@@ -34,13 +34,22 @@ const (
 // session's working directory.
 type SessionDirFunc func(stdin []byte) (string, bool)
 
-// StatuslineCommand returns the "statusline" command.
-func StatuslineCommand(sessionDir SessionDirFunc) cli.Command {
+// FallbackFunc renders a one-line statusline segment when no legacy spindle
+// run is found under dir. Returning "" prints nothing.
+type FallbackFunc func(ctx context.Context, dir string, lookup func(string) (string, bool)) string
+
+// StatuslineCommand returns the "statusline" command. An optional fallback
+// renders a segment when no legacy spindle run is present.
+func StatuslineCommand(sessionDir SessionDirFunc, fallback ...FallbackFunc) cli.Command {
+	var fb FallbackFunc
+	if len(fallback) > 0 {
+		fb = fallback[0]
+	}
 	return cli.Command{
 		Name:    "statusline",
 		Summary: "print the progress segment for a harness statusline (--wrapped keeps the user's own)",
 		Run: func(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-			return Run(ctx, args, os.Stdin, stdout, stderr, os.LookupEnv, cwdOrEmpty(), sessionDir)
+			return RunWithFallback(ctx, args, os.Stdin, stdout, stderr, os.LookupEnv, cwdOrEmpty(), sessionDir, fb)
 		},
 	}
 }
@@ -54,15 +63,27 @@ func cwdOrEmpty() string {
 // fails open: whatever it can print, it prints.
 func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer,
 	lookup func(string) (string, bool), cwd string, sessionDir SessionDirFunc) int {
+	return RunWithFallback(ctx, args, stdin, stdout, stderr, lookup, cwd, sessionDir, nil)
+}
+
+// RunWithFallback is like Run with an optional fallback segment renderer used
+// when no legacy spindle run exists in the session directory.
+func RunWithFallback(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer,
+	lookup func(string) (string, bool), cwd string, sessionDir SessionDirFunc, fallback FallbackFunc) int {
 	fl := flag.NewFlagSet("statusline", flag.ContinueOnError)
 	fl.SetOutput(stderr)
 	wrapped := fl.Bool("wrapped", false, "run the user's stored statusline and append the segment")
 	settings := fl.String("settings", "", "absolute path of the settings file that stored the command")
+	wrapCmd := fl.String("wrap-command", "", "shell command to run as the base statusline and append the segment")
 	if err := fl.Parse(args); err != nil || fl.NArg() != 0 {
 		return 2
 	}
+	if *wrapped && *wrapCmd != "" {
+		fmt.Fprintln(stderr, "usage: spindle statusline [--wrapped --settings <absolute path> | --wrap-command <cmd>]")
+		return 2
+	}
 	if *wrapped && !filepath.IsAbs(*settings) {
-		fmt.Fprintln(stderr, "usage: spindle statusline [--wrapped --settings <absolute path>]")
+		fmt.Fprintln(stderr, "usage: spindle statusline [--wrapped --settings <absolute path> | --wrap-command <cmd>]")
 		return 2
 	}
 	// An outer wrapper prints the segment; a nested call (also the guard
@@ -72,9 +93,9 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 
 	in := readStdin(stdin, stdinTimeout)
-	seg := segment(in, lookup, cwd, sessionDir)
+	seg := segment(ctx, in, lookup, cwd, sessionDir, fallback)
 
-	if !*wrapped {
+	if !*wrapped && *wrapCmd == "" {
 		if seg == "" {
 			return 0
 		}
@@ -83,7 +104,13 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 
 	var out []byte
-	cmd, ok := storedCommand(*settings)
+	var cmd string
+	var ok bool
+	if *wrapCmd != "" {
+		cmd, ok = *wrapCmd, true
+	} else {
+		cmd, ok = storedCommand(*settings)
+	}
 	switch {
 	case !ok:
 		fmt.Fprintf(stderr, "spindle statusline: no stored statusline for %s\n", *settings)
@@ -105,8 +132,10 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	return 0
 }
 
-// segment renders the progress line for the session's run, or "".
-func segment(in []byte, lookup func(string) (string, bool), cwd string, sessionDir SessionDirFunc) string {
+// segment renders the progress line for the session's run, or falls back to
+// the optional task-graph statusline renderer.
+func segment(ctx context.Context, in []byte, lookup func(string) (string, bool), cwd string,
+	sessionDir SessionDirFunc, fallback FallbackFunc) string {
 	dir := cwd
 	if sessionDir != nil {
 		if d, ok := sessionDir(in); ok {
@@ -116,15 +145,15 @@ func segment(in []byte, lookup func(string) (string, bool), cwd string, sessionD
 	if dir == "" {
 		return ""
 	}
-	root, ok := status.FindRoot(dir)
-	if !ok {
-		return ""
+	if root, ok := status.FindRoot(dir); ok {
+		if snap, err := status.Read(root); err == nil && snap != nil {
+			return status.RenderLine(snap, status.LineEnvFor(lookup, true))
+		}
 	}
-	snap, err := status.Read(root)
-	if err != nil || snap == nil {
-		return ""
+	if fallback != nil {
+		return fallback(ctx, dir, lookup)
 	}
-	return status.RenderLine(snap, status.LineEnvFor(lookup, true))
+	return ""
 }
 
 // storedCommand returns the last user-file entry stored for settings. It
