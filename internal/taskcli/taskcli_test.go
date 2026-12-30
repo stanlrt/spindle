@@ -50,12 +50,12 @@ func words(line string) []string {
 // Every refusal lists commands. Each one must be typed like that.
 func TestEveryListedCommandIsUnderstood(t *testing.T) {
 	t.Chdir(t.TempDir()) // in no repository, so a command ends after its arguments
-	lines := map[string]bool{addUsage: true, finishUsage: true, blockUsage: true, replyUsage: true, approveUsage: true, cancelUsage: true}
+	lines := map[string]bool{addUsage: true, finishUsage: true, blockUsage: true, replyUsage: true, approveUsage: true, reopenUsage: true, cancelUsage: true}
 	states := []lifecycle.State{lifecycle.Planned, lifecycle.Starting, lifecycle.Building, lifecycle.Checking, lifecycle.Reviewing, lifecycle.MergeReady, lifecycle.Merging, lifecycle.Blocked, lifecycle.Done, lifecycle.Cancelled}
 	for _, state := range states {
 		for _, by := range []lifecycle.Role{lifecycle.User, lifecycle.Builder} {
-			r := lifecycle.Record{Task: "export-csv", State: state, Kept: "a worktree"}
-			for _, line := range lifecycle.ValidCommands(r, by, lifecycle.Situation{}) {
+			r := lifecycle.Record{Task: "export-csv", State: state, Kept: "a worktree", Accepted: "c1", LandingPart: "p1"}
+			for _, line := range lifecycle.ValidCommands(r, by, lifecycle.Situation{HasApproved: true}) {
 				lines[line] = true
 			}
 		}
@@ -83,6 +83,11 @@ func TestWrongUsage(t *testing.T) {
 		{`task bogus a`, "no command task bogus", ""},
 		{`task approve`, "the id of one task", ""},
 		{`task approve a b`, "the id of one task", ""},
+		{`task reopen`, "needs <id>/<name> and a reason", ""},
+		{`task reopen a/p1`, "needs a reason in quotes", ""},
+		{`task reopen a "reason"`, "needs a condition as <id>/<name>", ""},
+		{`task reopen a/p1 " "`, "needs a non-empty reason", ""},
+		{`task reopen a/p1 x y`, "put the reason in quotes", ""},
 		{`task add`, "needs a folder", ""},
 		{`task add a --force`, "-force", "put -- before"},
 		{`task reply`, "needs the id", ""},

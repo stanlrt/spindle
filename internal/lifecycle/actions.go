@@ -1,6 +1,7 @@
 package lifecycle
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -61,9 +62,10 @@ var (
 	})
 	startSession = act("launch or resume", func(s *step) {
 		s.r.Harness, s.r.Refusal = s.in.Harness, Refused{}
-		if s.r.Resume.Harness != s.in.Harness {
+		if s.r.FreshNext || s.r.Resume.Harness != s.in.Harness {
 			s.r.Resume = Session{} // no harness resumes a session of another one
 		}
+		s.r.FreshNext = false
 		s.ask(Effect{Kind: Launch})
 	})
 	startReview = act("start the reviewer", func(s *step) {
@@ -97,6 +99,11 @@ var (
 	keepText = act("keep the text to send", func(s *step) {
 		if s.in.Fresh {
 			s.r.Resume = Session{}
+			s.r.FreshNext = true
+		}
+		if s.in.WithdrawCondition != "" {
+			delete(s.r.ConditionApprovals, s.in.WithdrawCondition)
+			s.r.LandedParts = slices.DeleteFunc(s.r.LandedParts, func(p string) bool { return p == s.in.WithdrawCondition })
 		}
 		if !blank(s.in.Text) {
 			s.r.Corrections = append(s.r.Corrections, Message{Kind: FromReply, Text: s.in.Text, At: s.f.Now})
@@ -135,7 +142,14 @@ var (
 		s.r.Notes = append(s.r.Notes, Message{Kind: MergeTrunk, Text: s.in.Text, At: s.f.Now})
 	})
 	runChecks = act("check gates and milestones", func(s *step) {
+		prevPart := s.r.LandingPart
 		s.withdraw()
+		switch {
+		case s.in.Event == EventComplete:
+			s.r.LandingPart = s.in.Condition
+		case s.in.Event == EventMainMoved || s.in.Event == EventGateError || s.in.Event == EventGatesChanged:
+			s.r.LandingPart = prevPart
+		}
 		s.ask(Effect{Kind: CheckGates})
 	})
 	recordRound = act("record the round", func(s *step) {
@@ -162,9 +176,18 @@ var (
 		if key == "" && s.r.Candidate != nil {
 			key = s.r.Candidate.ReviewKey
 		}
-		s.r.Approval = Approval{ReviewKey: key, At: s.f.Now, By: s.in.Text}
+		ap := Approval{ReviewKey: key, At: s.f.Now, By: s.in.Text}
+		if s.in.Condition != "" {
+			if s.r.ConditionApprovals == nil {
+				s.r.ConditionApprovals = map[string]Approval{}
+			}
+			s.r.ConditionApprovals[s.in.Condition] = ap
+			return
+		}
+		s.r.Approval = ap
 	})
 	handOver = act("hand over to the landing backend", func(s *step) {
+		s.r.LandingPart = s.in.Condition
 		s.r.RetryAfter = time.Time{}
 		s.r.drop(Publish)
 		soon := s.f.Now.Add(s.f.Limits.Retry)
@@ -172,6 +195,21 @@ var (
 			s.r.Effects[i].NotBefore = soon
 		}
 		s.ask(Effect{Kind: Land})
+	})
+	recordPartLanded = act("record landed part and merge trunk", func(s *step) {
+		part := cmp.Or(s.in.Condition, s.r.LandingPart)
+		s.withdraw()
+		s.r.Lane = false
+		if part != "" && !slices.Contains(s.r.LandedParts, part) {
+			s.r.LandedParts = append(s.r.LandedParts, part)
+		}
+		if s.in.Commit != "" {
+			s.r.Accepted = s.in.Commit
+			s.r.Head = s.in.Commit
+		}
+		if !blank(s.in.Text) {
+			s.r.Notes = append(s.r.Notes, Message{Kind: MergeTrunk, Text: s.in.Text, At: s.f.Now})
+		}
 	})
 	backoffLanding = act("back off before next landing try", func(s *step) {
 		wait := s.f.Limits.Retry
@@ -226,6 +264,7 @@ var (
 			e.Ref = s.r.Candidate.Ref
 		}
 		s.r.Candidate = nil
+		s.r.LandingPart = ""
 		s.r.drop(Publish, CheckGates, Review, Land, Withdraw)
 		s.ask(e)
 		s.f.Harnesses = s.f.Harnesses.closed(s.r.Task)

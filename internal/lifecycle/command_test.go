@@ -18,6 +18,9 @@ func typed(t *testing.T, line string) []Request {
 	}
 	full := Request{Command: usages[i].command}
 	full.Fresh, full.Now = strings.Contains(line, "--fresh"), strings.Contains(line, "--now")
+	if strings.Contains(line, "/<name>") {
+		full.Condition = "dialog"
+	}
 	if strings.Contains(line, `"`) {
 		full.Text = "x"
 	}
@@ -37,24 +40,29 @@ func typed(t *testing.T, line string) []Request {
 // TestEveryCommandInEveryState runs each command with each set of arguments.
 // It is allowed, or the refusal lists valid commands. Each listed one works.
 func TestEveryCommandInEveryState(t *testing.T) {
-	commands := []Command{CommandStatus, CommandAdd, CommandFinish, CommandBlock, CommandReply, CommandApprove, CommandCancel}
+	commands := []Command{CommandStatus, CommandAdd, CommandFinish, CommandBlock, CommandReply, CommandApprove, CommandReopen, CommandCancel}
 	records := recordInEachState()
 	for name, r := range map[string]Record{
 		"not launched":      dispatched(),
 		"kept correction":   with(owing(building()), func(r *Record) { r.State, r.Slot = Done, false }),
 		"kept worktree":     with(building(), func(r *Record) { r.State, r.Slot, r.Kept = Cancelled, false, "not clean" }),
 		"candidate to come": publishing(),
+		"part landing":      with(merging(), func(r *Record) { r.LandingPart = "dialog" }),
+		"claimed building":  with(building(), func(r *Record) { r.Accepted = "c1" }),
 	} {
 		records[State(name)] = r
 	}
 	for name, r := range records {
-		for _, situation := range []Situation{{}, {NeededBy: []string{"b"}}} {
+		for _, situation := range []Situation{{}, {NeededBy: []string{"b"}}, {HasApproved: true}} {
 			for _, by := range []Role{User, Builder} {
 				for _, c := range commands {
-					for flags := range 8 {
+					for flags := range 16 {
 						q := Request{Command: c, By: by, Fresh: flags&1 != 0, Now: flags&2 != 0}
 						if flags&4 != 0 {
 							q.Text = "x"
+						}
+						if flags&8 != 0 {
+							q.Condition = "dialog"
 						}
 						checkAnswer(t, string(name), r, q, situation)
 					}
@@ -75,7 +83,7 @@ func checkAnswer(t *testing.T, name string, r Record, q Request, s Situation) {
 		}
 	}
 	if q.Command == CommandApprove && q.By == User {
-		res, applied := Apply(r, facts(), Approve{ReviewKey: "rk1", By: "user"})
+		res, applied := Apply(r, facts(), Approve{Condition: q.Condition, ReviewKey: "rk1", By: "user"})
 		if (applied == nil) != (err == nil) || applied == nil && res.Row == "" {
 			t.Errorf("%s: %+v: the table says %v, the chart fired %q with %v", name, q, err, res.Row, applied)
 		}
@@ -134,6 +142,8 @@ func TestRefusalText(t *testing.T) {
 			"refused: a is merge_ready; needed by b, c\nvalid now:\n  spindle status a\n" +
 				"  spindle task reply a \"<text>\" [--fresh]\n  spindle task approve a\n  spindle task add --now <dir>"},
 		{"merging refuses reply", merging(), Request{Command: CommandReply, Text: "x"}, Situation{},
+			"refused: a is merging; reply is not possible now\nvalid now:\n  spindle status a\n  spindle task approve a/<name>"},
+		{"merging without accepted claim refuses reply", with(merging(), func(r *Record) { r.Accepted = "" }), Request{Command: CommandReply, Text: "x"}, Situation{},
 			"refused: a is merging; reply is not possible now\nvalid now:\n  spindle status a"},
 		{"wrong role", building(), Request{Command: CommandCancel, By: Builder}, Situation{},
 			"refused: a is building; task cancel is for the user only\nvalid now:\n  spindle status a\n" +

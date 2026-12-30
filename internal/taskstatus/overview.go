@@ -218,14 +218,32 @@ func (b *board) personEntry(p *page, it *item) {
 		if b.waitsForApproval(it) {
 			dec := b.Decisions[it.id]
 			p.text(4, "is finished and waits for your approval:")
-			p.quote(4, formatDecision(dec), 0)
+			if dec.Waits {
+				if formatted := formatDecision(dec); formatted != "" {
+					p.quote(4, formatted, 0)
+				}
+			}
+			for _, cond := range b.Conditions[it.id] {
+				if cond.Status == "pending" {
+					label := cond.Name
+					if cond.Part {
+						label += " (part)"
+					}
+					p.quote(4, fmt.Sprintf("%s: %s", label, cond.Rule), 0)
+					if name, ok := shell(it.id + "/" + cond.Name); ok && b.By != lifecycle.Builder {
+						p.about(4, it.id, "spindle task approve "+name)
+					}
+				}
+			}
 			if r.Candidate != nil && len(r.Candidate.GateDualNotes) > 0 {
 				p.quote(4, "changed gates: "+strings.Join(r.Candidate.GateDualNotes, "; "), 0)
 			}
 			if r.Review != nil && r.Review.SameVendorNote {
 				p.text(4, "note: reviewed by a same-vendor fresh session (only one vendor configured)")
 			}
-			b.command(p, 4, it, lifecycle.Request{Command: lifecycle.CommandApprove})
+			if dec.Waits && (r.Candidate == nil || r.Candidate.ReviewKey == "" || r.Approval.ReviewKey != r.Candidate.ReviewKey) {
+				b.command(p, 4, it, lifecycle.Request{Command: lifecycle.CommandApprove})
+			}
 			if r.Candidate != nil && r.Candidate.Ref != "" {
 				p.address(4, r.Candidate.Ref)
 			}
@@ -448,6 +466,9 @@ func (b *board) underWay(it *item) string {
 	case r.State == lifecycle.Reviewing:
 		return "starting end review"
 	case r.State == lifecycle.Merging:
+		if r.LandingPart != "" {
+			return "landing part " + r.LandingPart + " onto the main branch"
+		}
 		return "landing onto the main branch"
 	case r.State == lifecycle.MergeReady:
 		if r.Lane {

@@ -289,3 +289,299 @@ func TestClose(t *testing.T) {
 		}
 	}
 }
+
+func TestPartCandidateAndReopen(t *testing.T) {
+	s := newServer(t)
+	c := s.clone()
+	taskTOML := `title = "Parts task"
+touches = ["p1/**", "p2/**", "core/**"]
+
+[[accept]]
+rule = "P1 ok"
+human = "p1"
+files = ["p1/**"]
+deliverable = true
+
+[[accept]]
+rule = "P2 ok"
+human = "p2"
+files = ["p2/**"]
+`
+	d := Draft{
+		ID: "parts-task",
+		Files: []File{
+			{Path: tasksDir + "/parts-task/task.toml", Data: []byte(taskTOML)},
+			{Path: tasksDir + "/parts-task/spec.md", Data: []byte("# Spec\n")},
+		},
+	}
+	c.add(d)
+	work := c.builder("parts-task", map[string]string{
+		"p1/a.txt":   "one\n",
+		"p2/b.txt":   "two\n",
+		"core/c.txt": "core\n",
+	})
+
+	st := c.state()
+	tk, _ := task.Parse(st.Folders[0])
+	part1, _ := tk.HumanCondition("p1")
+	p1Commit, err := c.PartCandidate(context.Background(), st, Claim{ID: "parts-task", Commit: work, Date: day, Message: "land p1"}, part1)
+	if err != nil {
+		t.Fatalf("PartCandidate: %v", err)
+	}
+	// Part commit has ONLY p1/a.txt and docs/spindle/closed/parts-task.tsv, and keeps the task folder open!
+	if got := c.git("ls-tree", "--name-only", p1Commit, "p1/a.txt", "p2/b.txt", "core/c.txt"); got != "p1/a.txt" {
+		t.Fatalf("part commit files = %q, want only p1/a.txt", got)
+	}
+	if got := c.git("ls-tree", "--name-only", p1Commit, tasksDir+"/parts-task/task.toml"); got == "" {
+		t.Fatal("part commit removed open task folder")
+	}
+	if err := c.PushTrunk(context.Background(), p1Commit); err != nil {
+		t.Fatalf("PushTrunk(p1): %v", err)
+	}
+	if err := c.Fetch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// PartKey changes when p1/a.txt changes, and stays identical when unrelated files change.
+	k1, err := c.PartKey(context.Background(), p1Commit, "p1", part1.Files)
+	if err != nil || k1 == "" {
+		t.Fatalf("PartKey: %q, %v", k1, err)
+	}
+	fullCommit := c.candidate("parts-task", work)
+	k2, err := c.PartKey(context.Background(), fullCommit, "p1", part1.Files)
+	if err != nil || k2 != k1 {
+		t.Fatalf("PartKey changed across unrelated files: %q vs %q (%v)", k2, k1, err)
+	}
+	if err := c.PushTrunk(context.Background(), fullCommit); err != nil {
+		t.Fatalf("PushTrunk(full): %v", err)
+	}
+	if err := c.Fetch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopening after close restores task.toml + spec.md and appends two reopened lines!
+	reopenCommit, err := c.Commit(context.Background(), func(cur State) (Change, error) {
+		ch, wasClosed, err := c.Reopen(context.Background(), cur, "parts-task", "p1", "fix contrast", day)
+		if err != nil {
+			return Change{}, err
+		}
+		if !wasClosed {
+			t.Error("expected wasClosed=true")
+		}
+		return ch, nil
+	})
+	if err != nil {
+		t.Fatalf("Commit Reopen: %v", err)
+	}
+	if got := c.git("ls-tree", "--name-only", reopenCommit, tasksDir+"/parts-task/task.toml", tasksDir+"/parts-task/spec.md"); !strings.Contains(got, "task.toml") || !strings.Contains(got, "spec.md") {
+		t.Fatalf("reopen did not restore task folder: %q", got)
+	}
+	closedContent := c.git("show", reopenCommit+":docs/spindle/closed/parts-task.tsv")
+	for _, want := range []string{"\tparts-task/p1\tapproved\t", "\tparts-task/p2\tapproved\t", "\tparts-task\tdone\t", "\tparts-task/p1\treopened\t", "\tparts-task\treopened\t"} {
+		if !strings.Contains(closedContent, want) {
+			t.Errorf("closed file missing %q:\n%s", want, closedContent)
+		}
+	}
+}
+
+func TestPartCandidateSymlinkAndDeletion(t *testing.T) {
+	s := newServer(t)
+	c := s.clone()
+
+	// Seed an existing file in p1/ that the builder will delete, plus a task with part p1.
+	taskTOML := `title = "Symlink and delete part"
+touches = ["p1/**"]
+
+[[accept]]
+rule = "P1 ok"
+human = "p1"
+files = ["p1/**"]
+deliverable = true
+`
+	if _, err := c.Commit(context.Background(), func(State) (Change, error) {
+		return Change{
+			Message: "seed old file and task",
+			Put: []File{
+				{Path: "p1/obsolete.txt", Data: []byte("old\n")},
+				{Path: tasksDir + "/sym-part/task.toml", Data: []byte(taskTOML)},
+				{Path: tasksDir + "/sym-part/spec.md", Data: []byte("# Spec\n")},
+			},
+		}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Fetch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a builder commit that deletes p1/obsolete.txt and adds a symlink p1/link -> target.txt.
+	st := c.state()
+	base := st.Commit
+	work, err := c.commitOn(context.Background(), base, base, Change{
+		Message: "builder adds symlink and deletes obsolete",
+		Remove:  []string{"p1/obsolete.txt"},
+		Put: []File{
+			{Path: "p1/target.txt", Data: []byte("hello\n")},
+			{Path: "p1/link", Data: []byte("target.txt"), Mode: "120000"},
+			{Path: "p1/run.sh", Data: []byte("#!/bin/sh\n"), Mode: "100755"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("commitOn builder work: %v", err)
+	}
+
+	tk, _ := task.Parse(st.Folders[0])
+	part1, _ := tk.HumanCondition("p1")
+	partCommit, err := c.PartCandidate(context.Background(), st, Claim{
+		ID: "sym-part", Commit: work, Date: day, Message: "land p1 with symlink and delete",
+	}, part1)
+	if err != nil {
+		t.Fatalf("PartCandidate: %v", err)
+	}
+
+	// Verify p1/obsolete.txt is gone, p1/link is mode 120000, p1/run.sh is mode 100755.
+	if got := c.git("ls-tree", partCommit, "p1/obsolete.txt"); got != "" {
+		t.Errorf("deleted file still present in part commit: %q", got)
+	}
+	if got := c.git("ls-tree", partCommit, "p1/link"); !strings.HasPrefix(got, "120000 blob ") {
+		t.Errorf("symlink mode not preserved in part commit: %q", got)
+	}
+	if got := c.git("ls-tree", partCommit, "p1/run.sh"); !strings.HasPrefix(got, "100755 blob ") {
+		t.Errorf("exec mode not preserved in part commit: %q", got)
+	}
+
+	// PartKey on the landed part commit must match PartKey on the builder commit!
+	branchKey, err := c.PartKey(context.Background(), work, "p1", part1.Files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	landedKey, err := c.PartKey(context.Background(), partCommit, "p1", part1.Files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if branchKey != landedKey {
+		t.Errorf("PartKey mismatch: branch=%q landed=%q", branchKey, landedKey)
+	}
+}
+
+func TestReopenChecksTwicePackedCloseMissingAndClosingMessage(t *testing.T) {
+	s := newServer(t)
+	c := s.clone()
+	taskTOML := `title = "Checks and multi reopen"
+touches = ["p1/**", "p2/**"]
+
+[[accept]]
+rule = "Verify check"
+check = "$SPINDLE_CHECKS/verify.sh"
+
+[[accept]]
+rule = "P1 ok"
+human = "p1"
+files = ["p1/**"]
+deliverable = true
+
+[[accept]]
+rule = "P2 ok"
+human = "p2"
+files = ["p2/**"]
+`
+	c.add(Draft{
+		ID: "multi",
+		Files: []File{
+			{Path: tasksDir + "/multi/task.toml", Data: []byte(taskTOML)},
+			{Path: tasksDir + "/multi/spec.md", Data: []byte("# Spec\n")},
+			{Path: tasksDir + "/multi/checks/verify.sh", Data: []byte("#!/bin/sh\nexit 0\n"), Exec: true},
+		},
+	})
+	work := c.builder("multi", map[string]string{"p1/a.txt": "v1\n", "p2/b.txt": "v1\n"})
+	st := c.state()
+	tk, _ := task.Parse(st.Folders[0])
+	part1, _ := tk.HumanCondition("p1")
+
+	// Land part p1 with a distinctive message.
+	p1Commit, err := c.PartCandidate(context.Background(), st, Claim{
+		ID: "multi", Commit: work, Date: day, Message: "p1 approved summary\n\nInterface:\nP1API",
+	}, part1)
+	if err != nil {
+		t.Fatalf("PartCandidate(p1): %v", err)
+	}
+	if err := c.PushTrunk(context.Background(), p1Commit); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Fetch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Land full task (closes multi as done, recording p2 approved + multi done).
+	fullCommit := c.candidate("multi", work)
+	if err := c.PushTrunk(context.Background(), fullCommit); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Fetch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pack closed files into docs/spindle/closed.tsv before reopening!
+	if _, n, err := c.PackClosed(context.Background(), 1); err != nil || n != 1 {
+		t.Fatalf("PackClosed = (%d, %v), want (1, nil)", n, err)
+	}
+	if err := c.Fetch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen p2 after PackClosed: restores task.toml, spec.md, AND executable checks/verify.sh!
+	reopen1, err := c.Commit(context.Background(), func(cur State) (Change, error) {
+		ch, wasClosed, err := c.Reopen(context.Background(), cur, "multi", "p2", "fix p2", day)
+		if err != nil {
+			return Change{}, err
+		}
+		if !wasClosed {
+			t.Error("expected wasClosed=true on first reopen")
+		}
+		return ch, nil
+	})
+	if err != nil {
+		t.Fatalf("first Reopen after pack: %v", err)
+	}
+	if got := c.git("ls-tree", reopen1, tasksDir+"/multi/checks/verify.sh"); !strings.HasPrefix(got, "100755 blob ") {
+		t.Fatalf("reopen did not restore executable checks/verify.sh: %q", got)
+	}
+
+	// ClosingMessage for sibling multi/p1 must STILL find the p1 approval commit,
+	// NOT the later multi/p2 reopen commit!
+	msg, err := c.ClosingMessage(context.Background(), reopen1, "multi/p1")
+	if err != nil {
+		t.Fatalf("ClosingMessage(multi/p1): %v", err)
+	}
+	if !strings.Contains(msg, "P1API") {
+		t.Errorf("ClosingMessage(multi/p1) = %q, want message containing P1API (not shadowed by p2 reopen)", msg)
+	}
+
+	// Reopen a second condition (p1) while task is already open!
+	if _, err := c.Commit(context.Background(), func(cur State) (Change, error) {
+		ch, wasClosed, err := c.Reopen(context.Background(), cur, "multi", "p1", "also fix p1", day)
+		if err != nil {
+			return Change{}, err
+		}
+		if wasClosed {
+			t.Error("expected wasClosed=false on open task reopen")
+		}
+		return ch, nil
+	}); err != nil {
+		t.Fatalf("second Reopen while open: %v", err)
+	}
+
+	// CloseMissing on a task whose folder vanished while it has reopened/approved lines
+	// must preserve the earlier unpacked lines and append cancelled.
+	stNow := c.state()
+	stMissing := stNow
+	stMissing.Folders = nil // simulate folder deleted without closing
+	ch, err := stMissing.CloseMissing("multi", day)
+	if err != nil {
+		t.Fatalf("CloseMissing with reopened lines: %v", err)
+	}
+	gotData := string(ch.Put[0].Data)
+	if !strings.Contains(gotData, "\tmulti/p2\treopened\t") || !strings.Contains(gotData, "\tmulti/p1\treopened\t") || !strings.Contains(gotData, "\tmulti\tcancelled\t") {
+		t.Errorf("CloseMissing did not preserve prior lines + append cancelled:\n%s", gotData)
+	}
+}

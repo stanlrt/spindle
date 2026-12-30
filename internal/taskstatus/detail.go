@@ -1,12 +1,14 @@
 package taskstatus
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"time"
 	"unicode"
 
 	"github.com/stanlrt/spindle/internal/lifecycle"
+	"github.com/stanlrt/spindle/internal/task"
 )
 
 // Event is one thing that happened to a task.
@@ -82,7 +84,19 @@ func (b *board) stateOf(it *item) (state, reason string) {
 		switch r := it.record; {
 		case r.State == lifecycle.MergeReady:
 			if b.waitsForApproval(it) {
-				return "finished, waits for your approval", formatDecision(b.Decisions[it.id])
+				reason := ""
+				if dec := b.Decisions[it.id]; dec.Waits {
+					reason = formatDecision(dec)
+				}
+				if pending := b.pendingConditionNames(it.id); len(pending) > 0 {
+					msg := "pending human condition(s): " + strings.Join(pending, ", ")
+					if reason != "" {
+						reason += "; " + msg
+					} else {
+						reason = msg
+					}
+				}
+				return "finished, waits for your approval", reason
 			}
 			return "finished, waits for you to merge its pull request", ""
 		case r.State.Final():
@@ -141,6 +155,16 @@ func (b *board) neighbours(p *page, it *item) {
 }
 
 func (b *board) needWord(need string, of *item) string {
+	taskID, _, isCond := task.SplitID(need)
+	if isCond {
+		if !slices.Contains(b.Graph.OpenNeeds(of.id), need) {
+			if of.place == invalid || len(b.Graph.Problems(of.id)) > 0 {
+				return "not open"
+			}
+			return "approved"
+		}
+		need = taskID
+	}
 	if _, open := b.Graph.Task(need); !open {
 		if of.place == invalid || len(b.Graph.Problems(of.id)) > 0 {
 			return "not open"
@@ -202,6 +226,17 @@ func (b *board) work(p *page, it *item) {
 	if r.Approval.ReviewKey != "" && r.Candidate != nil && r.Approval.ReviewKey == r.Candidate.ReviewKey {
 		p.field("approval", "approved by "+r.Approval.By)
 	}
+	for i, cond := range b.Conditions[it.id] {
+		label := ""
+		if i == 0 {
+			label = "human"
+		}
+		desc := fmt.Sprintf("%s [%s]: %s", cond.Name, cond.Status, cond.Rule)
+		if cond.Part && len(cond.Files) > 0 {
+			desc += " (" + strings.Join(cond.Files, ", ") + ")"
+		}
+		p.fieldQuote(label, desc)
+	}
 	for i, m := range r.Undelivered() {
 		label := ""
 		if i == 0 {
@@ -234,6 +269,16 @@ func (b *board) events(p *page, events []Event) {
 	p.rows(2, rows)
 }
 
+func (b *board) pendingConditionNames(id string) []string {
+	var out []string
+	for _, c := range b.Conditions[id] {
+		if c.Status == "pending" {
+			out = append(out, c.Name)
+		}
+	}
+	return out
+}
+
 // commands lists the valid ones. An id that cannot be shown has none.
 func (b *board) commands(it *item) []string {
 	name, ok := shell(it.id)
@@ -257,7 +302,23 @@ func (b *board) commands(it *item) []string {
 		r = *it.record
 	}
 	r.Task = name
-	return lifecycle.ValidCommands(r, b.By, lifecycle.Situation{NeededBy: b.neededBy(it.id)})
+	hasApproved := slices.ContainsFunc(b.Conditions[it.id], func(c ConditionStatus) bool {
+		return c.Status == "approved" || c.Status == "landed"
+	})
+	out := lifecycle.ValidCommands(r, b.By, lifecycle.Situation{NeededBy: b.neededBy(it.id), HasApproved: hasApproved})
+	if b.By != lifecycle.Builder && (r.State == lifecycle.MergeReady || r.Accepted != "") {
+		for _, cond := range b.Conditions[it.id] {
+			if cond.Status == "pending" {
+				if cn, cok := shell(it.id + "/" + cond.Name); cok {
+					cmd := "spindle task approve " + cn
+					if !slices.Contains(out, cmd) {
+						out = append(out, cmd)
+					}
+				}
+			}
+		}
+	}
+	return out
 }
 
 // eventWords says what happened in words for a person.
@@ -327,6 +388,8 @@ func eventWords(e lifecycle.Event) string {
 		return "the end reviewer session failed"
 	case lifecycle.EventApprove:
 		return "you approved the change"
+	case lifecycle.EventPartOnMain:
+		return "a part landed on the main branch"
 	}
 	return string(e)
 }

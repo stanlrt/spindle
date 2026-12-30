@@ -20,6 +20,13 @@ type File struct {
 	Data []byte
 	// Exec makes the file executable, as the checks of a task are.
 	Exec bool
+	// Mode, when non-empty, sets the exact git mode (e.g. "120000" for a
+	// symlink, "100755" for an executable, "160000" for a gitlink), overriding
+	// Exec.
+	Mode string
+	// OID, when non-empty, reuses an existing git object ID directly instead of
+	// hashing Data.
+	OID string
 }
 
 // Change is what one commit does.
@@ -268,9 +275,13 @@ func (t *Trunk) apply(ctx context.Context, tree string, c Change) (string, error
 		}
 	}
 	for _, f := range c.Put {
-		oid, err := git(f.Data, "hash-object", "-w", "--stdin")
-		if err != nil {
-			return "", err
+		oid := f.OID
+		if oid == "" {
+			var err error
+			oid, err = git(f.Data, "hash-object", "-w", "--stdin")
+			if err != nil {
+				return "", err
+			}
 		}
 		// Git gives up on some files that stand where a folder must go, and
 		// replaces others. Without them, guard always sees the same.
@@ -279,9 +290,12 @@ func (t *Trunk) apply(ctx context.Context, tree string, c Change) (string, error
 				fmt.Fprintf(&rows, "0 %s\t%s\x00", oid, f.Path[:i])
 			}
 		}
-		mode := "100644"
-		if f.Exec {
-			mode = "100755"
+		mode := f.Mode
+		if mode == "" {
+			mode = "100644"
+			if f.Exec {
+				mode = "100755"
+			}
 		}
 		fmt.Fprintf(&rows, "%s %s\t%s\x00", mode, oid, f.Path)
 	}

@@ -89,7 +89,7 @@ func TestNeeds(t *testing.T) {
 		{"unknown", nil, Invalid, []string{`docs/spindle/tasks/x/task.toml: needs: "old" is no open or closed task; `}},
 		{"cancelled", []ClosedFile{closedAs("old", Cancelled)}, Invalid, []string{`needs: "old" was cancelled; `}},
 		{"closed with a broken file", []ClosedFile{broken}, Invalid, []string{`needs: "old" has a closing file that cannot be read (docs/spindle/closed/old.tsv:1: line: has 1 columns, not 6); spindle writes this file; restore it`}},
-		{"reopened by a later version", []ClosedFile{closedAs("old", "reopened")}, Invalid, []string{`outcome: "reopened" comes from a newer spindle); update spindle`}},
+		{"reopened without open folder", []ClosedFile{closedAs("old", Reopened)}, Invalid, []string{`needs: "old" is not closed as done`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewGraph([]Folder{valid("x", `"old"`, `"a"`)}, tc.closed)
@@ -118,9 +118,80 @@ func TestIDIsNeverReused(t *testing.T) {
 	wantProblems(t, g.Problems("x"), `id: "x" already has a closing file; `)
 }
 
-func TestTaskReopenedByALaterVersion(t *testing.T) {
-	g := NewGraph([]Folder{valid("x", ``, `"a"`)}, []ClosedFile{closedAs("x", "reopened")})
-	wantProblems(t, g.Problems("x"), `docs/spindle/tasks/x: id: "x" was reopened or approved by a newer spindle; update spindle`)
+func TestTaskReopenedAndConditionNeeds(t *testing.T) {
+	// An open task whose closing file has last task outcome "reopened" is allowed.
+	g := NewGraph([]Folder{valid("x", ``, `"a"`)}, []ClosedFile{closedAs("x", Reopened)})
+	wantProblems(t, g.Problems("x"))
+
+	// An open task with 2 parts: p1 approved (landed), p2 pending.
+	parentTOML := `title = "Parent"
+touches = ["part1/**", "part2/**"]
+
+[[accept]]
+rule = "Part 1 looks right"
+human = "p1"
+files = ["part1/**"]
+deliverable = true
+
+[[accept]]
+rule = "Part 2 looks right"
+human = "p2"
+files = ["part2/**"]
+`
+	approvedP1 := Closing{
+		Date: closingExample.Date, ID: "parent/p1", Outcome: Approved,
+		TaskBlob: blobA, SpecBlob: blobB, Title: "Parent",
+	}
+	lineP1, err := approvedP1.Line()
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedFile := ClosedFile{ID: "parent", Data: []byte(lineP1)}
+
+	// dep1 needs parent/p1 and touches part1/** (which left parent's footprint!) -> Ready!
+	// dep2 needs parent/p2 (not approved) -> Waiting!
+	// dep3 touches part2/** (still in parent's footprint) -> Held!
+	g2 := NewGraph([]Folder{
+		openFolder("parent", parentTOML),
+		valid("dep1", `"parent/p1"`, `"part1/use.txt"`),
+		valid("dep2", `"parent/p2"`, `"other/**"`),
+		valid("dep3", ``, `"part2/use.txt"`),
+		valid("bad-cond", `"parent/nope"`, `"z/**"`),
+	}, []ClosedFile{closedFile})
+	wantProblems(t, g2.Problems("parent"))
+	wantProblems(t, g2.Problems("dep1"))
+	wantProblems(t, g2.Problems("dep2"))
+	wantProblems(t, g2.Problems("dep3"))
+	wantProblems(t, g2.Problems("bad-cond"), `"parent" has no human condition "nope"`)
+
+	live := Live{Running: []Running{{ID: "parent", Changed: []string{"part1/a.txt", "part2/b.txt"}}}}
+	if e := entry(t, g2, live, "dep1"); e.View != Ready {
+		t.Errorf("dep1 view = %s (%s), want Ready (p1 approved and left parent footprint)", e.View, e.Reason)
+	}
+	if e := entry(t, g2, live, "dep2"); e.View != Waiting || e.Reason != "needs parent/p2" {
+		t.Errorf("dep2 = %+v, want Waiting on parent/p2", e)
+	}
+	if e := entry(t, g2, live, "dep3"); e.View != Held {
+		t.Errorf("dep3 view = %s (%s), want Held by parent on part2", e.View, e.Reason)
+	}
+
+	// Reopening parent/p1 puts dep1 back to Waiting and returns part1/** to parent's footprint!
+	reopenedP1, _ := Closing{
+		Date: closingExample.Date, ID: "parent/p1", Outcome: Reopened,
+		TaskBlob: blobA, SpecBlob: blobB, Title: "fix p1",
+	}.Line()
+	reopenedTask, _ := Closing{
+		Date: closingExample.Date, ID: "parent", Outcome: Reopened,
+		TaskBlob: blobA, SpecBlob: blobB, Title: "fix p1",
+	}.Line()
+	closedReopened := ClosedFile{ID: "parent", Data: []byte(lineP1 + reopenedP1 + reopenedTask)}
+	g3 := NewGraph([]Folder{
+		openFolder("parent", parentTOML),
+		valid("dep1", `"parent/p1"`, `"part1/use.txt"`),
+	}, []ClosedFile{closedReopened})
+	if e := entry(t, g3, live, "dep1"); e.View != Waiting || e.Reason != "needs parent/p1" {
+		t.Errorf("after reopen: dep1 = %+v, want Waiting on parent/p1", e)
+	}
 }
 
 func TestCycles(t *testing.T) {
@@ -556,4 +627,46 @@ func TestTrunkRepairUpkeepPriorityNeverHeld(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReopenedPartOverridesStaleLandedPartsInFootprint(t *testing.T) {
+	parentTOML := `title = "Design with parts"
+touches = ["p1/**", "p2/**"]
+
+[[accept]]
+rule = "P1 ok"
+human = "p1"
+files = ["p1/**"]
+deliverable = true
+
+[[accept]]
+rule = "P2 ok"
+human = "p2"
+files = ["p2/**"]
+`
+	parent := Folder{Dir: "docs/spindle/tasks/design", TOML: []byte(parentTOML), HasSpec: true, Spec: []byte("# Spec\n")}
+	other := valid("other", ``, `"p1/file.txt"`)
+	blob := strings.Repeat("a", 40)
+
+	// When p1 is approved on trunk, p1 leaves design's footprint so "other" is ready.
+	approvedClosed := ClosedFile{
+		ID:   "design",
+		Data: []byte("2027-01-08\tdesign/p1\tapproved\t" + blob + "\t" + blob + "\tDesign\n"),
+	}
+	gApproved := NewGraph([]Folder{parent, other}, []ClosedFile{approvedClosed})
+	live := Live{Running: []Running{{ID: "design", Changed: []string{"p1/file.txt"}, LandedParts: []string{"p1"}}}}
+	wantViews(t, gApproved, live, "design in progress", "other ready")
+
+	// When p1 is later reopened on trunk, trunk overrides stale store LandedParts=["p1"]
+	// so p1 re-enters design's footprint and "other" is held again.
+	reopenedClosed := ClosedFile{
+		ID: "design",
+		Data: []byte(
+			"2027-01-08\tdesign/p1\tapproved\t" + blob + "\t" + blob + "\tDesign\n" +
+				"2027-01-09\tdesign/p1\treopened\t" + blob + "\t" + blob + "\tfix p1\n" +
+				"2027-01-09\tdesign\treopened\t" + blob + "\t" + blob + "\tfix p1\n",
+		),
+	}
+	gReopened := NewGraph([]Folder{parent, other}, []ClosedFile{reopenedClosed})
+	wantViews(t, gReopened, live, "design in progress", "other held")
 }

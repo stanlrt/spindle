@@ -21,11 +21,26 @@ func (s State) PackClosed(threshold int) (Change, int, error) {
 	if threshold <= 0 {
 		threshold = task.DefaultPackClosedThreshold
 	}
+	openIDs := map[string]bool{}
+	for _, f := range s.Folders {
+		openIDs[f.ID()] = true
+	}
 	var valid []task.ClosedFile
 	for _, f := range s.UnpackedClosed {
-		if _, err := f.Closings(); err == nil {
-			valid = append(valid, f)
+		if openIDs[f.ID] {
+			continue // keep per-task closing file while the task is still open (parts/reopened)
 		}
+		if _, err := f.Closings(); err != nil {
+			continue
+		}
+		lines, _, err := s.closedLines(f.ID)
+		if err != nil {
+			continue
+		}
+		if taskOut := task.LastTaskOutcome(lines, f.ID); taskOut != task.Done && taskOut != task.Cancelled {
+			continue // only pack files whose task is actually closed (done or cancelled)
+		}
+		valid = append(valid, f)
 	}
 	if len(valid) < threshold {
 		return Change{}, 0, nil

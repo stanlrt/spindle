@@ -61,15 +61,27 @@ func (t *Trunk) ReviewKey(ctx context.Context, base, candidate, taskID string) (
 	slices.SortFunc(rawEntries, func(a, b DiffStat) int {
 		return strings.Compare(a.Path, b.Path)
 	})
-	h := sha256.New()
 	for i := range rawEntries {
 		e := &rawEntries[i]
 		if ns, ok := numStats[e.Path]; ok {
 			e.Added, e.Deleted, e.Binary = ns.added, ns.deleted, ns.binary
 		}
+	}
+	return HashDiffStats(rawEntries), rawEntries, nil
+}
+
+// HashDiffStats computes the deterministic SHA-256 review key over a slice of
+// DiffStat entries (identical to ReviewKey when given all non-closing entries).
+func HashDiffStats(stats []DiffStat) string {
+	sorted := slices.Clone(stats)
+	slices.SortFunc(sorted, func(a, b DiffStat) int {
+		return strings.Compare(a.Path, b.Path)
+	})
+	h := sha256.New()
+	for _, e := range sorted {
 		fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%s\x00", e.OldMode, e.NewMode, e.OldBlob, e.NewBlob, e.Path)
 	}
-	return hex.EncodeToString(h.Sum(nil)), rawEntries, nil
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // parseRawDiff parses `git diff-tree -r --no-renames --raw -z` output.

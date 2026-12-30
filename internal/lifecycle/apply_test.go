@@ -3,6 +3,7 @@ package lifecycle
 import (
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1072,5 +1073,65 @@ func TestPR5ReviewHarnessRefusalAndRetryAfter(t *testing.T) {
 	pubWithKey := with(published(), func(r *Record) { r.Candidate.ReviewKey = "rk-new" })
 	if _, err := Apply(pubWithKey, f, Approve{ReviewKey: "rk-old", By: "user"}); !errors.As(err, &ref) || len(ref.Valid) == 0 {
 		t.Errorf("Approve with stale ReviewKey = %v (valid=%v), want *Refusal with Valid commands", err, ref)
+	}
+}
+
+func TestPR9ReviewRegressionFixes(t *testing.T) {
+	f := facts()
+
+	// Shard A I3: Reply{Fresh: true} queued while a part is landing preserves
+	// FreshNext and starts a fresh session (empty Resume) after part_on_main.
+	r := with(merging(), func(r *Record) { r.LandingPart = "p1" })
+	r = must(t, r, f, Reply{Text: "redo fresh", Fresh: true}).Record
+	if !r.FreshNext || r.State != Merging {
+		t.Fatalf("after Reply{Fresh:true} in Merging: state=%s freshNext=%v", r.State, r.FreshNext)
+	}
+	landRun, _ := r.Effect(Land)
+	res := must(t, r, f, Input{Event: EventPartOnMain, Run: landRun.Run, Condition: "p1", Commit: "c2", Text: "merge failed note"})
+	if res.Record.State != Starting {
+		t.Fatalf("state after part_on_main/correction = %s, want Starting", res.Record.State)
+	}
+	if res.Record.Resume != (Session{}) || res.Record.FreshNext {
+		t.Errorf("FreshNext did not force fresh session: resume=%+v freshNext=%v", res.Record.Resume, res.Record.FreshNext)
+	}
+	// Shard A C2: published PR Ref must be withdrawn on part_on_main.
+	if e, ok := res.Record.Effect(Withdraw); !ok || e.Ref != "pr/1" {
+		t.Errorf("part_on_main orphaned PR: effects=%+v", res.Record.Effects)
+	}
+	// Shard B M6: non-empty Text on EventPartOnMain records a MergeTrunk note.
+	if !slices.ContainsFunc(res.Record.Notes, func(m Message) bool { return m.Kind == MergeTrunk && m.Text == "merge failed note" }) {
+		t.Errorf("part_on_main did not record MergeTrunk note: %+v", res.Record.Notes)
+	}
+
+	// Shard A I2: whole-task Complete{Part: ""} recheck clears stale LandingPart.
+	stalePart := with(published(), func(r *Record) {
+		r.Lane = true
+		r.LandingPart = "p1"
+	})
+	rechecked := must(t, stalePart, f, Complete{Allowed: true, ProofCurrent: false, Part: ""}).Record
+	if rechecked.State != Checking || rechecked.LandingPart != "" {
+		t.Errorf("whole-task recheck kept stale LandingPart: state=%s landingPart=%q", rechecked.State, rechecked.LandingPart)
+	}
+
+	// Shard B C4: reopening the actively landing part in Checking falls through
+	// to else -> Starting and clears LandingPart; reopening a sibling part stays in Checking.
+	chkPart := with(checking(), func(r *Record) { r.LandingPart = "p1" })
+	samePart := must(t, chkPart, f, Reply{Text: "reopen p1", WithdrawCondition: "p1"}).Record
+	if samePart.State != Starting || samePart.LandingPart != "" {
+		t.Errorf("reopening actively landing part in Checking: state=%s landingPart=%q, want Starting and empty", samePart.State, samePart.LandingPart)
+	}
+	otherPart := must(t, chkPart, f, Reply{Text: "reopen p2", WithdrawCondition: "p2"}).Record
+	if otherPart.State != Checking || otherPart.LandingPart != "p1" {
+		t.Errorf("reopening sibling part in Checking: state=%s landingPart=%q, want Checking and p1", otherPart.State, otherPart.LandingPart)
+	}
+
+	// Shard B I3: EventConflict in MergeReady when Candidate == nil and Commit == Accepted is accepted.
+	noCand := with(published(), func(r *Record) {
+		r.Candidate = nil
+		r.Accepted = "c-accepted"
+	})
+	conflicted := must(t, noCand, f, Input{Event: EventConflict, Commit: "c-accepted", Text: "merge conflict"}).Record
+	if conflicted.State != Starting {
+		t.Errorf("conflict on Accepted with Candidate==nil led to %s, want Starting", conflicted.State)
 	}
 }

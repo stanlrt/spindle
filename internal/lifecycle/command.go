@@ -17,6 +17,7 @@ const (
 	CommandBlock   Command = "task block"
 	CommandReply   Command = "task reply"
 	CommandApprove Command = "task approve"
+	CommandReopen  Command = "task reopen"
 	CommandCancel  Command = "task cancel"
 )
 
@@ -34,16 +35,20 @@ const (
 type Request struct {
 	Command Command
 	// By is Builder inside the worktree of the task, else User. Empty is User.
-	By    Role
-	Text  string
-	Fresh bool
-	Now   bool
+	By        Role
+	Condition string
+	Text      string
+	Fresh     bool
+	Now       bool
 }
 
 // Situation is what a command must know about the other tasks.
 type Situation struct {
 	// NeededBy lists the open tasks that need this one.
 	NeededBy []string
+	// HasApproved reports whether the task has at least one approved condition
+	// on trunk that can be reopened.
+	HasApproved bool
 }
 
 // usage is one way to run a command. A command has several where its arguments
@@ -75,9 +80,41 @@ var usages = []usage{
 		return needsText(r, q)
 	}},
 	{CommandReply, User, at(Checking, Reviewing, MergeReady), `<id> "<text>" [--fresh]`, nil, needsText},
+	{CommandReply, User, at(Merging), `<id> "<text>" [--fresh]`, func(r Record, _ Situation) string {
+		if r.LandingPart == "" {
+			return "reply is not possible now"
+		}
+		return ""
+	}, needsText},
 	{CommandReply, User, at(Blocked), `<id> ["<text>"] [--fresh]`, nil, nil},
 
 	{CommandApprove, User, at(MergeReady), "<id>", nil, nil},
+	{CommandApprove, User, at(Starting, Building, Checking, Reviewing, Merging, Blocked), "<id>/<name>", func(r Record, _ Situation) string {
+		if r.Accepted == "" {
+			return "no claim was accepted yet"
+		}
+		return ""
+	}, func(_ Record, q Request) string {
+		if blank(q.Condition) {
+			return "approve needs a human condition (<id>/<name>) outside merge_ready"
+		}
+		return ""
+	}},
+
+	{CommandReopen, User, at(Planned, Starting, Building, Checking, Reviewing, MergeReady, Blocked, Done), `<id>/<name> "<reason>"`, func(r Record, s Situation) string {
+		if !s.HasApproved && len(r.LandedParts) == 0 && len(r.ConditionApprovals) == 0 {
+			return "no approved condition to reopen"
+		}
+		return ""
+	}, func(_ Record, q Request) string {
+		if blank(q.Condition) {
+			return "the condition name (<id>/<name>) is missing"
+		}
+		if blank(q.Text) {
+			return "the reason is missing"
+		}
+		return ""
+	}},
 
 	{CommandAdd, User, at(Planned, Blocked), "<dir>", nil, nil},
 	{CommandAdd, User, at(Starting, Building), "[--now] <dir>", nil, nil},

@@ -1145,3 +1145,24 @@ func TestMayFinishRefusesUncommittedUnreviewedAndPendingBatchReview(t *testing.T
 		}
 	})
 }
+
+func TestPreparePartInputs(t *testing.T) {
+	a := sampleAssignment("/work/repo.spindle/export-csv")
+	a.Inputs = []executor.Input{
+		{Task: "design/p1", Files: []string{"parts/p1/a.go", "parts/p1/b.go"}},
+		{Task: "design/p2", Interface: "P2API", Files: []string{"parts/p2/c.go"}},
+	}
+	l, err := New(Options{Profile: "small-local"}).Prepare(a)
+	if err != nil {
+		t.Fatalf("Prepare failed: %v", err)
+	}
+	for _, want := range []string{
+		"The tasks or approved parts that this one needs are on origin/main.",
+		"<interface task=\"design/p1\">\nApproved files:\n- parts/p1/a.go\n- parts/p1/b.go\n</interface>",
+		"<interface task=\"design/p2\">\nP2API\nApproved files:\n- parts/p2/c.go\n</interface>",
+	} {
+		if !strings.Contains(l.Prompt, want) {
+			t.Errorf("small prompt missing %q:\n%s", want, l.Prompt)
+		}
+	}
+}

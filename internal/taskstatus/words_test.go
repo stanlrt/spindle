@@ -32,15 +32,14 @@ func TestClosedSanitizesAndWraps(t *testing.T) {
 }
 
 func TestClosedProblemShowsUpdateGuidance(t *testing.T) {
-	f := task.ClosedFile{
-		ID:   "export",
-		Data: []byte("2026-12-30\texport\tapproved\t-\t-\tExport CSV\n"),
+	err := task.Problem{
+		File: "docs/spindle/closed/export.tsv",
+		Line: 1,
+		Key:  "outcome",
+		Rule: `"future" comes from a newer spindle`,
+		Fix:  "update spindle",
 	}
-	_, err := f.Closings()
-	if err == nil {
-		t.Fatal("expected problem for newer outcome")
-	}
-	got := Closed(60, "export", task.Closing{}, err)
+	got := Closed(70, "export", task.Closing{}, err)
 	if !strings.Contains(got, "cannot be read") || !strings.Contains(got, "update spindle") || !strings.Contains(got, "> ") {
 		t.Errorf("Closed with problem:\n%s", got)
 	}

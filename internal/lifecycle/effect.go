@@ -86,9 +86,10 @@ func (s *step) askSession() {
 	if r.Launched && r.Proven {
 		r.Resume = r.Session
 	}
-	if s.in.Fresh || s.redesign() {
+	if s.in.Fresh || r.FreshNext || s.redesign() {
 		r.Resume = Session{}
 	}
+	r.FreshNext = false
 	if r.Launched || r.effect(Launch) >= 0 {
 		s.ask(Effect{Kind: Stop}) // in place of the launch
 	}
@@ -107,6 +108,7 @@ func (s *step) withdraw() {
 	hadPublish := r.effect(Publish) >= 0
 	r.drop(Publish, CheckGates, Review, Land)
 	r.RetryAfter = time.Time{}
+	r.LandingPart = ""
 	soon := s.f.Now.Add(s.f.Limits.Retry)
 	if i := r.effect(Withdraw); i >= 0 && r.Effects[i].NotBefore.After(soon) {
 		r.Effects[i].NotBefore = soon

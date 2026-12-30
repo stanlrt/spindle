@@ -39,17 +39,79 @@ type Task struct {
 	TrunkRepair bool
 }
 
-// Accept is one condition of a task. Exactly one of Check, Gate and Question
-// is set: its judge.
+// Accept is one condition of a task. Exactly one of Check, Gate, Question and
+// Human is set: its judge. Files is allowed only with Human and turns the
+// condition into a part that lands alone.
 type Accept struct {
 	Rule     string
 	Check    string
 	Gate     string
 	Question string
+	Human    string
+	Files    []string
 	// Budget is the expected time of Check, such as "60s".
 	Budget string
 	// Deliverable marks the entry that uses the result the way its user would.
 	Deliverable bool
+}
+
+// SplitID splits a task or condition reference ("<task>" or "<task>/<name>").
+func SplitID(id string) (taskID, cond string, isCond bool) {
+	return strings.Cut(id, "/")
+}
+
+// HumanConditions returns all accept entries judged by a human, in order.
+func (t Task) HumanConditions() []Accept {
+	var out []Accept
+	for _, a := range t.Accept {
+		if a.Human != "" {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// Parts returns all human accept entries that declare files (parts that land
+// alone), in order.
+func (t Task) Parts() []Accept {
+	var out []Accept
+	for _, a := range t.Accept {
+		if a.Human != "" && len(a.Files) > 0 {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// HumanCondition returns the human accept entry with the given name.
+func (t Task) HumanCondition(name string) (Accept, bool) {
+	for _, a := range t.Accept {
+		if a.Human != "" && a.Human == name {
+			return a, true
+		}
+	}
+	return Accept{}, false
+}
+
+// PartForFile returns the name of the part whose files match path, if any.
+func (t Task) PartForFile(file string) (string, bool) {
+	for _, a := range t.Accept {
+		if a.Human == "" || len(a.Files) == 0 {
+			continue
+		}
+		for _, g := range a.Files {
+			if Matches(g, file) {
+				return a.Human, true
+			}
+		}
+	}
+	return "", false
+}
+
+// IsPartFile reports whether file belongs to any part of t.
+func (t Task) IsPartFile(file string) bool {
+	_, ok := t.PartForFile(file)
+	return ok
 }
 
 // reservedID would clash with commands that take gate/<name>.
@@ -156,19 +218,44 @@ func (t *Task) read(top tomlread.Table) {
 
 	top.Need("title", t.Title, "write one line that names the result")
 	for _, need := range t.Needs {
-		if id, _, ok := strings.Cut(need, "/"); ok {
-			top.Refuse("needs", fmt.Sprintf("%q names a condition of a task, which this version cannot wait for", need), fmt.Sprintf("write %q to wait for the whole task", id))
+		if id, cond, ok := strings.Cut(need, "/"); ok {
+			if id == "" || cond == "" || strings.Contains(cond, "/") {
+				top.Refuse("needs", fmt.Sprintf("%q is not a valid task or condition reference", need), `write "<task>" or "<task>/<condition>"`)
+			}
 		}
 	}
 	first := map[string]string{}
+	seenHuman := map[string]string{}
+	type partEntry struct {
+		entry string
+		files []string
+	}
+	var parts []partEntry
 	for i, a := range t.Accept {
 		checkAccept(entries[i], a)
 		rule := strings.TrimSpace(a.Rule)
 		if other, ok := first[rule]; ok && rule != "" {
 			top.Refuse(entries[i].Key("rule"), "repeats the rule of "+other, "say in each one what only its judge decides, because evidence is matched by the text of the rule")
-			continue
+		} else if rule != "" {
+			first[rule] = entries[i].Entry
 		}
-		first[rule] = entries[i].Entry
+		human := strings.TrimSpace(a.Human)
+		if human != "" {
+			if other, ok := seenHuman[human]; ok {
+				top.Refuse(entries[i].Key("human"), "repeats the human condition name of "+other, "give each human condition on a task a unique name")
+			} else {
+				seenHuman[human] = entries[i].Entry
+			}
+		}
+		if len(a.Files) > 0 && entries[i].Has("human") {
+			for _, prev := range parts {
+				if on := Overlap(a.Files, prev.files); on != "" {
+					top.Refuse(entries[i].Key("files"), fmt.Sprintf("overlaps %s on %s", prev.entry, on), "give each part disjoint file globs")
+					break
+				}
+			}
+			parts = append(parts, partEntry{entry: entries[i].Entry, files: a.Files})
+		}
 	}
 	if !t.Stub {
 		t.complete(top.File)
@@ -200,9 +287,14 @@ func (t *Task) complete(c *tomlread.File) {
 }
 
 func readAccept(e tomlread.Table) Accept {
-	e.Only([]string{"rule", "check", "gate", "question", "budget", "deliverable"}, "human", "files")
+	e.Only([]string{"rule", "check", "gate", "question", "human", "files", "budget", "deliverable"})
+	files := e.Texts("files")
+	for _, g := range files {
+		e.Glob(e.Key("files"), g, "files that belong to this part")
+	}
 	return Accept{
 		Rule: e.Text("rule"), Check: e.Text("check"), Gate: e.Text("gate"), Question: e.Text("question"),
+		Human: e.Text("human"), Files: files,
 		Budget: e.Text("budget"), Deliverable: e.Flag("deliverable"),
 	}
 }
@@ -211,12 +303,17 @@ func readAccept(e tomlread.Table) Accept {
 // with an empty value.
 func checkAccept(t tomlread.Table, a Accept) {
 	t.Need(t.Key("rule"), a.Rule, "write the sentence that must hold")
-	if t.Has("human") {
-		t.Refuse(t.Key("human"), "a condition that a person approves is not supported by this version", "use a question, which the reviewer answers with evidence")
-		return
+	if t.Has("human") && !tomlread.Blank(a.Human) {
+		if !idPattern.MatchString(a.Human) || len(a.Human) > maxIDLength {
+			t.Refuse(t.Key("human"), fmt.Sprintf("%q is not kebab-case with at most five words", a.Human), `name the condition in kebab-case, for example "dialog"`)
+		}
 	}
 	if t.Has("files") {
-		t.Refuse(t.Key("files"), "belongs to a human entry", "remove it")
+		if !t.Has("human") {
+			t.Refuse(t.Key("files"), "belongs to a human entry", "remove it")
+		} else if len(a.Files) == 0 {
+			t.Refuse(t.Key("files"), "is empty", "list the globs of files that belong to this part, or remove files")
+		}
 	}
 	checkJudge(t, a)
 	if t.Has("budget") {
@@ -231,7 +328,9 @@ func checkAccept(t tomlread.Table, a Accept) {
 func checkJudge(t tomlread.Table, a Accept) {
 	var named []string
 	empty := false
-	for _, j := range []struct{ name, value string }{{"check", a.Check}, {"gate", a.Gate}, {"question", a.Question}} {
+	for _, j := range []struct{ name, value string }{
+		{"check", a.Check}, {"gate", a.Gate}, {"question", a.Question}, {"human", a.Human},
+	} {
 		switch {
 		case !t.Has(j.name):
 		case tomlread.Blank(j.value):
@@ -245,6 +344,6 @@ func checkJudge(t tomlread.Table, a Accept) {
 	case len(named) > 1:
 		t.Refuse(t.Entry, fmt.Sprintf("names %d judges (%s)", len(named), strings.Join(named, ", ")), "keep one, and add an entry for each other one")
 	case len(named) == 0 && !empty:
-		t.Refuse(t.Entry, "names no judge", "give it exactly one of check, gate and question")
+		t.Refuse(t.Entry, "names no judge", "give it exactly one of check, gate, question and human")
 	}
 }

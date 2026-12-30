@@ -247,6 +247,11 @@ func (t *Trunk) compare(ctx context.Context, base string, trees []string) ([][]d
 	return all, nil
 }
 
+// CatBlobs returns the raw bytes of each git blob OID, in order.
+func (t *Trunk) CatBlobs(ctx context.Context, oids []string) ([][]byte, error) {
+	return t.contents(ctx, oids)
+}
+
 // contents returns the content of each blob, in order.
 func (t *Trunk) contents(ctx context.Context, oids []string) ([][]byte, error) {
 	if len(oids) == 0 {

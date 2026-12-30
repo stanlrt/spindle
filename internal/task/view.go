@@ -37,6 +37,9 @@ type Running struct {
 	ID string
 	// Changed lists the files that its branch has changed.
 	Changed []string
+	// LandedParts lists the names of parts of this task that have already
+	// landed on trunk (in addition to parts recorded as approved in closed/).
+	LandedParts []string
 	// WaitsForPerson is set while only a person can move the task on. It then
 	// covers only its changed files.
 	WaitsForPerson bool
@@ -217,16 +220,31 @@ func (g *Graph) touches(id string, shared []string) footprint {
 // runningFootprint is the footprint of a task in progress. The folder may
 // already be gone from trunk; the changed files still count then. A task whose
 // touches are damaged on trunk covers everything, because it started with
-// touches that nobody can read here.
+// touches that nobody can read here. Landed parts leave the footprint.
 func (g *Graph) runningFootprint(r Running, shared []string) footprint {
 	i, open := g.index[r.ID]
+	var landedGlobs []string
+	if open {
+		reopened := g.reopenedParts[r.ID]
+		landed := slices.Clone(g.approvedParts[r.ID])
+		for _, name := range r.LandedParts {
+			if !slices.Contains(reopened, name) && !slices.Contains(landed, name) {
+				landed = append(landed, name)
+			}
+		}
+		for _, name := range landed {
+			if a, ok := g.nodes[i].HumanCondition(name); ok && len(a.Files) > 0 {
+				landedGlobs = append(landedGlobs, a.Files...)
+			}
+		}
+	}
 	switch {
 	case r.Unknown:
 		return newFootprint([]string{"**"}, r.Changed, shared)
 	case r.WaitsForPerson || !open:
-		return newFootprint(nil, r.Changed, shared)
+		return newFootprint(nil, r.Changed, shared, landedGlobs...)
 	case !g.nodes[i].touchesReadable():
 		return newFootprint([]string{"**"}, r.Changed, shared)
 	}
-	return newFootprint(g.nodes[i].Touches, r.Changed, shared)
+	return newFootprint(g.nodes[i].Touches, r.Changed, shared, landedGlobs...)
 }

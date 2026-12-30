@@ -48,6 +48,9 @@ type Input struct {
 	Open map[string]string
 	// Decisions holds the mergepolicy decision for merge_ready tasks, by task id.
 	Decisions map[string]mergepolicy.Decision
+	// Conditions holds the human conditions (and part landing statuses) of
+	// open tasks that declare accept.human entries, by task id.
+	Conditions map[string][]ConditionStatus
 	// PolicyWarnings lists change types in control.toml that have no paths line.
 	PolicyWarnings []string
 	// AutoLand reports whether a landing backend is active.
@@ -57,6 +60,15 @@ type Input struct {
 	Telemetry *telemetry.Summary
 	// By says who asks. The valid commands depend on it. Empty is the user.
 	By lifecycle.Role
+}
+
+// ConditionStatus summarizes one human condition of a task for status output.
+type ConditionStatus struct {
+	Name   string
+	Rule   string
+	Part   bool
+	Status string // "pending", "approved", or "landed"
+	Files  []string
 }
 
 // place is the one group in which a task is counted.
@@ -179,7 +191,7 @@ func completeLive(in Input) task.Live {
 	}
 	for _, r := range in.Records {
 		if r.Running() {
-			add(task.Running{ID: r.Task, WaitsForPerson: r.WaitsForPerson()})
+			add(task.Running{ID: r.Task, WaitsForPerson: r.WaitsForPerson(), LandedParts: slices.Clone(r.LandedParts)})
 		}
 	}
 	for _, u := range in.Unreadable {
@@ -206,11 +218,20 @@ func placeOf(v task.View) place {
 	return waiting
 }
 
+// hasPendingCondition reports whether id has any human condition still pending
+// approval.
+func (b *board) hasPendingCondition(id string) bool {
+	return slices.ContainsFunc(b.Conditions[id], func(c ConditionStatus) bool { return c.Status == "pending" })
+}
+
 // waitsForApproval reports whether a merge_ready task is held back by merge
-// policy and does not yet have a current approval bound to its review key.
+// policy or pending human conditions and does not yet have current approval.
 func (b *board) waitsForApproval(it *item) bool {
 	if it.record == nil || it.record.State != lifecycle.MergeReady {
 		return false
+	}
+	if b.hasPendingCondition(it.id) {
+		return true
 	}
 	dec, ok := b.Decisions[it.id]
 	if !ok || !dec.Waits {
@@ -251,12 +272,9 @@ func (b *board) in(p place) []*item {
 	return out
 }
 
-// openNeeds lists the open tasks that a task needs, sorted.
+// openNeeds lists the open tasks or unapproved conditions that a task needs, sorted.
 func (b *board) openNeeds(id string) []string {
-	return slices.DeleteFunc(b.needs(id), func(need string) bool {
-		_, open := b.Graph.Task(need)
-		return !open
-	})
+	return b.Graph.OpenNeeds(id)
 }
 
 func (b *board) needs(id string) []string {
@@ -264,11 +282,15 @@ func (b *board) needs(id string) []string {
 	return slices.Compact(slices.Sorted(slices.Values(t.Needs)))
 }
 
-// neededBy lists the open tasks that name this one in their needs, sorted.
+// neededBy lists the open tasks that name this one (or one of its conditions)
+// in their needs, sorted.
 func (b *board) neededBy(id string) []string {
 	var out []string
 	for _, it := range b.items {
-		if slices.Contains(b.needs(it.id), id) {
+		if slices.ContainsFunc(b.needs(it.id), func(n string) bool {
+			taskID, _, _ := task.SplitID(n)
+			return taskID == id
+		}) {
 			out = append(out, it.id)
 		}
 	}

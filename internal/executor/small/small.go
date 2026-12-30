@@ -64,6 +64,7 @@ func (e Executor) Prepare(a executor.Assignment) (session.Launch, error) {
 	var text strings.Builder
 	if err := prompt.Execute(&text, map[string]any{
 		"A":                a,
+		"HasPartInputs":    hasPartInputs(a.Inputs),
 		"TaskFile":         path.Join(a.TaskDir, "task.toml"),
 		"SpecFile":         path.Join(a.TaskDir, "spec.md"),
 		"ReportFile":       ReportFile,
@@ -85,6 +86,15 @@ func (e Executor) Prepare(a executor.Assignment) (session.Launch, error) {
 		Model:      eff.Model,
 		Permission: eff.Permission,
 	}, nil
+}
+
+func hasPartInputs(inputs []executor.Input) bool {
+	for _, in := range inputs {
+		if len(in.Files) > 0 || strings.Contains(in.Task, "/") {
+			return true
+		}
+	}
+	return false
 }
 
 // MayFinish implements executor.Executor. It reads the old-engine run state in

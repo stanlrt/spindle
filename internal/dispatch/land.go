@@ -17,9 +17,10 @@ import (
 )
 
 // evaluateMergePolicy computes the mergepolicy.Decision for r's candidate using
-// trunk's control.toml (never the branch's). fastPath must be true ONLY when
-// fastPathEligible actually cleared the candidate (never guessed from Review == nil).
-func evaluateMergePolicy(v *view, r lifecycle.Record, p Profile, allCandidateFiles []string, fastPath bool) mergepolicy.Decision {
+// trunk's control.toml (never the branch's). skipReview must be true ONLY when
+// end review was explicitly skipped (either fastPathEligible cleared the
+// candidate or every changed file belongs to a human-approved part).
+func evaluateMergePolicy(v *view, r lifecycle.Record, p Profile, allCandidateFiles []string, expectedReviewKey string, skipReview bool) mergepolicy.Decision {
 	pol := v.control.Policy
 	profileAsks := false
 	switch p.Merge {
@@ -30,11 +31,13 @@ func evaluateMergePolicy(v *view, r lifecycle.Record, p Profile, allCandidateFil
 	case "":
 	}
 	var rev task.Review
-	if r.Review != nil && r.Review.Passed && r.Candidate != nil && r.Review.Key == r.Candidate.ReviewKey {
+	if r.Review != nil && r.Review.Passed && expectedReviewKey != "" && r.Review.Key == expectedReviewKey {
 		rev = r.Review.Report
-	} else if fastPath {
-		// Fast-path explicitly verified no path-matched or reviewer-only
-		// sensitive types; evaluate mergepolicy cleanly without LLM review.
+	} else if skipReview {
+		// End review was skipped (fast-path or parts-only change); evaluate
+		// mergepolicy cleanly without requiring reviewer-only answers while
+		// still honoring path-matched types, gate files, merge = "ask", and
+		// ProfileAsks.
 		rev = task.Review{Verdict: task.Pass, Coverage: task.CoverageFull}
 		for _, typ := range v.control.Policy.Types {
 			q := task.TypeQuestion(typ.Name, typ.Means)
@@ -109,46 +112,132 @@ func (s *server) candidateReviewInfo(r lifecycle.Record) (reviewKey string, stat
 }
 
 // isAllowedToLand reports whether r in MergeReady satisfies every condition to
-// acquire a landing lane and land onto trunk.
-func (s *server) isAllowedToLand(r lifecycle.Record) (allowed bool, decision mergepolicy.Decision) {
-	if s.backend == nil || r.State != lifecycle.MergeReady || r.Candidate == nil || r.Candidate.Commit == "" {
-		return false, mergepolicy.Decision{}
+// acquire a landing lane and land onto trunk (either the whole task when
+// landPart == "", or a single approved file-backed part when landPart != "").
+func (s *server) isAllowedToLand(r lifecycle.Record) (allowed bool, landPart string, decision mergepolicy.Decision) {
+	if s.backend == nil || r.State != lifecycle.MergeReady {
+		return false, "", mergepolicy.Decision{}
 	}
 	if !r.RetryAfter.IsZero() && s.now.Before(r.RetryAfter) {
-		return false, mergepolicy.Decision{}
+		return false, "", mergepolicy.Decision{}
 	}
-	if len(r.Undelivered()) > 0 || len(s.view.gateProblems) > 0 {
-		return false, mergepolicy.Decision{}
+	if len(s.view.gateProblems) > 0 {
+		return false, "", mergepolicy.Decision{}
 	}
 	t, open := s.view.graph.Task(r.Task)
 	if !open {
-		return false, mergepolicy.Decision{}
+		return false, "", mergepolicy.Decision{}
 	}
 	bp, err := s.view.control.profile(t.Profile)
 	if err != nil {
-		return false, mergepolicy.Decision{}
-	}
-	reviewKey, stats, allFiles, nonClosing, ok := s.candidateReviewInfo(r)
-	if !ok {
-		return false, mergepolicy.Decision{}
-	}
-	if r.Candidate.ReviewKey != "" && r.Candidate.ReviewKey != reviewKey {
-		return false, mergepolicy.Decision{}
-	}
-	unproven := s.unprovenBlockingGates(s.view, t, nonClosing)
-	qs := reviewQuestions(t, s.view, allFiles, nonClosing)
-	var existingRep *task.Review
-	if r.Review != nil && r.Review.Passed && r.Review.Key == reviewKey {
-		existingRep = &r.Review.Report
-	}
-	dual := requiresDualVendor(s.view, allFiles, existingRep)
-	fastPath := fastPathEligible(s.view, t, bp, stats, allFiles, r, len(unproven) == 0)
-	needsReview := !s.disableReview && !(bp.Executor == "small" && bp.Reviewer == "") && len(nonClosing) > 0 && !fastPath
-	if needsReview && !isReviewCurrent(r, reviewKey, s.view.blobs(t.ID), qs, dual) {
-		return false, mergepolicy.Decision{}
+		return false, "", mergepolicy.Decision{}
 	}
 
-	decision = evaluateMergePolicy(s.view, r, bp, allFiles, fastPath)
+	// After an earlier part lands, Candidate is cleared until rechecked on the
+	// new trunk. Evaluate part/condition approvals directly against the
+	// accepted commit so an already-approved next part (or final commit) can
+	// take a lane and trigger recheck -> land.
+	if r.Candidate == nil || r.Candidate.Commit == "" {
+		if r.Accepted == "" {
+			return false, "", mergepolicy.Decision{}
+		}
+		var (
+			changed  []string
+			preMerge *trunk.Merge
+		)
+		if m, ok := s.merges[r.Accepted]; ok {
+			changed = m.Changed
+			preMerge = &m
+		} else if ms, merr := s.trunk.Merges(s.ctx, s.view.Commit, []string{r.Accepted}); merr == nil && len(ms) > 0 {
+			changed = ms[0].Changed
+			preMerge = &ms[0]
+		}
+		statuses, allConds, firstPart := s.evaluateConditions(s.ctx, s.trunk, s.view, r, t, changed, "", preMerge)
+		if r.LandingPart != "" {
+			for _, st := range statuses {
+				if st.Name == r.LandingPart && st.Status == "approved" {
+					return true, r.LandingPart, mergepolicy.Decision{}
+				}
+			}
+		}
+		if len(r.Undelivered()) > 0 {
+			return false, "", mergepolicy.Decision{}
+		}
+		if allConds && len(t.HumanConditions()) > 0 {
+			return true, "", mergepolicy.Decision{}
+		}
+		if firstPart != "" {
+			return true, firstPart, mergepolicy.Decision{}
+		}
+		return false, "", mergepolicy.Decision{}
+	}
+
+	reviewKey, stats, allFiles, nonClosing, ok := s.candidateReviewInfo(r)
+	if !ok {
+		return false, "", mergepolicy.Decision{}
+	}
+	if r.Candidate.ReviewKey != "" && r.Candidate.ReviewKey != reviewKey {
+		return false, "", mergepolicy.Decision{}
+	}
+
+	rKey := reviewDiffKey(t, stats, reviewKey)
+	var preMerge *trunk.Merge
+	if m, ok := s.merges[r.Accepted]; ok {
+		preMerge = &m
+	}
+	statuses, allConds, firstPart := s.evaluateConditions(s.ctx, s.trunk, s.view, r, t, nonClosing, rKey, preMerge)
+
+	// If a part was already landing and backed off / rechecked, let it finish
+	// landing even if a correction was queued meanwhile (part_on_main/correction
+	// will deliver the queued reply immediately after it lands).
+	if r.LandingPart != "" {
+		for _, st := range statuses {
+			if st.Name == r.LandingPart && st.Status == "approved" {
+				if part, pok := t.HumanCondition(r.LandingPart); pok && len(part.Files) > 0 {
+					partFiles := filterMatchingFiles(nonClosing, part.Files)
+					if len(s.unprovenBlockingGates(s.view, t, partFiles)) == 0 {
+						return true, r.LandingPart, mergepolicy.Decision{}
+					}
+				}
+			}
+		}
+	}
+
+	if len(r.Undelivered()) > 0 {
+		return false, "", mergepolicy.Decision{}
+	}
+
+	// If not all human conditions are satisfied yet, check if an approved part
+	// can land alone. Per spec: "For a part, only its own condition counts."
+	if !allConds {
+		if firstPart != "" {
+			if part, pok := t.HumanCondition(firstPart); pok && len(part.Files) > 0 {
+				partFiles := filterMatchingFiles(nonClosing, part.Files)
+				if len(s.unprovenBlockingGates(s.view, t, partFiles)) == 0 {
+					return true, firstPart, mergepolicy.Decision{}
+				}
+			}
+		}
+		return false, "", mergepolicy.Decision{}
+	}
+
+	unproven := s.unprovenBlockingGates(s.view, t, nonClosing)
+	nonPart := nonPartDiffStats(t, stats)
+	nonPartPaths := nonClosingPaths(nonPart)
+	allReviewFiles := candidateFiles(nonPartPaths, t.ID)
+	qs := reviewQuestions(t, s.view, allReviewFiles, nonPartPaths)
+	var existingRep *task.Review
+	if r.Review != nil && r.Review.Passed && r.Review.Key == rKey {
+		existingRep = &r.Review.Report
+	}
+	dual := requiresDualVendor(s.view, allReviewFiles, existingRep)
+	fastPath := fastPathEligible(s.view, t, bp, nonPart, allReviewFiles, r, len(unproven) == 0)
+	needsReview := !s.disableReview && !(bp.Executor == "small" && bp.Reviewer == "") && len(nonPartPaths) > 0 && !fastPath
+	if needsReview && !isReviewCurrent(r, rKey, s.view.blobs(t.ID), qs, dual) {
+		return false, "", mergepolicy.Decision{}
+	}
+
+	decision = evaluateMergePolicy(s.view, r, bp, allFiles, rKey, fastPath || len(nonPartPaths) == 0)
 	if len(unproven) > 0 {
 		decision.Waits = true
 		reason := fmt.Sprintf("unproven blocking gate(s): %s", strings.Join(unproven, ", "))
@@ -163,10 +252,30 @@ func (s *server) isAllowedToLand(r lifecycle.Record) (allowed bool, decision mer
 	needsHuman := decision.Waits || (bp.Executor == "small" && bp.Reviewer == "" && (len(t.Questions()) > 0 || len(gate.SelectQuestions(s.view.gates, nonClosing)) > 0))
 	if needsHuman {
 		if !approvalCurrent(r, reviewKey) {
-			return false, decision
+			// If whole-task merge policy waits, an approved file-backed part
+			// can still land alone since for a part only its own condition counts.
+			if firstPart != "" {
+				if part, pok := t.HumanCondition(firstPart); pok && len(part.Files) > 0 {
+					partFiles := filterMatchingFiles(nonClosing, part.Files)
+					if len(s.unprovenBlockingGates(s.view, t, partFiles)) == 0 {
+						return true, firstPart, decision
+					}
+				}
+			}
+			return false, "", decision
 		}
 	}
-	return true, decision
+	return true, "", decision
+}
+
+func filterMatchingFiles(files, globs []string) []string {
+	var out []string
+	for _, f := range files {
+		if slices.ContainsFunc(globs, func(g string) bool { return task.Matches(g, f) }) {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 func approvalCurrent(r lifecycle.Record, reviewKey string) bool {
@@ -196,17 +305,19 @@ func (s *server) followLanes(records []lifecycle.Record) {
 
 	// Phase A: release lanes from merge_ready tasks that are no longer allowed.
 	var candidates []lifecycle.Record
+	landPartByTask := map[string]string{}
 	for _, r := range records {
 		if r.State != lifecycle.MergeReady {
 			continue
 		}
-		allowed, _ := s.isAllowedToLand(r)
+		allowed, landPart, _ := s.isAllowedToLand(r)
 		if !allowed {
 			if r.Lane {
 				s.apply(r.Task, lifecycle.ReleaseLane{})
 			}
 			continue
 		}
+		landPartByTask[r.Task] = landPart
 		candidates = append(candidates, r)
 	}
 
@@ -240,7 +351,12 @@ func (s *server) followLanes(records []lifecycle.Record) {
 	s.fault("landing backend base", nil)
 
 	for _, r := range candidates {
-		if !r.Lane || r.Candidate == nil {
+		if !r.Lane {
+			continue
+		}
+		landPart := landPartByTask[r.Task]
+		if r.Candidate == nil {
+			s.apply(r.Task, lifecycle.Complete{Allowed: true, ProofCurrent: false, Part: landPart})
 			continue
 		}
 		// Never land a candidate whose attempt or nonce no longer matches the
@@ -261,12 +377,17 @@ func (s *server) followLanes(records []lifecycle.Record) {
 			noConflict = hasMerge && !m.Conflict && m.Err() == nil
 		}
 		proofCurrent := attemptCurrent && gatesOK && noConflict && s.backend.Current(proof, base)
-		s.apply(r.Task, lifecycle.Complete{Allowed: true, ProofCurrent: proofCurrent})
+		s.apply(r.Task, lifecycle.Complete{Allowed: true, ProofCurrent: proofCurrent, Part: landPart})
 	}
 }
 
 // land hands a verified candidate in Merging over to the landing Backend.
+// When LandingPart is non-empty, only that part's files and approved closing
+// line are landed.
 func (j *job) land(ctx context.Context) []lifecycle.Change {
+	if j.record.LandingPart != "" {
+		return j.landPart(ctx, j.record.LandingPart)
+	}
 	if j.backend == nil {
 		return []lifecycle.Change{lifecycle.Input{
 			Event: lifecycle.EventPublishFail,

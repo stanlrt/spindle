@@ -46,7 +46,8 @@ const (
 	EventReviewPassed Event = "review_passed"      // the end review passed with full coverage
 	EventFindings     Event = "findings"           // the end review found defects or failed questions
 	EventReviewerLost Event = "reviewer_lost"      // the reviewer session ended, hung, or left a question unanswered
-	EventApprove      Event = "approve"            // a person approved the candidate for landing
+	EventApprove      Event = "approve"            // a person approved the candidate or a human condition
+	EventPartOnMain   Event = "part_on_main"       // an approved part landed on trunk
 )
 
 var events = []Event{
@@ -54,7 +55,7 @@ var events = []Event{
 	EventLaunchFailed, EventNeedsInput, EventFinish, EventBlock, EventRejected, EventIdle, EventLeaseExpired,
 	EventSessionLost, EventReply, EventSpecChanged, EventInputGiven, EventConflict, EventPublishFail, EventFolderGone, EventClosed,
 	EventGatesPassed, EventGatesFailed, EventGateError, EventMainBroken, EventMainMoved, EventGatesChanged,
-	EventReviewPassed, EventFindings, EventReviewerLost, EventApprove,
+	EventReviewPassed, EventFindings, EventReviewerLost, EventApprove, EventPartOnMain,
 }
 
 type (
@@ -146,6 +147,12 @@ var (
 	mayTryAgain = when("no answer from the server, under 8 tries", func(s *step) bool {
 		return s.in.NoAnswer && s.r.Counts.Publishes+1 < s.f.Limits.PublishTries
 	})
+	partLanding = when("a part is landing", func(s *step) bool {
+		return s.r.LandingPart != "" && (s.in.WithdrawCondition == "" || s.in.WithdrawCondition != s.r.LandingPart)
+	})
+	humanConditionClaimed = when("names a human condition, a claim was accepted", func(s *step) bool {
+		return s.in.Condition != "" && s.r.Accepted != ""
+	})
 	closedDone      = when("closed as done", func(s *step) bool { return s.in.Outcome == task.Done })
 	closedCancelled = when("closed as cancelled", func(s *step) bool { return s.in.Outcome == task.Cancelled })
 )
@@ -178,7 +185,9 @@ var table = []row{
 	{"now", at(Starting, Building), on(EventReply), nowAndLaunched, Starting, do(resetCounts, keepText, askForSession)},
 	{"now", at(Starting, Building), on(EventSpecChanged), nowAndLaunched, Starting, do(keepChange, askForSession)},
 	{"else", at(Starting, Building), on(EventReply), always, same, do(resetCounts, keepText)},
-	{"", at(Checking, Reviewing, MergeReady), on(EventReply), always, Starting, do(resetCounts, keepText, askForSession)},
+	{"part", at(Checking, Reviewing, Merging), on(EventReply), partLanding, same, do(resetCounts, keepText)},
+	{"else", at(Checking, Reviewing), on(EventReply), always, Starting, do(resetCounts, keepText, askForSession)},
+	{"", at(MergeReady), on(EventReply), always, Starting, do(resetCounts, keepText, askForSession)},
 	{"empty", at(Blocked), on(EventReply), candidateIsEnough, Checking, do(resetCounts, runChecks)},
 	{"else", at(Blocked), on(EventReply), always, Starting, do(resetCounts, keepText, askForSession)},
 
@@ -206,11 +215,14 @@ var table = []row{
 	{"else", at(Checking, MergeReady), on(EventConflict), always, Starting, do(askToMerge, askForSession)},
 	{"", at(MergeReady), on(EventGatesChanged), always, Checking, do(runChecks)},
 	{"", at(MergeReady), on(EventApprove), always, same, do(recordApproval)},
+	{"part", at(Starting, Building, Checking, Reviewing, Merging, Blocked), on(EventApprove), humanConditionClaimed, same, do(recordApproval)},
 	{"land", at(MergeReady), on(EventComplete), mayLand, Merging, do(handOver)},
 	{"recheck", at(MergeReady), on(EventComplete), mayRecheck, Checking, do(runChecks)},
 	{"again", at(Checking, MergeReady), on(EventPublishFail), mayTryAgain, same, do(countFailure, waitForServer)},
 	{"again", at(Merging), on(EventPublishFail), mayTryAgain, MergeReady, do(countFailure, backoffLanding)},
 	{"else", at(Checking, MergeReady, Merging), on(EventPublishFail), always, Blocked, do(keepReason, retryWithdrawal)},
+	{"correction", at(Merging), on(EventPartOnMain), owesCorrection, Starting, do(recordPartLanded, askForSession)},
+	{"else", at(Merging), on(EventPartOnMain), always, MergeReady, do(recordPartLanded)},
 	{"", at(Merging), on(EventMainMoved), always, Checking, do(runChecks)},
 
 	{"check", at(Blocked), on(EventMainMoved), mainUnblocksCheck, Checking, do(clearSwingRounds, runChecks)},
@@ -260,6 +272,7 @@ var ignored = map[State]map[Event]string{
 		EventReviewPassed: "no review runs for a planned task",
 		EventFindings:     "no review runs for a planned task",
 		EventReviewerLost: "no review runs for a planned task",
+		EventPartOnMain:   "no part is landing for a planned task",
 	},
 	Starting: {
 		EventDispatch:     "the task was dispatched",
@@ -281,6 +294,7 @@ var ignored = map[State]map[Event]string{
 		EventReviewPassed: "the review was stopped when the task went back to work",
 		EventFindings:     "the review was stopped when the task went back to work",
 		EventReviewerLost: "the review was stopped when the task went back to work",
+		EventPartOnMain:   "no part is landing while starting",
 	},
 	Building: {
 		EventDispatch:     "the task was dispatched",
@@ -303,6 +317,7 @@ var ignored = map[State]map[Event]string{
 		EventReviewPassed: "the review runs only after gates pass",
 		EventFindings:     "the review runs only after gates pass",
 		EventReviewerLost: "the review runs only after gates pass",
+		EventPartOnMain:   "no part is landing while building",
 	},
 	Checking: {
 		EventDispatch:     "the task was dispatched",
@@ -322,6 +337,7 @@ var ignored = map[State]map[Event]string{
 		EventReviewPassed: "the review runs only after gates pass",
 		EventFindings:     "the review runs only after gates pass",
 		EventReviewerLost: "the review runs only after gates pass",
+		EventPartOnMain:   "no part is being pushed while checking",
 	},
 	Reviewing: {
 		EventDispatch:     "the task was dispatched",
@@ -344,6 +360,7 @@ var ignored = map[State]map[Event]string{
 		EventMainBroken:   "the gates already passed",
 		EventMainMoved:    "the review key is independent of unrelated trunk moves; merge_ready checks conflicts",
 		EventGatesChanged: "merge_ready sees any blocking gate change after review finishes",
+		EventPartOnMain:   "no part is being pushed while reviewing",
 	},
 	MergeReady: {
 		EventDispatch:     "the task was dispatched",
@@ -367,6 +384,7 @@ var ignored = map[State]map[Event]string{
 		EventReviewPassed: "the review already passed",
 		EventFindings:     "the review already passed",
 		EventReviewerLost: "no review runs in merge_ready",
+		EventPartOnMain:   "no part is being pushed in merge_ready",
 	},
 	Merging: {
 		EventDispatch:     "the task is landing",
@@ -422,6 +440,7 @@ var ignored = map[State]map[Event]string{
 		EventReviewPassed: "the task is blocked and runs no review",
 		EventFindings:     "the task is blocked and runs no review",
 		EventReviewerLost: "the task is blocked and runs no review",
+		EventPartOnMain:   "the task is blocked and no part is landing",
 	},
 	Done:      over,
 	Cancelled: over,
@@ -458,6 +477,7 @@ var over = map[Event]string{
 	EventReviewPassed: "the task is closed",
 	EventFindings:     "the task is closed",
 	EventReviewerLost: "the task is closed",
+	EventPartOnMain:   "the task is closed",
 }
 
 // refused holds the events of persons that a state does not take. The person

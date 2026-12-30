@@ -1,6 +1,7 @@
 package lifecycle
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"slices"
@@ -141,8 +142,15 @@ type Input struct {
 	// NoResolveConflicts belongs to conflict: true when the profile has
 	// resolve_conflicts = false.
 	NoResolveConflicts bool `json:"no_resolve_conflicts,omitempty"`
-	// ReviewKey belongs to approve: the review key the approval binds to.
+	// ReviewKey belongs to approve: the review key or part content key the
+	// approval binds to.
 	ReviewKey string `json:"review_key,omitempty"`
+	// Condition names a human condition for approve, completion (part landing),
+	// or part_on_main.
+	Condition string `json:"condition,omitempty"`
+	// WithdrawCondition belongs to reply (from task reopen on an open task):
+	// clears any approval and landed marker for the named condition.
+	WithdrawCondition string `json:"withdraw_condition,omitempty"`
 	// Allowed and ProofCurrent belong to completion in merge_ready.
 	Allowed      bool `json:"allowed,omitempty"`
 	ProofCurrent bool `json:"proof_current,omitempty"`
@@ -185,7 +193,7 @@ func (s *step) fire() error {
 		if ev == EventComplete {
 			return dropped("the task is not allowed or does not hold a landing lane yet")
 		}
-		return dropped(ignored[state][ev])
+		return dropped(cmp.Or(ignored[state][ev], "refused"))
 	}
 	next, _, err := machine.Step(cfg, string(ev), s)
 	if err != nil {
@@ -309,6 +317,7 @@ var reports = map[Event]func(*step) error{
 		return nil
 	},
 	EventReviewerLost: ofRun(Review),
+	EventPartOnMain:   ofRun(Land),
 }
 
 // ofRun takes only the report of the present run of k.
@@ -344,10 +353,16 @@ func ofCandidate(s *step, kinds ...EffectKind) error {
 		}
 		return drop("run %d is outdated", s.in.Run)
 	}
-	if c := s.r.Candidate; c == nil || c.Commit != s.in.Commit {
+	if c := s.r.Candidate; c != nil {
+		if c.Commit == s.in.Commit {
+			return nil
+		}
 		return drop("the candidate %q is outdated", s.in.Commit)
 	}
-	return nil
+	if s.in.Event == EventConflict && s.r.Accepted != "" && s.in.Commit == s.r.Accepted {
+		return nil
+	}
+	return drop("the candidate %q is outdated", s.in.Commit)
 }
 
 // ofClaim takes only a claim that counts. An outdated one is marked, so that
@@ -395,27 +410,29 @@ func (r Record) ClaimState(c Claim) ClaimState {
 
 // Reply is the command `task reply`.
 type Reply struct {
-	Text  string `json:"text,omitempty"`
-	Fresh bool   `json:"fresh,omitempty"`
-	Now   bool   `json:"now,omitempty"`
+	Text              string `json:"text,omitempty"`
+	Fresh             bool   `json:"fresh,omitempty"`
+	Now               bool   `json:"now,omitempty"`
+	WithdrawCondition string `json:"withdraw_condition,omitempty"`
 }
 
 func (c Reply) apply(s *step) error {
 	if err := Check(*s.r, Request{Command: CommandReply, Text: c.Text, Fresh: c.Fresh, Now: c.Now}, Situation{}); err != nil {
 		return err
 	}
-	s.in = Input{Event: EventReply, Text: c.Text, Fresh: c.Fresh, Now: c.Now}
+	s.in = Input{Event: EventReply, Text: c.Text, Fresh: c.Fresh, Now: c.Now, WithdrawCondition: c.WithdrawCondition}
 	return s.fire()
 }
 
 // Approve is the command `task approve`.
 type Approve struct {
+	Condition string `json:"condition,omitempty"`
 	ReviewKey string `json:"review_key,omitempty"`
 	By        string `json:"by,omitempty"`
 }
 
 func (c Approve) apply(s *step) error {
-	if err := Check(*s.r, Request{Command: CommandApprove}, Situation{}); err != nil {
+	if err := Check(*s.r, Request{Command: CommandApprove, Condition: c.Condition}, Situation{}); err != nil {
 		return err
 	}
 	if blank(c.ReviewKey) {
@@ -426,7 +443,7 @@ func (c Approve) apply(s *step) error {
 			Valid: ValidCommands(*s.r, User, Situation{}),
 		}
 	}
-	if s.r.Candidate != nil && s.r.Candidate.ReviewKey != "" && c.ReviewKey != s.r.Candidate.ReviewKey {
+	if c.Condition == "" && s.r.Candidate != nil && s.r.Candidate.ReviewKey != "" && c.ReviewKey != s.r.Candidate.ReviewKey {
 		return &Refusal{
 			Task:  s.r.Task,
 			State: s.r.State,
@@ -434,20 +451,21 @@ func (c Approve) apply(s *step) error {
 			Valid: ValidCommands(*s.r, User, Situation{}),
 		}
 	}
-	s.in = Input{Event: EventApprove, ReviewKey: c.ReviewKey, Text: c.By}
+	s.in = Input{Event: EventApprove, Condition: c.Condition, ReviewKey: c.ReviewKey, Text: c.By}
 	return s.fire()
 }
 
 // Complete steps the completion transitions of the chart without an external
 // event (e.g., merge_ready -> merging or checking when a lane and permission
-// are present).
+// are present). Part is non-empty when landing a single approved part.
 type Complete struct {
-	Allowed      bool `json:"allowed,omitempty"`
-	ProofCurrent bool `json:"proof_current,omitempty"`
+	Allowed      bool   `json:"allowed,omitempty"`
+	ProofCurrent bool   `json:"proof_current,omitempty"`
+	Part         string `json:"part,omitempty"`
 }
 
 func (c Complete) apply(s *step) error {
-	s.in = Input{Event: EventComplete, Allowed: c.Allowed, ProofCurrent: c.ProofCurrent}
+	s.in = Input{Event: EventComplete, Allowed: c.Allowed, ProofCurrent: c.ProofCurrent, Condition: c.Part}
 	return s.fire()
 }
 

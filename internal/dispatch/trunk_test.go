@@ -661,11 +661,11 @@ func TestAdd(t *testing.T) {
 	for name, tc := range map[string]struct {
 		dir, want string
 	}{
-		"unknown need":       {plan{id: "b", needs: []string{"nobody"}}.write(t), `"nobody" is no open or closed task`},
-		"unknown profile":    {plan{id: "b", more: "profile = \"huge\"\n"}.write(t), `profile: "huge" is not in docs/spindle/control.toml`},
-		"a cycle":            {plan{id: "a", needs: []string{"a"}}.write(t), "is in a cycle"},
-		"a folder of trunk":  {inside, "the next git pull would fail"},
-		"a condition of PR9": {plan{id: "b", needs: []string{"a/looks"}}.write(t), "names a condition of a task"},
+		"unknown need":           {plan{id: "b", needs: []string{"nobody"}}.write(t), `"nobody" is no open or closed task`},
+		"unknown profile":        {plan{id: "b", more: "profile = \"huge\"\n"}.write(t), `profile: "huge" is not in docs/spindle/control.toml`},
+		"a cycle":                {plan{id: "a", needs: []string{"a"}}.write(t), "is in a cycle"},
+		"a folder of trunk":      {inside, "the next git pull would fail"},
+		"unknown condition need": {plan{id: "b", needs: []string{"a/looks"}}.write(t), `has no human condition "looks"`},
 	} {
 		if _, err := add(AddRequest{Dirs: []string{tc.dir}}); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: got %v, want %q", name, err, tc.want)

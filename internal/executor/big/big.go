@@ -51,12 +51,13 @@ func (e Executor) Prepare(a executor.Assignment) (session.Launch, error) {
 	}
 	var text strings.Builder
 	if err := prompt.Execute(&text, map[string]any{
-		"A":            a,
-		"TaskFile":     path.Join(a.TaskDir, "task.toml"),
-		"SpecFile":     path.Join(a.TaskDir, "spec.md"),
-		"ReportFile":   ReportFile,
-		"Report":       report,
-		"CommandLimit": inWords(e.CommandLimit),
+		"A":             a,
+		"HasPartInputs": hasPartInputs(a.Inputs),
+		"TaskFile":      path.Join(a.TaskDir, "task.toml"),
+		"SpecFile":      path.Join(a.TaskDir, "spec.md"),
+		"ReportFile":    ReportFile,
+		"Report":        report,
+		"CommandLimit":  inWords(e.CommandLimit),
 	}); err != nil {
 		return session.Launch{}, fmt.Errorf("prompt of task %s: %w", a.Task.ID, err)
 	}
@@ -67,6 +68,15 @@ func (e Executor) Prepare(a executor.Assignment) (session.Launch, error) {
 		Model:      e.Model,
 		Permission: e.Permission,
 	}, nil
+}
+
+func hasPartInputs(inputs []executor.Input) bool {
+	for _, in := range inputs {
+		if len(in.Files) > 0 || strings.Contains(in.Task, "/") {
+			return true
+		}
+	}
+	return false
 }
 
 // MayFinish implements executor.Executor. The session has no steps that could

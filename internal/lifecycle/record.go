@@ -13,6 +13,7 @@
 package lifecycle
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -99,9 +100,11 @@ type Record struct {
 	// reported it, or until a hook proof told it.
 	Session Session `json:"session,omitzero"`
 	// Resume is the session that the next launch resumes. Without one it starts
-	// afresh. The next hook proof clears it.
-	Resume Session `json:"resume,omitzero"`
-	Lease  Lease   `json:"lease,omitzero"`
+	// afresh. The next hook proof clears it. FreshNext forces the next session
+	// to start fresh even if the reply arrived while a part was landing.
+	Resume    Session `json:"resume,omitzero"`
+	FreshNext bool    `json:"fresh_next,omitempty"`
+	Lease     Lease   `json:"lease,omitzero"`
 
 	Branch   string `json:"branch,omitempty"`
 	Worktree string `json:"worktree,omitempty"`
@@ -117,13 +120,16 @@ type Record struct {
 
 	// Accepted is the commit of the last accepted finish claim, LastClaim the
 	// id of the last claim that was dealt with.
-	Accepted  string         `json:"accepted,omitempty"`
-	LastClaim string         `json:"last_claim,omitempty"`
-	Candidate *Candidate     `json:"candidate,omitempty"`
-	Review    *ReviewState   `json:"review,omitempty"`
-	Approval  Approval       `json:"approval,omitzero"`
-	Counts    Counts         `json:"counts,omitzero"`
-	Rounds    []rounds.Round `json:"rounds,omitempty"`
+	Accepted           string              `json:"accepted,omitempty"`
+	LastClaim          string              `json:"last_claim,omitempty"`
+	Candidate          *Candidate          `json:"candidate,omitempty"`
+	Review             *ReviewState        `json:"review,omitempty"`
+	Approval           Approval            `json:"approval,omitzero"`
+	ConditionApprovals map[string]Approval `json:"condition_approvals,omitempty"`
+	LandedParts        []string            `json:"landed_parts,omitempty"`
+	LandingPart        string              `json:"landing_part,omitempty"`
+	Counts             Counts              `json:"counts,omitzero"`
+	Rounds             []rounds.Round      `json:"rounds,omitempty"`
 
 	// Corrections holds every correction since the task started, because a
 	// fresh session gets them all. Notes holds the other undelivered messages.
@@ -299,6 +305,8 @@ func (r Record) clone() Record {
 	r.Corrections = slices.Clone(r.Corrections)
 	r.Notes = slices.Clone(r.Notes)
 	r.Effects = slices.Clone(r.Effects)
+	r.ConditionApprovals = maps.Clone(r.ConditionApprovals)
+	r.LandedParts = slices.Clone(r.LandedParts)
 	if len(r.Rounds) > 0 {
 		rs := make([]rounds.Round, len(r.Rounds))
 		for i, rd := range r.Rounds {

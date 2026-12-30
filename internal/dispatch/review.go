@@ -304,7 +304,7 @@ func fastPathEligible(v *view, t task.Task, bp Profile, stats []trunk.DiffStat, 
 }
 
 // reviewNeeded reports whether the candidate requires an end review after gates
-// pass.
+// pass. Files belonging to a part are skipped by end review.
 func (r *Repo) reviewNeeded(ctx context.Context, tr *trunk.Trunk, v *view, rec lifecycle.Record, t task.Task, bp Profile, base, candCommit string, allGatesGreen bool) (needed bool, reviewKey string, err error) {
 	reviewKey, stats, err := r.cachedReviewKey(ctx, tr, base, candCommit, t.ID)
 	if err != nil {
@@ -316,22 +316,24 @@ func (r *Repo) reviewNeeded(ctx context.Context, tr *trunk.Trunk, v *view, rec l
 	if bp.Executor == "small" && bp.Reviewer == "" {
 		return false, reviewKey, nil
 	}
-	nonClosing := nonClosingPaths(stats)
-	if len(nonClosing) == 0 {
+	nonPart := nonPartDiffStats(t, stats)
+	nonPartPaths := nonClosingPaths(nonPart)
+	if len(nonPartPaths) == 0 {
 		return false, reviewKey, nil
 	}
-	allFiles := candidateFiles(nonClosing, t.ID)
-	if fastPathEligible(v, t, bp, stats, allFiles, rec, allGatesGreen) {
+	allReviewFiles := candidateFiles(nonPartPaths, t.ID)
+	if fastPathEligible(v, t, bp, nonPart, allReviewFiles, rec, allGatesGreen) {
 		return false, reviewKey, nil
 	}
-	qs := reviewQuestions(t, v, allFiles, nonClosing)
+	qs := reviewQuestions(t, v, allReviewFiles, nonPartPaths)
+	rKey := reviewDiffKey(t, stats, reviewKey)
 	var existingRep *task.Review
-	if rec.Review != nil && rec.Review.Passed && rec.Review.Key == reviewKey {
+	if rec.Review != nil && rec.Review.Passed && rec.Review.Key == rKey {
 		existingRep = &rec.Review.Report
 	}
-	dual := requiresDualVendor(v, allFiles, existingRep)
+	dual := requiresDualVendor(v, allReviewFiles, existingRep)
 	blobs := v.blobs(t.ID)
-	if isReviewCurrent(rec, reviewKey, blobs, qs, dual) {
+	if isReviewCurrent(rec, rKey, blobs, qs, dual) {
 		return false, reviewKey, nil
 	}
 	return true, reviewKey, nil
@@ -377,9 +379,14 @@ func (j *job) review(ctx context.Context) []lifecycle.Change {
 	if err != nil {
 		return []lifecycle.Change{lifecycle.Input{Event: lifecycle.EventReviewerLost, Run: j.effect.Run, Text: err.Error()}}
 	}
-	nonClosing := nonClosingPaths(stats)
-	allFiles := candidateFiles(nonClosing, id)
-	qs := reviewQuestions(t, v, allFiles, nonClosing)
+	nonPart := nonPartDiffStats(t, stats)
+	nonPartPaths := nonClosingPaths(nonPart)
+	if len(nonPartPaths) == 0 {
+		return []lifecycle.Change{lifecycle.Input{Event: lifecycle.EventReviewPassed, Run: j.effect.Run}}
+	}
+	rKey := reviewDiffKey(t, stats, reviewKey)
+	allFiles := candidateFiles(nonPartPaths, id)
+	qs := reviewQuestions(t, v, allFiles, nonPartPaths)
 	dual := requiresDualVendor(v, allFiles, nil)
 
 	reviewerProfiles, sameVendorNote, err := selectReviewerProfiles(v.control, bp, dual)
@@ -393,7 +400,7 @@ func (j *job) review(ctx context.Context) []lifecycle.Change {
 		return []lifecycle.Change{lifecycle.Input{Event: lifecycle.EventReviewPassed, Run: j.effect.Run}}
 	}
 
-	diffFiles := diffFilesFromStats(stats)
+	diffFiles := diffFilesFromStats(nonPart)
 	shards := review.PartitionShards(diffFiles, v.control.Review.ShardLines)
 	if len(shards) == 0 {
 		shards = []review.Shard{{Index: 0}}
@@ -460,7 +467,7 @@ func (j *job) review(ctx context.Context) []lifecycle.Change {
 	finalReport := review.AggregateShardReviews(vendorReviews, qs)
 	blobs := v.blobs(id)
 	state := &lifecycle.ReviewState{
-		Key:             reviewKey,
+		Key:             rKey,
 		TaskBlob:        blobs.Task,
 		SpecBlob:        blobs.Spec,
 		Passed:          finalReport.Passed(qs),

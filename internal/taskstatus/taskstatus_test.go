@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -514,6 +515,9 @@ func textIsNoCommand(t *testing.T, width int) {
 			Unreadable: []*lifecycle.UnreadableError{{Task: "old", Err: errors.New(text)}},
 			Harnesses: lifecycle.Harnesses{"h": {Refusal: lifecycle.Refused{Reason: text}}, "claude-code": {StoppedAt: now,
 				Failures: []lifecycle.Failure{{Task: "lost", Reason: text}, {Task: text, Reason: text}}}},
+			Conditions: map[string][]ConditionStatus{
+				"again": {{Name: "p1", Rule: text, Part: true, Status: "pending", Files: []string{text}}},
+			},
 		}
 		in.Records[0].Corrections = []lifecycle.Message{{Text: text}}
 		all := []string{Overview(in)}
@@ -993,5 +997,78 @@ func TestPR8OverviewPriorityOrderAndLivePriority(t *testing.T) {
 	}
 	if idxUpkeep > idxBlocker || idxManual > idxBlocker {
 		t.Errorf("priority tasks should appear before blocker in Overview:\n%s", ov)
+	}
+}
+
+func TestPR9HumanConditionsOverviewAndDetail(t *testing.T) {
+	parentTOML := `title = "Design with parts"
+touches = ["parts/p1/**", "parts/p2/**"]
+
+[[accept]]
+rule = "P1 looks good"
+human = "p1"
+files = ["parts/p1/**"]
+deliverable = true
+
+[[accept]]
+rule = "P2 looks good"
+human = "p2"
+files = ["parts/p2/**"]
+`
+	g := task.NewGraph([]task.Folder{
+		{Dir: "docs/spindle/tasks/design", TOML: []byte(parentTOML), HasSpec: true, Spec: []byte("# Spec\n")},
+		open("dep", "Uses p1", "design/p1"),
+	}, nil)
+	rec := mergeReady("design", "")
+	rec.Accepted = "c1"
+	in := Input{
+		Now:     now,
+		Serving: true,
+		Width:   80,
+		Graph:   g,
+		Records: []lifecycle.Record{rec},
+		Conditions: map[string][]ConditionStatus{
+			"design": {
+				{Name: "p1", Rule: "P1 looks good", Part: true, Status: "landed", Files: []string{"parts/p1/**"}},
+				{Name: "p2", Rule: "P2 looks good", Part: true, Status: "pending", Files: []string{"parts/p2/**"}},
+			},
+		},
+	}
+	ov := Overview(in)
+	if !strings.Contains(ov, "spindle task approve design/p2") {
+		t.Errorf("Overview missing approve command for pending part:\n%s", ov)
+	}
+	if strings.Contains(ov, "spindle task approve design/p1") {
+		t.Errorf("Overview should not prompt to approve landed part p1:\n%s", ov)
+	}
+	det, ok := Detail(in, "design", []Event{{At: ago(time.Minute), Event: lifecycle.EventPartOnMain, Text: "p1"}})
+	if !ok {
+		t.Fatal("Detail(design) returned false")
+	}
+	for _, want := range []string{
+		"p1 [landed]: P1 looks good",
+		"p2 [pending]: P2 looks good",
+		"spindle task approve design/p2",
+		`spindle task reopen design/<name> "<reason>"`,
+		"a part landed on the main branch: p1",
+	} {
+		if !strings.Contains(det, want) {
+			t.Errorf("Detail(design) missing %q:\n%s", want, det)
+		}
+	}
+	checkLines(t, det, 80)
+
+	// Narrow width (40 cols) wraps quoted human condition lines cleanly without overflow.
+	inNarrow := in
+	inNarrow.Width = 40
+	detNarrow, _ := Detail(inNarrow, "design", nil)
+	checkLines(t, detNarrow, 40)
+
+	// completeLive propagates LandedParts from Records when Live.Running omits the task.
+	recLanded := building("design", time.Hour, time.Minute)
+	recLanded.LandedParts = []string{"p1"}
+	live := completeLive(Input{Records: []lifecycle.Record{recLanded}})
+	if len(live.Running) != 1 || !slices.Equal(live.Running[0].LandedParts, []string{"p1"}) {
+		t.Errorf("completeLive did not copy LandedParts: %+v", live.Running)
 	}
 }

@@ -191,11 +191,20 @@ func (r *Repo) Reply(ctx context.Context, id string, reply lifecycle.Reply) (lif
 	return r.store.Apply(id, reply)
 }
 
-// Approve is `task approve <id>`: binds human approval to the task's current
-// candidate review key under state.lock, whether or not Serve runs.
-func (r *Repo) Approve(ctx context.Context, id string) (lifecycle.Result, error) {
+// Approve is `task approve <id>[/<name>]`: binds human approval to the task's
+// current candidate review key (or to the named human condition's content key)
+// under state.lock, whether or not Serve runs.
+func (r *Repo) Approve(ctx context.Context, rawID string) (lifecycle.Result, error) {
 	if err := r.forUser(ctx, lifecycle.CommandApprove); err != nil {
 		return lifecycle.Result{}, err
+	}
+	id, condName, isCond := task.SplitID(rawID)
+	if isCond && (strings.TrimSpace(id) == "" || strings.TrimSpace(condName) == "" || strings.Contains(condName, "/")) {
+		return lifecycle.Result{}, &lifecycle.Refusal{
+			Task: id, State: lifecycle.Planned,
+			Why:   fmt.Sprintf("%q is not a valid task or condition id (<id>/<name>)", rawID),
+			Valid: []string{"spindle status"},
+		}
 	}
 	if !r.hasStoreData() {
 		if _, err := r.openTrunk(ctx); err != nil {
@@ -205,6 +214,48 @@ func (r *Repo) Approve(ctx context.Context, id string) (lifecycle.Result, error)
 	rec, err := r.store.Record(id)
 	if err != nil {
 		return lifecycle.Result{}, err
+	}
+	by := "user"
+	if sids := r.callerSessionIDs(os.Getenv); len(sids) > 0 {
+		by = "session:" + sids[0]
+	}
+	if isCond {
+		if err := lifecycle.Check(rec, lifecycle.Request{Command: lifecycle.CommandApprove, Condition: condName}, lifecycle.Situation{}); err != nil {
+			return lifecycle.Result{}, err
+		}
+		t, err := r.openTrunk(ctx)
+		if err != nil {
+			return lifecycle.Result{}, err
+		}
+		v, err := r.readView(ctx, t, nil)
+		if err != nil {
+			return lifecycle.Result{}, err
+		}
+		tk, open := v.graph.Task(id)
+		if !open {
+			return lifecycle.Result{}, &lifecycle.Refusal{
+				Task: id, State: rec.State,
+				Why:   fmt.Sprintf("task %q is not open on trunk", id),
+				Valid: lifecycle.ValidCommands(rec, lifecycle.User, lifecycle.Situation{}),
+			}
+		}
+		cond, ok := tk.HumanCondition(condName)
+		if !ok {
+			return lifecycle.Result{}, &lifecycle.Refusal{
+				Task: id, State: rec.State,
+				Why:   fmt.Sprintf("task %q has no human condition %q", id, condName),
+				Valid: lifecycle.ValidCommands(rec, lifecycle.User, lifecycle.Situation{}),
+			}
+		}
+		key, err := r.partContentKey(ctx, t, v, rec, tk, cond, nil)
+		if err != nil {
+			return lifecycle.Result{}, &lifecycle.Refusal{
+				Task: id, State: rec.State,
+				Why:   err.Error(),
+				Valid: lifecycle.ValidCommands(rec, lifecycle.User, lifecycle.Situation{}),
+			}
+		}
+		return r.store.Apply(id, lifecycle.Approve{Condition: condName, ReviewKey: key, By: by})
 	}
 	reviewKey := ""
 	if rec.Candidate != nil {
@@ -216,10 +267,6 @@ func (r *Repo) Approve(ctx context.Context, id string) (lifecycle.Result, error)
 				}
 			}
 		}
-	}
-	by := "user"
-	if sids := r.callerSessionIDs(os.Getenv); len(sids) > 0 {
-		by = "session:" + sids[0]
 	}
 	return r.store.Apply(id, lifecycle.Approve{ReviewKey: reviewKey, By: by})
 }
@@ -310,18 +357,23 @@ func closedOutcome(s trunk.State, id string) task.Outcome {
 	for _, f := range s.Closed {
 		if f.ID == id {
 			if lines, err := f.Closings(); err == nil && len(lines) > 0 {
-				return lines[len(lines)-1].Outcome
+				if out := task.LastTaskOutcome(lines, id); out == task.Done || out == task.Cancelled {
+					return out
+				}
 			}
 		}
 	}
 	return ""
 }
 
-// neededBy lists the open tasks that need the task.
+// neededBy lists the open tasks that need the task (or one of its conditions).
 func neededBy(s trunk.State, id string) []string {
 	var out []string
 	for _, f := range s.Folders {
-		if t, _ := task.Parse(f); slices.Contains(t.Needs, id) {
+		if t, _ := task.Parse(f); slices.ContainsFunc(t.Needs, func(n string) bool {
+			taskID, _, _ := task.SplitID(n)
+			return taskID == id
+		}) {
 			out = append(out, t.ID)
 		}
 	}

@@ -796,7 +796,7 @@ func TestStatusClosedSanitizedNewerOutcomeAndBoardError(t *testing.T) {
 	put(t, filepath.Join(s.dir, "docs/spindle/closed/ansi.tsv"),
 		"2026-12-30\tansi\tdone\t"+strings.Repeat("a", 40)+"\t-\tTitle \x1b[31mred\x1b[0m \u202ebidi\n")
 	put(t, filepath.Join(s.dir, "docs/spindle/closed/future.tsv"),
-		"2026-12-30\tfuture\tapproved\t"+strings.Repeat("a", 40)+"\t-\tApproved task\n")
+		"2026-12-30\tfuture\tsuperseded\t"+strings.Repeat("a", 40)+"\t-\tFuture outcome task\n")
 	testutil.RunGit(t, s.dir, "add", "docs/spindle/closed/")
 	testutil.RunGit(t, s.dir, "commit", "-q", "-m", "add closed tasks")
 	testutil.RunGit(t, s.dir, "push", "-q", "origin", "main")

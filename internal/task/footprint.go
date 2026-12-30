@@ -10,22 +10,25 @@ import (
 	"github.com/stanlrt/spindle/internal/glob"
 )
 
-// footprint is what a task covers: globs and the names of files.
+// footprint is what a task covers: globs and the names of files. excluded holds
+// globs of landed parts whose files have left this task's footprint.
 type footprint struct {
-	globs, files []string
+	globs, files, excluded []string
 }
 
-// newFootprint leaves out what shared covers.
-func newFootprint(globs, files, shared []string) footprint {
+// newFootprint leaves out what shared and excluded (landed parts) cover.
+func newFootprint(globs, files, shared []string, excluded ...string) footprint {
+	out := slices.Concat(shared, excluded)
 	covered := func(p string) bool {
-		return slices.ContainsFunc(shared, func(s string) bool { return covers(s, p) })
+		return slices.ContainsFunc(out, func(s string) bool { return covers(s, p) })
 	}
-	sharedFile := func(p string) bool {
-		return slices.ContainsFunc(shared, func(s string) bool { return glob.Match(s, p) })
+	excludedFile := func(p string) bool {
+		return slices.ContainsFunc(out, func(s string) bool { return Matches(s, p) })
 	}
 	return footprint{
-		globs: slices.DeleteFunc(slices.Clone(globs), covered),
-		files: slices.DeleteFunc(slices.Clone(files), sharedFile),
+		globs:    slices.DeleteFunc(slices.Clone(globs), covered),
+		files:    slices.DeleteFunc(slices.Clone(files), excludedFile),
+		excluded: slices.Clone(excluded),
 	}
 }
 
@@ -33,6 +36,9 @@ func newFootprint(globs, files, shared []string) footprint {
 // collides with f, or "".
 func (f footprint) collide(globs []string) string {
 	for _, own := range globs {
+		if len(f.excluded) > 0 && slices.ContainsFunc(f.excluded, func(s string) bool { return covers(s, own) }) {
+			continue // own lies completely inside a landed part that left f's footprint
+		}
 		if on := Overlap([]string{own}, f.globs); on != "" {
 			return on
 		}

@@ -163,18 +163,46 @@ func (r *Repo) readBoard(ctx context.Context) (b Board, err error) {
 	b.PolicyWarnings = v.control.Policy.WithoutPaths()
 	b.AutoLand = r.Backend != nil
 	b.Decisions = map[string]mergepolicy.Decision{}
+	b.Conditions = map[string][]taskstatus.ConditionStatus{}
 	b.Open = map[string]string{}
 	for _, rec := range b.Records {
 		if c := r.openCommand(rec); c != "" {
 			b.Open[rec.Task] = c
 		}
+		if tk, open := v.graph.Task(rec.Task); open && len(tk.HumanConditions()) > 0 {
+			var (
+				changed    []string
+				candNonKey string
+				preMerge   *trunk.Merge
+			)
+			if rec.Accepted != "" {
+				if m, ok := s.merges[rec.Accepted]; ok {
+					preMerge = &m
+					changed = m.Changed
+				}
+			}
+			if rec.Candidate != nil {
+				if rk, stats, _, nc, ok := s.candidateReviewInfo(rec); ok {
+					candNonKey = reviewDiffKey(tk, stats, rk)
+					changed = nc
+				}
+			}
+			statuses, _, _ := r.evaluateConditions(ctx, t, v, rec, tk, changed, candNonKey, preMerge)
+			if len(statuses) > 0 {
+				b.Conditions[rec.Task] = statuses
+			}
+		}
 		if rec.State == lifecycle.MergeReady && rec.Candidate != nil {
 			if tk, open := v.graph.Task(rec.Task); open {
 				if bp, perr := v.control.profile(tk.Profile); perr == nil {
-					if _, stats, allFiles, nonClosing, ok := s.candidateReviewInfo(rec); ok {
+					if rk, stats, allFiles, nonClosing, ok := s.candidateReviewInfo(rec); ok {
 						unproven := r.unprovenBlockingGates(v, tk, nonClosing)
-						fastPath := fastPathEligible(v, tk, bp, stats, allFiles, rec, len(unproven) == 0)
-						dec := evaluateMergePolicy(v, rec, bp, allFiles, fastPath)
+						nonPart := nonPartDiffStats(tk, stats)
+						nonPartPaths := nonClosingPaths(nonPart)
+						allReviewFiles := candidateFiles(nonPartPaths, tk.ID)
+						rKey := reviewDiffKey(tk, stats, rk)
+						fastPath := fastPathEligible(v, tk, bp, nonPart, allReviewFiles, rec, len(unproven) == 0)
+						dec := evaluateMergePolicy(v, rec, bp, allFiles, rKey, fastPath || len(nonPartPaths) == 0)
 						if len(unproven) > 0 {
 							dec.Waits = true
 							reason := "unproven blocking gate(s): " + strings.Join(unproven, ", ")

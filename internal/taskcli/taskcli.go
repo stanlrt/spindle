@@ -28,7 +28,7 @@ func Commands(options func() dispatch.Options) []cli.Command {
 	}
 	return []cli.Command{
 		{Name: "serve", Summary: "run the tasks of this repository until Ctrl-C", Run: bind((*call).serve)},
-		{Name: "task", Summary: "add, answer, approve, cancel, finish or block a task", Run: bind((*call).task)},
+		{Name: "task", Summary: "add, answer, approve, reopen, cancel, finish or block a task", Run: bind((*call).task)},
 		{Name: "hook", Summary: "called by the hooks of a harness", Hidden: true, Run: bind((*call).hook)},
 	}
 }
@@ -67,7 +67,8 @@ const (
 	finishUsage    = "spindle task finish --report <file>"
 	blockUsage     = `spindle task block "<reason or question>"`
 	replyUsage     = `spindle task reply <id> ["<text>"] [--fresh] [--now]`
-	approveUsage   = "spindle task approve <id>"
+	approveUsage   = "spindle task approve <id>[/<name>]"
+	reopenUsage    = `spindle task reopen <id>/<name> "<reason>"`
 	cancelUsage    = "spindle task cancel <id>"
 	hookUsage      = "spindle hook session-start|stop|pre-tool-use|post-tool-use|user-prompt-submit"
 	statusUsage    = "spindle status [<id>]"

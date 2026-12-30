@@ -177,10 +177,16 @@ func rowCases() map[string]rowCase {
 		"starting/reply/else": {with(launched(), edits(counted, withRounds)), Reply{Text: "x"}, Starting, nil, edits(reply, clearedRounds)},
 		"building/reply/now":  {with(building(), edits(counted, withRounds)), Reply{Text: "x", Now: true}, Starting, asks(Stop), edits(resumed, reply, clearedRounds)},
 		"building/reply/else": {with(building(), edits(counted, withRounds)), Reply{Text: "x"}, Building, nil, edits(reply, clearedRounds)},
-		"checking/reply": {with(checking(), edits(counted, withRounds, withLane)), Reply{Text: "x"}, Starting, asks(Stop),
+		"checking/reply/part": {with(checking(), edits(counted, withRounds, func(r *Record) { r.LandingPart = "dialog" })), Reply{Text: "x"}, Checking, nil,
+			edits(reply, clearedRounds)},
+		"checking/reply/else": {with(checking(), edits(counted, withRounds, withLane)), Reply{Text: "x"}, Starting, asks(Stop),
 			edits(unlaned, resumed, reply, clearedRounds)},
-		"reviewing/reply": {with(reviewing(), edits(counted, withRounds)), Reply{Text: "x"}, Starting, asks(Stop),
+		"reviewing/reply/part": {with(reviewing(), edits(counted, withRounds, func(r *Record) { r.LandingPart = "dialog" })), Reply{Text: "x"}, Reviewing, nil,
+			edits(reply, clearedRounds)},
+		"reviewing/reply/else": {with(reviewing(), edits(counted, withRounds)), Reply{Text: "x"}, Starting, asks(Stop),
 			edits(resumed, reply, clearedRounds, func(r *Record) { r.Candidate = nil })},
+		"merging/reply/part": {with(merging(), edits(counted, withRounds, func(r *Record) { r.LandingPart = "dialog" })), Reply{Text: "x"}, Merging, nil,
+			edits(reply, clearedRounds)},
 		"merge_ready/reply": {with(published(), edits(counted, withRounds, withLane)), Reply{Text: "x"}, Starting, asks(Stop, Withdraw),
 			edits(unlaned, resumed, reply, clearedRounds, withdrawn)},
 		"blocked/reply/empty": {with(blockedIn(MergeReady, EventPublishFail), edits(counted, withRounds)), Reply{}, Checking, asks(CheckGates),
@@ -291,6 +297,25 @@ func rowCases() map[string]rowCase {
 			edits(unlaned, mergedAt, effects(), func(r *Record) { r.Counts.Publishes = 2; r.RetryAfter = t0.Add(2 * time.Minute) })},
 		"merging/publish_failed/else": {merging(), Input{Event: EventPublishFail, Run: 2, Text: "rejected"}, Blocked, asks(Withdraw),
 			edits(blocked(EventPublishFail, "the candidate could not be published or taken back: rejected"), withdrawn)},
+		"merging/part_on_main/correction": {with(owing(merging()), func(r *Record) { r.LandingPart = "dialog" }),
+			Input{Event: EventPartOnMain, Run: 2, Condition: "dialog", Commit: "m2"}, Starting, asks(Withdraw, Stop),
+			edits(unlaned, resumed, func(r *Record) {
+				r.Candidate = nil
+				r.LandingPart = ""
+				r.LandedParts = []string{"dialog"}
+				r.Accepted = "m2"
+				r.Head = "m2"
+				r.Effects = []Effect{{Kind: Withdraw, Ref: "pr/1"}, {Kind: Stop}}
+			})},
+		"merging/part_on_main/else": {with(merging(), func(r *Record) { r.LandingPart = "dialog" }),
+			Input{Event: EventPartOnMain, Run: 2, Condition: "dialog", Commit: "m2"}, MergeReady, asks(Withdraw),
+			edits(unlaned, mergedAt, effects(Effect{Kind: Withdraw, Ref: "pr/1"}), func(r *Record) {
+				r.Candidate = nil
+				r.LandingPart = ""
+				r.LandedParts = []string{"dialog"}
+				r.Accepted = "m2"
+				r.Head = "m2"
+			})},
 		"merging/main_moved": {merging(), Input{Event: EventMainMoved, Run: 2}, Checking, asks(Withdraw, CheckGates),
 			edits(effects(), withdrawn, func(r *Record) { r.Effects = append(r.Effects, Effect{Kind: CheckGates}) })},
 
@@ -318,6 +343,24 @@ func rowCases() map[string]rowCase {
 			wantAsks = asks(Stop, Withdraw)
 		}
 		cases[string(s)+"/folder_gone"] = rowCase{r, Input{Event: EventFolderGone, Text: "restore or cancel"}, Blocked, wantAsks, want}
+	}
+	for s, r := range map[State]Record{
+		Starting:  with(launched(), func(r *Record) { r.Accepted = "c1" }),
+		Building:  with(building(), func(r *Record) { r.Accepted = "c1" }),
+		Checking:  checking(),
+		Reviewing: reviewing(),
+		Merging:   merging(),
+		Blocked:   with(blockedIn(Building, EventNeedsInput), func(r *Record) { r.Accepted = "c1" }),
+	} {
+		cases[string(s)+"/approve/part"] = rowCase{
+			r,
+			Approve{Condition: "dialog", ReviewKey: "pk1", By: "user"},
+			s,
+			nil,
+			func(r *Record) {
+				r.ConditionApprovals = map[string]Approval{"dialog": {ReviewKey: "pk1", At: t0, By: "user"}}
+			},
+		}
 	}
 	// The rows for claims and for the end of the task are the same in several
 	// states.
@@ -383,11 +426,21 @@ func awake(r *Record) {
 	r.Lease.Renewed, r.Lease.Ends = t0, t0.Add(time.Hour)
 }
 
+// rawInput bypasses command Check so noRow can verify guarded user-event rows
+// directly at the chart layer.
+type rawInput Input
+
+func (r rawInput) apply(s *step) error {
+	s.in = Input(r)
+	return s.fire()
+}
+
 // noRow has events that no row takes, because the guard of the last one says no.
 func noRow() map[string]rowCase {
 	cases := map[string]rowCase{
 		"planned/dispatch":       {from: newRecord("a"), change: Input{Event: EventDispatch, MaxTasks: 2, Harness: "h"}},
 		"starting/session_seen":  {from: launched(), change: seen(EventSessionSeen)},
+		"starting/approve":       {from: launched(), change: rawInput(Input{Event: EventApprove})},
 		"blocked/main_moved":     {from: blockedIn(Building, EventNeedsInput), change: Input{Event: EventMainMoved}},
 		"merge_ready/completion": {from: published(), change: Complete{Allowed: false}},
 	}

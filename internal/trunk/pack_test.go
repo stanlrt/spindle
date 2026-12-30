@@ -3,6 +3,7 @@ package trunk
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -153,4 +154,61 @@ func TestPackClosed200FilesZeroConflictWithOpenCandidate(t *testing.T) {
 		}
 	}
 	t.Fatal("old-000 missing from overState.Closed")
+}
+
+func TestPackClosedSkipsNonClosedConditionFiles(t *testing.T) {
+	s := newServer(t)
+	c := s.clone()
+	blob := strings.Repeat("b", 40)
+
+	// Commit three unpacked closing files:
+	// 1. open-part: has an open folder + part approved line (must NOT be packed)
+	// 2. orphan-reopened: no open folder, only approved + reopened lines (must NOT be packed)
+	// 3. really-done: no open folder, task done line (MUST be packed)
+	if _, err := c.Commit(context.Background(), func(State) (Change, error) {
+		return Change{
+			Message: "seed unpacked closing files",
+			Put: []File{
+				{Path: tasksDir + "/open-part/task.toml", Data: []byte("title = \"Open\"\ntouches = [\"a/**\"]\n[[accept]]\nrule = \"P1\"\nhuman = \"p1\"\nfiles = [\"a/**\"]\ndeliverable = true\n")},
+				{Path: tasksDir + "/open-part/spec.md", Data: []byte("# Spec\n")},
+				{Path: "docs/spindle/closed/open-part.tsv", Data: []byte("2027-01-08\topen-part/p1\tapproved\t" + blob + "\t" + blob + "\tOpen\n")},
+				{Path: "docs/spindle/closed/orphan-reopened.tsv", Data: []byte(
+					"2027-01-08\torphan-reopened/p1\tapproved\t" + blob + "\t" + blob + "\tOrphan\n" +
+						"2027-01-09\torphan-reopened/p1\treopened\t" + blob + "\t" + blob + "\tredo\n" +
+						"2027-01-09\torphan-reopened\treopened\t" + blob + "\t" + blob + "\tredo\n",
+				)},
+				{Path: "docs/spindle/closed/really-done.tsv", Data: []byte("2027-01-08\treally-done\tdone\t" + blob + "\t" + blob + "\tDone\n")},
+			},
+		}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Fetch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	commit, n, err := c.PackClosed(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("PackClosed: %v", err)
+	}
+	if commit == "" || n != 1 {
+		t.Fatalf("PackClosed = (%q, %d), want non-empty commit and n=1", commit, n)
+	}
+	if err := c.Fetch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	after := c.state()
+	var unpacked []string
+	for _, f := range after.UnpackedClosed {
+		unpacked = append(unpacked, f.ID)
+	}
+	if !slices.Equal(unpacked, []string{"open-part", "orphan-reopened"}) {
+		t.Errorf("remaining UnpackedClosed = %v, want [open-part orphan-reopened]", unpacked)
+	}
+	if !strings.Contains(string(after.PackedClosed), "\treally-done\tdone\t") {
+		t.Errorf("PackedClosed missing really-done:\n%s", after.PackedClosed)
+	}
+	if strings.Contains(string(after.PackedClosed), "open-part") || strings.Contains(string(after.PackedClosed), "orphan-reopened") {
+		t.Errorf("PackedClosed unexpectedly packed non-closed task:\n%s", after.PackedClosed)
+	}
 }

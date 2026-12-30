@@ -283,8 +283,15 @@ func (w *world) check(t *simTask, before Record) {
 	if !slices.Equal(owed, t.owed) {
 		w.fail("%s owes %q in its record, but no session was told %q", t.id, owed, t.owed)
 	}
-	if (r.State == Checking || r.State == Reviewing || r.State == MergeReady || r.State == Merging) && len(owed) > 0 {
+	if (r.State == Checking || r.State == Reviewing || r.State == MergeReady || r.State == Merging) && len(owed) > 0 && r.LandingPart == "" {
 		w.fail("%s builds a candidate without the correction %q", t.id, owed)
+	}
+	if t.pr != "" && r.State != Planned {
+		tracked := (r.Candidate != nil && r.Candidate.Ref != "") ||
+			r.effect(Withdraw) >= 0 || r.effect(Cleanup) >= 0 || r.effect(Publish) >= 0
+		if !tracked {
+			w.fail("%s orphaned open PR %s in %s", t.id, t.pr, r.State)
+		}
 	}
 	w.checkWait(t, f)
 }
@@ -356,6 +363,10 @@ func (w *world) person(t *simTask) {
 		t.blobs = Blobs{Task: "t1", Spec: w.name("s")}
 		return
 	}
+	if (t.r.State == Checking || t.r.State == Reviewing || t.r.State == Merging) && t.r.LandingPart != "" && w.IntN(2) == 0 {
+		w.reply(t, Reply{Text: w.name("text")})
+		return
+	}
 	switch w.IntN(8) {
 	case 0, 1, 2, 3:
 		reply := Reply{Fresh: w.IntN(4) == 0, Now: w.IntN(2) == 0}
@@ -377,6 +388,8 @@ func (w *world) person(t *simTask) {
 	case 6:
 		if t.r.State == MergeReady {
 			w.apply(t, Approve{ReviewKey: "rk", By: "user"})
+		} else if t.r.Accepted != "" && !t.r.State.Final() && t.r.State != Planned {
+			w.apply(t, Approve{Condition: "p1", ReviewKey: "pk1", By: "user"})
 		}
 	default:
 		if t.closed != "" || t.r.State == Merging {
@@ -556,7 +569,11 @@ func (w *world) serve(t *simTask) {
 			w.apply(t, AcquireLane{Lanes: 1})
 		}
 		if t.r.Lane {
-			w.apply(t, Complete{Allowed: true, ProofCurrent: w.calm || w.IntN(3) > 0})
+			part := t.r.LandingPart
+			if part == "" && !w.calm && w.IntN(3) == 0 {
+				part = "p1"
+			}
+			w.apply(t, Complete{Allowed: true, ProofCurrent: w.calm || w.IntN(3) > 0, Part: part})
 		}
 	}
 	for _, e := range t.r.Due(w.now) {
@@ -688,7 +705,7 @@ func (w *world) effect(t *simTask, e Effect) {
 			}
 			w.apply(t, Input{Event: EventGatesFailed, Run: run, Round: rd, Text: "failed"})
 		default:
-			w.apply(t, Input{Event: EventGatesPassed, Run: run, ReviewNeeded: w.IntN(2) == 0})
+			w.apply(t, Input{Event: EventGatesPassed, Run: run, ReviewNeeded: t.r.LandingPart != "" || w.IntN(2) == 0})
 		}
 	case Review:
 		run, ok := begin()
@@ -729,9 +746,17 @@ func (w *world) effect(t *simTask, e Effect) {
 		if !ok {
 			return
 		}
+		if t.r.LandingPart != "" && !w.calm && !w.offline && w.IntN(2) == 0 {
+			w.apply(t, Input{Event: EventPartOnMain, Run: run, Condition: t.r.LandingPart, Commit: w.name("c")})
+			return
+		}
 		switch {
 		case w.calm:
-			t.closed, t.pr = task.Done, ""
+			if t.r.LandingPart != "" {
+				w.apply(t, Input{Event: EventPartOnMain, Run: run, Condition: t.r.LandingPart, Commit: w.name("c")})
+			} else {
+				t.closed, t.pr = task.Done, ""
+			}
 		case w.offline:
 			w.apply(t, Input{Event: EventPublishFail, Run: run, NoAnswer: true, Text: "no answer"})
 		case w.trouble(8):

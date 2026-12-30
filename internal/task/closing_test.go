@@ -20,7 +20,19 @@ func TestClosingRoundTrip(t *testing.T) {
 	long.TaskBlob = strings.Repeat("a", 64)
 	damaged := stub
 	damaged.TaskBlob = NoBlob
-	for _, c := range []Closing{closingExample, stub, long, damaged} {
+	approved := Closing{
+		Date: time.Date(2027, 1, 9, 0, 0, 0, 0, time.UTC), ID: "export-csv/dialog", Outcome: Approved,
+		TaskBlob: blobA, SpecBlob: blobB, Title: "Export reports as CSV",
+	}
+	reopenedCond := Closing{
+		Date: time.Date(2027, 1, 10, 0, 0, 0, 0, time.UTC), ID: "export-csv/dialog", Outcome: Reopened,
+		TaskBlob: blobA, SpecBlob: blobB, Title: "dialog needs contrast fix",
+	}
+	reopenedTask := Closing{
+		Date: time.Date(2027, 1, 10, 0, 0, 0, 0, time.UTC), ID: "export-csv", Outcome: Reopened,
+		TaskBlob: blobA, SpecBlob: blobB, Title: "dialog needs contrast fix",
+	}
+	for _, c := range []Closing{closingExample, stub, long, damaged, approved, reopenedCond, reopenedTask} {
 		line, err := c.Line()
 		if err != nil {
 			t.Fatal(err)
@@ -61,10 +73,10 @@ func TestClosingRefuses(t *testing.T) {
 		{"missing column", edit("\t"+blobB, ""), "export-csv.tsv:1: line: has 5 columns, not 6"},
 		{"bad date", edit("2027-01-08", "8 January"), `date: "8 January" is not a date like 2027-01-08`},
 		{"other id", edit("export-csv", "import-csv"), `id: "import-csv" does not match the file name`},
-		{"unknown outcome", edit("done", "merged"), `outcome: "merged" is neither done nor cancelled`},
-		{"damaged line", edit("done", "merged"), "; spindle writes this file; restore it from the history of git"},
-		{"reopened by a later version", closingLine + edit("done", "reopened"), `export-csv.tsv:2: outcome: "reopened" comes from a newer spindle; update spindle`},
-		{"a condition approved by a later version", edit("export-csv\tdone", "export-csv/dialog\tapproved"), `export-csv.tsv:1: outcome: "approved" comes from a newer spindle; update spindle`},
+		{"unknown outcome", edit("done", "merged"), `outcome: "merged" is not one of done, cancelled, approved or reopened; update spindle`},
+		{"damaged line", edit("2027-01-08", "8 January"), "; spindle writes this file; restore it from the history of git"},
+		{"approved without condition", edit("done", "approved"), `id: "export-csv" must name a condition as <task>/<name> for approved`},
+		{"done with condition", edit("export-csv\tdone", "export-csv/dialog\tdone"), `id: "export-csv/dialog" cannot name a condition for done`},
 		{"bad task blob", edit(blobA, "abc"), `task.toml blob: "abc" is not a git object id`},
 		{"no task blob", edit(blobA, "-"), "task.toml blob: "},
 		{"bad spec blob", edit(blobB, "ABC"), `spec.md blob: "ABC" is not a git object id`},

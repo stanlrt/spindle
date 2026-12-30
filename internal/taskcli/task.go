@@ -9,11 +9,12 @@ import (
 
 	"github.com/stanlrt/spindle/internal/dispatch"
 	"github.com/stanlrt/spindle/internal/lifecycle"
+	"github.com/stanlrt/spindle/internal/task"
 	"github.com/stanlrt/spindle/internal/trunk"
 )
 
 func (c *call) task() int {
-	usage := strings.Join([]string{addUsage, replyUsage, approveUsage, cancelUsage, finishUsage, blockUsage}, "\n       ")
+	usage := strings.Join([]string{addUsage, replyUsage, approveUsage, reopenUsage, cancelUsage, finishUsage, blockUsage}, "\n       ")
 	if len(c.args) == 0 {
 		return c.misused(usage, "task needs a command")
 	}
@@ -25,6 +26,8 @@ func (c *call) task() int {
 		return c.reply(args)
 	case "approve":
 		return c.approve(args)
+	case "reopen":
+		return c.reopen(args)
 	case "cancel":
 		return c.cancel(args)
 	case "finish":
@@ -159,12 +162,62 @@ func (c *call) approve(args []string) int {
 	}
 	res, err := r.Approve(c.ctx, id)
 	if err = c.warned(err); err != nil {
-		return c.failTask(r, id, err)
+		taskID, _, _ := task.SplitID(id)
+		return c.failTask(r, taskID, err)
 	}
-	if res.Record.Approval.ReviewKey != "" {
+	if _, condName, isCond := task.SplitID(id); isCond {
+		if ap, ok := res.Record.ConditionApprovals[condName]; ok && ap.ReviewKey != "" {
+			c.say("approved %s (content key %.12s)", id, ap.ReviewKey)
+		} else {
+			c.say("approved %s", id)
+		}
+	} else if res.Record.Approval.ReviewKey != "" {
 		c.say("approved %s (review key %.12s)", id, res.Record.Approval.ReviewKey)
 	} else {
 		c.say("approved %s", id)
+	}
+	c.sayServe(r)
+	return ok
+}
+
+func (c *call) reopen(args []string) int {
+	rest, code, done := c.parse(reopenUsage, newFlags(), args, true)
+	switch {
+	case done:
+		return code
+	case len(rest) == 0:
+		return c.misused(reopenUsage, "task reopen needs <id>/<name> and a reason")
+	case len(rest) == 1:
+		return c.misused(reopenUsage, "task reopen needs a reason in quotes")
+	case len(rest) > 2:
+		return c.misused(reopenUsage, "task reopen takes <id>/<name> and one reason; put the reason in quotes")
+	}
+	taskID, condName, isCond := task.SplitID(rest[0])
+	if !isCond || strings.TrimSpace(taskID) == "" || strings.TrimSpace(condName) == "" || strings.Contains(condName, "/") {
+		return c.misused(reopenUsage, "task reopen needs a condition as <id>/<name>")
+	}
+	reason := rest[1]
+	if strings.TrimSpace(reason) == "" {
+		return c.misused(reopenUsage, "task reopen needs a non-empty reason")
+	}
+	r, err := c.open()
+	if err != nil {
+		return c.fail(err)
+	}
+	res, err := r.Reopen(c.ctx, taskID, condName, reason)
+	if err = c.warned(err); err != nil {
+		return c.failTask(r, taskID, err)
+	}
+	if res.WasClosed {
+		c.say("reopened %s/%s and restored %s on trunk (commit %.12s)", taskID, condName, taskID, res.Commit)
+	} else {
+		c.say("reopened %s/%s (commit %.12s)", taskID, condName, res.Commit)
+	}
+	if len(res.NotifiedRunning) > 0 {
+		c.say("notified running dependents: %s", strings.Join(res.NotifiedRunning, ", "))
+	}
+	if len(res.QueuedRechecks) > 0 {
+		c.say("queued recheck upkeep for closed dependents: %s", strings.Join(res.QueuedRechecks, ", "))
 	}
 	c.sayServe(r)
 	return ok

@@ -64,7 +64,7 @@ func (r Record) Waiting(f Facts) Wait {
 		return Wait{For: ForPerson, Text: "approve " + r.candidateRef(), Ends: []Event{EventApprove, EventClosed, EventReply}}
 	case Merging:
 		return Wait{For: ForSpindle, Text: "landing the candidate onto trunk",
-			Ends: []Event{EventClosed, EventMainMoved, EventPublishFail}}
+			Ends: []Event{EventClosed, EventPartOnMain, EventMainMoved, EventPublishFail}}
 	case Blocked:
 		if r.BlockedBy == EventMainBroken {
 			return Wait{For: ForTrunk, Text: r.Reason, Ends: []Event{EventMainMoved, EventReply}}

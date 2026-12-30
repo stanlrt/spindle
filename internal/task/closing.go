@@ -23,15 +23,13 @@ const DefaultPackClosedThreshold = 200
 // Outcome says how a task was closed.
 type Outcome string
 
-// The outcomes of a closed task.
+// The outcomes of a closed task or condition.
 const (
 	Done      Outcome = "done"
 	Cancelled Outcome = "cancelled"
+	Approved  Outcome = "approved"
+	Reopened  Outcome = "reopened"
 )
-
-// laterOutcomes are written by a newer spindle. This version cannot act on
-// them, but a line with one of them is not damaged.
-var laterOutcomes = []Outcome{"approved", "reopened"}
 
 // The ways out of a closing line that cannot be read.
 const (
@@ -68,10 +66,30 @@ func (f ClosedFile) Path() string { return "docs/spindle/closed/" + f.ID + ".tsv
 // read the line back.
 func (c Closing) Line() (string, error) {
 	line := strings.Join([]string{c.Date.Format(dateLayout), c.ID, string(c.Outcome), c.TaskBlob, c.SpecBlob, c.Title}, "\t") + "\n"
-	if _, err := (ClosedFile{ID: c.ID, Data: []byte(line)}).Closings(); err != nil {
+	taskID, _, _ := SplitID(c.ID)
+	if _, err := (ClosedFile{ID: taskID, Data: []byte(line)}).Closings(); err != nil {
 		return "", err
 	}
 	return line, nil
+}
+
+// LastFor returns the last closing line whose ID equals target, if any.
+func LastFor(lines []Closing, target string) (Closing, bool) {
+	for i := len(lines) - 1; i >= 0; i-- {
+		if lines[i].ID == target {
+			return lines[i], true
+		}
+	}
+	return Closing{}, false
+}
+
+// LastTaskOutcome returns the last task-level outcome (matching taskID without
+// a "/<condition>" suffix), or "" if only condition lines exist.
+func LastTaskOutcome(lines []Closing, taskID string) Outcome {
+	if c, ok := LastFor(lines, taskID); ok {
+		return c.Outcome
+	}
+	return ""
 }
 
 // Closings reads the lines of the file, oldest first. The last one decides.
@@ -90,7 +108,7 @@ func (f ClosedFile) read() ([]Closing, *Problem) {
 		c, key, rule := f.parse(strings.TrimSuffix(line, "\n"))
 		if rule != "" {
 			p := &Problem{File: f.Path(), Line: len(out) + 1, Key: key, Rule: rule, Fix: fixDamage}
-			if slices.Contains(laterOutcomes, c.Outcome) {
+			if key == "outcome" {
 				p.Fix = fixVersion
 			}
 			return nil, p
@@ -118,17 +136,22 @@ func parseClosingLine(line, expectedID string) (c Closing, key, rule string) {
 	}
 	date, err := time.Parse(dateLayout, col[0])
 	c = Closing{Date: date, ID: col[1], Outcome: Outcome(col[2]), TaskBlob: col[3], SpecBlob: col[4], Title: col[5]}
+	taskID, condName, isCond := SplitID(c.ID)
 	switch {
-	case slices.Contains(laterOutcomes, c.Outcome):
-		return c, "outcome", fmt.Sprintf("%q comes from a newer spindle", c.Outcome)
 	case err != nil:
 		return c, "date", fmt.Sprintf("%q is not a date like 2027-01-08", col[0])
-	case expectedID != "" && c.ID != expectedID:
+	case c.Outcome != Done && c.Outcome != Cancelled && c.Outcome != Approved && c.Outcome != Reopened:
+		return c, "outcome", fmt.Sprintf("%q is not one of %s, %s, %s or %s", c.Outcome, Done, Cancelled, Approved, Reopened)
+	case c.Outcome == Approved && (!isCond || taskID == "" || condName == "" || strings.Contains(condName, "/")):
+		return c, "id", fmt.Sprintf("%q must name a condition as <task>/<name> for %s", c.ID, Approved)
+	case (c.Outcome == Done || c.Outcome == Cancelled) && isCond:
+		return c, "id", fmt.Sprintf("%q cannot name a condition for %s", c.ID, c.Outcome)
+	case c.Outcome == Reopened && isCond && (taskID == "" || condName == "" || strings.Contains(condName, "/")):
+		return c, "id", fmt.Sprintf("%q is not a valid condition id for %s", c.ID, Reopened)
+	case expectedID != "" && taskID != expectedID:
 		return c, "id", fmt.Sprintf("%q does not match the file name", c.ID)
 	case expectedID == "" && (c.ID == "" || strings.ContainsFunc(c.ID, unicode.IsSpace)):
 		return c, "id", fmt.Sprintf("%q is not a task id", c.ID)
-	case c.Outcome != Done && c.Outcome != Cancelled:
-		return c, "outcome", fmt.Sprintf("%q is neither %s nor %s", c.Outcome, Done, Cancelled)
 	case !blobPattern.MatchString(c.TaskBlob) && (c.TaskBlob != NoBlob || c.Outcome != Cancelled):
 		return c, "task.toml blob", fmt.Sprintf("%q is not a git object id", c.TaskBlob)
 	case c.SpecBlob != NoBlob && !blobPattern.MatchString(c.SpecBlob):
@@ -158,17 +181,19 @@ func ReadClosed(packed []byte, files []ClosedFile) ([]ClosedFile, []Problem) {
 			c, key, rule := parseClosingLine(line, "")
 			if rule != "" {
 				p := Problem{File: PackedClosedPath, Line: lineNo, Key: key, Rule: rule, Fix: fixDamage}
-				if slices.Contains(laterOutcomes, c.Outcome) {
+				if key == "outcome" {
 					p.Fix = fixVersion
 				}
 				problems = append(problems, p)
 				if c.ID != "" {
-					badPackedIDs[c.ID] = true
-					packedByID[c.ID] = append(packedByID[c.ID], line+"\n"...)
+					fileID, _, _ := SplitID(c.ID)
+					badPackedIDs[fileID] = true
+					packedByID[fileID] = append(packedByID[fileID], line+"\n"...)
 				}
 				continue
 			}
-			packedByID[c.ID] = append(packedByID[c.ID], line+"\n"...)
+			fileID, _, _ := SplitID(c.ID)
+			packedByID[fileID] = append(packedByID[fileID], line+"\n"...)
 		}
 	}
 

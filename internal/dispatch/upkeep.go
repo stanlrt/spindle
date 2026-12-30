@@ -30,14 +30,16 @@ const (
 	UpkeepTrunkBroken UpkeepKind = "trunk-broken"
 	UpkeepProofFailed UpkeepKind = "proof-failed"
 	UpkeepFlakyGate   UpkeepKind = "flaky-gate"
+	UpkeepRecheck     UpkeepKind = "recheck"
 )
 
 type upkeepTrigger struct {
-	Kind   UpkeepKind `json:"kind"`
-	Gate   string     `json:"gate"`
-	Commit string     `json:"commit"`
-	Detail string     `json:"detail,omitempty"`
-	Key    string     `json:"key,omitempty"`
+	Kind    UpkeepKind `json:"kind"`
+	Gate    string     `json:"gate"`
+	Commit  string     `json:"commit"`
+	Detail  string     `json:"detail,omitempty"`
+	Key     string     `json:"key,omitempty"`
+	Touches []string   `json:"touches,omitempty"`
 }
 
 func (u upkeepTrigger) triggerKey() string {
@@ -348,6 +350,9 @@ func upkeepTaskIDWithSalt(kind UpkeepKind, gateName, commit, salt string) string
 		rawSubject = "proof-" + gateName
 	case UpkeepFlakyGate:
 		rawSubject = "flaky-" + gateName
+	case UpkeepRecheck:
+		dep, _, _ := strings.Cut(gateName, "@")
+		rawSubject = "recheck-" + dep
 	case UpkeepTrunkBroken:
 	}
 
@@ -493,6 +498,7 @@ func buildUpkeepDraftWithID(id string, trig upkeepTrigger, gates []gate.Gate, tr
 	}
 
 	var title, acceptRule, acceptJudgeKey, acceptJudgeVal, specHeading, goalText, priorityLine string
+	var needs []string
 	switch trig.Kind {
 	case UpkeepTrunkBroken:
 		if hasGate {
@@ -540,6 +546,21 @@ func buildUpkeepDraftWithID(id string, trig upkeepTrigger, gates []gate.Gate, tr
 		acceptRule = fmt.Sprintf("Gate %s is deterministic for identical inputs", trig.Gate)
 		acceptJudgeKey = "question"
 		acceptJudgeVal = fmt.Sprintf("What caused gate %s to both pass and fail for the same result key, and how is it fixed?", trig.Gate)
+	case UpkeepRecheck:
+		depID, condRef, _ := strings.Cut(trig.Gate, "@")
+		if condRef != "" {
+			needs = append(needs, condRef)
+		}
+		addTouch(trig.Touches...)
+		if len(touches) == 0 {
+			touches = []string{"**"}
+		}
+		title = fmt.Sprintf("Recheck %s after %s reopened", depID, condRef)
+		specHeading = fmt.Sprintf("# Upkeep: recheck `%s` after `%s` reopened", depID, condRef)
+		goalText = fmt.Sprintf("Verify and update the work of `%s` against the re-approved `%s`.", depID, condRef)
+		acceptRule = fmt.Sprintf("%s holds with the updated %s", depID, condRef)
+		acceptJudgeKey = "question"
+		acceptJudgeVal = fmt.Sprintf("Does %s still hold and pass tests against the updated %s?", depID, condRef)
 	}
 
 	title = strings.Join(strings.Fields(title), " ")
@@ -547,9 +568,17 @@ func buildUpkeepDraftWithID(id string, trig upkeepTrigger, gates []gate.Gate, tr
 	for _, gl := range touches {
 		quotedTouches = append(quotedTouches, fmt.Sprintf("%q", gl))
 	}
+	needsLine := ""
+	if len(needs) > 0 {
+		var quotedNeeds []string
+		for _, n := range needs {
+			quotedNeeds = append(quotedNeeds, fmt.Sprintf("%q", n))
+		}
+		needsLine = fmt.Sprintf("needs = [%s]\n", strings.Join(quotedNeeds, ", "))
+	}
 	taskTOML := fmt.Sprintf(
-		"title = %q\ntouches = [%s]\n\n[[accept]]\nrule = %q\n%s = %q\ndeliverable = true\n",
-		title, strings.Join(quotedTouches, ", "), acceptRule, acceptJudgeKey, acceptJudgeVal,
+		"title = %q\n%stouches = [%s]\n\n[[accept]]\nrule = %q\n%s = %q\ndeliverable = true\n",
+		title, needsLine, strings.Join(quotedTouches, ", "), acceptRule, acceptJudgeKey, acceptJudgeVal,
 	)
 
 	var spec strings.Builder
@@ -910,6 +939,17 @@ func (s *server) runUpkeepPass(ctx context.Context, v *view, now time.Time, dail
 }
 
 func upkeepGateActiveInView(v *view, gateName string, kind UpkeepKind) bool {
+	if kind == UpkeepRecheck {
+		_, condRef, _ := strings.Cut(gateName, "@")
+		parentID, _, _ := task.SplitID(condRef)
+		if parentID == "" {
+			return false
+		}
+		if v.closed[parentID] == task.Cancelled && !v.open(parentID) {
+			return false
+		}
+		return true
+	}
 	if gateName == "full" {
 		return strings.TrimSpace(v.control.Gates.Full) != ""
 	}
@@ -1143,6 +1183,8 @@ func (s *server) verifyUpkeepTriggerResolved(ctx context.Context, v *view, meta 
 				}
 			}
 		}
+		return false, nil
+	case UpkeepRecheck:
 		return false, nil
 	}
 	return false, nil

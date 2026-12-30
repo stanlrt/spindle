@@ -56,11 +56,14 @@ No stronger end reviewer profile is configured. Never review your own work at th
 
 ## What you can use
 
-The tasks that this one needs are done. Their builders name these interfaces:
+{{if .HasPartInputs}}The tasks or approved parts that this one needs are on {{.A.Trunk}}. Where only a part is listed, only its approved files have landed; the parent task may still be in progress:{{else}}The tasks that this one needs are done. Their builders name these interfaces:{{end}}
 {{- range .A.Inputs}}
 
 <interface task="{{.Task}}">
-{{.Interface}}
+{{- if .Interface}}
+{{.Interface}}{{end}}{{if .Files}}
+Approved files:{{range .Files}}
+- {{.}}{{end}}{{end}}
 </interface>
 {{- end}}
 {{- end}}

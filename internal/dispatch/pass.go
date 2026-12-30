@@ -73,7 +73,9 @@ func (r *Repo) newView(state trunk.State) *view {
 	v := &view{State: state, graph: task.NewGraph(state.Folders, state.Closed), closed: map[string]task.Outcome{}}
 	for _, f := range state.Closed {
 		if lines, err := f.Closings(); err == nil {
-			v.closed[f.ID] = lines[len(lines)-1].Outcome
+			if out := task.LastTaskOutcome(lines, f.ID); out == task.Done || out == task.Cancelled {
+				v.closed[f.ID] = out
+			}
 		}
 	}
 	v.control, v.controlErr = r.readControl(state.Control)
@@ -205,6 +207,9 @@ func (s *server) readMerges(records []lifecycle.Record) {
 			continue
 		}
 		want(s.view.builders[r.Task])
+		if r.Accepted != "" {
+			want(r.Accepted)
+		}
 		if r.Candidate != nil {
 			want(r.Candidate.Commit)
 		}
@@ -544,8 +549,20 @@ func changedFiles(r lifecycle.Record, now lifecycle.Blobs) string {
 }
 
 func (s *server) followCandidate(r lifecycle.Record) lifecycle.Record {
+	if r.State != lifecycle.MergeReady {
+		return r
+	}
 	c := r.Candidate
-	if r.State != lifecycle.MergeReady || c == nil || (c.Ref == "" && c.Commit == "") {
+	if c == nil || (c.Ref == "" && c.Commit == "") {
+		if r.Accepted != "" {
+			if m := s.merges[r.Accepted]; m.Conflict {
+				noResolve := false
+				if _, p, err := s.plan(s.view, r.Task); err == nil {
+					noResolve = !p.ResolveConflicts
+				}
+				return s.change(r, lifecycle.Input{Event: lifecycle.EventConflict, Commit: r.Accepted, NoResolveConflicts: noResolve, Text: s.askToMerge(m)})
+			}
+		}
 		return r
 	}
 	if m := s.merges[c.Commit]; m.Conflict {

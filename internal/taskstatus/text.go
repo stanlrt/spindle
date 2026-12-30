@@ -331,8 +331,8 @@ func counted(n int, one, many string) string {
 	return fmt.Sprintf("%d %s", n, many)
 }
 
-// plainID matches an id that a shell takes as it is.
-var plainID = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
+// plainID matches a task id or <task>/<condition> id that a shell takes as it is.
+var plainID = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*(/[a-z0-9]+(-[a-z0-9]+)*)?$`)
 
 // shell writes an id for a command line. It fails when the id holds something
 // that cannot be shown, because the command would then name another task.

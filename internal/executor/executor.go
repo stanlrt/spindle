@@ -32,8 +32,9 @@ type Assignment struct {
 	Messages []string
 }
 
-// Input is what a finished task offers to the ones that need it.
+// Input is what a finished task or approved part offers to the ones that need it.
 type Input struct {
 	Task      string
-	Interface string // from the report of its builder
+	Interface string   // from the report of its builder
+	Files     []string // approved part files on trunk
 }

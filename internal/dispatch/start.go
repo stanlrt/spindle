@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 
 	"github.com/stanlrt/spindle/internal/lifecycle"
 	"github.com/stanlrt/spindle/internal/task"
@@ -52,7 +53,7 @@ func (s *server) askHarness(r lifecycle.Record) {
 	if _, active := r.Effect(lifecycle.Review); r.State == lifecycle.Reviewing && active {
 		return
 	}
-	_, p, err := s.plan(s.view, r.Task)
+	t, p, err := s.plan(s.view, r.Task)
 	if err != nil {
 		return // mayStart tells it
 	}
@@ -65,8 +66,9 @@ func (s *server) askHarness(r lifecycle.Record) {
 		}
 		dual := false
 		if r.Candidate != nil {
-			if _, _, allFiles, _, ok := s.candidateReviewInfo(r); ok {
-				dual = requiresDualVendor(s.view, allFiles, nil)
+			if _, stats, _, _, ok := s.candidateReviewInfo(r); ok {
+				nonPartPaths := nonClosingPaths(nonPartDiffStats(t, stats))
+				dual = requiresDualVendor(s.view, candidateFiles(nonPartPaths, t.ID), nil)
 			}
 		}
 		profiles, _, selErr := selectReviewerProfiles(s.view.control, p, dual)
@@ -102,8 +104,9 @@ func (s *server) mayStart(r lifecycle.Record) (harness string, ok bool) {
 		}
 		dual := false
 		if r.Candidate != nil {
-			if _, _, allFiles, _, infoOK := s.candidateReviewInfo(r); infoOK {
-				dual = requiresDualVendor(s.view, allFiles, nil)
+			if _, stats, _, _, infoOK := s.candidateReviewInfo(r); infoOK {
+				nonPartPaths := nonClosingPaths(nonPartDiffStats(t, stats))
+				dual = requiresDualVendor(s.view, candidateFiles(nonPartPaths, t.ID), nil)
 			}
 		}
 		profiles, _, selErr := selectReviewerProfiles(s.view.control, p, dual)
@@ -244,7 +247,9 @@ func (s *server) live(records []lifecycle.Record) task.Live {
 		if !r.Running() {
 			continue
 		}
-		l.Running = append(l.Running, s.running(r.Task, r.WaitsForPerson()))
+		run := s.running(r.Task, r.WaitsForPerson())
+		run.LandedParts = slices.Clone(r.LandedParts)
+		l.Running = append(l.Running, run)
 	}
 	// A record that cannot be read may stand for a session at work.
 	for _, id := range s.unreadable() {

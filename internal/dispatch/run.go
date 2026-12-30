@@ -78,7 +78,7 @@ func (s *server) start(id string, e lifecycle.Effect) {
 		// a spurious pull request that would immediately be abandoned.
 		if s.backend != nil {
 			if rec, err := s.store.Record(id); err == nil && rec.State == lifecycle.MergeReady {
-				if allowed, _ := s.isAllowedToLand(rec); allowed {
+				if allowed, _, _ := s.isAllowedToLand(rec); allowed {
 					return
 				}
 			}

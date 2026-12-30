@@ -112,6 +112,7 @@ func DefaultLimits() Limits {
 const (
 	maxTrunkGateCacheEntries  = 32
 	maxReviewKeyCacheEntries  = 256
+	maxPartKeyCacheEntries    = 256
 	maxGateProofCacheEntries  = 256
 	maxGateResultCacheEntries = 256
 	maxTaskOnlyCacheEntries   = 128
@@ -149,6 +150,18 @@ type reviewKeyCache struct {
 	mu    sync.Mutex
 	byKey map[reviewKeyLookup]cachedReviewKey
 	order []reviewKeyLookup
+}
+
+type partKeyLookup struct {
+	tree, partName, globs string
+}
+
+// partKeyCache caches immutable (tree, partName, globs) -> PartKey so idle
+// passes and board views do not spawn git ls-tree repeatedly.
+type partKeyCache struct {
+	mu    sync.Mutex
+	byKey map[partKeyLookup]string
+	order []partKeyLookup
 }
 
 type commitGateKey struct {
@@ -196,6 +209,7 @@ type Repo struct {
 	store           *lifecycle.Store
 	gateCache       *trunkGateCache
 	reviewKeyCache  *reviewKeyCache
+	partKeyCache    *partKeyCache
 	gateProofCache  *gateProofCache
 	gateResultCache *gateResultCache
 	taskOnlyCache   *taskOnlyCache
@@ -234,6 +248,7 @@ func Open(ctx context.Context, dir string, o Options) (*Repo, error) {
 		store:           lifecycle.Open(store, o.Limits.Limits, o.Now),
 		gateCache:       &trunkGateCache{byCommit: map[string]cachedTrunkGates{}},
 		reviewKeyCache:  &reviewKeyCache{byKey: map[reviewKeyLookup]cachedReviewKey{}},
+		partKeyCache:    &partKeyCache{byKey: map[partKeyLookup]string{}},
 		gateProofCache:  &gateProofCache{byProofKey: map[string]gate.Proof{}, byCommitGate: map[commitGateKey]gate.Proof{}},
 		gateResultCache: &gateResultCache{byKey: map[string]gate.Result{}},
 		taskOnlyCache:   &taskOnlyCache{byKey: map[taskOnlyLookup]bool{}},

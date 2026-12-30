@@ -161,6 +161,11 @@ func (j *job) tryLaunch(ctx context.Context) (lifecycle.Change, error) {
 		}
 		j.record = res.Record
 		a.Attempt, a.Messages = j.record.Attempt, words(j.record.Messages())
+		if len(j.record.Corrections) == 0 {
+			if reason := reopenedReason(j.view.State, id); reason != "" {
+				a.Messages = append([]string{reason}, a.Messages...)
+			}
+		}
 		l, err = j.prepare(t, p, a)
 		if err != nil {
 			return nil, refusedError{err.Error()}
@@ -290,11 +295,19 @@ func (j *job) assignment(ctx context.Context, t task.Task, dir string) (executor
 	}
 	a.Base = base
 	for _, need := range t.Needs {
+		taskID, condName, isCond := task.SplitID(need)
 		message, err := j.trunk.ClosingMessage(ctx, j.view.Commit, need)
 		if err != nil {
 			return a, err
 		}
-		a.Inputs = append(a.Inputs, executor.Input{Task: need, Interface: land.ReadBack(need, message).Interface})
+		inp := executor.Input{Task: need, Interface: land.ReadBack(taskID, message).Interface}
+		if isCond {
+			inp.Files = j.approvedPartFiles(ctx, j.trunk, j.view, taskID, condName)
+			if inp.Interface == "" {
+				inp.Interface = "None"
+			}
+		}
+		a.Inputs = append(a.Inputs, inp)
 	}
 	return a, err
 }

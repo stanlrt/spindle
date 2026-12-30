@@ -12,6 +12,12 @@ import (
 type Graph struct {
 	nodes []*node // sorted by id
 	index map[string]int
+	// approvedParts maps open task id -> part names whose last closing line on
+	// trunk is approved (so their files leave the task's footprint).
+	approvedParts map[string][]string
+	// reopenedParts maps open task id -> part names whose last closing line on
+	// trunk is reopened (so trunk overrides any stale store LandedParts).
+	reopenedParts map[string][]string
 }
 
 // node is one open task.
@@ -43,7 +49,11 @@ func (n *node) touchesReadable() bool {
 // can lay new folders over those of trunk. An invalid task makes only itself
 // and its dependents invalid.
 func NewGraph(folders []Folder, closed []ClosedFile) *Graph {
-	g := &Graph{index: map[string]int{}}
+	g := &Graph{
+		index:         map[string]int{},
+		approvedParts: map[string][]string{},
+		reopenedParts: map[string][]string{},
+	}
 	latest := map[string]Folder{}
 	for _, f := range folders {
 		latest[f.ID()] = f
@@ -70,6 +80,20 @@ func NewGraph(folders []Folder, closed []ClosedFile) *Graph {
 	return g
 }
 
+// OpenNeeds returns the unmet needs (open tasks or unapproved conditions) of id.
+func (g *Graph) OpenNeeds(id string) []string {
+	if i, ok := g.index[id]; ok {
+		return slices.Clone(g.nodes[i].open)
+	}
+	return nil
+}
+
+// ApprovedParts returns the part names of open task id whose last closing line
+// on trunk is approved.
+func (g *Graph) ApprovedParts(id string) []string {
+	return slices.Clone(g.approvedParts[id])
+}
+
 // Problems returns what is wrong with an open task.
 func (g *Graph) Problems(id string) []Problem {
 	if i, ok := g.index[id]; ok {
@@ -91,15 +115,51 @@ func (g *Graph) Task(id string) (Task, bool) {
 func (g *Graph) link(i int, closed map[string]ClosedFile) {
 	n := g.nodes[i]
 	if file, ok := closed[n.ID]; ok {
-		p := Problem{File: n.dir, Key: "id", Rule: fmt.Sprintf("%q already has a closing file", n.ID), Fix: "an id is never reused; rename the folder"}
-		if _, unread := file.read(); unread != nil && unread.Fix == fixVersion {
-			p.Rule, p.Fix = fmt.Sprintf("%q was reopened or approved by a newer spindle", n.ID), fixVersion
+		lines, unread := file.read()
+		switch {
+		case unread != nil:
+			p := Problem{File: n.dir, Key: "id", Rule: fmt.Sprintf("%q already has a closing file", n.ID), Fix: "an id is never reused; rename the folder"}
+			if unread.Fix == fixVersion {
+				p.Rule, p.Fix = fmt.Sprintf("%q has a closing outcome from a newer spindle", n.ID), fixVersion
+			}
+			n.problems = append(n.problems, p)
+		default:
+			taskOut := LastTaskOutcome(lines, n.ID)
+			if taskOut == Done || taskOut == Cancelled {
+				n.problems = append(n.problems, Problem{
+					File: n.dir, Key: "id",
+					Rule: fmt.Sprintf("%q already has a closing file", n.ID),
+					Fix:  "an id is never reused; rename the folder",
+				})
+			} else {
+				// Allowed: last task line is reopened, or only condition
+				// approved/reopened lines exist. Record approved and reopened
+				// parts so approved parts leave the footprint and reopened
+				// parts re-enter it even if store LandedParts is stale.
+				for _, part := range n.Parts() {
+					c, found := LastFor(lines, n.ID+"/"+part.Human)
+					if !found {
+						continue
+					}
+					switch c.Outcome {
+					case Approved:
+						g.approvedParts[n.ID] = append(g.approvedParts[n.ID], part.Human)
+					case Reopened:
+						g.reopenedParts[n.ID] = append(g.reopenedParts[n.ID], part.Human)
+					case Done, Cancelled:
+					}
+				}
+			}
 		}
-		n.problems = append(n.problems, p)
 	}
 	for _, need := range slices.Compact(slices.Sorted(slices.Values(n.Needs))) {
-		if strings.Contains(need, "/") {
-			continue // refused by Parse
+		taskID, condName, isCond := SplitID(need)
+		if isCond {
+			if taskID == "" || condName == "" || strings.Contains(condName, "/") {
+				continue // refused by Parse
+			}
+			g.linkCondition(i, need, taskID, condName, closed)
+			continue
 		}
 		if j, ok := g.index[need]; ok {
 			n.open = append(n.open, need)
@@ -115,14 +175,70 @@ func (g *Graph) link(i int, closed map[string]ClosedFile) {
 	}
 }
 
+func (g *Graph) linkCondition(i int, need, taskID, condName string, closed map[string]ClosedFile) {
+	n := g.nodes[i]
+	if taskID == n.ID {
+		n.refuse(fmt.Sprintf("is in a cycle: %s needs %s", n.ID, need), "remove this need")
+		return
+	}
+	var (
+		lines      []Closing
+		hasClosed  bool
+		closedProb *Problem
+	)
+	if file, ok := closed[taskID]; ok {
+		hasClosed = true
+		lines, closedProb = file.read()
+	}
+	if j, open := g.index[taskID]; open {
+		target := g.nodes[j]
+		if len(target.problems) == 0 {
+			if _, ok := target.HumanCondition(condName); !ok {
+				n.refuse(fmt.Sprintf("%q has no human condition %q", taskID, condName), "check the human condition name in "+target.dir+"/task.toml")
+				return
+			}
+		}
+		if closedProb != nil {
+			n.refuse(fmt.Sprintf("%q has a closing file that cannot be read (%s)", taskID, closedProb.What()), closedProb.Fix)
+			return
+		}
+		if c, ok := LastFor(lines, need); ok && c.Outcome == Approved {
+			return // condition is met on trunk
+		}
+		n.open = append(n.open, need)
+		if !slices.Contains(g.nodes[j].dependents, i) {
+			g.nodes[j].dependents = append(g.nodes[j].dependents, i)
+		}
+		return
+	}
+	if !hasClosed {
+		n.refuse(fmt.Sprintf("%q is no open or closed task", taskID), "add that task first, or remove the need")
+		return
+	}
+	if closedProb != nil {
+		n.refuse(fmt.Sprintf("%q has a closing file that cannot be read (%s)", taskID, closedProb.What()), closedProb.Fix)
+		return
+	}
+	if LastTaskOutcome(lines, taskID) == Cancelled {
+		n.refuse(fmt.Sprintf("%q was cancelled", taskID), "remove the need, or name the task that replaces it")
+		return
+	}
+	if c, ok := LastFor(lines, need); ok && c.Outcome == Approved {
+		return // condition is met
+	}
+	n.refuse(fmt.Sprintf("%q was not approved", need), "reopen or remove the need")
+}
+
 // checkClosed refuses a need on a closed task that was not done.
 func (n *node) checkClosed(file ClosedFile) {
 	lines, p := file.read()
 	switch {
 	case p != nil:
 		n.refuse(fmt.Sprintf("%q has a closing file that cannot be read (%s)", file.ID, p.What()), p.Fix)
-	case lines[len(lines)-1].Outcome == Cancelled:
+	case LastTaskOutcome(lines, file.ID) == Cancelled:
 		n.refuse(fmt.Sprintf("%q was cancelled", file.ID), "remove the need, or name the task that replaces it")
+	case LastTaskOutcome(lines, file.ID) != Done:
+		n.refuse(fmt.Sprintf("%q is not closed as done", file.ID), "wait for it to finish, or remove the need")
 	}
 }
 
