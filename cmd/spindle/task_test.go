@@ -53,7 +53,9 @@ func useFakes() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(3)
 	}
-	taskOptions.Harnesses = map[string]session.Harness{fake.Name: fake.Connect(f.Harness)}
+	if f.Harness != "" {
+		taskOptions.Harnesses = map[string]session.Harness{fake.Name: fake.Connect(f.Harness)}
+	}
 	taskOptions.Limits = f.Limits
 	taskOptions.Publisher = func(_ context.Context, t *trunk.Trunk) (land.Publisher, error) {
 		return land.PullRequests{Trunk: t, Server: f.Server}, nil
@@ -567,20 +569,59 @@ func TestAddWithoutTheRightToPush(t *testing.T) {
 	}
 }
 
-// Nothing in the released binary can start a session yet, and it says so. The
-// rest works.
-func TestTheReleasedServeRefuses(t *testing.T) {
+// The released binary registers the real Claude Code and Codex harnesses and
+// never registers any fake harness.
+func TestReleasedBinaryRegistersRealHarnesses(t *testing.T) {
 	t.Parallel()
+	if taskOptions.Harnesses["claude-code"] == nil {
+		t.Error("released taskOptions missing claude-code harness")
+	}
+	if taskOptions.Harnesses["codex"] == nil {
+		t.Error("released taskOptions missing codex harness")
+	}
+	if taskOptions.Harnesses[fake.Name] != nil {
+		t.Error("released taskOptions must not register fake harness")
+	}
+
 	s := newRepo(t)
-	s.refuses(s.dir, []string{"serve"}, "no adapter for any harness yet", "spindle task add")
-	s.refuses(s.dir, []string{"serve", "--once"}, "no adapter for any harness yet")
-	if _, err := os.Stat(filepath.Join(s.dir, ".git", "spindle")); !os.IsNotExist(err) {
-		t.Errorf("the refused serve wrote to the store: %v", err)
-	}
 	s.spindle("task", "add", s.draft("export"))
-	if out := s.spindle("status"); !strings.Contains(out, "1 open: 1 ready") || !strings.Contains(out, `"claude-code"`) {
-		t.Errorf("status:\n%s", out)
+	if out := s.spindle("status"); !strings.Contains(out, "1 open: 1 ready") || strings.Contains(out, "does not support") {
+		t.Errorf("status with default claude-code profile:\n%s", out)
 	}
+
+	// A codex profile is also accepted by the released binary.
+	testutil.RunGit(t, s.dir, "pull", "-q")
+	put(t, filepath.Join(s.dir, "docs/spindle/control.toml"), "[profiles.big]\nharness = \"codex\"\npermission = \"workspace-write\"\n")
+	testutil.RunGit(t, s.dir, "add", "docs/spindle/control.toml")
+	testutil.RunGit(t, s.dir, "commit", "-q", "-m", "use codex profile")
+	testutil.RunGit(t, s.dir, "push", "-q", "origin", "main")
+	if out := s.spindle("status"); !strings.Contains(out, "1 open: 1 ready") || strings.Contains(out, "does not support") {
+		t.Errorf("status with codex profile:\n%s", out)
+	}
+
+	// An unknown (or fake) harness in control.toml is reported by status and
+	// refused by serve, naming the registered real harnesses.
+	put(t, filepath.Join(s.dir, "docs/spindle/control.toml"), "[profiles.big]\nharness = \"fake\"\n")
+	testutil.RunGit(t, s.dir, "commit", "-qam", "use fake harness")
+	testutil.RunGit(t, s.dir, "push", "-q", "origin", "main")
+	if out := s.spindle("status"); !strings.Contains(out, "does not support") || !strings.Contains(out, `"fake"`) || !strings.Contains(out, "claude-code") || !strings.Contains(out, "codex") {
+		t.Errorf("status with fake harness:\n%s", out)
+	}
+	// Released serve gets past the harness check (no longer refuses with
+	// "no adapter for any harness yet") and reaches the GitHub remote check.
+	s.refuses(s.dir, []string{"serve", "--once"}, "not on github.com")
+	// With the local PR server (and still using the real registered harnesses),
+	// serve refuses the fake harness and names claude-code and codex.
+	s.fakes.Limits = dispatch.DefaultLimits()
+	data, err := json.Marshal(s.fakes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.file = filepath.Join(filepath.Dir(s.dir), "fakes-real-harnesses.json")
+	put(t, s.file, string(data))
+	s.env = append(s.env, fakesEnv+"="+s.file)
+	s.refuses(s.dir, []string{"serve", "--once"}, `does not support "fake"`, "claude-code", "codex")
+
 	s.spindle("task", "cancel", "export")
 }
 

@@ -149,6 +149,15 @@ func Run(e Env, o Options) error {
 		changes = append(changes, fmt.Sprintf("statusline refreshInterval %d s: the statusline re-runs every %d s, so an idle alert shows in a quiet session (undo: spindle doctor --fix statusline-refresh; a later spindle install sets it again)", n, n))
 	}
 
+	if s.SetEnvDefault(claudecode.AutoBackgroundEnv, claudecode.AutoBackgroundTimeoutMS) {
+		settingsW = true
+		changes = append(changes, fmt.Sprintf("env %s=%s in %s: moves main-agent shell commands longer than 5 s to the background",
+			claudecode.AutoBackgroundEnv, claudecode.AutoBackgroundTimeoutMS, settingsPath))
+	} else if _, isStr := s.Env(claudecode.AutoBackgroundEnv); !isStr && s.HasEnv(claudecode.AutoBackgroundEnv) {
+		notes = append(notes, fmt.Sprintf("env %s in %s is not a JSON string; left as is",
+			claudecode.AutoBackgroundEnv, settingsPath))
+	}
+
 	var marketplace []string // the marketplace add, whose failure is only a note
 	switch on, set := s.EnabledPlugins()[claudecode.PluginKey]; {
 	case on:

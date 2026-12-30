@@ -17,9 +17,10 @@ import (
 	"github.com/stanlrt/spindle/internal/state"
 )
 
-// Finding is one doctor line: "warn: <Text>" or "ok: <Text>".
+// Finding is one doctor line: "warn: <Text>", "info: <Text>", or "ok: <Text>".
 type Finding struct {
 	Warn bool
+	Info bool
 	Text string
 }
 
@@ -46,6 +47,8 @@ func Run(e Env, w io.Writer, checks ...Check) int {
 		if f.Warn {
 			kind = "warn"
 			warned = true
+		} else if f.Info {
+			kind = "info"
 		}
 		fmt.Fprintf(w, "%s: %s\n", kind, f.Text)
 	}

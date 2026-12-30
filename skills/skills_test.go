@@ -99,30 +99,26 @@ func TestWritingTasksExample(t *testing.T) {
 	}
 }
 
-// TestWritingTasksIsNotReachable holds until spindle has the commands that the
-// skill names. The change that adds them links the skill and deletes this test.
-func TestWritingTasksIsNotReachable(t *testing.T) {
+// TestWritingTasksIsReachable verifies that the writing-tasks skill is
+// invocable and linked from both using-spindle and brainstorming.
+func TestWritingTasksIsReachable(t *testing.T) {
 	const name = "writing-tasks"
-	paths, err := filepath.Glob("*/SKILL.md")
+	b, err := os.ReadFile(filepath.Join(name, "SKILL.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range paths {
-		b, err := os.ReadFile(path)
+	for _, key := range []string{"disable-model-invocation:", "user-invocable: false"} {
+		if strings.Contains(string(b), key) {
+			t.Errorf("%s/SKILL.md still contains %q", name, key)
+		}
+	}
+	for _, caller := range []string{"using-spindle", "brainstorming"} {
+		cb, err := os.ReadFile(filepath.Join(caller, "SKILL.md"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if filepath.Dir(path) != name {
-			if strings.Contains(string(b), name) {
-				t.Errorf("%s links %s", path, name)
-			}
-			continue
-		}
-		// A harness finds every skill in this folder, also without a link.
-		for _, key := range []string{"disable-model-invocation: true\n", "user-invocable: false\n"} {
-			if !strings.Contains(string(b), key) {
-				t.Errorf("front matter lacks %q", key)
-			}
+		if !strings.Contains(string(cb), name) {
+			t.Errorf("%s/SKILL.md does not link %s", caller, name)
 		}
 	}
 }

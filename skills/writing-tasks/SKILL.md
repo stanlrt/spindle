@@ -1,8 +1,6 @@
 ---
 name: writing-tasks
 description: Use when a settled spec must become one or more tasks in the task graph of the repository
-disable-model-invocation: true
-user-invocable: false
 ---
 
 # Writing tasks

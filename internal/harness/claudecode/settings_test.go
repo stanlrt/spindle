@@ -389,3 +389,81 @@ func TestCommandStatusline(t *testing.T) {
 		})
 	}
 }
+
+func TestEnvAndBoolSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(path, []byte(`{"env":{"KEEP":"1"},"disableAllHooks":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, ok := s.Bool("disableAllHooks"); !ok || !b {
+		t.Fatalf("Bool(disableAllHooks) = %v, %v", b, ok)
+	}
+	if _, ok := s.Bool("allowManagedHooksOnly"); ok {
+		t.Fatal("absent bool returned ok")
+	}
+	if !s.SetEnvDefault(AutoBackgroundEnv, AutoBackgroundTimeoutMS) {
+		t.Fatal("SetEnvDefault did not set missing key")
+	}
+	if s.SetEnvDefault(AutoBackgroundEnv, "9999") {
+		t.Fatal("SetEnvDefault overwrote existing key")
+	}
+	if err := s.Save(); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := s2.Env(AutoBackgroundEnv); !ok || v != AutoBackgroundTimeoutMS {
+		t.Fatalf("Env(%s) = %q, %v", AutoBackgroundEnv, v, ok)
+	}
+	if v, ok := s2.Env("KEEP"); !ok || v != "1" {
+		t.Fatalf("existing env key lost: %q, %v", v, ok)
+	}
+
+	// Non-string JSON value under env is detected by HasEnv/EnvRaw, returns
+	// ok=false from Env, and is not overwritten by SetEnvDefault.
+	numPath := filepath.Join(t.TempDir(), "num.json")
+	_ = os.WriteFile(numPath, []byte(`{"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":5000}}`), 0o644)
+	ns, err := Load(numPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ns.HasEnv(AutoBackgroundEnv) {
+		t.Fatal("HasEnv = false for numeric value")
+	}
+	if raw, ok := ns.EnvRaw(AutoBackgroundEnv); !ok || string(raw) != "5000" {
+		t.Fatalf("EnvRaw = %q, %v", string(raw), ok)
+	}
+	if _, ok := ns.Env(AutoBackgroundEnv); ok {
+		t.Fatal("Env returned ok for non-string JSON number")
+	}
+	if ns.SetEnvDefault(AutoBackgroundEnv, AutoBackgroundTimeoutMS) {
+		t.Fatal("SetEnvDefault overwrote non-string user value")
+	}
+
+	// Non-object env is rejected on Load; null env is accepted.
+	bad := filepath.Join(t.TempDir(), "bad.json")
+	_ = os.WriteFile(bad, []byte(`{"env":["x"]}`), 0o644)
+	if _, err := Load(bad); err == nil {
+		t.Error("expected error for non-object env")
+	}
+	nullEnv := filepath.Join(t.TempDir(), "null.json")
+	_ = os.WriteFile(nullEnv, []byte(`{"env":null}`), 0o644)
+	if _, err := Load(nullEnv); err != nil {
+		t.Errorf("null env rejected: %v", err)
+	}
+}
+
+func TestTrustConfigPath(t *testing.T) {
+	if got := TrustConfigPath(env(nil), "/h"); got != "/h/.claude.json" {
+		t.Fatalf("TrustConfigPath = %q", got)
+	}
+	if got := TrustConfigPath(env(map[string]string{"CLAUDE_CONFIG_DIR": "/alt"}), "/h"); got != "/alt/.claude.json" {
+		t.Fatalf("TrustConfigPath with CLAUDE_CONFIG_DIR = %q", got)
+	}
+}

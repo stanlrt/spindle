@@ -53,6 +53,29 @@ var LegacyPlugins = []string{"superpowers", "superpowers-custom"}
 // the user has none. Change the default here only.
 const DefaultRefreshSeconds = 15
 
+// AutoBackgroundEnv is the Claude Code environment variable that moves a
+// main-agent shell command to the background after AutoBackgroundTimeoutMS
+// milliseconds.
+const (
+	AutoBackgroundEnv       = "CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS"
+	AutoBackgroundTimeoutMS = "5000"
+)
+
+// DisableBackgroundEnv is the Claude Code environment variable that switches
+// off background commands entirely.
+const DisableBackgroundEnv = "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"
+
+// TrustConfigPath is $CLAUDE_CONFIG_DIR/.claude.json, else <home>/.claude.json.
+func TrustConfigPath(getenv func(string) string, home string) string {
+	if d := getenv("CLAUDE_CONFIG_DIR"); d != "" {
+		if abs, err := filepath.Abs(d); err == nil {
+			d = abs
+		}
+		return filepath.Join(d, ".claude.json")
+	}
+	return filepath.Join(home, ".claude.json")
+}
+
 // SettingsPath is $CLAUDE_CONFIG_DIR/settings.json, else
 // <home>/.claude/settings.json. A relative CLAUDE_CONFIG_DIR is made absolute
 // against the working directory, so every path spindle stores is absolute.
@@ -220,7 +243,7 @@ func Load(path string) (*Settings, error) {
 // checkTypes rejects the members spindle edits when they have the wrong type
 // (null counts as absent), so a save never replaces user data.
 func (s *Settings) checkTypes() error {
-	for _, key := range []string{"permissions", "statusLine", "enabledPlugins"} {
+	for _, key := range []string{"permissions", "statusLine", "enabledPlugins", "env"} {
 		raw, ok := s.root.get(key)
 		if !ok || isNull(raw) {
 			continue
@@ -467,4 +490,65 @@ func (s *Settings) EnabledPlugins() map[string]bool {
 		}
 	}
 	return out
+}
+
+// HasEnv reports whether env.<key> is present and not null (even if not a JSON
+// string).
+func (s *Settings) HasEnv(key string) bool {
+	_, ok := s.EnvRaw(key)
+	return ok
+}
+
+// EnvRaw returns the raw JSON value of env.<key> when it is present and not null.
+func (s *Settings) EnvRaw(key string) (json.RawMessage, bool) {
+	o, ok := s.sub("env")
+	if !ok {
+		return nil, false
+	}
+	raw, has := o.get(key)
+	if !has || isNull(raw) {
+		return nil, false
+	}
+	return bytes.TrimSpace(raw), true
+}
+
+// Env returns env.<key> when it is set as a JSON string.
+func (s *Settings) Env(key string) (string, bool) {
+	raw, ok := s.EnvRaw(key)
+	if !ok {
+		return "", false
+	}
+	var v string
+	if json.Unmarshal(raw, &v) != nil {
+		return "", false
+	}
+	return v, true
+}
+
+// SetEnvDefault sets env.<key> to value only when key is absent (or null) in
+// env, preserving any existing value. It reports whether it changed anything.
+func (s *Settings) SetEnvDefault(key, value string) bool {
+	o, ok := s.sub("env")
+	if !ok {
+		o = object{}
+	}
+	if raw, has := o.get(key); has && !isNull(raw) {
+		return false
+	}
+	o.set(key, mustJSON(value))
+	s.setSub("env", o)
+	return true
+}
+
+// Bool returns a top-level boolean setting when present and boolean.
+func (s *Settings) Bool(key string) (bool, bool) {
+	raw, ok := s.root.get(key)
+	if !ok || isNull(raw) {
+		return false, false
+	}
+	var b bool
+	if json.Unmarshal(raw, &b) != nil {
+		return false, false
+	}
+	return b, true
 }

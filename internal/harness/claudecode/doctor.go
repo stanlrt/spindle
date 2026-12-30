@@ -1,6 +1,7 @@
 package claudecode
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,9 +9,12 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/stanlrt/spindle/internal/doctor"
+	"github.com/stanlrt/spindle/internal/gitx"
 	"github.com/stanlrt/spindle/internal/statusline"
 )
 
@@ -67,43 +71,173 @@ func DoctorChecks(getenv func(string) string, home, exe string, hasWrapped func(
 			out = append(out, doctor.Finding{Warn: true, Text: "plugin " + PluginKey + " is not enabled; run spindle install"})
 		}
 
+		out = append(out, hookDisableFindings(loaded)...)
+		out = append(out, autoBackgroundFindings(getenv, loaded)...)
+		if repoRoot != "" && userOK {
+			out = append(out, trustFindings(getenv, home, repoRoot)...)
+		}
+
 		// The user settings file is files[0]; a load error was reported above.
 		user := loaded[0]
 		if user == nil {
 			return out
 		}
-		self := exe
-		if resolved, err := filepath.EvalSymlinks(self); err == nil && self != "" {
-			self = resolved
-		}
-		if self == "" {
-			out = append(out, doctor.Finding{Warn: true, Text: "cannot resolve the spindle executable; statusline not checked"})
-			return out
-		}
-		bin, rest, ok := user.SpindleStatusline(self)
-		if !ok {
-			found, isEmbedded := embeddedFindings(user, embedded)
-			out = append(out, found...)
-			if !isEmbedded {
-				return append(out, doctor.Finding{Warn: true, Text: "the statusline does not show spindle; run spindle install"})
-			}
-			out = append(out, doctor.Finding{Text: "statusline shows spindle (embedded in your own statusline command)"})
-		} else {
-			if w := statuslineBinaryWarning(bin, self); w != "" {
-				return append(out, doctor.Finding{Warn: true, Text: w})
-			}
-			if settings, ok := wrappedSettings(rest); ok && hasWrapped != nil && !hasWrapped(settings) {
-				return append(out, doctor.Finding{Warn: true, Text: "the statusline wraps a stored command for " + settings +
-					", but the spindle user config has no [[statusline.wrapped]] entry for it; your own statusline is not shown"})
-			}
-			out = append(out, doctor.Finding{Text: "statusline shows spindle"})
-		}
-		if n, ok := user.StatusLineRefresh(); ok && n == DefaultRefreshSeconds {
-			out = append(out, doctor.Finding{Text: fmt.Sprintf(
-				"statusline re-runs every %d s (set by spindle install; undo: spindle doctor --fix statusline-refresh)", n)})
-		}
-		return out
+		return append(out, statuslineFindings(user, exe, hasWrapped, embedded)...)
 	}
+}
+
+func statuslineFindings(user *Settings, exe string, hasWrapped func(string) bool, embedded func() (bool, error)) []doctor.Finding {
+	var out []doctor.Finding
+	self := exe
+	if resolved, err := filepath.EvalSymlinks(self); err == nil && self != "" {
+		self = resolved
+	}
+	if self == "" {
+		return []doctor.Finding{{Warn: true, Text: "cannot resolve the spindle executable; statusline not checked"}}
+	}
+	bin, rest, ok := user.SpindleStatusline(self)
+	if !ok {
+		found, isEmbedded := embeddedFindings(user, embedded)
+		out = append(out, found...)
+		if !isEmbedded {
+			return append(out, doctor.Finding{Warn: true, Text: "the statusline does not show spindle; run spindle install"})
+		}
+		out = append(out, doctor.Finding{Text: "statusline shows spindle (embedded in your own statusline command)"})
+	} else {
+		if w := statuslineBinaryWarning(bin, self); w != "" {
+			return append(out, doctor.Finding{Warn: true, Text: w})
+		}
+		if settings, ok := wrappedSettings(rest); ok && hasWrapped != nil && !hasWrapped(settings) {
+			return append(out, doctor.Finding{Warn: true, Text: "the statusline wraps a stored command for " + settings +
+				", but the spindle user config has no [[statusline.wrapped]] entry for it; your own statusline is not shown"})
+		}
+		out = append(out, doctor.Finding{Text: "statusline shows spindle"})
+	}
+	if n, ok := user.StatusLineRefresh(); ok && n == DefaultRefreshSeconds {
+		out = append(out, doctor.Finding{Text: fmt.Sprintf(
+			"statusline re-runs every %d s (set by spindle install; undo: spindle doctor --fix statusline-refresh)", n)})
+	}
+	return out
+}
+
+func hookDisableFindings(loaded []*Settings) []doctor.Finding {
+	var out []doctor.Finding
+	for _, s := range loaded {
+		if s == nil {
+			continue
+		}
+		if b, ok := s.Bool("disableAllHooks"); ok && b {
+			out = append(out, doctor.Finding{Warn: true, Text: "disableAllHooks is true in " + s.Path + "; spindle hooks will not run"})
+		}
+		if b, ok := s.Bool("allowManagedHooksOnly"); ok && b {
+			out = append(out, doctor.Finding{Warn: true, Text: "allowManagedHooksOnly is true in " + s.Path + "; spindle plugin hooks will not run"})
+		}
+	}
+	return out
+}
+
+func autoBackgroundFindings(getenv func(string) string, loaded []*Settings) []doctor.Finding {
+	var out []doctor.Finding
+	var disableVal, disableSrc string
+	var timeoutVal, timeoutSrc, timeoutNonStr string
+	hasTimeout := false
+	for _, s := range loaded {
+		if s == nil {
+			continue
+		}
+		if v, ok := s.Env(DisableBackgroundEnv); ok {
+			disableVal, disableSrc = v, s.Path
+		}
+		if v, ok := s.Env(AutoBackgroundEnv); ok {
+			timeoutVal, timeoutSrc, timeoutNonStr, hasTimeout = v, s.Path, "", true
+		} else if raw, has := s.EnvRaw(AutoBackgroundEnv); has {
+			timeoutVal, timeoutSrc, timeoutNonStr, hasTimeout = "", s.Path, string(raw), true
+		}
+	}
+	if getenv != nil {
+		if v := getenv(DisableBackgroundEnv); v != "" {
+			disableVal, disableSrc = v, "environment"
+		}
+		if v := getenv(AutoBackgroundEnv); v != "" {
+			timeoutVal, timeoutSrc, timeoutNonStr, hasTimeout = v, "environment", "", true
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(disableVal)) {
+	case "1", "true":
+		out = append(out, doctor.Finding{Warn: true, Text: fmt.Sprintf(
+			"%s=%s (in %s); background commands and the five-second rule are switched off", DisableBackgroundEnv, disableVal, disableSrc)})
+	}
+	if !hasTimeout {
+		return append(out, doctor.Finding{Warn: true, Text: AutoBackgroundEnv + " is not set; run spindle install"})
+	}
+	if timeoutNonStr != "" {
+		return append(out, doctor.Finding{Warn: true, Text: fmt.Sprintf(
+			"%s in %s must be a JSON string (got %s); set it to a string such as %q",
+			AutoBackgroundEnv, timeoutSrc, timeoutNonStr, AutoBackgroundTimeoutMS)})
+	}
+	ms, err := strconv.Atoi(strings.TrimSpace(timeoutVal))
+	if err != nil || ms <= 0 {
+		return append(out, doctor.Finding{Warn: true, Text: fmt.Sprintf(
+			"%s=%q (in %s) disables the five-second rule; set a positive value in milliseconds", AutoBackgroundEnv, timeoutVal, timeoutSrc)})
+	}
+	return append(out, doctor.Finding{Text: fmt.Sprintf("%s=%s", AutoBackgroundEnv, strings.TrimSpace(timeoutVal))})
+}
+
+func trustFindings(getenv func(string) string, home, repoRoot string) []doctor.Finding {
+	path := TrustConfigPath(getenv, home)
+	data, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return []doctor.Finding{{Warn: true, Text: "cannot read Claude Code trust config " + path + ": " + err.Error()}}
+	}
+	var cfg struct {
+		Projects map[string]struct {
+			Trusted bool `json:"hasTrustDialogAccepted"`
+		} `json:"projects"`
+	}
+	if err == nil {
+		if uerr := json.Unmarshal(data, &cfg); uerr != nil {
+			return []doctor.Finding{{Warn: true, Text: "cannot parse Claude Code trust config " + path + ": " + uerr.Error()}}
+		}
+	}
+	mainRoot := mainCheckoutDir(repoRoot)
+	resolvedHome := resolvePath(home)
+	for _, from := range []string{resolvePath(mainRoot), resolvePath(repoRoot)} {
+		for at := from; ; at = filepath.Dir(at) {
+			if at != resolvedHome && cfg.Projects[at].Trusted {
+				return []doctor.Finding{{Text: "Claude Code trusts " + mainRoot}}
+			}
+			if at == filepath.Dir(at) {
+				break
+			}
+		}
+	}
+	fix := fmt.Sprintf("run claude once in %s and accept the trust prompt", mainRoot)
+	if getenv != nil {
+		if dir := getenv("CLAUDE_CONFIG_DIR"); dir != "" {
+			fix += ", with CLAUDE_CONFIG_DIR=" + dir
+		}
+	}
+	return []doctor.Finding{{Warn: true, Text: "Claude Code does not trust " + mainRoot + "; " + fix}}
+}
+
+// mainCheckoutDir returns the main checkout of repoRoot's git repository (so
+// linked worktrees inherit main-checkout trust), or repoRoot outside a git repo.
+func mainCheckoutDir(repoRoot string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := (&gitx.Repo{Root: repoRoot}).Git(ctx, "worktree", "list", "--porcelain")
+	first, _, _ := strings.Cut(out, "\n")
+	if root, ok := strings.CutPrefix(first, "worktree "); err == nil && ok {
+		return filepath.FromSlash(root)
+	}
+	return repoRoot
+}
+
+func resolvePath(dir string) string {
+	if real, err := filepath.EvalSymlinks(dir); err == nil {
+		return real
+	}
+	return filepath.Clean(dir)
 }
 
 // embeddedFindings reports whether the user's own command statusline embeds the

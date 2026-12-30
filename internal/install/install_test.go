@@ -61,8 +61,14 @@ func TestFreshInstallWithYes(t *testing.T) {
 	if n, ok := s.StatusLineRefresh(); !ok || n != claudecode.DefaultRefreshSeconds {
 		t.Errorf("refreshInterval = %d, %v", n, ok)
 	}
+	if v, ok := s.Env(claudecode.AutoBackgroundEnv); !ok || v != claudecode.AutoBackgroundTimeoutMS {
+		t.Errorf("env %s = %q, %v", claudecode.AutoBackgroundEnv, v, ok)
+	}
 	if !strings.Contains(f.out.String(), "spindle doctor --fix statusline-refresh") {
 		t.Error("no refresh notice")
+	}
+	if !strings.Contains(f.out.String(), claudecode.AutoBackgroundEnv+"="+claudecode.AutoBackgroundTimeoutMS) {
+		t.Errorf("no %s consent line in:\n%s", claudecode.AutoBackgroundEnv, f.out.String())
 	}
 	want := [][]string{claudecode.MarketplaceAddArgs("/src/spindle"), claudecode.InstallArgs()}
 	if len(f.claude) != 2 || strings.Join(f.claude[0], " ") != strings.Join(want[0], " ") ||
@@ -127,12 +133,43 @@ func TestNoTTYWithoutYesChangesNothing(t *testing.T) {
 }
 
 func TestReinstallIsNoop(t *testing.T) {
-	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"enabledPlugins":{"spindle@spindle":true}}`)
+	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"5000"},"enabledPlugins":{"spindle@spindle":true}}`)
 	if err := Run(f.env(""), Options{Yes: true}); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(f.out.String(), "nothing to do") {
 		t.Fatalf("out = %s", f.out.String())
+	}
+}
+
+func TestInstallPreservesExistingAutoBackgroundEnv(t *testing.T) {
+	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"10000","OTHER":"keep"},"enabledPlugins":{"spindle@spindle":true}}`)
+	if err := Run(f.env(""), Options{Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(f.out.String(), "nothing to do") {
+		t.Fatalf("out = %s", f.out.String())
+	}
+	s, _ := claudecode.Load(f.settings)
+	if v, ok := s.Env(claudecode.AutoBackgroundEnv); !ok || v != "10000" {
+		t.Errorf("existing value overwritten: %q, %v", v, ok)
+	}
+	if v, ok := s.Env("OTHER"); !ok || v != "keep" {
+		t.Errorf("other env key lost: %q, %v", v, ok)
+	}
+}
+
+func TestInstallNotesNonStringAutoBackgroundEnv(t *testing.T) {
+	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":5000},"enabledPlugins":{"spindle@spindle":true}}`)
+	if err := Run(f.env(""), Options{Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(f.out.String(), "! env "+claudecode.AutoBackgroundEnv+" in "+f.settings+" is not a JSON string; left as is") {
+		t.Fatalf("expected non-string note in:\n%s", f.out.String())
+	}
+	s, _ := claudecode.Load(f.settings)
+	if raw, ok := s.EnvRaw(claudecode.AutoBackgroundEnv); !ok || string(raw) != "5000" {
+		t.Errorf("non-string user value modified: %q, %v", string(raw), ok)
 	}
 }
 
@@ -158,7 +195,7 @@ func TestDryRunAndDeclineChangeNothing(t *testing.T) {
 }
 
 func TestNoClaudePrintsRunLines(t *testing.T) {
-	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15}}`)
+	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"5000"}}`)
 	e := f.env("")
 	e.Claude = nil
 	if err := Run(e, Options{Yes: true}); err != nil {
@@ -248,7 +285,7 @@ func TestEmptyExeNeverMatchesArbitraryCommand(t *testing.T) {
 }
 
 func TestNotesOnlyDoesNotSayNothingToDo(t *testing.T) {
-	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15}}`)
+	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"5000"}}`)
 	e := f.env("")
 	e.Claude = nil
 	if err := Run(e, Options{Yes: true}); err != nil {
@@ -361,7 +398,7 @@ func TestRelativeConfigDirStoresAbsolutePaths(t *testing.T) {
 }
 
 func TestDisabledPluginIsEnabled(t *testing.T) {
-	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"enabledPlugins":{"spindle@spindle":false}}`)
+	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"5000"},"enabledPlugins":{"spindle@spindle":false}}`)
 	if err := Run(f.env(""), Options{Yes: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -374,7 +411,7 @@ func TestDisabledPluginIsEnabled(t *testing.T) {
 }
 
 func TestMarketplaceFailureContinues(t *testing.T) {
-	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15}}`)
+	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"5000"}}`)
 	e := f.env("")
 	e.Claude = func(args ...string) error {
 		f.claude = append(f.claude, args)
@@ -414,7 +451,7 @@ func TestRepointKeepsWrappedSettingsPath(t *testing.T) {
 }
 
 func TestEmbeddedForeignCommandLeftAlone(t *testing.T) {
-	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"node /h/line.js","refreshInterval":5},"enabledPlugins":{"spindle@spindle":true}}`)
+	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"node /h/line.js","refreshInterval":5},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"5000"},"enabledPlugins":{"spindle@spindle":true}}`)
 	env := f.env("")
 	env.StatuslineEmbedded = true
 	if err := Run(env, Options{Yes: true}); err != nil {

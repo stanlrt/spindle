@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/stanlrt/spindle/internal/doctor"
+	"github.com/stanlrt/spindle/internal/testutil"
 )
 
 func writeFile(t *testing.T, path, body string) {
@@ -60,7 +61,7 @@ func TestDoctorHealthyAndRefreshFix(t *testing.T) {
 	home := t.TempDir()
 	exe := fakeExe(t)
 	path := filepath.Join(home, ".claude", "settings.json")
-	writeFile(t, path, `{"enabledPlugins":{"spindle@spindle":true},"statusLine":{"type":"command","command":"'`+exe+`' statusline","refreshInterval":15}}`)
+	writeFile(t, path, `{"enabledPlugins":{"spindle@spindle":true},"statusLine":{"type":"command","command":"'`+exe+`' statusline","refreshInterval":15},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"5000"}}`)
 	getenv := func(string) string { return "" }
 	s := texts(DoctorChecks(getenv, home, exe, nil, nil)(""))
 	if strings.Contains(s, "warn:") || !strings.Contains(s, "spindle doctor --fix statusline-refresh") {
@@ -102,7 +103,7 @@ func TestDoctorSymlinkedExecutable(t *testing.T) {
 	}
 	home := t.TempDir()
 	writeFile(t, filepath.Join(home, ".claude", "settings.json"),
-		`{"enabledPlugins":{"spindle@spindle":true},"statusLine":{"type":"command","command":"'`+resolved+`' statusline"}}`)
+		`{"enabledPlugins":{"spindle@spindle":true},"statusLine":{"type":"command","command":"'`+resolved+`' statusline"},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"5000"}}`)
 	getenv := func(string) string { return "" }
 	s := texts(DoctorChecks(getenv, home, link, nil, nil)(""))
 	if !strings.Contains(s, "ok: statusline shows spindle") || strings.Contains(s, "warn:") {
@@ -164,6 +165,7 @@ func userSettings(t *testing.T, command string) (home string, getenv func(string
 	b, _ := json.Marshal(map[string]any{
 		"enabledPlugins": map[string]bool{PluginKey: true},
 		"statusLine":     map[string]any{"type": "command", "command": command},
+		"env":            map[string]string{AutoBackgroundEnv: AutoBackgroundTimeoutMS},
 	})
 	writeFile(t, filepath.Join(home, ".claude", "settings.json"), string(b))
 	return home, func(string) string { return "" }
@@ -394,4 +396,152 @@ func TestDoctorPluginHookWarnBranches(t *testing.T) {
 			t.Fatalf("unparsable hooks:\n%s", s)
 		}
 	})
+}
+
+func TestDoctorDisabledHooksAndAutoBackground(t *testing.T) {
+	exe := fakeExe(t)
+	home := t.TempDir()
+	repo := t.TempDir()
+	writeFile(t, filepath.Join(home, ".claude", "settings.json"),
+		`{"enabledPlugins":{"spindle@spindle":true},"statusLine":{"type":"command","command":"'`+exe+`' statusline"},"disableAllHooks":true}`)
+	writeFile(t, filepath.Join(repo, ".claude", "settings.local.json"),
+		`{"allowManagedHooksOnly":true,"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"0","CLAUDE_CODE_DISABLE_BACKGROUND_TASKS":"1"}}`)
+
+	s := texts(DoctorChecks(func(string) string { return "" }, home, exe, nil, nil)(repo))
+	for _, want := range []string{
+		"warn: disableAllHooks is true",
+		"warn: allowManagedHooksOnly is true",
+		"warn: CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1",
+		`warn: CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS="0"`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("missing %q in:\n%s", want, s)
+		}
+	}
+
+	// Missing variable warns to run spindle install.
+	home2 := t.TempDir()
+	writeFile(t, filepath.Join(home2, ".claude", "settings.json"),
+		`{"enabledPlugins":{"spindle@spindle":true},"statusLine":{"type":"command","command":"'`+exe+`' statusline"}}`)
+	s2 := texts(DoctorChecks(func(string) string { return "" }, home2, exe, nil, nil)(""))
+	if !strings.Contains(s2, "warn: "+AutoBackgroundEnv+" is not set; run spindle install") {
+		t.Errorf("missing unset env warning:\n%s", s2)
+	}
+
+	// Non-string JSON value under env gets a specific type warning rather than
+	// contradicting install with "is not set; run spindle install".
+	home3 := t.TempDir()
+	writeFile(t, filepath.Join(home3, ".claude", "settings.json"),
+		`{"enabledPlugins":{"spindle@spindle":true},"statusLine":{"type":"command","command":"'`+exe+`' statusline"},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":5000}}`)
+	s3 := texts(DoctorChecks(func(string) string { return "" }, home3, exe, nil, nil)(""))
+	if !strings.Contains(s3, "must be a JSON string (got 5000)") || strings.Contains(s3, "is not set; run spindle install") {
+		t.Errorf("non-string env warning wrong:\n%s", s3)
+	}
+}
+
+func TestDoctorFolderTrust(t *testing.T) {
+	exe := fakeExe(t)
+	home := t.TempDir()
+	parent := t.TempDir()
+	repo := filepath.Join(parent, "myrepo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(home, ".claude", "settings.json"),
+		`{"enabledPlugins":{"spindle@spindle":true},"statusLine":{"type":"command","command":"'`+exe+`' statusline"},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"5000"}}`)
+	getenv := func(string) string { return "" }
+
+	// Untrusted repo warns with fix command.
+	s := texts(DoctorChecks(getenv, home, exe, nil, nil)(repo))
+	if !strings.Contains(s, "warn: Claude Code does not trust "+repo) || !strings.Contains(s, "run claude once in "+repo) {
+		t.Fatalf("untrusted repo not flagged:\n%s", s)
+	}
+
+	// Trusting a parent folder trusts the repo.
+	trustDoc, _ := json.Marshal(map[string]any{
+		"projects": map[string]any{
+			resolvePath(parent): map[string]bool{"hasTrustDialogAccepted": true},
+		},
+	})
+	writeFile(t, filepath.Join(home, ".claude.json"), string(trustDoc))
+	s = texts(DoctorChecks(getenv, home, exe, nil, nil)(repo))
+	if !strings.Contains(s, "ok: Claude Code trusts "+repo) || strings.Contains(s, "warn:") {
+		t.Fatalf("trusted parent not accepted:\n%s", s)
+	}
+
+	// CLAUDE_CONFIG_DIR is respected for trust lookup and fix hint.
+	alt := t.TempDir()
+	writeFile(t, filepath.Join(alt, "settings.json"),
+		`{"enabledPlugins":{"spindle@spindle":true},"statusLine":{"type":"command","command":"'`+exe+`' statusline"},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"5000"}}`)
+	altEnv := func(k string) string {
+		if k == "CLAUDE_CONFIG_DIR" {
+			return alt
+		}
+		return ""
+	}
+	s = texts(DoctorChecks(altEnv, home, exe, nil, nil)(repo))
+	if !strings.Contains(s, "CLAUDE_CONFIG_DIR="+alt) || !strings.Contains(s, "warn: Claude Code does not trust") {
+		t.Fatalf("CLAUDE_CONFIG_DIR not honored:\n%s", s)
+	}
+}
+
+func TestDoctorFolderTrustLinkedWorktreeAndHomeExclusion(t *testing.T) {
+	exe := fakeExe(t)
+	home := t.TempDir()
+	writeFile(t, filepath.Join(home, ".claude", "settings.json"),
+		`{"enabledPlugins":{"spindle@spindle":true},"statusLine":{"type":"command","command":"'`+exe+`' statusline"},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"5000"}}`)
+	getenv := func(string) string { return "" }
+
+	// Build a real git repo and a linked worktree outside it.
+	mainDir := filepath.Join(t.TempDir(), "main-repo")
+	if err := os.MkdirAll(mainDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	testutil.RunGit(t, mainDir, "init", "-q", "-b", "main")
+	testutil.RunGit(t, mainDir, "config", "user.name", "Test")
+	testutil.RunGit(t, mainDir, "config", "user.email", "test@example.com")
+	testutil.RunGit(t, mainDir, "config", "commit.gpgsign", "false")
+	writeFile(t, filepath.Join(mainDir, "a.txt"), "hi\n")
+	testutil.RunGit(t, mainDir, "add", "a.txt")
+	testutil.RunGit(t, mainDir, "commit", "-q", "-m", "init")
+	wtDir := filepath.Join(t.TempDir(), "linked-wt")
+	testutil.RunGit(t, mainDir, "worktree", "add", "--detach", wtDir, "HEAD")
+	resolvedMain := resolvePath(mainDir)
+
+	// Untrusted linked worktree must recommend trusting the main checkout, not wtDir.
+	s := texts(DoctorChecks(getenv, home, exe, nil, nil)(wtDir))
+	if !strings.Contains(s, "warn: Claude Code does not trust "+resolvedMain) ||
+		!strings.Contains(s, "run claude once in "+resolvedMain) ||
+		strings.Contains(s, wtDir) {
+		t.Fatalf("untrusted worktree did not point to main checkout:\n%s", s)
+	}
+
+	// Trusting the main checkout covers the linked worktree even when wtDir's
+	// own parent is untrusted.
+	trustDoc, _ := json.Marshal(map[string]any{
+		"projects": map[string]any{
+			resolvedMain: map[string]bool{"hasTrustDialogAccepted": true},
+		},
+	})
+	writeFile(t, filepath.Join(home, ".claude.json"), string(trustDoc))
+	s = texts(DoctorChecks(getenv, home, exe, nil, nil)(wtDir))
+	if !strings.Contains(s, "ok: Claude Code trusts "+resolvedMain) || strings.Contains(s, "warn:") {
+		t.Fatalf("linked worktree did not inherit main checkout trust:\n%s", s)
+	}
+
+	// $HOME itself is excluded from parent-trust inheritance.
+	homeSubRepo := filepath.Join(home, "projects", "subrepo")
+	if err := os.MkdirAll(homeSubRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	homeTrustDoc, _ := json.Marshal(map[string]any{
+		"projects": map[string]any{
+			resolvePath(home): map[string]bool{"hasTrustDialogAccepted": true},
+		},
+	})
+	writeFile(t, filepath.Join(home, ".claude.json"), string(homeTrustDoc))
+	s = texts(DoctorChecks(getenv, home, exe, nil, nil)(homeSubRepo))
+	if !strings.Contains(s, "warn: Claude Code does not trust "+homeSubRepo) {
+		t.Fatalf("$HOME trust should not cover child repos:\n%s", s)
+	}
 }

@@ -148,6 +148,162 @@ func TestSessionStartPrintsBootstrap(t *testing.T) {
 	}
 }
 
+func TestSessionStartTaskWorktreeSuppressesBootstrap(t *testing.T) {
+	payload := `{"hook_event_name":"SessionStart","session_id":"s1","cwd":"/wt"}`
+	script := `#!/usr/bin/env bash
+if [ "$1" = "hook" ] && [ "$2" = "session-start" ]; then
+  payload="$(cat)"
+  printf 'You are the builder of task alpha.\npayload=%s\n' "$payload"
+  exit 3
+fi
+echo "UNEXPECTED $*"
+exit 0
+`
+	code, out, errOut := runHookStdin(t, writeFake(t, script), "session-start", payload)
+	if code != 0 || errOut != "" {
+		t.Fatalf("code %d stderr %q", code, errOut)
+	}
+	if !strings.Contains(out, "You are the builder of task alpha.") || !strings.Contains(out, "payload="+payload) {
+		t.Fatalf("missing task context or stdin payload:\n%s", out)
+	}
+	if strings.Contains(out, "Using spindle") || strings.Contains(out, "spindle next") || strings.Contains(out, "UNEXPECTED") {
+		t.Fatalf("task worktree leaked old bootstrap or called status:\n%s", out)
+	}
+}
+
+func TestSessionStartOutsideWorktreePassesGreetingAndFallsBack(t *testing.T) {
+	t.Run("exit 0 greeting appended with bootstrap and status", func(t *testing.T) {
+		payload := `{"hook_event_name":"SessionStart","session_id":"s1"}`
+		script := `#!/usr/bin/env bash
+if [ "$1" = "hook" ] && [ "$2" = "session-start" ]; then
+  cat >/dev/null
+  echo "1 open: 1 ready (spindle serve is not running)"
+  exit 0
+fi
+if [ "$1" = "status" ] && [ "$2" = "--brief" ]; then
+  echo "run-digest"
+  exit 0
+fi
+exit 0
+`
+		code, out, _ := runHookStdin(t, writeFake(t, script), "session-start", payload)
+		if code != 0 {
+			t.Fatalf("code %d", code)
+		}
+		for _, want := range []string{"# Using spindle", "1 open: 1 ready (spindle serve is not running)", "Current spindle run:\nrun-digest"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("missing %q in:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("exit 1 from hook hides hook output and keeps bootstrap", func(t *testing.T) {
+		script := `#!/usr/bin/env bash
+if [ "$1" = "hook" ] && [ "$2" = "session-start" ]; then
+  cat >/dev/null
+  echo "should-not-appear"
+  exit 1
+fi
+if [ "$1" = "status" ] && [ "$2" = "--brief" ]; then
+  echo "run-digest"
+  exit 0
+fi
+exit 0
+`
+		code, out, _ := runHook(t, writeFake(t, script), "session-start")
+		if code != 0 || strings.Contains(out, "should-not-appear") || !strings.Contains(out, "# Using spindle") || !strings.Contains(out, "run-digest") {
+			t.Fatalf("code %d out %q", code, out)
+		}
+	})
+
+	t.Run("missing binary prints bootstrap, install hint, and drains stdin", func(t *testing.T) {
+		// Use an explicit pipe with a payload larger than the OS pipe buffer
+		// (128 KiB) so the writer completes only if run-hook drains stdin on exit 127.
+		cmd := exec.Command("bash", "run-hook", "session-start")
+		cmd.Env = []string{"PATH=" + t.TempDir() + ":/usr/bin:/bin", "HOME=" + t.TempDir()}
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd.Stdin = pr
+		var out, errb bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &errb
+		if err := cmd.Start(); err != nil {
+			pr.Close()
+			pw.Close()
+			t.Fatal(err)
+		}
+		pr.Close()
+		writeErr := make(chan error, 1)
+		go func() {
+			_, werr := pw.Write([]byte(strings.Repeat("x", 128<<10)))
+			_ = pw.Close()
+			writeErr <- werr
+		}()
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("run-hook failed: %v stderr %q", err, errb.String())
+		}
+		if werr := <-writeErr; werr != nil {
+			t.Fatalf("stdin was not drained on exit 127: %v", werr)
+		}
+		if !strings.Contains(out.String(), "# Using spindle") || !strings.Contains(out.String(), "spindle binary not found: run install.sh.") {
+			t.Fatalf("out %q", out.String())
+		}
+	})
+}
+
+func TestStopDelegatesToTaskHook(t *testing.T) {
+	payload := `{"hook_event_name":"Stop","session_id":"s1","stop_hook_active":false}`
+
+	t.Run("task hook refuses with exit 2 and receives stdin", func(t *testing.T) {
+		script := `#!/usr/bin/env bash
+if [ "$1" = "check" ]; then
+  exit 0
+fi
+if [ "$1" = "hook" ] && [ "$2" = "stop" ]; then
+  body="$(cat)"
+  printf 'The task alpha has no claim yet.\npayload=%s\n' "$body" >&2
+  exit 2
+fi
+exit 0
+`
+		code, out, errOut := runHookStdin(t, writeFake(t, script), "stop", payload)
+		if code != 2 || out != "" {
+			t.Fatalf("code %d stdout %q stderr %q", code, out, errOut)
+		}
+		if !strings.Contains(errOut, "The task alpha has no claim yet.") || !strings.Contains(errOut, "payload="+payload) {
+			t.Fatalf("stderr = %q", errOut)
+		}
+		if strings.Contains(errOut, "steps are ready") {
+			t.Fatalf("old-engine lead line leaked into task stop refusal: %q", errOut)
+		}
+	})
+
+	t.Run("task hook allows exit 0 and fails open on exit 1", func(t *testing.T) {
+		for _, rc := range []string{"0", "1"} {
+			script := "#!/usr/bin/env bash\nif [ \"$1\" = \"check\" ]; then exit 0; fi\ncat >/dev/null\nexit " + rc + "\n"
+			if code, _, _ := runHookStdin(t, writeFake(t, script), "stop", payload); code != 0 {
+				t.Errorf("hook stop rc %s: got %d, want 0", rc, code)
+			}
+		}
+	})
+
+	t.Run("old engine exit 2 wins before hook stop runs", func(t *testing.T) {
+		script := `#!/usr/bin/env bash
+if [ "$1" = "check" ]; then
+  echo "run spindle next"
+  exit 2
+fi
+echo "HOOK_STOP_CALLED" >&2
+exit 2
+`
+		code, _, errOut := runHookStdin(t, writeFake(t, script), "stop", payload)
+		if code != 2 || !strings.Contains(errOut, "steps are ready") || strings.Contains(errOut, "HOOK_STOP_CALLED") {
+			t.Fatalf("code %d stderr %q", code, errOut)
+		}
+	})
+}
+
 func TestShimSkipsItself(t *testing.T) {
 	shimDir, _ := filepath.Abs("../bin")
 	cmd := exec.Command(filepath.Join(shimDir, "spindle"), "version")

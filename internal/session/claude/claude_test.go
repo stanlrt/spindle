@@ -24,7 +24,7 @@ func TestMain(m *testing.M) {
 	if filepath.Base(os.Args[0]) == "claude" {
 		os.Exit(standIn(os.Args[1:]))
 	}
-	if os.Getenv(sessiontest.LaunchEnv) == "" {
+	if os.Getenv(sessiontest.LaunchEnv) == "" && os.Getenv(liveEnv) != "1" {
 		// The tests must see neither the user's configuration nor the session
 		// that runs them.
 		for _, v := range os.Environ() {
@@ -34,7 +34,12 @@ func TestMain(m *testing.M) {
 		}
 		os.Setenv("CLAUDE_CONFIG_DIR", "/nonexistent")
 	}
-	os.Exit(sessiontest.Main(m.Run, func() session.Harness { return testHarness(os.Getenv(programEnv)) }))
+	os.Exit(sessiontest.Main(m.Run, func() session.Harness {
+		if p := os.Getenv(programEnv); p != "" {
+			return testHarness(p)
+		}
+		return New()
+	}))
 }
 
 func TestContract(t *testing.T) {
