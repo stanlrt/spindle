@@ -206,7 +206,7 @@ func TestCleanUpKeepsCommitsThatDidNotLand(t *testing.T) {
 	// The user looks at it, and lets the rest go.
 	w.git("worktree", "remove", w.worktree("a"))
 	w.git("branch", "-q", "-D", "spindle/a")
-	if err := w.open().Cancel(context.Background(), "a"); err != nil {
+	if _, err := w.open().Cancel(context.Background(), "a"); err != nil {
 		t.Fatal(err)
 	}
 	w.gone("a")
@@ -223,7 +223,7 @@ func TestCleanUpKeepsAChangedWorktree(t *testing.T) {
 	w.until("the session writes", func() bool { return exists(draft) })
 	cancel := func() {
 		t.Helper()
-		if err := w.open().Cancel(context.Background(), "a"); err != nil {
+		if _, err := w.open().Cancel(context.Background(), "a"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -270,11 +270,11 @@ func TestCancel(t *testing.T) {
 	w.serve()
 	w.when("a", "has a commit", func(r lifecycle.Record) bool { return r.State == lifecycle.Building && len(w.runs("a")[0].Log) > 1 })
 	ctx := context.Background()
-	if err := w.open().Cancel(ctx, "a"); err == nil || !strings.Contains(err.Error(), "needed by b") {
+	if _, err := w.open().Cancel(ctx, "a"); err == nil || !strings.Contains(err.Error(), "needed by b") {
 		t.Errorf("cancel of a needed task gives %v", err)
 	}
 	for _, id := range []string{"b", "a"} {
-		if err := w.open().Cancel(ctx, id); err != nil {
+		if _, err := w.open().Cancel(ctx, id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -282,11 +282,11 @@ func TestCancel(t *testing.T) {
 	if !strings.Contains(r.Kept, "commits that are not on trunk") || w.runs("a")[0].Ended.IsZero() {
 		t.Errorf("kept %q, session %+v", r.Kept, w.runs("a")[0])
 	}
-	if err := w.open().Cancel(ctx, "a"); err != nil { // cleans up again
-		t.Fatal(err)
+	if out, err := w.open().Cancel(ctx, "a"); err != nil || out != CleanupQueued { // cleans up again
+		t.Fatalf("retry cleanup = %v, %v", out, err)
 	}
 	w.when("a", "still keeps it", func(r lifecycle.Record) bool { return r.Kept != "" && len(r.Effects) == 0 })
-	if err := w.open().Cancel(ctx, "c"); err == nil {
+	if _, err := w.open().Cancel(ctx, "c"); err == nil {
 		t.Error("an unknown task was cancelled")
 	}
 }
@@ -323,7 +323,7 @@ func TestAReopenedTask(t *testing.T) {
 	w.serve()
 	w.when("a", "has a commit", func(r lifecycle.Record) bool { return r.State == lifecycle.Building && len(w.runs("a")[0].Log) > 1 })
 	folder := w.git("rev-parse", "origin/main")
-	if err := w.open().Cancel(context.Background(), "a"); err != nil {
+	if _, err := w.open().Cancel(context.Background(), "a"); err != nil {
 		t.Fatal(err)
 	}
 	w.when("a", "keeps its commit", func(r lifecycle.Record) bool { return r.Kept != "" })
@@ -684,7 +684,8 @@ func TestCommandsOfTheUserInATaskWorktree(t *testing.T) {
 	r, ctx := w.openIn(w.worktree("a")), context.Background()
 	_, replied := r.Reply(ctx, "a", lifecycle.Reply{Text: "x"})
 	_, added := r.Add(ctx, AddRequest{Dirs: []string{plan{id: "b"}.write(t)}})
-	for name, err := range map[string]error{"reply": replied, "add": added, "cancel": r.Cancel(ctx, "a")} {
+	_, cancelled := r.Cancel(ctx, "a")
+	for name, err := range map[string]error{"reply": replied, "add": added, "cancel": cancelled} {
 		var refusal *lifecycle.Refusal
 		if !errors.As(err, &refusal) || !strings.Contains(refusal.Why, "for the user only") || !slices.Contains(refusal.Valid, "spindle task finish --report <file>") {
 			t.Errorf("%s in the worktree gives %v", name, err)

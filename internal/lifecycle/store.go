@@ -387,10 +387,13 @@ func (s *Store) writeJSON(dir, name string, v any) error {
 	return s.write(dir, name, append(data, '\n'), 0o644)
 }
 
+// ErrNoID means that a text cannot be the id of a task.
+var ErrNoID = errors.New("no task id")
+
 // checkID keeps a task id that was typed by a person inside the folder.
 func checkID(id string) error {
 	if id == "" || strings.HasPrefix(id, ".") || strings.ContainsAny(id, `/\:`) {
-		return fmt.Errorf("%q is no task id", id)
+		return fmt.Errorf("%q is %w", id, ErrNoID)
 	}
 	return nil
 }

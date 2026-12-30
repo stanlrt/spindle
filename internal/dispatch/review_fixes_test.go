@@ -175,7 +175,7 @@ func TestFolderVanishedWithoutClosingLine(t *testing.T) {
 	}
 	// Cancel must write a cancelled closing line without blobs; cleanup keeps
 	// the unlanded commit until the user drops the branch and cancels again.
-	if err := w.open().Cancel(context.Background(), "a"); err != nil {
+	if _, err := w.open().Cancel(context.Background(), "a"); err != nil {
 		t.Fatalf("Cancel vanished task: %v", err)
 	}
 	r = w.when("a", "is cancelled and keeps unlanded commits", func(r lifecycle.Record) bool {
@@ -183,8 +183,8 @@ func TestFolderVanishedWithoutClosingLine(t *testing.T) {
 	})
 	w.git("worktree", "remove", "--force", w.worktree("a"))
 	w.git("branch", "-q", "-D", "spindle/a")
-	if err := w.open().Cancel(context.Background(), "a"); err != nil {
-		t.Fatal(err)
+	if out, err := w.open().Cancel(context.Background(), "a"); err != nil || out != CleanupQueued {
+		t.Fatalf("retry cleanup = %v, %v", out, err)
 	}
 	w.gone("a")
 }
@@ -229,7 +229,7 @@ func TestUnreadableRecordCancelledCleansUpAndFreesSlot(t *testing.T) {
 	if err := os.WriteFile(recPath, []byte(`{"schema":99,"task":"a"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.open().Cancel(context.Background(), "a"); err != nil {
+	if _, err := w.open().Cancel(context.Background(), "a"); err != nil {
 		t.Fatalf("Cancel unreadable: %v", err)
 	}
 	w.serve()
@@ -408,7 +408,7 @@ func TestPassOrderingClosedBeforeHarnessFailure(t *testing.T) {
 	write(t, filepath.Join(w.Repo, ".git", "spindle", "tasks", "a-bad.json"), string(dataA))
 	// Cancel z-bad on trunk and fetch, then run ONE single note() pass where
 	// both z-bad's closed_on_main and a-bad's session_lost arrive together.
-	if err := w.open().Cancel(context.Background(), "z-bad"); err != nil {
+	if _, err := w.open().Cancel(context.Background(), "z-bad"); err != nil {
 		t.Fatal(err)
 	}
 	w.git("fetch", "-q")
@@ -673,7 +673,7 @@ func TestForUserBeforeAttemptJSONAndCancelClosedRefusal(t *testing.T) {
 	// Before attempt.json exists:
 	inWT := w.openIn(w.worktree("a"))
 	var refusal *lifecycle.Refusal
-	if err := inWT.Cancel(context.Background(), "a"); !errors.As(err, &refusal) {
+	if _, err := inWT.Cancel(context.Background(), "a"); !errors.As(err, &refusal) {
 		t.Errorf("Cancel in worktree before attempt.json: got %v, want *lifecycle.Refusal", err)
 	}
 	// With damaged attempt.json:
@@ -684,10 +684,10 @@ func TestForUserBeforeAttemptJSONAndCancelClosedRefusal(t *testing.T) {
 	// Clean up worktree and cancel a cleanly, then cancel again once cleaned up.
 	w.git("worktree", "remove", "--force", w.worktree("a"))
 	w.git("branch", "-D", "spindle/a")
-	if err := w.open().Cancel(context.Background(), "a"); err != nil {
+	if _, err := w.open().Cancel(context.Background(), "a"); err != nil {
 		t.Fatal(err)
 	}
-	err := w.open().Cancel(context.Background(), "a")
+	_, err := w.open().Cancel(context.Background(), "a")
 	if !errors.As(err, &refusal) || !strings.Contains(refusal.Why, "the task is closed") {
 		t.Errorf("Cancel on cleaned-up closed task: got %v, want *lifecycle.Refusal", err)
 	}
@@ -756,7 +756,7 @@ func TestSlotPriorityAndSweepAndNoPrompt(t *testing.T) {
 			t.Fatal("z started while sweep was reserved")
 		}
 		// Close holder a without pausing in merge_ready; sweep must run before z.
-		if err := w.open().Cancel(context.Background(), "a"); err != nil {
+		if _, err := w.open().Cancel(context.Background(), "a"); err != nil {
 			t.Fatal(err)
 		}
 		w.gone("a")

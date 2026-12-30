@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/stanlrt/spindle/internal/jobs"
+	"github.com/stanlrt/spindle/internal/session/fake"
 	"github.com/stanlrt/spindle/internal/workspace"
 )
 
@@ -25,6 +26,7 @@ func TestMain(m *testing.M) {
 	if os.Getenv(asSpindleEnv) == "1" {
 		// Acting as spindle: keep the inherited descriptors, main must handle them.
 		jobOptions.Admit = nil // host admission state is shared; not under test here
+		useFakes()
 		main()
 		return
 	}
@@ -32,7 +34,14 @@ func TestMain(m *testing.M) {
 	for fd := 3; fd < 256; fd++ {
 		syscall.CloseOnExec(fd)
 	}
-	os.Exit(m.Run())
+	for name, value := range map[string]string{
+		"GIT_CONFIG_GLOBAL": os.DevNull, "GIT_CONFIG_NOSYSTEM": "1",
+		"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+		"GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
+	} {
+		os.Setenv(name, value)
+	}
+	os.Exit(fake.Main(m.Run))
 }
 
 // TestJobsHoldNoInheritedDescriptor: `flock LOCK spindle run -- CMD` must not

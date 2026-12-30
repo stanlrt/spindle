@@ -1,0 +1,245 @@
+package taskcli
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/stanlrt/spindle/internal/dispatch"
+	"github.com/stanlrt/spindle/internal/lifecycle"
+	"github.com/stanlrt/spindle/internal/trunk"
+)
+
+func (c *call) task() int {
+	usage := strings.Join([]string{addUsage, replyUsage, cancelUsage, finishUsage, blockUsage}, "\n       ")
+	if len(c.args) == 0 {
+		return c.misused(usage, "task needs a command")
+	}
+	name, args := c.args[0], c.args[1:]
+	switch name {
+	case "add":
+		return c.add(args)
+	case "reply":
+		return c.reply(args)
+	case "cancel":
+		return c.cancel(args)
+	case "finish":
+		return c.finish(args)
+	case "block":
+		return c.block(args)
+	case "-h", "--help", "help":
+		c.say("usage: %s", usage)
+		return ok
+	}
+	return c.misused(usage, fmt.Sprintf("there is no command task %s", name))
+}
+
+func (c *call) add(args []string) int {
+	flags := newFlags()
+	check := flags.Bool("check", false, "")
+	now := flags.Bool("now", false, "")
+	dirs, code, done := c.parse(addUsage, flags, args, false)
+	if done {
+		return code
+	}
+	if len(dirs) == 0 {
+		return c.misused(addUsage, "task add needs a folder")
+	}
+	r, err := c.open()
+	if err != nil {
+		return c.fail(err)
+	}
+	added, err := r.Add(c.ctx, dispatch.AddRequest{Dirs: dirs, Check: *check, Now: *now})
+	if err != nil && added.Commit == "" {
+		return c.fail(err, addUsage, statusUsage)
+	}
+	var names []string
+	for _, dir := range dirs {
+		if full, err := filepath.Abs(dir); err == nil {
+			names = append(names, filepath.Base(full))
+		}
+	}
+	ids := strings.Join(names, ", ")
+	if *check {
+		c.say("valid, and nothing was written: %s", ids)
+	} else {
+		c.say("on trunk since commit %.12s: %s", added.Commit, ids)
+	}
+	for _, id := range names {
+		for _, o := range added.Collisions[id] {
+			c.say("%s will not run beside %s: %s", id, o.ID, o.Why)
+		}
+	}
+	if err != nil { // the tasks are on trunk all the same
+		fmt.Fprintf(c.stderr, "spindle: the collisions are unknown: %v\n", err)
+		return failed
+	}
+	if !*check {
+		c.sayServe(r)
+	}
+	return ok
+}
+
+// sayServe tells the user when nothing will happen by itself.
+func (c *call) sayServe(r *dispatch.Repo) {
+	if serving, err := r.Serving(); err == nil && !serving {
+		c.say("spindle serve is not running, so nothing starts yet")
+	}
+}
+
+func (c *call) reply(args []string) int {
+	var reply lifecycle.Reply
+	flags := newFlags()
+	flags.BoolVar(&reply.Fresh, "fresh", false, "")
+	flags.BoolVar(&reply.Now, "now", false, "")
+	rest, code, done := c.parse(replyUsage, flags, args, true)
+	switch {
+	case done:
+		return code
+	case len(rest) == 0:
+		return c.misused(replyUsage, "task reply needs the id of a task")
+	case len(rest) > 2:
+		return c.misused(replyUsage, "task reply takes one text; put it in quotes")
+	case len(rest) == 2:
+		reply.Text = rest[1]
+	}
+	id := rest[0]
+	r, err := c.open()
+	if err != nil {
+		return c.fail(err)
+	}
+	res, err := r.Reply(c.ctx, id, reply)
+	if err = c.warned(err); err != nil {
+		return c.failTask(r, id, err)
+	}
+	switch rec := res.Record; {
+	case rec.State == lifecycle.MergeReady:
+		c.say("%s is published again as it is", id)
+	case rec.Launched:
+		c.say("%s goes on, and its agent gets the text when it finishes or asks; --now would stop it and tell it at once", id)
+	case strings.TrimSpace(reply.Text) == "":
+		c.say("%s goes on", id)
+	default:
+		c.say("%s goes on, and its agent gets the text first", id)
+	}
+	if res.SetAside != "" {
+		c.say("its old record is kept in %s; delete the file when you do not need it", res.SetAside)
+	}
+	c.sayServe(r)
+	return ok
+}
+
+func (c *call) cancel(args []string) int {
+	rest, code, done := c.parse(cancelUsage, newFlags(), args, false)
+	if done {
+		return code
+	}
+	if len(rest) != 1 {
+		return c.misused(cancelUsage, "task cancel needs the id of one task")
+	}
+	id := rest[0]
+	r, err := c.open()
+	if err != nil {
+		return c.fail(err)
+	}
+	outcome, err := r.Cancel(c.ctx, id)
+	if err := c.warned(err); err != nil {
+		return c.failTask(r, id, err)
+	}
+	switch outcome {
+	case dispatch.AlreadyDoneOnTrunk:
+		c.say("%s is already done on trunk; spindle serve cleans up what is left of it", id)
+		c.sayServe(r)
+	case dispatch.CleanupQueued:
+		c.say("%s is already closed; spindle serve tries the cleanup again, but keeps work that is not on trunk", id)
+		c.sayServe(r)
+	case dispatch.RecordDropped:
+		c.say("%s is already closed; its late reply was dropped and its record was removed", id)
+	case dispatch.CancelledOnTrunk:
+		c.say("%s is cancelled; spindle serve removes what is left of it, but keeps work that is not on trunk", id)
+		c.sayServe(r)
+	}
+	return ok
+}
+
+// failTask is fail for a command about a task that may not exist.
+func (c *call) failTask(r *dispatch.Repo, id string, err error) int {
+	var no *lifecycle.Refusal
+	missing := errors.Is(err, trunk.ErrNotOpen) || errors.As(err, &no) && no.Task == id && no.State == lifecycle.Planned
+	if errors.Is(err, lifecycle.ErrNoID) {
+		return c.refuse(err.Error(), statusUsage)
+	}
+	if missing {
+		if b, boardErr := r.Board(c.ctx); boardErr == nil && !b.Knows(id) {
+			if _, _, closed := b.Closing(id); closed {
+				return c.refuse(unknown(b, id), statusUsage)
+			}
+			return c.refuse(unknown(b, id), statusUsage, addUsage)
+		}
+	}
+	return c.fail(err, statusUsage)
+}
+
+// unknown says why a task is not open.
+func unknown(b dispatch.Board, id string) string {
+	if closing, problem, closed := b.Closing(id); closed {
+		if problem != nil {
+			return problem.Error()
+		}
+		return fmt.Sprintf("%s was closed as %s on %s", id, closing.Outcome, closing.Date.Format("2006-01-02"))
+	}
+	return fmt.Sprintf("there is no task %q on trunk, as far as this repository has fetched it", id)
+}
+
+func (c *call) finish(args []string) int {
+	flags := newFlags()
+	report := flags.String("report", "", "")
+	rest, code, done := c.parse(finishUsage, flags, args, false)
+	switch {
+	case done:
+		return code
+	case len(rest) > 0:
+		return c.misused(finishUsage, "task finish takes only the report")
+	case *report == "":
+		return c.misused(finishUsage, "task finish needs a report")
+	}
+	r, err := c.open()
+	if err == nil {
+		err = r.Finish(c.ctx, os.Getenv, *report)
+	}
+	if err != nil {
+		return c.failBuilder(err)
+	}
+	c.say("noted; end your turn now. spindle serve checks the work again and opens the pull request")
+	return ok
+}
+
+func (c *call) block(args []string) int {
+	rest, code, done := c.parse(blockUsage, newFlags(), args, true)
+	switch {
+	case done:
+		return code
+	case len(rest) == 0:
+		return c.misused(blockUsage, "task block needs a reason or a question")
+	case len(rest) > 1:
+		return c.misused(blockUsage, "task block takes one text; put it in quotes")
+	}
+	r, err := c.open()
+	if err == nil {
+		err = r.Block(c.ctx, os.Getenv, rest[0])
+	}
+	if err != nil {
+		return c.failBuilder(err)
+	}
+	c.say("noted; end your turn now. A person reads this and answers")
+	return ok
+}
+
+func (c *call) failBuilder(err error) int {
+	if errors.Is(err, dispatch.ErrNoTask) {
+		return c.refuse(err.Error()+", and only the session that builds a task may finish or block it", statusUsage, addUsage, replyUsage, cancelUsage)
+	}
+	return c.fail(err, finishUsage, blockUsage)
+}

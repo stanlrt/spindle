@@ -220,8 +220,8 @@ func TestACorrectionThatComesTooLate(t *testing.T) {
 	if wait := r.Waiting(f); err != nil || wait.For != lifecycle.ForPerson || !strings.Contains(wait.Text, correction) {
 		t.Errorf("waits for %+v, %v", wait, err)
 	}
-	if err := w.open().Cancel(context.Background(), "a"); err != nil {
-		t.Fatal(err)
+	if out, err := w.open().Cancel(context.Background(), "a"); err != nil || out != RecordDropped {
+		t.Fatalf("cancel late correction = %v, %v", out, err)
 	}
 	w.gone("a")
 	if n := len(w.runs("a")); n != 1 {

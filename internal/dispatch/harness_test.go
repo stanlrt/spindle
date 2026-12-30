@@ -83,7 +83,7 @@ func TestCancellingTheBadTasksEndsTheStop(t *testing.T) {
 	w.until("the harness stops", func() bool { return w.harness().Stopped() })
 	w.add(plan{id: "late"})
 	for _, id := range []string{"bad-1", "bad-2"} {
-		if err := w.open().Cancel(context.Background(), id); err != nil {
+		if _, err := w.open().Cancel(context.Background(), id); err != nil {
 			t.Fatal(err)
 		}
 		w.gone(id)

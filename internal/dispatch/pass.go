@@ -83,7 +83,9 @@ func (s *server) readTrunk(ctx context.Context) error {
 		s.merges = map[string]trunk.Merge{}
 	}
 	s.view = v
-	s.fault(controlFile, s.view.controlErr)
+	if s.ctx != nil {
+		s.fault(controlFile, s.view.controlErr)
+	}
 	return nil
 }
 

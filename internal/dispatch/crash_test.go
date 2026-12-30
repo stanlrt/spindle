@@ -407,7 +407,7 @@ func TestATaskIsClosedDuringAStart(t *testing.T) {
 	p := w.spawn("")
 	w.until("the session is there", func() bool { return len(w.runs("a")) == 1 })
 	p.kill()
-	if err := w.open().Cancel(context.Background(), "a"); err != nil {
+	if _, err := w.open().Cancel(context.Background(), "a"); err != nil {
 		t.Fatal(err)
 	}
 	w.spawn("")

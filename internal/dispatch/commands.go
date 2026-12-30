@@ -73,17 +73,39 @@ func (r *Repo) Reply(ctx context.Context, id string, reply lifecycle.Reply) (lif
 	if err := r.forUser(ctx, lifecycle.CommandReply); err != nil {
 		return lifecycle.Result{}, err
 	}
+	if !r.hasStoreData() {
+		if _, err := r.openTrunk(ctx); err != nil {
+			return lifecycle.Result{}, err
+		}
+	}
 	return r.store.Apply(id, reply)
 }
 
 var errAlreadyClosed = errors.New("already closed on trunk")
 
+// CancelOutcome says what `task cancel` did.
+type CancelOutcome int
+
+const (
+	// CancelledOnTrunk means an open task was closed as cancelled on trunk
+	// (or was already closed as cancelled on trunk before Serve saw it).
+	CancelledOnTrunk CancelOutcome = iota
+	// AlreadyDoneOnTrunk means the task was already closed as done on trunk
+	// before Serve saw it.
+	AlreadyDoneOnTrunk
+	// CleanupQueued means a closed task's cleanup was queued again for Serve.
+	CleanupQueued
+	// RecordDropped means a closed task had only late undelivered messages
+	// left, and its record was removed with nothing left for Serve to do.
+	RecordDropped
+)
+
 // Cancel is `task cancel`. An open task gets a closing line on trunk, which
 // Serve follows. For a closed one it repeats the cleanup, or drops a correction
 // that came too late.
-func (r *Repo) Cancel(ctx context.Context, id string) error {
+func (r *Repo) Cancel(ctx context.Context, id string) (CancelOutcome, error) {
 	if err := r.forUser(ctx, lifecycle.CommandCancel); err != nil {
-		return err
+		return 0, err
 	}
 	rec, err := r.store.Record(id)
 	wasUnreadable := false
@@ -93,16 +115,20 @@ func (r *Repo) Cancel(ctx context.Context, id string) error {
 		rec, err = lifecycle.Record{Task: id, State: lifecycle.Planned}, nil
 	}
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if rec.State.Final() {
-		_, err := r.store.Apply(id, lifecycle.Cancel{})
-		return err
+		res, err := r.store.Apply(id, lifecycle.Cancel{})
+		if res.Remove {
+			return RecordDropped, err
+		}
+		return CleanupQueued, err
 	}
 	t, err := r.openTrunk(ctx)
 	if err != nil {
-		return err
+		return 0, err
 	}
+	var alreadyOutcome task.Outcome
 	_, err = t.Commit(ctx, func(s trunk.State) (trunk.Change, error) {
 		if err := lifecycle.Check(rec, lifecycle.Request{Command: lifecycle.CommandCancel}, lifecycle.Situation{NeededBy: neededBy(s, id)}); err != nil {
 			return trunk.Change{}, err
@@ -111,6 +137,7 @@ func (r *Repo) Cancel(ctx context.Context, id string) error {
 		if errors.Is(err, trunk.ErrNotOpen) {
 			if outcome := closedOutcome(s, id); outcome != "" {
 				if rec.Running() || wasUnreadable {
+					alreadyOutcome = outcome
 					return trunk.Change{}, errAlreadyClosed
 				}
 				final := lifecycle.Done
@@ -128,9 +155,12 @@ func (r *Repo) Cancel(ctx context.Context, id string) error {
 		return c, err
 	})
 	if errors.Is(err, errAlreadyClosed) {
-		return nil // trunk has a closing line, and Serve has not seen it yet
+		if alreadyOutcome == task.Done {
+			return AlreadyDoneOnTrunk, nil
+		}
+		return CancelledOnTrunk, nil
 	}
-	return err
+	return CancelledOnTrunk, err
 }
 
 func closedOutcome(s trunk.State, id string) task.Outcome {
@@ -193,7 +223,7 @@ func (r *Repo) Add(ctx context.Context, q AddRequest) (Added, error) {
 	}
 	drafts, err := readDrafts(q.Dirs)
 	if err != nil {
-		return Added{}, err
+		return Added{}, &DraftError{err}
 	}
 	t, err := r.openTrunk(ctx)
 	if err != nil {

@@ -41,6 +41,9 @@ type Options struct {
 	MaxTasks int
 	// Log takes what goes wrong while Serve goes on.
 	Log func(string)
+	// Ready is called by Serve and Once once startup checks pass and serve.lock
+	// is held, right before the first pass.
+	Ready func()
 
 	// probe is called before and after each outside call of an effect. The crash
 	// test ends the process there.
@@ -229,8 +232,8 @@ func (r *Repo) newServer(ctx context.Context) (s *server, done func(), err error
 	if err = s.readTrunk(ctx); err != nil {
 		return nil, nil, err
 	}
-	if err = s.view.controlErr; err != nil {
-		return nil, nil, err
+	if s.view.controlErr != nil {
+		return nil, nil, &ControlError{s.view.controlErr}
 	}
 	var cancel context.CancelFunc
 	s.ctx, cancel = context.WithCancel(ctx)
@@ -250,6 +253,9 @@ func (r *Repo) Serve(ctx context.Context) error {
 		return err
 	}
 	defer done()
+	if r.Ready != nil {
+		r.Ready()
+	}
 	tick := time.NewTicker(r.Limits.Pass)
 	defer tick.Stop()
 	for ctx.Err() == nil {
@@ -287,6 +293,9 @@ func (r *Repo) Once(ctx context.Context) error {
 		return err
 	}
 	defer done()
+	if once.Ready != nil {
+		once.Ready()
+	}
 	if s.ctx.Err() == nil {
 		s.pass()
 	}

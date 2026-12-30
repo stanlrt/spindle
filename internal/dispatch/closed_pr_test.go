@@ -274,7 +274,7 @@ func TestRetryPublishAfterNoAnswerFetchesTrunkFirst(t *testing.T) {
 	}
 	// Cancel the task on trunk remotely while the server is still down, then
 	// bring the server back and advance past Retry so Publish retries directly.
-	if err := w.open().Cancel(context.Background(), "a"); err != nil {
+	if _, err := w.open().Cancel(context.Background(), "a"); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.Server.SetDown(false); err != nil {
