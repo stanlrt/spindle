@@ -26,7 +26,18 @@ var versionPattern = regexp.MustCompile(`(\d+)\.(\d+)\.(\d+)`)
 // Note: `codex sandbox ... -- true` assumes a POSIX `true` executable (Unix
 // hosts, matching the trial environment).
 func (h *harness) Preflight(ctx context.Context, dir string) error {
+	return h.PreflightPermission(ctx, dir, defaultSandbox)
+}
+
+// PreflightPermission implements session.PermissionPreflighter. It checks the
+// Codex CLI version and runs the sandbox probe for the configured permission
+// mode (skipping the bwrap probe under danger-full-access).
+func (h *harness) PreflightPermission(ctx context.Context, dir, permission string) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	mode, err := sandboxMode(permission)
+	if err != nil {
 		return err
 	}
 	if err := h.checkVersion(ctx, nil); err != nil {
@@ -35,7 +46,10 @@ func (h *harness) Preflight(ctx context.Context, dir string) error {
 	if err := checkDir(dir); err != nil {
 		return err
 	}
-	return h.sandboxCheck(ctx, dir, defaultSandbox, nil)
+	if mode == "danger-full-access" {
+		return nil
+	}
+	return h.sandboxCheck(ctx, dir, mode, nil)
 }
 
 func (h *harness) checkVersion(ctx context.Context, env map[string]string) error {

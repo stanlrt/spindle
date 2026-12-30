@@ -1484,18 +1484,28 @@ func (r *Repo) PreToolUse(ctx context.Context, getenv func(string) string, comma
 	// Check stale-session guard when inside a task worktree with attempt.json.
 	if a, aerr := r.attemptHere(); aerr == nil {
 		sid := ""
+		rootSID := ""
 		if len(payload) > 0 {
+			var raw struct {
+				SessionID          string `json:"session_id"`
+				ConversationID     string `json:"conversationId"`
+				RootConversationID string `json:"rootConversationId"`
+			}
+			if json.Unmarshal(payload, &raw) == nil {
+				rootSID = raw.RootConversationID
+			}
 			if h, herr := r.harness(a.Harness); herr == nil {
 				if in, derr := h.DecodeHook(session.HookPreToolUse, payload); derr == nil && in.SessionID != "" {
 					sid = in.SessionID
 				}
 			}
 			if sid == "" {
-				var raw struct {
-					SessionID string `json:"session_id"`
-				}
-				if json.Unmarshal(payload, &raw) == nil && raw.SessionID != "" {
+				if raw.SessionID != "" {
 					sid = raw.SessionID
+				} else if raw.ConversationID != "" {
+					sid = raw.ConversationID
+				} else if raw.RootConversationID != "" {
+					sid = raw.RootConversationID
 				}
 			}
 		}
@@ -1509,7 +1519,9 @@ func (r *Repo) PreToolUse(ctx context.Context, getenv func(string) string, comma
 			if perr != nil {
 				return "", perr
 			}
-			proven := slices.ContainsFunc(proofs, func(p lifecycle.Proof) bool { return p.Session == sid })
+			proven := slices.ContainsFunc(proofs, func(p lifecycle.Proof) bool {
+				return p.Session == sid || (rootSID != "" && p.Session == rootSID)
+			})
 			if !proven {
 				return fmt.Sprintf("refused: session %s has no hook proof for the current attempt of %s; stop working in this worktree", sid, a.Task), nil
 			}

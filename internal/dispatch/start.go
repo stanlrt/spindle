@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/stanlrt/spindle/internal/lifecycle"
+	"github.com/stanlrt/spindle/internal/session"
 	"github.com/stanlrt/spindle/internal/task"
 	"github.com/stanlrt/spindle/internal/trunk"
 )
@@ -58,6 +59,7 @@ func (s *server) askHarness(r lifecycle.Record) {
 		return // mayStart tells it
 	}
 	wantHarness := p.Harness
+	wantPermission := p.Permission
 	curHarness := r.Harness
 	if r.State == lifecycle.Reviewing {
 		curHarness = r.ReviewHarness
@@ -76,16 +78,45 @@ func (s *server) askHarness(r lifecycle.Record) {
 			return
 		}
 		wantHarness = profiles[0].Harness
+		wantPermission = reviewerPermission(profiles[0])
 	}
 	refusal := f.Harnesses[wantHarness].Refusal
+	permScoped := s.hasPermissionPreflight(wantHarness)
 	if wantHarness == curHarness && (refusal.Reason == "" || waits(refusal, f)) {
 		return
 	}
-	if why, ok := s.mayPreflight(wantHarness); ok && why == nil {
-		s.apply(r.Task, lifecycle.LaunchAccepted{Harness: wantHarness})
-	} else if ok && !waits(refusal, f) {
-		s.apply(r.Task, lifecycle.LaunchRefused{Harness: wantHarness, Reason: why.Error()})
+	activeRefusal := refusal
+	if permScoped && r.Refusal.Reason != "" {
+		activeRefusal = r.Refusal
 	}
+	if why, ok := s.mayPreflight(wantHarness, wantPermission); ok && why == nil {
+		s.apply(r.Task, lifecycle.LaunchAccepted{Harness: wantHarness})
+	} else if ok && !waits(activeRefusal, f) {
+		s.apply(r.Task, s.preflightRefusal(wantHarness, why))
+	}
+}
+
+// hasPermissionPreflight reports whether harnessName implements
+// session.PermissionPreflighter, meaning a preflight failure is specific to a
+// permission mode rather than the entire harness.
+func (s *server) hasPermissionPreflight(harnessName string) bool {
+	h, err := s.harness(harnessName)
+	if err != nil {
+		return false
+	}
+	_, ok := h.(session.PermissionPreflighter)
+	return ok
+}
+
+// preflightRefusal returns a task-scoped LaunchRefused when harnessName
+// implements session.PermissionPreflighter (so a failure under one permission
+// mode does not poison harness-wide refusals for tasks using another mode),
+// and a harness-scoped LaunchRefused otherwise.
+func (s *server) preflightRefusal(harnessName string, why error) lifecycle.LaunchRefused {
+	if s.hasPermissionPreflight(harnessName) {
+		return lifecycle.LaunchRefused{Reason: why.Error()}
+	}
+	return lifecycle.LaunchRefused{Harness: harnessName, Reason: why.Error()}
 }
 
 // waits reports whether a refusal is too young to ask again.
@@ -122,12 +153,12 @@ func (s *server) mayStart(r lifecycle.Record) (harness string, ok bool) {
 		}
 		// Preflight EVERY selected reviewer harness (for dual-vendor too).
 		for _, rp := range profiles {
-			why, known := s.mayPreflight(rp.Harness)
+			why, known := s.mayPreflight(rp.Harness, reviewerPermission(rp))
 			if !known {
 				return "", false
 			}
 			if why != nil {
-				s.apply(r.Task, lifecycle.LaunchRefused{Harness: rp.Harness, Reason: why.Error()})
+				s.apply(r.Task, s.preflightRefusal(rp.Harness, why))
 				return "", false
 			}
 		}
@@ -140,9 +171,9 @@ func (s *server) mayStart(r lifecycle.Record) (harness string, ok bool) {
 		s.apply(r.Task, lifecycle.LaunchRefused{Reason: err.Error()})
 		return "", false
 	}
-	why, known := s.mayPreflight(p.Harness)
+	why, known := s.mayPreflight(p.Harness, p.Permission)
 	if known && why != nil {
-		s.apply(r.Task, lifecycle.LaunchRefused{Harness: p.Harness, Reason: why.Error()})
+		s.apply(r.Task, s.preflightRefusal(p.Harness, why))
 	}
 	return p.Harness, known && why == nil
 }

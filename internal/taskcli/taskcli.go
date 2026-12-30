@@ -70,7 +70,7 @@ const (
 	approveUsage   = "spindle task approve <id>[/<name>]"
 	reopenUsage    = `spindle task reopen <id>/<name> "<reason>"`
 	cancelUsage    = "spindle task cancel <id>"
-	hookUsage      = "spindle hook session-start|stop|pre-tool-use|post-tool-use|user-prompt-submit"
+	hookUsage      = "spindle hook [--format auto|claude|agy|codex] session-start|stop|pre-tool-use|post-tool-use|user-prompt-submit"
 	statusUsage    = "spindle status [<id>]"
 	statusOldUsage = "spindle status [--line | --brief] [--since RFC3339] [--color=auto|always|never]"
 )

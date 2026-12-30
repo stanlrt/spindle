@@ -341,21 +341,27 @@ func (h *harness) SessionID(getenv func(string) string) string {
 }
 
 // execArgv builds the argv for `codex exec --json` or `codex exec resume --json`.
-// Resume does not accept -s or -C, so sandbox_mode and approval_policy are
-// passed via -c for both start and resume, and working directory comes from cwd.
+// Resume does not accept -s or -C, so non-bypass sandbox_mode and
+// approval_policy are passed via -c for both start and resume, and working
+// directory comes from cwd. Both start and resume enable hooks without
+// interactive per-worktree trust prompts.
 func (h *harness) execArgv(model, mode, resumeID, prompt string) []string {
 	argv := []string{h.program, "exec"}
 	if resumeID != "" {
 		argv = append(argv, "resume")
 	}
-	argv = append(argv, "--json")
+	argv = append(argv, "--json", "--trust", "--enable", "hooks", "--dangerously-bypass-hook-trust")
 	if model != "" {
 		argv = append(argv, "-m", model)
 	}
-	argv = append(argv,
-		"-c", fmt.Sprintf("sandbox_mode=%q", mode),
-		"-c", `approval_policy="never"`,
-	)
+	if mode == "danger-full-access" {
+		argv = append(argv, "--dangerously-bypass-approvals-and-sandbox")
+	} else {
+		argv = append(argv,
+			"-c", fmt.Sprintf("sandbox_mode=%q", mode),
+			"-c", `approval_policy="never"`,
+		)
+	}
 	if resumeID != "" {
 		argv = append(argv, resumeID)
 	}
@@ -600,6 +606,16 @@ func checkDir(dir string) error {
 // variables such as CODEX_HOME and API keys are preserved.
 var nestedEnv = []string{
 	"AI_AGENT",
+	"ANTIGRAVITY_AGENT",
+	"ANTIGRAVITY_AGENTAPI_EXE",
+	"ANTIGRAVITY_CONVERSATION_ID",
+	"ANTIGRAVITY_CSRF_TOKEN",
+	"ANTIGRAVITY_LS_ADDRESS",
+	"ANTIGRAVITY_LS_VERSION",
+	"ANTIGRAVITY_PROJECT_ID",
+	"ANTIGRAVITY_ROOT_CONVERSATION_ID",
+	"ANTIGRAVITY_SOURCE_METADATA",
+	"ANTIGRAVITY_TRAJECTORY_ID",
 	"CODEX_THREAD_ID",
 	"CODEX_SESSION_ID",
 	"CODEX_SANDBOX",

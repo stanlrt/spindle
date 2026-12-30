@@ -31,37 +31,81 @@ const (
 	nudgeTokensEnv       = "SPINDLE_NUDGE_TOKENS"
 )
 
-// hook runs in every session of the harness, whatever its folder. A harness
-// takes the exit code 2 as a refusal, so only the stop and pre-tool-use hooks
-// in a task worktree return it. In a task worktree, session-start returns 3 so
-// hooks/run-hook suppresses using-spindle. post-tool-use and user-prompt-submit
-// are strictly advisory and always return 0 (fail-open). Every other fault is
-// 1, which stops nobody.
+// hook runs in every session of the harness, whatever its folder. For Claude
+// Code (the default format), exit code 2 is a refusal, exit code 3 tells
+// hooks/run-hook to suppress using-spindle inside a task worktree, and
+// post-tool-use / user-prompt-submit are strictly advisory (exit 0). For
+// --format agy (also auto-detected on camelCase conversationId/hookEventName
+// payloads) and --format codex, hook always exits 0 and emits the harness's
+// expected JSON/stdout protocol.
 func (c *call) hook() int {
-	if len(c.args) == 1 && (c.args[0] == "-h" || c.args[0] == "--help") {
-		c.say("usage: %s", hookUsage)
-		return ok
+	format := "auto"
+	args := c.args
+	for len(args) > 0 {
+		if args[0] == "-h" || args[0] == "--help" {
+			c.say("usage: %s", hookUsage)
+			return ok
+		}
+		if args[0] == "--format" {
+			if len(args) < 2 {
+				fmt.Fprintf(c.stderr, "spindle: --format needs a value\nusage: %s\n", hookUsage)
+				return failed
+			}
+			format = args[1]
+			args = args[2:]
+			continue
+		}
+		if v, has := strings.CutPrefix(args[0], "--format="); has {
+			format = v
+			args = args[1:]
+			continue
+		}
+		break
 	}
-	if len(c.args) != 1 || (c.args[0] != session.HookStart &&
-		c.args[0] != session.HookStop &&
-		c.args[0] != session.HookPreToolUse &&
-		c.args[0] != hookPostToolUse &&
-		c.args[0] != hookUserPromptSubmit) {
+	switch format {
+	case "auto", "claude", "agy", "codex":
+	default:
+		fmt.Fprintf(c.stderr, "spindle: hook format %q is not known\nusage: %s\n", format, hookUsage)
+		return failed
+	}
+	if len(args) != 1 || (args[0] != session.HookStart &&
+		args[0] != session.HookStop &&
+		args[0] != session.HookPreToolUse &&
+		args[0] != hookPostToolUse &&
+		args[0] != hookUserPromptSubmit) {
 		fmt.Fprintf(c.stderr, "spindle: hook %s is not known\nusage: %s\n", strings.Join(c.args, " "), hookUsage)
 		return failed
 	}
+	event := args[0]
 	in := c.stdin
 	if in == nil {
 		in = os.Stdin
 	}
 	payload, err := io.ReadAll(in)
 	if err != nil {
-		if c.args[0] == hookPostToolUse || c.args[0] == hookUserPromptSubmit {
+		switch format {
+		case "agy":
+			if event == session.HookPreToolUse {
+				fmt.Fprintln(c.stdout, `{"decision":"allow"}`)
+			} else {
+				fmt.Fprintln(c.stdout, `{}`)
+			}
+			return ok
+		case "codex":
+			return ok
+		}
+		if event == hookPostToolUse || event == hookUserPromptSubmit {
 			return ok
 		}
 		return c.failHook(err)
 	}
-	switch c.args[0] {
+	switch resolveHookFormat(format, payload) {
+	case "agy":
+		return c.hookAgy(event, payload)
+	case "codex":
+		return c.hookCodex(event, payload)
+	}
+	switch event {
 	case hookUserPromptSubmit:
 		c.hookUserPromptSubmit(payload)
 		return ok
@@ -76,7 +120,7 @@ func (c *call) hook() int {
 	if err != nil {
 		return c.failHook(err)
 	}
-	switch c.args[0] {
+	switch event {
 	case session.HookStart:
 		text, err := r.SessionStart(c.ctx, payload)
 		if errors.Is(err, dispatch.ErrNoTask) {
@@ -115,6 +159,239 @@ func (c *call) hook() int {
 	case refusal != "":
 		fmt.Fprint(c.stderr, refusal)
 		return refused
+	}
+	return ok
+}
+
+func resolveHookFormat(explicit string, payload []byte) string {
+	if explicit != "" && explicit != "auto" {
+		return explicit
+	}
+	if looksLikeAgyHookPayload(payload) {
+		return "agy"
+	}
+	return "claude"
+}
+
+func looksLikeAgyHookPayload(payload []byte) bool {
+	var probe struct {
+		ConversationID string `json:"conversationId"`
+		HookEventName  string `json:"hookEventName"`
+	}
+	return json.Unmarshal(payload, &probe) == nil && (probe.ConversationID != "" || probe.HookEventName != "")
+}
+
+type agyInjectOutput struct {
+	InjectSteps []agyInjectStep `json:"injectSteps"`
+}
+
+type agyInjectStep struct {
+	SystemMessage agySystemMessage `json:"systemMessage"`
+}
+
+type agySystemMessage struct {
+	SystemMessage string `json:"systemMessage"`
+}
+
+type hookDecisionOutput struct {
+	Decision string `json:"decision"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+func (c *call) writeJSON(v any) {
+	if data, err := json.Marshal(v); err == nil {
+		_, _ = c.stdout.Write(append(data, '\n'))
+	}
+}
+
+// hookAgy handles Antigravity CLI hooks using strict protojson stdout and
+// always exiting 0 so normal agy sessions are never disrupted.
+func (c *call) hookAgy(event string, payload []byte) int {
+	switch event {
+	case hookPostToolUse, hookUserPromptSubmit:
+		fmt.Fprintln(c.stdout, `{}`)
+		return ok
+	case session.HookStart:
+		var meta struct {
+			HookEventName string `json:"hookEventName"`
+			InvocationNum int    `json:"invocationNum"`
+		}
+		if json.Unmarshal(payload, &meta) == nil && meta.HookEventName == "PreInvocation" && meta.InvocationNum > 0 {
+			fmt.Fprintln(c.stdout, `{}`)
+			return ok
+		}
+		r, err := c.open()
+		if err != nil {
+			if !errors.As(err, new(*exec.ExitError)) {
+				fmt.Fprintf(c.stderr, "spindle: %v\n", err)
+			}
+			fmt.Fprintln(c.stdout, `{}`)
+			return ok
+		}
+		text, err := r.SessionStart(c.ctx, payload)
+		if err != nil {
+			if !errors.Is(err, dispatch.ErrNoTask) {
+				fmt.Fprintf(c.stderr, "spindle: %v\n", err)
+			}
+			fmt.Fprintln(c.stdout, `{}`)
+			return ok
+		}
+		if text == "" {
+			fmt.Fprintln(c.stdout, `{}`)
+			return ok
+		}
+		c.writeJSON(agyInjectOutput{
+			InjectSteps: []agyInjectStep{
+				{SystemMessage: agySystemMessage{SystemMessage: text}},
+			},
+		})
+		return ok
+	case session.HookPreToolUse:
+		r, err := c.open()
+		if err != nil {
+			if !errors.As(err, new(*exec.ExitError)) {
+				fmt.Fprintf(c.stderr, "spindle: %v\n", err)
+			}
+			fmt.Fprintln(c.stdout, `{"decision":"allow"}`)
+			return ok
+		}
+		cmd := extractHookCommand(payload)
+		refusal, err := r.PreToolUse(c.ctx, os.Getenv, cmd, payload)
+		switch {
+		case errors.Is(err, dispatch.ErrNoTask):
+			fmt.Fprintln(c.stdout, `{"decision":"allow"}`)
+			return ok
+		case err != nil:
+			fmt.Fprintf(c.stderr, "spindle: %v\n", err)
+			fmt.Fprintln(c.stdout, `{"decision":"allow"}`)
+			return ok
+		case refusal != "":
+			c.writeJSON(hookDecisionOutput{Decision: "deny", Reason: refusal})
+			return ok
+		}
+		if r.InTask() && agyNeedsWaitCap(payload) {
+			fmt.Fprintln(c.stdout, `{"decision":"allow","overwrite":{"WaitMsBeforeAsync":5000}}`)
+			return ok
+		}
+		fmt.Fprintln(c.stdout, `{"decision":"allow"}`)
+		return ok
+	case session.HookStop:
+		r, err := c.open()
+		if err != nil {
+			if !errors.As(err, new(*exec.ExitError)) {
+				fmt.Fprintf(c.stderr, "spindle: %v\n", err)
+			}
+			fmt.Fprintln(c.stdout, `{}`)
+			return ok
+		}
+		refusal, err := r.Stop(c.ctx, payload)
+		switch {
+		case errors.Is(err, dispatch.ErrNoTask):
+			fmt.Fprintln(c.stdout, `{}`)
+			return ok
+		case err != nil:
+			fmt.Fprintf(c.stderr, "spindle: %v\n", err)
+			fmt.Fprintln(c.stdout, `{}`)
+			return ok
+		case refusal != "":
+			c.writeJSON(hookDecisionOutput{Decision: "continue", Reason: refusal})
+			return ok
+		}
+		fmt.Fprintln(c.stdout, `{}`)
+		return ok
+	}
+	fmt.Fprintln(c.stdout, `{}`)
+	return ok
+}
+
+// agyNeedsWaitCap enforces the 5-second non-blocking rule for agy run_command
+// calls inside task worktrees when WaitMsBeforeAsync is missing, non-numeric,
+// <= 0, or > 5000 (handling both JSON numbers and numeric strings).
+func agyNeedsWaitCap(payload []byte) bool {
+	var doc struct {
+		ToolCall struct {
+			Name string `json:"name"`
+			Args struct {
+				WaitMsBeforeAsync json.RawMessage `json:"WaitMsBeforeAsync"`
+			} `json:"args"`
+		} `json:"toolCall"`
+	}
+	if err := json.Unmarshal(payload, &doc); err != nil {
+		return false
+	}
+	if doc.ToolCall.Name != "run_command" {
+		return false
+	}
+	raw := bytes.TrimSpace(doc.ToolCall.Args.WaitMsBeforeAsync)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return true
+	}
+	var v float64
+	if err := json.Unmarshal(raw, &v); err != nil {
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return true
+		}
+		parsed, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+		if err != nil {
+			return true
+		}
+		v = parsed
+	}
+	return v <= 0 || v > 5000
+}
+
+// hookCodex handles Codex CLI hooks, always exiting 0 and emitting plain stdout
+// for SessionStart context and {"decision":"block","reason":...} for Stop and
+// PreToolUse refusals.
+func (c *call) hookCodex(event string, payload []byte) int {
+	switch event {
+	case hookPostToolUse, hookUserPromptSubmit:
+		return ok
+	}
+	r, err := c.open()
+	if err != nil {
+		if !errors.As(err, new(*exec.ExitError)) {
+			fmt.Fprintf(c.stderr, "spindle: %v\n", err)
+		}
+		return ok
+	}
+	switch event {
+	case session.HookStart:
+		text, err := r.SessionStart(c.ctx, payload)
+		if err != nil {
+			if !errors.Is(err, dispatch.ErrNoTask) {
+				fmt.Fprintf(c.stderr, "spindle: %v\n", err)
+			}
+			return ok
+		}
+		fmt.Fprint(c.stdout, text)
+		return ok
+	case session.HookPreToolUse:
+		cmd := extractHookCommand(payload)
+		refusal, err := r.PreToolUse(c.ctx, os.Getenv, cmd, payload)
+		if err != nil {
+			if !errors.Is(err, dispatch.ErrNoTask) {
+				fmt.Fprintf(c.stderr, "spindle: %v\n", err)
+			}
+			return ok
+		}
+		if refusal != "" {
+			c.writeJSON(hookDecisionOutput{Decision: "block", Reason: refusal})
+		}
+		return ok
+	case session.HookStop:
+		refusal, err := r.Stop(c.ctx, payload)
+		if err != nil {
+			if !errors.Is(err, dispatch.ErrNoTask) {
+				fmt.Fprintf(c.stderr, "spindle: %v\n", err)
+			}
+			return ok
+		}
+		if refusal != "" {
+			c.writeJSON(hookDecisionOutput{Decision: "block", Reason: refusal})
+		}
+		return ok
 	}
 	return ok
 }
@@ -503,20 +780,29 @@ func resolvePathForRepo(repoRoot, p string) string {
 	return p
 }
 
-// extractHookCommand pulls tool_input.command or top-level command from a
-// PreToolUse JSON payload when present.
+// extractHookCommand pulls tool_input.command (Claude/Codex),
+// toolCall.args.CommandLine (Agy), or top-level command from a PreToolUse JSON
+// payload when present.
 func extractHookCommand(payload []byte) string {
 	var doc struct {
 		Command   string `json:"command"`
 		ToolInput struct {
 			Command string `json:"command"`
 		} `json:"tool_input"`
+		ToolCall struct {
+			Args struct {
+				CommandLine string `json:"CommandLine"`
+			} `json:"args"`
+		} `json:"toolCall"`
 	}
 	if err := json.Unmarshal(payload, &doc); err != nil {
 		return ""
 	}
 	if doc.ToolInput.Command != "" {
 		return doc.ToolInput.Command
+	}
+	if doc.ToolCall.Args.CommandLine != "" {
+		return doc.ToolCall.Args.CommandLine
 	}
 	return doc.Command
 }

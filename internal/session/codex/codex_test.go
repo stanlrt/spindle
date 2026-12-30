@@ -50,8 +50,27 @@ func TestMain(m *testing.M) {
 		os.Exit(code)
 	}
 	os.Exit(sessiontest.Main(m.Run, func() session.Harness {
-		return testHarness(os.Getenv(testProgramEnv))
+		if p := os.Getenv(testProgramEnv); p != "" {
+			return testHarness(p)
+		}
+		return liveTestHarness()
 	}))
+}
+
+func testSupervisorCmd(jDir, id string) (*exec.Cmd, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.Command(exe, "-test.run=^$", "--", jDir, id)
+	cmd.Env = append(os.Environ(), testSuperviseEnv+"=1")
+	return cmd, nil
+}
+
+func liveTestHarness() *harness {
+	h := newHarness("codex")
+	h.supervisor = testSupervisorCmd
+	return h
 }
 
 func testHarness(program string) *harness {
@@ -60,15 +79,7 @@ func testHarness(program string) *harness {
 	h.startTimeout = 10 * time.Second
 	h.stopTimeout = 10 * time.Second
 	h.poll = 15 * time.Millisecond
-	h.supervisor = func(jDir, id string) (*exec.Cmd, error) {
-		exe, err := os.Executable()
-		if err != nil {
-			return nil, err
-		}
-		cmd := exec.Command(exe, "-test.run=^$", "--", jDir, id)
-		cmd.Env = append(os.Environ(), testSuperviseEnv+"=1")
-		return cmd, nil
-	}
+	h.supervisor = testSupervisorCmd
 	return h
 }
 
@@ -138,10 +149,11 @@ func (s *scene) stateDir(t *testing.T) string {
 }
 
 const (
-	sampleThreadID     = "01a2bc91-e250-7512-9e9c-dc1a1c9deab7"
-	codexStartPayload  = `{"session_id":"` + sampleThreadID + `","transcript_path":"/tmp/rollout.jsonl","cwd":"/w","hook_event_name":"SessionStart","source":"startup"}`
-	codexResumePayload = `{"session_id":"` + sampleThreadID + `","transcript_path":"/tmp/rollout.jsonl","cwd":"/w","hook_event_name":"SessionStart","source":"resume"}`
-	codexStopPayload   = `{"session_id":"` + sampleThreadID + `","turn_id":"turn_1","transcript_path":"/tmp/rollout.jsonl","cwd":"/w","hook_event_name":"Stop","model":"gpt-6-luna","permission_mode":"bypassPermissions","stop_hook_active":false,"last_assistant_message":"done"}`
+	sampleThreadID         = "01a2bc91-e250-7512-9e9c-dc1a1c9deab7"
+	codexStartPayload      = `{"session_id":"` + sampleThreadID + `","transcript_path":"/tmp/rollout.jsonl","cwd":"/w","hook_event_name":"SessionStart","source":"startup"}`
+	codexResumePayload     = `{"session_id":"` + sampleThreadID + `","transcript_path":"/tmp/rollout.jsonl","cwd":"/w","hook_event_name":"SessionStart","source":"resume"}`
+	codexStopPayload       = `{"session_id":"` + sampleThreadID + `","turn_id":"turn_1","transcript_path":"/tmp/rollout.jsonl","cwd":"/w","hook_event_name":"Stop","model":"gpt-6-luna","permission_mode":"bypassPermissions","stop_hook_active":false,"last_assistant_message":"done"}`
+	codexPreToolUsePayload = `{"session_id":"` + sampleThreadID + `","cwd":"/w","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo hi"}}`
 )
 
 func TestContract(t *testing.T) {
@@ -628,7 +640,7 @@ func TestLaunchArgsEnvAndValidation(t *testing.T) {
 	if !slices.Equal(st.Calls[0], wantSandbox) {
 		t.Errorf("sandbox call = %v, want %v", st.Calls[0], wantSandbox)
 	}
-	wantExec := []string{"exec", "--json", "-m", "gpt-6-luna", "-c", `sandbox_mode="read-only"`, "-c", `approval_policy="never"`, opening + "env " + envFile}
+	wantExec := []string{"exec", "--json", "--trust", "--enable", "hooks", "--dangerously-bypass-hook-trust", "-m", "gpt-6-luna", "-c", `sandbox_mode="read-only"`, "-c", `approval_policy="never"`, opening + "env " + envFile}
 	if !slices.Equal(st.Calls[1], wantExec) {
 		t.Errorf("exec call = %v, want %v", st.Calls[1], wantExec)
 	}
@@ -672,7 +684,7 @@ func TestLaunchArgsEnvAndValidation(t *testing.T) {
 		t.Fatalf("readStandInState: %v", err)
 	}
 	lastCall := st.Calls[len(st.Calls)-1]
-	wantResume := []string{"exec", "resume", "--json", "-m", "gpt-6-luna", "-c", `sandbox_mode="read-only"`, "-c", `approval_policy="never"`, r.ID, opening + "env " + envFile2}
+	wantResume := []string{"exec", "resume", "--json", "--trust", "--enable", "hooks", "--dangerously-bypass-hook-trust", "-m", "gpt-6-luna", "-c", `sandbox_mode="read-only"`, "-c", `approval_policy="never"`, r.ID, opening + "env " + envFile2}
 	if !slices.Equal(lastCall, wantResume) {
 		t.Errorf("resume call = %v, want %v", lastCall, wantResume)
 	}
@@ -704,8 +716,17 @@ func TestDangerFullAccessSkipsBwrapSandboxCheck(t *testing.T) {
 	ctx := context.Background()
 	s := newScene(t)
 
+	// PreflightPermission skips bwrap under danger-full-access, while still
+	// failing under workspace-write in brokenDir.
+	if err := s.harness.PreflightPermission(ctx, s.brokenDir, "danger-full-access"); err != nil {
+		t.Fatalf("PreflightPermission(danger-full-access) in brokenDir: %v", err)
+	}
+	if err := s.harness.PreflightPermission(ctx, s.brokenDir, "workspace-write"); err == nil {
+		t.Fatal("PreflightPermission(workspace-write) in brokenDir succeeded, want error")
+	}
+
 	// brokenDir fails `codex sandbox`, but explicit danger-full-access opts out
-	// of bwrap and checks only binary/version.
+	// of bwrap and checks only binary/version, passing --dangerously-bypass-approvals-and-sandbox.
 	r, err := s.harness.Start(ctx, session.Launch{
 		Dir:        s.brokenDir,
 		Permission: "danger-full-access",
@@ -716,6 +737,25 @@ func TestDangerFullAccessSkipsBwrapSandboxCheck(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = s.harness.Stop(ctx, r) })
 	waitForState(t, s.harness, r, session.Ended)
+
+	r2, err := s.harness.Send(ctx, r, "answer")
+	if err != nil {
+		t.Fatalf("Send with danger-full-access in brokenDir: %v", err)
+	}
+	waitForState(t, s.harness, r2, session.Ended)
+
+	st, err := readStandInState(s.stateFile)
+	if err != nil {
+		t.Fatalf("readStandInState: %v", err)
+	}
+	wantStart := []string{"exec", "--json", "--trust", "--enable", "hooks", "--dangerously-bypass-hook-trust", "--dangerously-bypass-approvals-and-sandbox", opening + "answer"}
+	wantResume := []string{"exec", "resume", "--json", "--trust", "--enable", "hooks", "--dangerously-bypass-hook-trust", "--dangerously-bypass-approvals-and-sandbox", r.ID, opening + "answer"}
+	if !slices.ContainsFunc(st.Calls, func(c []string) bool { return slices.Equal(c, wantStart) }) {
+		t.Errorf("calls %v missing danger-full-access start %v", st.Calls, wantStart)
+	}
+	if !slices.ContainsFunc(st.Calls, func(c []string) bool { return slices.Equal(c, wantResume) }) {
+		t.Errorf("calls %v missing danger-full-access resume %v", st.Calls, wantResume)
+	}
 }
 
 func TestStateOutsideWorktreePermissionsAndGitClean(t *testing.T) {

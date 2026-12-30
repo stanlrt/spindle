@@ -119,8 +119,11 @@ func gateFilesForPolicy(v *view) []string {
 	out := []string{
 		"docs/spindle/parity.toml",
 		".github/workflows/**",
+		".agents/hooks.json",
 		".claude/settings.json",
 		".claude/settings.local.json",
+		".codex/hooks.json",
+		".codex/config.toml",
 		"hooks/**",
 		".spindle/hooks/**",
 	}
@@ -609,7 +612,7 @@ func (j *job) runReviewerShard(
 		Dir:        dir,
 		Prompt:     prompt,
 		Model:      rp.Model,
-		Permission: reviewerPermission(),
+		Permission: reviewerPermission(rp),
 		Env:        map[string]string{"SPINDLE_ROLE": roleReviewer},
 	}
 
@@ -720,10 +723,28 @@ func (j *job) runReviewerShard(
 	return rev, err
 }
 
-// reviewerPermission forces read-only / non-asking permission mode for end
-// reviewers regardless of the builder profile's write permission mode.
-func reviewerPermission() string {
-	return "plan"
+// reviewerPermission picks the non-asking permission mode for an end-reviewer
+// session running inside a disposable detached worktree. Codex and agy use
+// their profile's configured permission mode (defaulting to workspace-write /
+// dangerously-skip-permissions) because the reviewer must write its report file
+// and run `spindle task finish` inside the isolated review worktree, and some
+// hosts cannot run sandboxes that require unprivileged namespaces. Other
+// harnesses (such as Claude Code) use read-only "plan" mode.
+func reviewerPermission(rp Profile) string {
+	switch rp.Harness {
+	case "codex":
+		if rp.Permission != "" {
+			return rp.Permission
+		}
+		return "workspace-write"
+	case "agy":
+		if rp.Permission != "" {
+			return rp.Permission
+		}
+		return "dangerously-skip-permissions"
+	default:
+		return "plan"
+	}
 }
 
 // sweepReviewWorktrees stops any lingering reviewer sessions and removes
@@ -801,7 +822,7 @@ func buildReviewerPrompt(
 	b.WriteString("\n## Diff\n```diff\n")
 	b.WriteString(diffText)
 	b.WriteString("\n```\n")
-	fmt.Fprintf(&b, "\nWrite your TOML report to %s (with verdict, coverage = \"full\", reviewed_files, not_checked, [[answers]], and any [[findings]]) and run:\n  spindle task finish --report %s\n", reviewReportFile, reviewReportFile)
+	fmt.Fprintf(&b, "\nWrite your TOML report to %s using this exact schema:\n```toml\nverdict = \"pass\" # \"pass\" or \"fail\"\ncoverage = \"full\" # \"full\" or \"partial\"\nreviewed_files = [\"<every file in scope>\"]\nnot_checked = \"None\" # string: what you could not judge, or \"None\"\n\n# One [[answers]] entry for every question listed above:\n[[answers]]\nquestion = \"<question name>\"\nanswer = \"yes\" # \"yes\", \"no\", or \"unsure\"\nevidence = \"<concise evidence from the code/diff>\"\n\n# Include [[findings]] entries only when verdict = \"fail\" (required when any answer fails):\n# [[findings]]\n# rule = \"<rule name>\"\n# place = \"<file:line or path>\"\n# reason = \"<what is wrong>\"\n# questions = [\"<optional question name>\"]\n```\nThen run:\n  spindle task finish --report %s\n", reviewReportFile, reviewReportFile)
 	return b.String()
 }
 

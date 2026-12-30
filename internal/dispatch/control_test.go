@@ -90,6 +90,46 @@ vendor = "vendor-b"
 	if p := pr5.Profiles["big"]; p.EffectiveVendor() != "vendor-a" || p.Reviewer != "other" || p.Merge != mergepolicy.ByType || p.ResolveConflicts || p.NudgeTokens != nudge.DefaultNudgeTokens {
 		t.Errorf("pr5 profile big = %+v", p)
 	}
+	if p := pr5.Profiles["other"]; p.Permission != "workspace-write" {
+		t.Errorf("codex default permission = %q, want workspace-write", p.Permission)
+	}
+	// Harness-specific permission defaults and explicit overrides.
+	permCfg, err := parseControl([]byte(`
+[profiles.big]
+harness = "claude-code"
+
+[profiles.c]
+harness = "codex"
+
+[profiles.c-danger]
+harness = "codex"
+permission = "danger-full-access"
+
+[profiles.a]
+harness = "agy"
+
+[profiles.a-mode]
+harness = "agy"
+permission = "accept-edits"
+`))
+	if err != nil {
+		t.Fatalf("harness permission defaults failed: %v", err)
+	}
+	if got := permCfg.Profiles["big"].Permission; got != "auto" {
+		t.Errorf("claude-code default permission = %q, want auto", got)
+	}
+	if got := permCfg.Profiles["c"].Permission; got != "workspace-write" {
+		t.Errorf("codex default permission = %q, want workspace-write", got)
+	}
+	if got := permCfg.Profiles["c-danger"].Permission; got != "danger-full-access" {
+		t.Errorf("codex explicit permission = %q, want danger-full-access", got)
+	}
+	if got := permCfg.Profiles["a"].Permission; got != "dangerously-skip-permissions" {
+		t.Errorf("agy default permission = %q, want dangerously-skip-permissions", got)
+	}
+	if got := permCfg.Profiles["a-mode"].Permission; got != "accept-edits" {
+		t.Errorf("agy explicit permission = %q, want accept-edits", got)
+	}
 	// PR 10: per-profile nudge_tokens defaults and overrides.
 	nudgeCfg, err := parseControl([]byte(`
 [profiles.big]

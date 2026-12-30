@@ -18,11 +18,12 @@
 #            version and checked.
 # Every cell may also have note, source, version and checked.
 #
-# No test of this repository runs a real harness CLI yet, so every cell is
-# unknown. Vendor documentation was read on 2026-12-27 and carries no harness
-# version (agy pages describe a later release than 1.5.31, and Copilot CLI was
-# only read about, not installed). "Documented" means a vendor document or
-# source file states it and nobody tried it. "Seen" means a manual trial
+# Live tests (`TestLiveContract` in internal/session/agy and
+# internal/session/codex) prove core session lifecycle features on the real
+# CLIs; remaining cells stay unknown until covered by a live test. Vendor
+# documentation was read on 2026-12-27 and carries no harness version (Copilot
+# CLI was only read about, not installed). "Documented" means a vendor document
+# or source file states it and nobody tried it. "Seen" means a manual trial
 # without an automated live test (claude -p, claude --bg, or codex exec), which
 # records its own source, version and checked date on the cell.
 
@@ -155,16 +156,16 @@ copilot = { status = "unknown", note = "No adapter. Documented: disableAllHooks 
 id = "unattended-start"
 does = "spindle serve starts a session in a task's worktree without a person."
 claude-code = { status = "unknown", note = "Seen: claude --bg --name starts a session without a person.", source = "trial, claude --bg; https://code.claude.com/docs/en/agent-view", version = "2.1.358", checked = 2026-12-29 }
-codex = { status = "unknown", note = "Seen: codex exec --json starts and emits its events, though no sandboxed command ran on the trial machine, and thread.started arrives before the session can be resumed.", source = "trial, codex exec; https://learn.chatgpt.com/docs/non-interactive-mode.md", version = "0.177.4", checked = 2026-12-29 }
-agy = { status = "unknown", note = "Documented: agy -p --output-format stream-json. A call that needs approval is refused, and the run still exits with 0.", source = "https://antigravity.google/docs/cli/headless.md" }
+codex = { status = "native", test = "internal/session/codex:TestLiveContract/a_started_session_is_found_and_works", note = "codex exec --json --trust --enable hooks --dangerously-bypass-hook-trust starts unattended under spindle supervision.", version = "0.177.4", checked = 2026-12-30 }
+agy = { status = "native", test = "internal/session/agy:TestLiveContract/a_started_session_is_found_and_works", note = "agy --output-format stream-json --dangerously-skip-permissions -p=<prompt> starts unattended under spindle supervision.", version = "1.6.6", checked = 2026-12-30 }
 copilot = { status = "unknown", note = "Documented: copilot -p with --session-id.", source = "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference" }
 
 [[feature]]
 id = "session-state"
 does = "Spindle finds the sessions of a worktree, and sees whether each works, waits for a person or has ended."
 claude-code = { status = "unknown", note = "Seen: claude agents --json --all lists a --bg session with its linked worktree's path; telling working, waiting and ended apart needs status, pid and waitingFor as well as state.", source = "trial, claude --bg; https://code.claude.com/docs/en/agent-view", version = "2.1.358", checked = 2026-12-29 }
-codex = { status = "unknown", note = "Seen: the codex exec --json stream emits thread.started with the id, then turn.completed or turn.failed; thread.started arrives before the session can be resumed.", source = "trial, codex exec; https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/exec/src/exec_events.rs", version = "0.177.4", checked = 2026-12-29 }
-agy = { status = "unknown", note = "Documented: the event stream has init with conversation_id, and result with a status.", source = "https://antigravity.google/docs/cli/headless.md" }
+codex = { status = "spindle", test = "internal/session/codex:TestLiveContract/a_turn_that_ends_is_seen", note = "Tracked per-worktree under git common dir from codex exec --json events and job supervision.", version = "0.177.4", checked = 2026-12-30 }
+agy = { status = "spindle", test = "internal/session/agy:TestLiveContract/a_turn_that_ends_is_seen", note = "Tracked per-worktree under git common dir from agy stream-json init/result events and job supervision.", version = "1.6.6", checked = 2026-12-30 }
 copilot = { status = "unknown", note = "Documented: the end of the process, and a sessionEnd hook that gives a reason.", source = "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-hooks-reference" }
 
 [[feature]]
@@ -179,24 +180,24 @@ copilot = { status = "unknown", note = "Documented: copilot --resume=<id> opens 
 id = "session-send"
 does = "Spindle resumes a session that has ended, with a message."
 claude-code = { status = "unknown", note = "Seen: claude --resume <id> --bg keeps the same id only if the process has ended and no extra flags are given, otherwise it starts a copy under a new id (which drops hooks from --settings).", source = "trial, claude --bg; https://code.claude.com/docs/en/agent-view", version = "2.1.358", checked = 2026-12-29 }
-codex = { status = "unknown", note = "Seen: codex exec resume <id> resumes the session and keeps the same id.", source = "trial, codex exec; codex exec resume --help, 0.177.4", version = "0.177.4", checked = 2026-12-29 }
-agy = { status = "unknown", note = "Documented: --conversation <id> resumes a session.", source = "https://antigravity.google/docs/cli/headless.md" }
+codex = { status = "native", test = "internal/session/codex:TestLiveContract/a_stopped_session_can_be_resumed", note = "codex exec resume <id> resumes the session and keeps the same thread id.", version = "0.177.4", checked = 2026-12-30 }
+agy = { status = "native", test = "internal/session/agy:TestLiveContract/a_stopped_session_can_be_resumed", note = "agy --conversation <id> resumes the session and keeps the same conversation id.", version = "1.6.6", checked = 2026-12-30 }
 copilot = { status = "unknown", note = "Documented: --session-id also resumes the session with that id.", source = "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference" }
 
 [[feature]]
 id = "session-stop"
 does = "Spindle ends a session and knows when it has ended."
 claude-code = { status = "unknown", note = "Seen: claude stop <id> ends the process (pid is gone after about 0.3 s); state stays done if already done, or becomes stopped from working or blocked, so a row without pid is the sign it ended. A background command survives the stop.", source = "trial, claude --bg; https://code.claude.com/docs/en/agent-view", version = "2.1.358", checked = 2026-12-29 }
-codex = { status = "unknown", note = "Seen: SIGTERM and SIGINT give exit code 1 without a final turn event; SessionEnd runs after both, but not after SIGKILL. PR 3 runs it under spindle's job supervisor.", source = "trial, codex exec", version = "0.177.4", checked = 2026-12-29 }
-agy = { status = "unknown", note = "Not looked up." }
+codex = { status = "spindle", test = "internal/session/codex:TestLiveContract/a_stopped_session_has_ended", note = "Stopped via spindle job supervision.", version = "0.177.4", checked = 2026-12-30 }
+agy = { status = "spindle", test = "internal/session/agy:TestLiveContract/a_stopped_session_has_ended", note = "Stopped via spindle job supervision.", version = "1.6.6", checked = 2026-12-30 }
 copilot = { status = "unknown", note = "Not looked up." }
 
 [[feature]]
 id = "session-id-in-commands"
 does = "A spindle command knows the session that runs it, so an old session cannot finish a task."
 claude-code = { status = "unknown", note = "Seen: in --bg, CLAUDE_CODE_SESSION_ID equals the id in the session list and in the hook payload.", source = "trial, claude --bg; https://code.claude.com/docs/en/env-vars", version = "2.1.358", checked = 2026-12-29 }
-codex = { status = "unknown", note = "By the source of 0.177.4, CODEX_THREAD_ID and CODEX_SESSION_ID are set for commands; not tried in a live command because no sandboxed command ran.", source = "https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/exec_env.rs" }
-agy = { status = "unknown", note = "Not looked up." }
+codex = { status = "native", test = "internal/session/codex:TestLiveContract/a_command_knows_its_session", note = "CODEX_SESSION_ID and CODEX_THREAD_ID match thread_id in child commands.", version = "0.177.4", checked = 2026-12-30 }
+agy = { status = "native", test = "internal/session/agy:TestLiveContract/a_command_knows_its_session", note = "ANTIGRAVITY_ROOT_CONVERSATION_ID and ANTIGRAVITY_CONVERSATION_ID match conversation_id in child commands.", version = "1.6.6", checked = 2026-12-30 }
 copilot = { status = "unknown", note = "Not looked up." }
 
 [[feature]]

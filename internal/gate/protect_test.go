@@ -19,12 +19,15 @@ func TestCheckProtected(t *testing.T) {
 		"internal/archtest/archtest_test.go",     // protected (owns of arch)
 		"scripts/prop.sh",                        // protected (owns of prop)
 		".github/workflows/ci.yml",               // protected (CI workflow)
+		".agents/hooks.json",                     // protected (hook settings)
 		".claude/settings.json",                  // protected (hook settings)
+		".codex/hooks.json",                      // protected (hook settings)
+		".codex/config.toml",                     // protected (hook settings)
 		"custom/hook.json",                       // protected via extraProtected
 	}
 	got := CheckProtected(changed, trunkGates, "custom/hook.json")
-	if len(got) != 8 {
-		t.Fatalf("CheckProtected returned %d files (%v), want 8", len(got), got)
+	if len(got) != 11 {
+		t.Fatalf("CheckProtected returned %d files (%v), want 11", len(got), got)
 	}
 	for _, p := range got {
 		if p.Path == "internal/app/foo.go" || p.Path == "docs/spindle/gates/brand-new/gate.toml" {

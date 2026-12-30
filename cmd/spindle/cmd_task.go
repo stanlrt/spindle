@@ -12,6 +12,7 @@ import (
 	"github.com/stanlrt/spindle/internal/executor/small"
 	"github.com/stanlrt/spindle/internal/land"
 	"github.com/stanlrt/spindle/internal/session"
+	"github.com/stanlrt/spindle/internal/session/agy"
 	"github.com/stanlrt/spindle/internal/session/claude"
 	"github.com/stanlrt/spindle/internal/session/codex"
 	"github.com/stanlrt/spindle/internal/taskcli"
@@ -22,6 +23,7 @@ import (
 // harnesses and publisher with fakes via SPINDLE_TEST_FAKES.
 var taskOptions = dispatch.Options{
 	Harnesses: map[string]session.Harness{
+		agy.Name:    agy.New(),
 		claude.Name: claude.New(),
 		codex.Name:  codex.New(),
 	},

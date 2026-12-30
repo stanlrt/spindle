@@ -31,8 +31,11 @@ var defaultProtected = []struct {
 	{".gitlab-ci.yml", "CI workflow"},
 	{".circleci/**", "CI workflow"},
 	{"ci/**", "CI workflow"},
+	{".agents/hooks.json", "hook settings"},
 	{".claude/settings.json", "hook settings"},
 	{".claude/settings.local.json", "hook settings"},
+	{".codex/hooks.json", "hook settings"},
+	{".codex/config.toml", "hook settings"},
 	{"hooks/**", "hook settings"},
 	{".spindle/hooks/**", "hook settings"},
 }

@@ -15,7 +15,7 @@ import (
 type looks struct {
 	server    schedule
 	harnesses map[string]*schedule
-	preflight map[string]*preflight
+	preflight map[preflightKey]*preflight
 	files     map[string]bool
 
 	// asked is set once the server was asked for the first time. Until then trunk
@@ -44,9 +44,14 @@ type missingCandidate struct {
 	first       time.Time
 }
 
+type preflightKey struct {
+	harness    string
+	permission string
+}
+
 func newLooks() looks {
 	return looks{
-		harnesses: map[string]*schedule{}, preflight: map[string]*preflight{}, files: map[string]bool{},
+		harnesses: map[string]*schedule{}, preflight: map[preflightKey]*preflight{}, files: map[string]bool{},
 		missing: map[string]missingCandidate{}, rejected: map[string]string{}, seen: map[string]sighting{}, expired: map[string]int{},
 		fileErrors: map[string]int{}, fileNext: map[string]time.Time{}, fileFailed: map[string]string{},
 		watched: map[string]watch{},
@@ -228,11 +233,12 @@ func (s *server) lookAtSessions(records []lifecycle.Record) {
 
 // mayPreflight tells what the harness says about new sessions. ok is false while
 // no answer is fresh. A later pass gets it then.
-func (s *server) mayPreflight(name string) (why error, ok bool) {
-	p := s.looks.preflight[name]
+func (s *server) mayPreflight(name, permission string) (why error, ok bool) {
+	key := preflightKey{harness: name, permission: permission}
+	p := s.looks.preflight[key]
 	if p == nil {
 		p = &preflight{}
-		s.looks.preflight[name] = p
+		s.looks.preflight[key] = p
 	}
 	if now := s.Now(); !p.at.IsZero() && now.Before(p.at.Add(s.Limits.Retry)) {
 		return p.err, true
@@ -246,7 +252,12 @@ func (s *server) mayPreflight(name string) (why error, ok bool) {
 	}
 	p.busy = true
 	s.look(s.Limits.Look, func(ctx context.Context) func() {
-		err := h.Preflight(ctx, s.main)
+		var err error
+		if pp, ok := h.(session.PermissionPreflighter); ok {
+			err = pp.PreflightPermission(ctx, s.main, permission)
+		} else {
+			err = h.Preflight(ctx, s.main)
+		}
 		if late(ctx) {
 			err = fmt.Errorf("%s did not say within %s whether it can start sessions", name, s.Limits.Look)
 		}

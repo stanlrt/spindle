@@ -157,13 +157,29 @@ func standInExec(args []string) int {
 		i = 1
 	}
 
-	var hasJSON bool
+	var hasJSON, hasTrust, hasHooks, hasBypassHookTrust, hasDangerBypass bool
 	var configs []string
 	var positional []string
 	for ; i < len(args); i++ {
 		switch args[i] {
 		case "--json":
 			hasJSON = true
+		case "--trust":
+			hasTrust = true
+		case "--enable":
+			if i+1 >= len(args) {
+				return standInFail("--enable without value")
+			}
+			i++
+			if args[i] == "hooks" {
+				hasHooks = true
+			} else {
+				return standInFail("unexpected --enable feature %q", args[i])
+			}
+		case "--dangerously-bypass-hook-trust":
+			hasBypassHookTrust = true
+		case "--dangerously-bypass-approvals-and-sandbox":
+			hasDangerBypass = true
 		case "-m":
 			if i+1 >= len(args) {
 				return standInFail("-m without value")
@@ -189,11 +205,26 @@ func standInExec(args []string) int {
 	if !hasJSON {
 		return standInFail("exec without --json")
 	}
-	if !slices.Contains(configs, `approval_policy="never"`) {
-		return standInFail("exec without -c approval_policy=\"never\" (got %v)", configs)
+	if !hasTrust {
+		return standInFail("exec without --trust")
 	}
-	if !slices.ContainsFunc(configs, func(c string) bool { return strings.HasPrefix(c, `sandbox_mode="`) }) {
-		return standInFail("exec without -c sandbox_mode=... (got %v)", configs)
+	if !hasHooks {
+		return standInFail("exec without --enable hooks")
+	}
+	if !hasBypassHookTrust {
+		return standInFail("exec without --dangerously-bypass-hook-trust")
+	}
+	if hasDangerBypass {
+		if len(configs) > 0 {
+			return standInFail("exec passed both --dangerously-bypass-approvals-and-sandbox and -c %v", configs)
+		}
+	} else {
+		if !slices.Contains(configs, `approval_policy="never"`) {
+			return standInFail("exec without -c approval_policy=\"never\" (got %v)", configs)
+		}
+		if !slices.ContainsFunc(configs, func(c string) bool { return strings.HasPrefix(c, `sandbox_mode="`) }) {
+			return standInFail("exec without -c sandbox_mode=... (got %v)", configs)
+		}
 	}
 
 	var resumeID, prompt string

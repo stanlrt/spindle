@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/stanlrt/spindle/internal/gitx"
@@ -20,6 +21,12 @@ import (
 
 // ErrNoTask means that a folder is in no task worktree.
 var ErrNoTask = errors.New("this folder is in no task worktree")
+
+// InTask reports whether this Repo was opened inside a task worktree.
+func (r *Repo) InTask() bool {
+	_, err := r.attemptHere()
+	return err == nil
+}
 
 // attemptHere returns the attempt whose worktree the command runs in, or
 // ErrNoTask.
@@ -184,9 +191,15 @@ func (r *Repo) SessionStart(_ context.Context, payload []byte) (string, error) {
 	if in.SessionID == "" {
 		return "", errors.New("the session-start hook payload has no session id")
 	}
-	p := proof{Proof: lifecycle.Proof{Nonce: a.Nonce, Session: in.SessionID}, Source: in.Source, At: r.Now()}
-	if err := appendProof(r.here, p); err != nil {
+	proofs, err := readProofs(r.here, a.Nonce)
+	if err != nil {
 		return "", err
+	}
+	if !slices.ContainsFunc(proofs, func(existing lifecycle.Proof) bool { return existing.Session == in.SessionID }) {
+		p := proof{Proof: lifecycle.Proof{Nonce: a.Nonce, Session: in.SessionID}, Source: in.Source, At: r.Now()}
+		if err := appendProof(r.here, p); err != nil {
+			return "", err
+		}
 	}
 	role := cmp.Or(a.Role, roleBuilder)
 	state := ""

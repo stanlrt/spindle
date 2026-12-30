@@ -53,6 +53,13 @@ type Harness interface {
 	DecodeHook(event string, payload []byte) (HookInput, error)
 }
 
+// PermissionPreflighter is optionally implemented by harnesses whose preflight
+// depends on the configured permission/sandbox mode (e.g. Codex skipping its
+// bwrap sandbox probe under danger-full-access).
+type PermissionPreflighter interface {
+	PreflightPermission(ctx context.Context, dir, permission string) error
+}
+
 // ErrInTerminal says that the harness does not host the session in the
 // background. A person runs it in a terminal, or a script does.
 var ErrInTerminal = errors.New("a terminal or a script runs this session, not spindle")

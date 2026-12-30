@@ -337,7 +337,7 @@ func parseControl(data []byte) (Control, error) {
 		if harnessName == "" {
 			return bad("profiles."+name+".harness", "cannot be empty", "name a harness")
 		}
-		perm := orDefault(p.Permission, "auto")
+		perm := orDefault(p.Permission, defaultPermissionForHarness(harnessName))
 		if perm == "" {
 			return bad("profiles."+name+".permission", "cannot be empty", `write a permission mode such as "auto"`)
 		}
@@ -398,6 +398,17 @@ func parseControl(data []byte) (Control, error) {
 		}
 	}
 	return c, nil
+}
+
+func defaultPermissionForHarness(harness string) string {
+	switch harness {
+	case "codex":
+		return "workspace-write"
+	case "agy":
+		return "dangerously-skip-permissions"
+	default:
+		return "auto"
+	}
 }
 
 func orDefault[T any](v *T, other T) T {
