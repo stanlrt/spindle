@@ -154,6 +154,7 @@ budget = "60s\u0000"`), []string{"accept[1].rule: holds ", "accept[1].check: hol
 		{"negation", title + `touches = ["!a/**"]`, []string{`touches: glob "!a/**" cannot leave files out; list only what the task will change, or write "\\!a/**" if the name starts with that character`}},
 		{"pathspec magic", title + `touches = [":(glob)a"]`, []string{`touches: glob ":(glob)a" is a pathspec of git; `}},
 		{"short pathspec magic", title + `touches = [":!a"]`, []string{"is a pathspec of git"}},
+		{"separator of Windows", title + `touches = ['internal\auth\**']`, []string{`touches: glob "internal\\auth\\**" holds a backslash that looks like a separator of folders; write "/" between folders`}},
 		{"braces", title + `touches = ["{a,b}/**"]`, []string{`touches: glob "{a,b}/**" lists alternatives in braces, which match nothing; write one glob for each`}},
 		{"nested braces", title + `touches = ["a.{x,{y,z}}"]`, []string{"lists alternatives in braces"}},
 		{"range in braces", title + `touches = ["a{1..3}"]`, []string{"lists alternatives in braces"}},

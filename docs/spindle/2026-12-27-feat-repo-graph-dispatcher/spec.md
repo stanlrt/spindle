@@ -92,7 +92,7 @@ The folder name is the id: kebab-case, at most five words and 60 characters, nev
 Validation refuses:
 
 - an unknown key, a missing title, an empty text or `spec.md`, a tab or newline in the title, other control characters anywhere;
-- a glob that is malformed, leaves the repository, or is written so that it matches nothing, such as `./x`;
+- a glob that is malformed, leaves the repository, or is written so that it matches nothing, such as `./x` or `a\b\**`. The same rules hold for `paths` in `control.toml`;
 - two `accept` entries with the same rule, a `budget` without `check` or not above zero, `files` without `human`;
 - in `task add`, a `profile` that `control.toml` does not have;
 - a `needs` entry that names no open or closed task, or a cancelled one;
@@ -555,7 +555,7 @@ The rule graph is not stored. Its edges are overlaps of the `inputs` of two gate
 
 ### Merge policy by type of change (PR 5)
 
-A **type** is a name, a sentence and a list of globs in `control.toml`. The core knows only the type `gates`.
+A **type** is a name, a sentence and a list of globs in `control.toml`. Four types are built in, each with a sentence and `merge = "ask"`: `login`, `payments`, `migrations` and `gates`. Only for `gates` does the core know files by itself.
 
 ```toml
 merge = "by-type"        # "auto": everything merges by itself. "ask": everything waits
@@ -579,13 +579,21 @@ paths = ["ci/**"]        # added to the files that the core knows
 merge = "ask"
 ```
 
+**Reading the file**
+
+- A table for a built-in type replaces only the keys that it names. A built-in type cannot be removed, only opened with `merge = "auto"`. The reviewer is asked about it either way.
+- The user adds a type with a table of its own. Its name is kebab-case, and it needs `means` and `merge`. `paths` may be missing.
+- `means` is one line of text. That of `gates` is "Changes to an existing gate, or to what decides whether a change may merge. A new proposed gate is not one".
+- Keys count only in lower case. `Merge` is refused, not ignored, because the user would believe that it holds. All problems of the two keys are reported together, and one problem makes the file invalid.
+
 **Recognition**
 
 - **By path.** A changed file that matches a glob gives the change that type. The setup skill proposes the globs, the user confirms.
 - **By the reviewer.** The end reviewer gets each `means` sentence and answers whether the change belongs to that type although no path matched. "Yes", "unsure" and a missing answer, as when the type was added or its sentence changed after the review, add the type; the review itself stays current. The reviewer never removes one.
+- If the list of changed files is empty, or the files of the gates could not be read, the change waits under every policy. A candidate always holds the closing edit, so an empty list is a fault.
 - The policy is read from trunk on each pass: a branch cannot loosen it, and a new one frees a waiting task.
 
-**Defaults.** `login`, `payments`, `migrations` and `gates` ask. Every other change merges by itself once gates and review passed. A type without a `paths` line makes a change wait only by the reviewer's answer. `status` and `doctor` warn about the missing line. An empty list ends the warning.
+**Defaults.** `login`, `payments`, `migrations` and `gates` ask. Every other change merges by itself once gates and review passed. A type without a `paths` line makes a change wait only by the reviewer's answer. `status` and `doctor` warn about the missing line, except for `gates`, whose files are known without it. An empty list ends the warning.
 
 **Open from the start.** `merge = "auto"`, for one type or for all, can be set on the first day. Three things still wait: a human condition that a task names, a profile that says `ask`, and a task with an unproven blocking gate.
 
@@ -660,7 +668,7 @@ valid now:
 ## Package layout
 
 - **PR 1:** `atomicfile` (atomic writes, moved out of `state`, which keeps two thin wrappers); `markdown` (open questions, moved out of `plan`); `archtest` (import test); `trunk` (trunk objects, commits, candidates and pushes); `task` (files, graph and reports); `lifecycle` (chart, commands, record and store); `session` (the harness interface and the fake); `executor` and `executor/big`; `dispatch` (pass, effects, claims, hooks); `land` (publishing a candidate).
-- **Later:** `session/claude` (PR 2) and `session/codex` (PR 3), registered by `cmd/spindle`, never imported by `session`; `gate` (PR 4); review, merge policy and backend in `land` (PR 5); `executor/small` (PR 11).
+- **Later:** `session/claude` (PR 2) and `session/codex` (PR 3), registered by `cmd/spindle`, never imported by `session`; `gate` (PR 4); `mergepolicy` (types of change, and whether a change waits; it does no I/O) and, in `land`, review and backend (PR 5); `executor/small` (PR 11).
 
 Core packages must not reach `engine`, `graph`, `state`, `plan` or `config`, even indirectly; `archtest` checks `go list -deps`, without test files. The old engine may import `atomicfile` and `markdown`. Only `cmd/spindle` and `executor/small` may reach both sides.
 
@@ -921,6 +929,7 @@ Scope: use spindle there as its owner would, when the user is ready.
 - **A check that binds only one task needs no separate approval.**
 - **A new gate runs as `proposed` first. Its approval is separate from the merge policy, also under `merge = "auto"`.**
 - **A type of change without paths rests on the reviewer alone.** What the reviewer misses merges.
+- **A type that the user adds must state `means` and `merge`.** Without them the file is invalid. The other choice is `ask` as the default.
 - **An approval is bound to the content of the change, not to one commit.**
 - **A separate `control.toml`.** `config` is imported by 13 packages.
 - **Commands and landings push straight to trunk when the server allows it.** Pull requests for task files would delay the dispatch.

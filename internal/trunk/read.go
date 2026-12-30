@@ -12,9 +12,10 @@ import (
 
 // The places of the control files in a repository.
 const (
-	tasksDir    = "docs/spindle/tasks"
-	closedDir   = "docs/spindle/closed"
-	controlFile = "docs/spindle/control.toml"
+	tasksDir  = "docs/spindle/tasks"
+	closedDir = "docs/spindle/closed"
+	// ControlFile holds the settings of the control plane.
+	ControlFile = "docs/spindle/control.toml"
 )
 
 // State is what one commit says about the tasks.
@@ -38,7 +39,7 @@ type Blobs struct{ Task, Spec string }
 // Read reads the tasks, the closing files and control.toml from a commit or
 // tree, with two git processes.
 func (t *Trunk) Read(ctx context.Context, commit string) (State, error) {
-	files, err := t.list(ctx, commit, tasksDir, closedDir, controlFile)
+	files, err := t.list(ctx, commit, tasksDir, closedDir, ControlFile)
 	if err != nil {
 		return State{}, err
 	}
@@ -68,7 +69,7 @@ func (t *Trunk) Read(ctx context.Context, commit string) (State, error) {
 			s.Blobs[id] = blobs
 			continue
 		}
-		if f.path == controlFile {
+		if f.path == ControlFile {
 			want(f, func(b []byte) { s.Control = b })
 			continue
 		}

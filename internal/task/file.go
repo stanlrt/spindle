@@ -218,41 +218,9 @@ func (t table) budget(value string) {
 	}
 }
 
-// bracePattern finds the alternatives of a shell, such as "{a,b}" and "{1..3}".
-var bracePattern = regexp.MustCompile(`\{[^{}]*(,|\.\.)[^{}]*\}`)
-
-// escapePattern finds the characters that a backslash makes literal.
-var escapePattern = regexp.MustCompile(`\\.`)
-
-// glob refuses a glob that leaves the repository, or that matches nothing
-// because it is written in a form that git does not know.
+// glob refuses a glob that glob.Check refuses.
 func (c *checker) glob(key, g string) {
-	clean := path.Clean(g)
-	folder := strings.TrimSuffix(g, "/")
-	refuse := func(rule, fix string) { c.refuse(key, fmt.Sprintf("glob %q %s", g, rule), fix) }
-	const nothing = "matches nothing in this form"
-	switch {
-	case blank(g):
-		c.refuse(key, "an empty glob matches the whole repository", `write "**" if you mean that, or remove it`)
-	case strings.TrimSpace(g) != g:
-		refuse("starts or ends with a blank", fmt.Sprintf("write %q", strings.TrimSpace(g)))
-	case g[0] == '!':
-		refuse("cannot leave files out", fmt.Sprintf("list only what the task will change, or write %q if the name starts with that character", `\`+g))
-	case g[0] == ':':
-		refuse("is a pathspec of git", fmt.Sprintf("write only the path, or write %q if the name starts with that character", `\`+g))
-	case path.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, "../"):
-		refuse("leaves the repository", "write a path relative to the root of the repository")
-	case clean == ".":
-		refuse(nothing, `write "**"`)
-	case clean != folder:
-		refuse(nothing, fmt.Sprintf("write %q", clean))
-	case !glob.Valid(g):
-		refuse("is malformed", `close each "[" before the next "/", with a character or a known name such as [:alpha:] in it, or write "\\[" for the character itself`)
-	case bracePattern.MatchString(escapePattern.ReplaceAllString(g, "")):
-		refuse("lists alternatives in braces, which match nothing", `write one glob for each, or "\\{" for the character itself`)
-	case folder != g && path.Base(folder) == "**":
-		refuse(nothing, fmt.Sprintf("write %q", folder))
-	case folder != g && glob.HasWildcard(g):
-		refuse(nothing, fmt.Sprintf("write %q", folder+"/**"))
+	if rule, fix := glob.Check(g, "what the task will change"); rule != "" {
+		c.refuse(key, rule, fix)
 	}
 }
