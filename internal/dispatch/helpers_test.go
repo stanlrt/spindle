@@ -19,6 +19,7 @@ import (
 
 	"github.com/stanlrt/spindle/internal/executor"
 	"github.com/stanlrt/spindle/internal/executor/big"
+	"github.com/stanlrt/spindle/internal/gitx"
 	"github.com/stanlrt/spindle/internal/land"
 	"github.com/stanlrt/spindle/internal/land/landtest"
 	"github.com/stanlrt/spindle/internal/lifecycle"
@@ -273,6 +274,9 @@ func (w *world) dump() {
 			line = line[:600] + "..."
 		}
 		w.t.Log(strings.TrimSpace(line))
+	}
+	if upkeepData, err := os.ReadFile(filepath.Join(w.Repo, ".git", "spindle", "upkeep.json")); err == nil {
+		w.t.Log("upkeep.json: " + strings.TrimSpace(string(upkeepData)))
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -614,17 +618,36 @@ func (w *world) rows(id string) []string {
 	return out
 }
 
-// push is a commit of somebody else on trunk.
+// push is a commit of somebody else on trunk. It retries on concurrent trunk
+// pushes (such as background upkeep commits) by fetching, resetting onto
+// origin/main, re-applying files, and pushing again.
 func (w *world) push(files ...string) {
 	w.t.Helper()
 	dir := filepath.Join(w.t.TempDir(), "other")
 	testutil.RunGit(w.t, w.Repo, "clone", "-q", w.Server.Repo, dir)
-	for i := 0; i < len(files); i += 2 {
-		write(w.t, filepath.Join(dir, files[i]), files[i+1])
+	var lastErr error
+	var lastOut []byte
+	for attempt := range 8 {
+		if attempt > 0 {
+			time.Sleep(25 * time.Millisecond)
+			testutil.RunGit(w.t, dir, "fetch", "-q", "origin", "main")
+			testutil.RunGit(w.t, dir, "reset", "-q", "--hard", "origin/main")
+			testutil.RunGit(w.t, dir, "clean", "-fdq")
+		}
+		for i := 0; i < len(files); i += 2 {
+			write(w.t, filepath.Join(dir, files[i]), files[i+1])
+		}
+		testutil.RunGit(w.t, dir, "add", "-A")
+		testutil.RunGit(w.t, dir, "commit", "-q", "-m", "by somebody else")
+		cmd := exec.Command("git", "-C", dir, "push", "-q", "origin", "HEAD:main")
+		cmd.Env = append(gitx.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			return
+		}
+		lastErr, lastOut = err, out
 	}
-	testutil.RunGit(w.t, dir, "add", "-A")
-	testutil.RunGit(w.t, dir, "commit", "-q", "-m", "by somebody else")
-	testutil.RunGit(w.t, dir, "push", "-q", "origin", "HEAD:main")
+	w.t.Fatalf("git push -q origin HEAD:main after retries: %v\n%s", lastErr, lastOut)
 }
 
 func commit(name string) []fake.Step { return []fake.Step{fake.Commit(name, "work\n")} }

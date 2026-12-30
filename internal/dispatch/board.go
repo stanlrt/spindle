@@ -196,7 +196,7 @@ func (r *Repo) readBoard(ctx context.Context) (b Board, err error) {
 			if tk, open := v.graph.Task(rec.Task); open {
 				if bp, perr := v.control.profile(tk.Profile); perr == nil {
 					if rk, stats, allFiles, nonClosing, ok := s.candidateReviewInfo(rec); ok {
-						unproven := r.unprovenBlockingGates(v, tk, nonClosing)
+						unproven := s.unprovenBlockingGates(v, tk, nonClosing, rec.Candidate.Base)
 						nonPart := nonPartDiffStats(tk, stats)
 						nonPartPaths := nonClosingPaths(nonPart)
 						allReviewFiles := candidateFiles(nonPartPaths, tk.ID)

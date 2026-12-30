@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stanlrt/spindle/internal/gate"
 	"github.com/stanlrt/spindle/internal/land"
 	"github.com/stanlrt/spindle/internal/land/landtest"
 	"github.com/stanlrt/spindle/internal/lifecycle"
@@ -1506,5 +1507,86 @@ blocks   = "yes"
 		}
 		w.approve("a")
 		w.landed("a")
+	})
+
+	t.Run("versions gate unproven state fails closed across uncarried task-only trunk move", func(t *testing.T) {
+		t.Parallel()
+		w := newPR5World(t, `
+max_tasks = 2
+merge = "auto"
+[profiles.big]
+harness = "fake"
+`, "app.txt", "ok\n")
+		w.addGateOnTrunk("bad-versions", `
+rule     = "app.txt must contain ok"
+source   = "test"
+owner    = "team"
+cmd      = "grep -q ok app.txt"
+versions = "false"
+inputs   = ["app.txt"]
+blocks   = "yes"
+`, `diff --git a/app.txt b/app.txt
+--- a/app.txt
++++ b/app.txt
+@@ -1 +1 @@
+-ok
++bad
+`)
+		w.add(plan{id: "a", touches: "app.txt"})
+		ctx := context.Background()
+		repo := w.open()
+		tr, err := repo.openTrunk(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tr.Fetch(ctx); err != nil {
+			t.Fatal(err)
+		}
+		baseView, err := repo.readView(ctx, tr, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		baseCommit := baseView.Commit
+		// Record an unproven proof at baseCommit (simulating failed versions prover on candidate check).
+		repo.saveCachedGateProof(baseCommit, "bad-versions", gate.Proof{Faults: []string{"versions command exited 1"}})
+
+		// Advance trunk with a task-only commit WITHOUT calling carryForwardGateProofs,
+		// simulating Serve fetching the upkeep commit in the window before carryForwardGateProofs runs.
+		w.add(plan{id: "other-task", touches: "other.txt"})
+		if err := tr.Fetch(ctx); err != nil {
+			t.Fatal(err)
+		}
+		taskMoveView, err := repo.readView(ctx, tr, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if taskMoveView.Commit == baseCommit {
+			t.Fatal("expected trunk to advance on task-only add")
+		}
+		if _, ok := repo.lookupCommitGateProof(taskMoveView.Commit, "bad-versions"); ok {
+			t.Fatal("precondition failed: new task-only commit should not have carried proof yet")
+		}
+		tk, ok := taskMoveView.graph.Task("a")
+		if !ok {
+			t.Fatal("task a not found on trunk")
+		}
+		s := &server{Repo: repo, ctx: ctx, trunk: tr, view: taskMoveView}
+		if got := s.unprovenBlockingGates(taskMoveView, tk, []string{"app.txt"}, baseCommit); !slices.Equal(got, []string{"bad-versions"}) {
+			t.Fatalf("unprovenBlockingGates across task-only move = %v, want [bad-versions]", got)
+		}
+
+		// A non-task code commit must NOT carry forward baseCommit's unproven status.
+		w.push("app.txt", "ok\nupdated\n")
+		if err := tr.Fetch(ctx); err != nil {
+			t.Fatal(err)
+		}
+		codeMoveView, err := repo.readView(ctx, tr, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.view = codeMoveView
+		if got := s.unprovenBlockingGates(codeMoveView, tk, []string{"app.txt"}, baseCommit); len(got) != 0 {
+			t.Fatalf("unprovenBlockingGates across non-task code move = %v, want empty", got)
+		}
 	})
 }

@@ -134,18 +134,49 @@ func (t *Trunk) kept(ctx context.Context, id string) ([]string, error) {
 	return strings.Fields(out), err
 }
 
+// keep records commit under refs/spindle/candidate/<id>/<commit>. Concurrent
+// ref mutations serialize per Trunk instance and retry transient git lock races.
+func (t *Trunk) keep(ctx context.Context, id, commit string) error {
+	ref := keptPrefix + id + "/" + commit
+	for try := 1; ; try++ {
+		t.refMu.Lock()
+		_, err := t.repo.Run(ctx, []string{"LC_ALL=C"}, "update-ref", ref, commit)
+		t.refMu.Unlock()
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil || !isTransientRefLockErr(err) || try >= fetchTries {
+			return err
+		}
+		if waitErr := transientBackoff(ctx, try); waitErr != nil {
+			return waitErr
+		}
+	}
+}
+
 // forget drops the refs of all candidates of the task.
 func (t *Trunk) forget(ctx context.Context, id string) error {
-	commits, err := t.kept(ctx, id)
-	if err != nil || len(commits) == 0 {
-		return err
+	for try := 1; ; try++ {
+		t.refMu.Lock()
+		commits, err := t.kept(ctx, id)
+		if err == nil && len(commits) > 0 {
+			var input strings.Builder
+			for _, c := range commits {
+				fmt.Fprintf(&input, "delete %s%s/%s\n", keptPrefix, id, c)
+			}
+			_, err = t.repo.RunInput(ctx, []string{"LC_ALL=C"}, []byte(input.String()), "update-ref", "--stdin")
+		}
+		t.refMu.Unlock()
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil || !isTransientRefLockErr(err) || try >= fetchTries {
+			return err
+		}
+		if waitErr := transientBackoff(ctx, try); waitErr != nil {
+			return waitErr
+		}
 	}
-	var input strings.Builder
-	for _, c := range commits {
-		fmt.Fprintf(&input, "delete %s%s/%s\n", keptPrefix, id, c)
-	}
-	_, err = t.repo.RunInput(ctx, nil, []byte(input.String()), "update-ref", "--stdin")
-	return err
 }
 
 // PushBranch makes the candidate branch of a task on the remote point to the
@@ -157,10 +188,10 @@ func (t *Trunk) PushBranch(ctx context.Context, branch, commit string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := t.repo.Git(ctx, "update-ref", keptPrefix+id+"/"+commit, commit); err != nil {
+	if err := t.keep(ctx, id, commit); err != nil {
 		return err
 	}
-	return t.setBranch(ctx, branch, commit, t.mayGo(ctx, id, branch))
+	return t.setBranch(ctx, branch, commit, t.mayGo(ctx, id, branch, false))
 }
 
 // DeleteBranch removes the candidate branch of a task from the remote. It may
@@ -171,7 +202,7 @@ func (t *Trunk) DeleteBranch(ctx context.Context, branch string) error {
 	if err != nil {
 		return err
 	}
-	if err := t.setBranch(ctx, branch, "", t.mayGo(ctx, id, branch)); err != nil {
+	if err := t.setBranch(ctx, branch, "", t.mayGo(ctx, id, branch, true)); err != nil {
 		return err
 	}
 	// An old copy of trunk still has the folder, and the refs then stay.
@@ -191,17 +222,33 @@ func candidateOf(branch string) (string, error) {
 
 // mayGo is the only rule for what spindle may remove from a candidate branch: a
 // commit that it pushed itself, or one that is on trunk already.
-func (t *Trunk) mayGo(ctx context.Context, id, branch string) func(string) (bool, error) {
+func (t *Trunk) mayGo(ctx context.Context, id, branch string, deleting bool) func(string) (bool, error) {
 	return func(tip string) (bool, error) {
 		commits, err := t.kept(ctx, id)
 		if err != nil || slices.Contains(commits, tip) {
 			return false, err
 		}
 		landed, err := t.onTrunk(ctx, tip)
-		if err == nil && !landed {
-			err = &TakenError{Remote: t.Remote, Branch: branch, Commit: tip}
+		if err != nil || landed {
+			return false, err
 		}
-		return false, err
+		// A concurrent DeleteBranch on a closed task may have deleted the
+		// remote branch and forgotten our local kept refs after setBranch read
+		// tip. Re-check the remote before reporting TakenError.
+		ref := "refs/heads/" + branch
+		refs, rerr := t.remoteRefs(ctx, ref)
+		if rerr != nil {
+			return false, rerr
+		}
+		cur := refs[ref]
+		if cur == "" && deleting {
+			return true, nil
+		}
+		if cur != tip {
+			// tip is stale; let setBranch's force-with-lease reject and re-read.
+			return false, nil
+		}
+		return false, &TakenError{Remote: t.Remote, Branch: branch, Commit: tip}
 	}
 }
 

@@ -749,16 +749,17 @@ func (r *Repo) recordFastTierObservation(commit string, dur time.Duration) {
 	if commit == "" || dur <= 0 {
 		return
 	}
-	defer r.lockUpkeep()()
-	st := r.loadUpkeepStateLocked()
-	if st.FastTier == nil || dur > st.FastTier.Duration || st.FastTier.Commit != commit {
-		st.FastTier = &fastTierObservation{
-			Commit:   commit,
-			Duration: dur,
-			At:       r.Now(),
+	r.mutateUpkeepState(func(st *upkeepState) bool {
+		if st.FastTier == nil || dur > st.FastTier.Duration || st.FastTier.Commit != commit {
+			st.FastTier = &fastTierObservation{
+				Commit:   commit,
+				Duration: dur,
+				At:       r.Now(),
+			}
+			return true
 		}
-		r.saveUpkeepStateLocked(st)
-	}
+		return false
+	})
 }
 
 // reconcileFastTierProposals invokes matching plugins' propose_fast_tiers hook

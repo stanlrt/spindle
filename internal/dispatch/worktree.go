@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -201,11 +202,84 @@ type gitTree struct {
 	initializing bool
 }
 
+const (
+	worktreeListTries = 5
+	worktreeRetryBase = 20 * time.Millisecond
+	worktreeRetryMax  = 160 * time.Millisecond
+)
+
+func hasWorktreeMeta(msg string) bool {
+	return strings.Contains(msg, ".git/worktrees") || strings.Contains(msg, `.git\worktrees`)
+}
+
+// isTransientWorktreeListErr reports whether err is a transient git 2.43
+// concurrency race from a concurrent worktree add/remove or ref lock while
+// listing worktrees. Permanent errors (missing repo, permission denied, bad
+// arguments) return false so they fail immediately.
+func isTransientWorktreeListErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	// Git 2.43 creates/removes .git/worktrees/<name>/ non-atomically (mkdir
+	// then gitdir/commondir/HEAD, or unlinking files before rmdir).
+	if strings.Contains(msg, "failed to read") &&
+		(strings.Contains(msg, "commondir") || hasWorktreeMeta(msg)) &&
+		(strings.Contains(msg, "No such file or directory") || strings.Contains(msg, ": Success")) {
+		return true
+	}
+	if strings.Contains(msg, "Invalid path") &&
+		hasWorktreeMeta(msg) &&
+		strings.Contains(msg, "No such file or directory") {
+		return true
+	}
+	if strings.Contains(msg, "bad object worktrees/") {
+		return true
+	}
+	if strings.Contains(msg, "cannot lock ref") && strings.Contains(msg, ".lock") &&
+		(strings.Contains(msg, "File exists") || strings.Contains(msg, "No such file or directory")) {
+		return true
+	}
+	if strings.Contains(msg, "Unable to create") && strings.Contains(msg, ".lock") && strings.Contains(msg, "File exists") {
+		return true
+	}
+	return false
+}
+
+func worktreeRetryWait(ctx context.Context, try int) error {
+	shift := min(max(try-1, 0), 10)
+	wait := worktreeRetryBase << shift
+	if wait <= 0 || wait > worktreeRetryMax {
+		wait = worktreeRetryMax
+	}
+	minWait := wait - wait/4
+	span := wait / 2
+	delay := min(minWait+rand.N(span+1), worktreeRetryMax)
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 // listWorktrees returns the main checkout first.
 func listWorktrees(ctx context.Context, repo *gitx.Repo) ([]gitTree, error) {
-	out, err := repo.Run(ctx, nil, "worktree", "list", "--porcelain", "-z")
-	if err != nil {
-		return nil, err
+	var out []byte
+	var err error
+	for try := 1; ; try++ {
+		out, err = repo.Run(ctx, []string{"LC_ALL=C"}, "worktree", "list", "--porcelain", "-z")
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil || !isTransientWorktreeListErr(err) || try >= worktreeListTries {
+			return nil, err
+		}
+		if waitErr := worktreeRetryWait(ctx, try); waitErr != nil {
+			return nil, waitErr
+		}
 	}
 	var trees []gitTree
 	for _, word := range strings.Split(string(out), "\x00") {

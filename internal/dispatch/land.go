@@ -55,8 +55,11 @@ func evaluateMergePolicy(v *view, r lifecycle.Record, p Profile, allCandidateFil
 // unprovenBlockingGates returns the names of blocking cmd gates applicable to
 // the candidate that lack a valid cached proof on trunk. Per spec, if a
 // blocking gate loses its proof, its tasks wait for a person under every merge
-// policy (including merge = "auto").
-func (r *Repo) unprovenBlockingGates(v *view, tk task.Task, nonClosing []string) []string {
+// policy (including merge = "auto"). When trunk moved via task-only commits
+// since baseCommit (e.g., an upkeep task pushed before carryForwardGateProofs
+// populated the new commit SHA), baseCommit's cached proof is also consulted so
+// versions/env-gated unproven blocking gates never transiently fail open.
+func (s *server) unprovenBlockingGates(v *view, tk task.Task, nonClosing []string, baseCommit string) []string {
 	applicable := gate.Select(v.gates, nonClosing, true)
 	seen := map[string]bool{}
 	var gates []gate.Gate
@@ -78,17 +81,33 @@ func (r *Repo) unprovenBlockingGates(v *view, tk task.Task, nonClosing []string)
 			}
 		}
 	}
+	checkedTaskOnly := false
+	taskOnlyFromBase := false
 	var unproven []string
 	for _, g := range gates {
-		if p, ok := r.lookupCommitGateProof(v.Commit, g.Name); ok {
+		if p, ok := s.lookupCommitGateProof(v.Commit, g.Name); ok {
 			if !p.Proven() {
 				unproven = append(unproven, g.Name)
 			}
 			continue
 		}
+		if baseCommit != "" && baseCommit != v.Commit {
+			if !checkedTaskOnly {
+				taskOnlyFromBase = s.onlyTaskFilesChanged(baseCommit, v.Commit)
+				checkedTaskOnly = true
+			}
+			if taskOnlyFromBase {
+				if p, ok := s.lookupCommitGateProof(baseCommit, g.Name); ok {
+					if !p.Proven() {
+						unproven = append(unproven, g.Name)
+					}
+					continue
+				}
+			}
+		}
 		if g.Versions == "" && len(g.Env) == 0 {
 			key := g.ProofKey(gate.Facts{Entries: v.gateEntries, Setup: v.control.Setup, Env: func(string) (string, bool) { return "", false }})
-			if p, ok := r.loadCachedGateProof(key); ok && !p.Proven() {
+			if p, ok := s.loadCachedGateProof(key); ok && !p.Proven() {
 				unproven = append(unproven, g.Name)
 			}
 		}
@@ -195,7 +214,7 @@ func (s *server) isAllowedToLand(r lifecycle.Record) (allowed bool, landPart str
 			if st.Name == r.LandingPart && st.Status == "approved" {
 				if part, pok := t.HumanCondition(r.LandingPart); pok && len(part.Files) > 0 {
 					partFiles := filterMatchingFiles(nonClosing, part.Files)
-					if len(s.unprovenBlockingGates(s.view, t, partFiles)) == 0 {
+					if len(s.unprovenBlockingGates(s.view, t, partFiles, r.Candidate.Base)) == 0 {
 						return true, r.LandingPart, mergepolicy.Decision{}
 					}
 				}
@@ -213,7 +232,7 @@ func (s *server) isAllowedToLand(r lifecycle.Record) (allowed bool, landPart str
 		if firstPart != "" {
 			if part, pok := t.HumanCondition(firstPart); pok && len(part.Files) > 0 {
 				partFiles := filterMatchingFiles(nonClosing, part.Files)
-				if len(s.unprovenBlockingGates(s.view, t, partFiles)) == 0 {
+				if len(s.unprovenBlockingGates(s.view, t, partFiles, r.Candidate.Base)) == 0 {
 					return true, firstPart, mergepolicy.Decision{}
 				}
 			}
@@ -221,7 +240,7 @@ func (s *server) isAllowedToLand(r lifecycle.Record) (allowed bool, landPart str
 		return false, "", mergepolicy.Decision{}
 	}
 
-	unproven := s.unprovenBlockingGates(s.view, t, nonClosing)
+	unproven := s.unprovenBlockingGates(s.view, t, nonClosing, r.Candidate.Base)
 	nonPart := nonPartDiffStats(t, stats)
 	nonPartPaths := nonClosingPaths(nonPart)
 	allReviewFiles := candidateFiles(nonPartPaths, t.ID)
@@ -262,7 +281,7 @@ func (s *server) isAllowedToLand(r lifecycle.Record) (allowed bool, landPart str
 			if firstPart != "" {
 				if part, pok := t.HumanCondition(firstPart); pok && len(part.Files) > 0 {
 					partFiles := filterMatchingFiles(nonClosing, part.Files)
-					if len(s.unprovenBlockingGates(s.view, t, partFiles)) == 0 {
+					if len(s.unprovenBlockingGates(s.view, t, partFiles, r.Candidate.Base)) == 0 {
 						return true, firstPart, decision
 					}
 				}

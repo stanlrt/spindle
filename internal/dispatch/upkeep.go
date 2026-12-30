@@ -146,21 +146,35 @@ func (r *Repo) RecordGateOutcome(g gate.Gate, resKey string, outcome gate.Outcom
 	return flaky
 }
 
-// lockUpkeep serializes read-modify-write updates to upkeep.json both in-process
-// and across processes (e.g., concurrent `spindle serve` and `spindle gate prove`).
-func (r *Repo) lockUpkeep() func() {
+// lockUpkeepChecked serializes read-modify-write updates to upkeep.json both
+// in-process and across processes (e.g., concurrent `spindle serve` and
+// `spindle gate prove`). Callers must check ok before mutating upkeep.json.
+func (r *Repo) lockUpkeepChecked() (unlock func(), ok bool) {
 	if r.upkeepMu != nil {
 		r.upkeepMu.Lock()
 	}
 	var fileUnlock func()
-	if r.dir != "" && os.MkdirAll(r.dir, 0o755) == nil {
+	if r.dir != "" {
+		if err := os.MkdirAll(r.dir, 0o755); err != nil {
+			if r.upkeepMu != nil {
+				r.upkeepMu.Unlock()
+			}
+			r.Log(fmt.Sprintf("upkeep lock dir: %v", err))
+			return func() {}, false
+		}
 		wait := r.Limits.LockWait
 		if wait <= 0 {
 			wait = 5 * time.Second
 		}
-		if u, err := flock.Lock(filepath.Join(r.dir, upkeepLockFile), wait); err == nil {
-			fileUnlock = u
+		u, err := flock.Lock(filepath.Join(r.dir, upkeepLockFile), wait)
+		if err != nil {
+			if r.upkeepMu != nil {
+				r.upkeepMu.Unlock()
+			}
+			r.Log(fmt.Sprintf("upkeep lock: %v", err))
+			return func() {}, false
 		}
+		fileUnlock = u
 	}
 	return func() {
 		if fileUnlock != nil {
@@ -169,23 +183,32 @@ func (r *Repo) lockUpkeep() func() {
 		if r.upkeepMu != nil {
 			r.upkeepMu.Unlock()
 		}
-	}
+	}, true
 }
 
-func (r *Repo) loadUpkeepStateLocked() upkeepState {
-	st := upkeepState{
+func emptyUpkeepState() upkeepState {
+	return upkeepState{
 		Pending:  map[string]upkeepTrigger{},
 		Cleared:  map[string]string{},
 		Verified: map[string]string{},
 	}
+}
+
+func (r *Repo) loadUpkeepStateStrictLocked() (upkeepState, error) {
+	st := emptyUpkeepState()
 	if r.dir == "" {
-		return st
+		return st, nil
 	}
 	data, err := os.ReadFile(filepath.Join(r.dir, upkeepStateFile))
-	if err != nil {
-		return st
+	if errors.Is(err, os.ErrNotExist) {
+		return st, nil
 	}
-	_ = json.Unmarshal(data, &st)
+	if err != nil {
+		return st, err
+	}
+	if err := json.Unmarshal(data, &st); err != nil {
+		return emptyUpkeepState(), err
+	}
 	if st.Pending == nil {
 		st.Pending = map[string]upkeepTrigger{}
 	}
@@ -195,6 +218,14 @@ func (r *Repo) loadUpkeepStateLocked() upkeepState {
 	if st.Verified == nil {
 		st.Verified = map[string]string{}
 	}
+	return st, nil
+}
+
+func (r *Repo) loadUpkeepStateLocked() upkeepState {
+	st, err := r.loadUpkeepStateStrictLocked()
+	if err != nil {
+		r.Log(fmt.Sprintf("upkeep state read: %v", err))
+	}
 	return st
 }
 
@@ -202,14 +233,34 @@ func (r *Repo) saveUpkeepStateLocked(st upkeepState) {
 	if r.dir == "" {
 		return
 	}
-	if os.MkdirAll(r.dir, 0o755) != nil {
+	if err := os.MkdirAll(r.dir, 0o755); err != nil {
+		r.Log(fmt.Sprintf("upkeep state dir: %v", err))
 		return
 	}
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
+		r.Log(fmt.Sprintf("upkeep state marshal: %v", err))
 		return
 	}
-	_ = atomicfile.Write(r.dir, upkeepStateFile, append(data, '\n'), 0o644)
+	if err := atomicfile.Write(r.dir, upkeepStateFile, append(data, '\n'), 0o644); err != nil {
+		r.Log(fmt.Sprintf("upkeep state write: %v", err))
+	}
+}
+
+func (r *Repo) mutateUpkeepState(fn func(*upkeepState) bool) {
+	unlock, ok := r.lockUpkeepChecked()
+	if !ok {
+		return
+	}
+	defer unlock()
+	st, err := r.loadUpkeepStateStrictLocked()
+	if err != nil {
+		r.Log(fmt.Sprintf("upkeep state read: %v", err))
+		return
+	}
+	if fn(&st) {
+		r.saveUpkeepStateLocked(st)
+	}
 }
 
 func (r *Repo) recordUpkeepTrigger(trig upkeepTrigger) {
@@ -217,11 +268,11 @@ func (r *Repo) recordUpkeepTrigger(trig upkeepTrigger) {
 		return
 	}
 	key := trig.triggerKey()
-	defer r.lockUpkeep()()
-	st := r.loadUpkeepStateLocked()
-	delete(st.Cleared, key)
-	st.Pending[key] = trig
-	r.saveUpkeepStateLocked(st)
+	r.mutateUpkeepState(func(st *upkeepState) bool {
+		delete(st.Cleared, key)
+		st.Pending[key] = trig
+		return true
+	})
 }
 
 func (r *Repo) clearUpkeepTrigger(kind UpkeepKind, gateName, commit string) {
@@ -229,20 +280,20 @@ func (r *Repo) clearUpkeepTrigger(kind UpkeepKind, gateName, commit string) {
 		return
 	}
 	key := string(kind) + ":" + gateName
-	defer r.lockUpkeep()()
-	st := r.loadUpkeepStateLocked()
-	// Do not let a lagging clear from an older commit erase a newer pending trigger.
-	if pend, ok := st.Pending[key]; ok {
-		if pend.Commit == "" || commit == "" || pend.Commit == commit || !r.isStrictAncestorCommit(commit, pend.Commit) {
-			delete(st.Pending, key)
+	r.mutateUpkeepState(func(st *upkeepState) bool {
+		// Do not let a lagging clear from an older commit erase a newer pending trigger.
+		if pend, ok := st.Pending[key]; ok {
+			if pend.Commit == "" || commit == "" || pend.Commit == commit || !r.isStrictAncestorCommit(commit, pend.Commit) {
+				delete(st.Pending, key)
+			}
 		}
-	}
-	if commit != "" {
-		if prev := st.Cleared[key]; prev == "" || prev == commit || !r.isStrictAncestorCommit(commit, prev) {
-			st.Cleared[key] = commit
+		if commit != "" {
+			if prev := st.Cleared[key]; prev == "" || prev == commit || !r.isStrictAncestorCommit(commit, prev) {
+				st.Cleared[key] = commit
+			}
 		}
-	}
-	r.saveUpkeepStateLocked(st)
+		return true
+	})
 }
 
 // isStrictAncestorCommit reports whether a is a strict ancestor of b (a != b
@@ -641,7 +692,10 @@ func (s *server) reconcileUpkeep(records []lifecycle.Record) {
 		return
 	}
 
-	unlock := s.lockUpkeep()
+	unlock, locked := s.lockUpkeepChecked()
+	if !locked {
+		return
+	}
 	st := s.loadUpkeepStateLocked()
 	unlock()
 
@@ -687,11 +741,10 @@ func (s *server) reconcileUpkeep(records []lifecycle.Record) {
 			if s.onlyTaskFilesChanged(lastChecked, s.view.Commit) {
 				// Task-only trunk moves (including adding this upkeep task or
 				// packing closed.tsv) cannot change any gate or proof result.
-				u := s.lockUpkeep()
-				cur := s.loadUpkeepStateLocked()
-				cur.Verified[meta.ID] = s.view.Commit
-				s.saveUpkeepStateLocked(cur)
-				u()
+				s.mutateUpkeepState(func(cur *upkeepState) bool {
+					cur.Verified[meta.ID] = s.view.Commit
+					return true
+				})
 				continue
 			}
 			needsCancelOrVerify = true
@@ -704,17 +757,29 @@ func (s *server) reconcileUpkeep(records []lifecycle.Record) {
 	for tKey, trig := range st.Pending {
 		if _, exists := openUpkeep[tKey]; exists {
 			// Already have an open upkeep task for this trigger; drop redundant pending entry.
-			u := s.lockUpkeep()
-			cur := s.loadUpkeepStateLocked()
-			delete(cur.Pending, tKey)
-			s.saveUpkeepStateLocked(cur)
-			u()
+			s.mutateUpkeepState(func(cur *upkeepState) bool {
+				if p, ok := cur.Pending[tKey]; ok && (p.Commit == trig.Commit || p.Commit == "") {
+					delete(cur.Pending, tKey)
+					return true
+				}
+				return false
+			})
 			continue
 		}
 		candID := upkeepTaskID(trig.Kind, trig.Gate, s.view.Commit)
 		if s.view.closed[candID] != "" {
 			// Already closed an upkeep task for this exact trigger+commit; wait
 			// for a newer trunk commit if the problem persists.
+			if trig.Commit != "" && trig.Commit != s.view.Commit && !s.isCommitAtOrAfter(s.ctx, s.view.Commit, trig.Commit) {
+				if s.upkeepWakeView != s.view.Commit {
+					s.upkeepWakeView = s.view.Commit
+					s.upkeepWakeTrigs = map[string]bool{}
+				}
+				if !s.upkeepWakeTrigs[trig.Commit] {
+					s.upkeepWakeTrigs[trig.Commit] = true
+					s.looks.server.next = time.Time{}
+				}
+			}
 			continue
 		}
 		needsCreate = true
@@ -728,13 +793,13 @@ func (s *server) reconcileUpkeep(records []lifecycle.Record) {
 			strings.TrimSpace(s.view.control.Gates.Edited) != "" ||
 			strings.TrimSpace(s.view.control.Gates.Affected) != "" ||
 			st.FastTier.Duration <= s.view.control.Plugins.FastTierThreshold {
-			u := s.lockUpkeep()
-			cur := s.loadUpkeepStateLocked()
-			if cur.FastTier != nil && cur.FastTier.Commit == st.FastTier.Commit && cur.FastTier.Duration <= st.FastTier.Duration {
-				cur.FastTier = nil
-				s.saveUpkeepStateLocked(cur)
-			}
-			u()
+			s.mutateUpkeepState(func(cur *upkeepState) bool {
+				if cur.FastTier != nil && cur.FastTier.Commit == st.FastTier.Commit && cur.FastTier.Duration <= st.FastTier.Duration {
+					cur.FastTier = nil
+					return true
+				}
+				return false
+			})
 		} else {
 			needsFastTier = true
 		}
@@ -815,7 +880,10 @@ func (s *server) runUpkeepPass(ctx context.Context, v *view, now time.Time, dail
 		}
 	}
 
-	unlock := s.lockUpkeep()
+	unlock, locked := s.lockUpkeepChecked()
+	if !locked {
+		return false, errors.New("upkeep lock unavailable")
+	}
 	st := s.loadUpkeepStateLocked()
 	unlock()
 
@@ -839,16 +907,15 @@ func (s *server) runUpkeepPass(ctx context.Context, v *view, now time.Time, dail
 		}
 	}
 	if staleVerified {
-		u := s.lockUpkeep()
-		cur := s.loadUpkeepStateLocked()
-		for id := range cur.Verified {
-			if !openIDs[id] {
-				delete(cur.Verified, id)
+		s.mutateUpkeepState(func(cur *upkeepState) bool {
+			for id := range cur.Verified {
+				if !openIDs[id] {
+					delete(cur.Verified, id)
+				}
 			}
-		}
-		s.saveUpkeepStateLocked(cur)
-		u()
-		st.Verified = cur.Verified
+			st.Verified = cur.Verified
+			return true
+		})
 	}
 
 	// Step 1: auto-cancel open upkeep tasks whose trigger has disappeared.
@@ -869,11 +936,10 @@ func (s *server) runUpkeepPass(ctx context.Context, v *view, now time.Time, dail
 		case meta.TrunkCommit != "" && meta.TrunkCommit != v.Commit && st.Verified[meta.ID] != v.Commit:
 			lastChecked := cmp.Or(st.Verified[meta.ID], meta.TrunkCommit)
 			if s.onlyTaskFilesChanged(lastChecked, v.Commit) {
-				u := s.lockUpkeep()
-				cur := s.loadUpkeepStateLocked()
-				cur.Verified[meta.ID] = v.Commit
-				s.saveUpkeepStateLocked(cur)
-				u()
+				s.mutateUpkeepState(func(cur *upkeepState) bool {
+					cur.Verified[meta.ID] = v.Commit
+					return true
+				})
 				continue
 			}
 			resolved, verr := s.verifyUpkeepTriggerResolved(ctx, v, meta)
@@ -886,11 +952,10 @@ func (s *server) runUpkeepPass(ctx context.Context, v *view, now time.Time, dail
 			if resolved {
 				disappeared = true
 			} else {
-				u := s.lockUpkeep()
-				cur := s.loadUpkeepStateLocked()
-				cur.Verified[meta.ID] = v.Commit
-				s.saveUpkeepStateLocked(cur)
-				u()
+				s.mutateUpkeepState(func(cur *upkeepState) bool {
+					cur.Verified[meta.ID] = v.Commit
+					return true
+				})
 			}
 		}
 		if !disappeared {
@@ -908,18 +973,20 @@ func (s *server) runUpkeepPass(ctx context.Context, v *view, now time.Time, dail
 		}
 		if cancelled || notOpen {
 			delete(openUpkeep, tKey)
-			u := s.lockUpkeep()
-			cur := s.loadUpkeepStateLocked()
-			delete(cur.Cleared, tKey)
-			delete(cur.Pending, tKey)
-			delete(cur.Verified, meta.ID)
-			s.saveUpkeepStateLocked(cur)
-			u()
+			s.mutateUpkeepState(func(cur *upkeepState) bool {
+				delete(cur.Cleared, tKey)
+				delete(cur.Pending, tKey)
+				delete(cur.Verified, meta.ID)
+				return true
+			})
 		}
 	}
 
 	// Step 2: create at most one open upkeep task per remaining active trigger.
-	u := s.lockUpkeep()
+	u, locked := s.lockUpkeepChecked()
+	if !locked {
+		return changed, errors.New("upkeep lock unavailable")
+	}
 	st = s.loadUpkeepStateLocked()
 	var keys []string
 	for k := range st.Pending {
@@ -929,15 +996,17 @@ func (s *server) runUpkeepPass(ctx context.Context, v *view, now time.Time, dail
 	slices.Sort(keys)
 
 	for _, tKey := range keys {
+		trig := st.Pending[tKey]
 		if _, alreadyOpen := openUpkeep[tKey]; alreadyOpen {
-			u := s.lockUpkeep()
-			cur := s.loadUpkeepStateLocked()
-			delete(cur.Pending, tKey)
-			s.saveUpkeepStateLocked(cur)
-			u()
+			s.mutateUpkeepState(func(cur *upkeepState) bool {
+				if p, ok := cur.Pending[tKey]; ok && (p.Commit == trig.Commit || p.Commit == "") {
+					delete(cur.Pending, tKey)
+					return true
+				}
+				return false
+			})
 			continue
 		}
-		trig := st.Pending[tKey]
 		created, cerr := s.createUpkeepTask(ctx, v, trig)
 		if cerr != nil {
 			if ctx.Err() != nil {
@@ -948,20 +1017,27 @@ func (s *server) runUpkeepPass(ctx context.Context, v *view, now time.Time, dail
 		if created {
 			changed = true
 			openUpkeep[tKey] = upkeepSpecMeta{Kind: trig.Kind, Gate: trig.Gate, TrunkCommit: v.Commit}
-			u := s.lockUpkeep()
-			cur := s.loadUpkeepStateLocked()
-			delete(cur.Pending, tKey)
-			delete(cur.Cleared, tKey)
-			s.saveUpkeepStateLocked(cur)
-			u()
+			s.mutateUpkeepState(func(cur *upkeepState) bool {
+				if p, ok := cur.Pending[tKey]; ok && (p.Commit == trig.Commit || p.Commit == "") {
+					delete(cur.Pending, tKey)
+				}
+				delete(cur.Cleared, tKey)
+				return true
+			})
 		}
 	}
 
 	// Step 3: evaluate any pending slow full-gate observation via configured plugins.
-	u = s.lockUpkeep()
-	st = s.loadUpkeepStateLocked()
-	pendingFastTier := st.FastTier
+	u, locked = s.lockUpkeepChecked()
+	if !locked {
+		return changed, errors.New("upkeep lock unavailable")
+	}
+	st, serr := s.loadUpkeepStateStrictLocked()
 	u()
+	if serr != nil {
+		return changed, serr
+	}
+	pendingFastTier := st.FastTier
 	if pendingFastTier != nil {
 		proposed, perr := s.reconcileFastTierProposals(ctx, v, *pendingFastTier)
 		if perr != nil {
@@ -973,13 +1049,13 @@ func (s *server) runUpkeepPass(ctx context.Context, v *view, now time.Time, dail
 		if proposed {
 			changed = true
 		}
-		u := s.lockUpkeep()
-		cur := s.loadUpkeepStateLocked()
-		if cur.FastTier != nil && cur.FastTier.Commit == pendingFastTier.Commit && cur.FastTier.Duration <= pendingFastTier.Duration {
-			cur.FastTier = nil
-			s.saveUpkeepStateLocked(cur)
-		}
-		u()
+		s.mutateUpkeepState(func(cur *upkeepState) bool {
+			if cur.FastTier != nil && cur.FastTier.Commit == pendingFastTier.Commit && cur.FastTier.Duration <= pendingFastTier.Duration {
+				cur.FastTier = nil
+				return true
+			}
+			return false
+		})
 	}
 
 	return changed, nil
@@ -1020,11 +1096,10 @@ func (s *server) runDailyTrunkGateCheck(ctx context.Context, v *view, now time.T
 	}
 	fullCmd := strings.TrimSpace(v.control.Gates.Full)
 	if len(blocking) == 0 && fullCmd == "" {
-		u := s.lockUpkeep()
-		st := s.loadUpkeepStateLocked()
-		st.LastDailyCheck = now
-		s.saveUpkeepStateLocked(st)
-		u()
+		s.mutateUpkeepState(func(st *upkeepState) bool {
+			st.LastDailyCheck = now
+			return true
+		})
 		return nil
 	}
 
@@ -1115,11 +1190,10 @@ func (s *server) runDailyTrunkGateCheck(ctx context.Context, v *view, now time.T
 		s.noteBlockingGateProof(v.Commit, g, p)
 	}
 
-	u := s.lockUpkeep()
-	st := s.loadUpkeepStateLocked()
-	st.LastDailyCheck = now
-	s.saveUpkeepStateLocked(st)
-	u()
+	s.mutateUpkeepState(func(st *upkeepState) bool {
+		st.LastDailyCheck = now
+		return true
+	})
 	return nil
 }
 

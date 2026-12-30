@@ -715,7 +715,10 @@ blocks = "yes"
 	repo.recordUpkeepTrigger(upkeepTrigger{Kind: UpkeepTrunkBroken, Gate: "must-ok", Commit: c1, Detail: "broken at c1"})
 	repo.clearUpkeepTrigger(UpkeepTrunkBroken, "must-ok", c0)
 
-	unlock := repo.lockUpkeep()
+	unlock, ok := repo.lockUpkeepChecked()
+	if !ok {
+		t.Fatal("failed to lock upkeep state")
+	}
 	st := repo.loadUpkeepStateLocked()
 	// Also seed a stale Verified entry for an already-closed upkeep task (M2).
 	st.Verified["upkeep-stale-0000000"] = c0
@@ -743,7 +746,10 @@ blocks = "yes"
 		t.Fatalf("upkeep task %s was spuriously cancelled by stale clear from ancestor %s", f.ID(), c0)
 	}
 	// Stale Verified entry must have been pruned during runUpkeepPass.
-	unlock = repo.lockUpkeep()
+	unlock, ok = repo.lockUpkeepChecked()
+	if !ok {
+		t.Fatal("failed to lock upkeep state")
+	}
 	stAfter := repo.loadUpkeepStateLocked()
 	unlock()
 	if _, exists := stAfter.Verified["upkeep-stale-0000000"]; exists {
@@ -926,7 +932,10 @@ blocks   = "yes"
 	if proof.Proven() {
 		t.Fatal("expected prop-weak proof to fail")
 	}
-	unlock := repo.lockUpkeep()
+	unlock, ok := repo.lockUpkeepChecked()
+	if !ok {
+		t.Fatal("failed to lock upkeep state")
+	}
 	st := repo.loadUpkeepStateLocked()
 	unlock()
 	if _, has := st.Pending["proof-failed:prop-weak"]; has {

@@ -13,10 +13,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/stanlrt/spindle/internal/gitx"
 )
@@ -47,10 +50,27 @@ type SetupError struct{ Rule, Fix string }
 
 func (e *SetupError) Error() string { return e.Rule + "; " + e.Fix }
 
-// Trunk is the default branch of a repository's remote.
+// Trunk is the default branch of a repository's remote. A Trunk must not be
+// copied after creation.
 type Trunk struct {
 	Remote, Branch string
 	repo           *gitx.Repo
+	refMu          sync.Mutex
+	fetchOnce      sync.Once
+	fetchSem       chan struct{}
+}
+
+func (t *Trunk) acquireFetch(ctx context.Context) (func(), error) {
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("%w: %w", ErrNoAnswer, ctx.Err())
+	}
+	t.fetchOnce.Do(func() { t.fetchSem = make(chan struct{}, 1) })
+	select {
+	case t.fetchSem <- struct{}{}:
+		return func() { <-t.fetchSem }, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("%w: %w", ErrNoAnswer, ctx.Err())
+	}
 }
 
 // Open finds the trunk of a repository. The choice of the remote does not
@@ -123,13 +143,96 @@ func (t *Trunk) Address(ctx context.Context) (string, error) {
 // ref is the local copy of trunk. Only Fetch and git's own push update it.
 func (t *Trunk) ref() string { return "refs/remotes/" + t.Remote + "/" + t.Branch }
 
-// fetchTries covers other spindle processes that fetch at the same moment.
+// fetchTries covers other spindle processes that fetch at the same moment or
+// transient git 2.43 worktree-directory / ref-lock races.
 const fetchTries = 5
+
+const (
+	transientRetryBase = 20 * time.Millisecond
+	transientRetryMax  = 160 * time.Millisecond
+)
+
+func transientBackoff(ctx context.Context, try int) error {
+	shift := min(max(try-1, 0), 10)
+	wait := transientRetryBase << shift
+	if wait <= 0 || wait > transientRetryMax {
+		wait = transientRetryMax
+	}
+	minWait := wait - wait/4
+	span := wait / 2
+	delay := min(minWait+rand.N(span+1), transientRetryMax)
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func hasWorktreeMeta(msg string) bool {
+	return strings.Contains(msg, ".git/worktrees") || strings.Contains(msg, `.git\worktrees`)
+}
+
+// isTransientWorktreeErr reports whether err is a transient git 2.43
+// worktree-directory race caused by a concurrent `git worktree add`/`remove`
+// modifying `.git/worktrees/<name>/` non-atomically.
+func isTransientWorktreeErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "bad object worktrees/") {
+		return true
+	}
+	if strings.Contains(msg, "failed to read") &&
+		(strings.Contains(msg, "commondir") || hasWorktreeMeta(msg)) &&
+		(strings.Contains(msg, "No such file or directory") || strings.Contains(msg, ": Success")) {
+		return true
+	}
+	if strings.Contains(msg, "Invalid path") &&
+		hasWorktreeMeta(msg) &&
+		strings.Contains(msg, "No such file or directory") {
+		return true
+	}
+	return false
+}
+
+// isTransientRefLockErr reports whether err is a transient git ref-lock race
+// (e.g. concurrent `update-ref` / `fetch` contending on `<ref>.lock` or
+// `packed-refs.lock`, or parent-dir pruning mid-create). Permanent errors
+// (missing objects, bad ref names, permission denied, non-fast-forward
+// rejections) return false.
+func isTransientRefLockErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "cannot lock ref") && strings.Contains(msg, ".lock") &&
+		(strings.Contains(msg, "File exists") || strings.Contains(msg, "No such file or directory")) {
+		return true
+	}
+	if strings.Contains(msg, "cannot lock ref") && strings.Contains(msg, "unable to create directory for") &&
+		!strings.Contains(msg, "Permission denied") && !strings.Contains(msg, "Read-only file system") &&
+		!strings.Contains(msg, "No space left on device") {
+		return true
+	}
+	if strings.Contains(msg, "Unable to create") && strings.Contains(msg, ".lock") && strings.Contains(msg, "File exists") {
+		return true
+	}
+	return false
+}
 
 // Fetch updates the local copy of trunk. The error is a *SetupError when trunk
 // has another name now, a *RefusedError, ErrNoAnswer, or a fault of this
 // machine.
 func (t *Trunk) Fetch(ctx context.Context) error {
+	release, err := t.acquireFetch(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	// The forced refspec follows a trunk that was rewound. FETCH_HEAD belongs
 	// to the user, and so do the submodules, whose servers may be away.
 	args := []string{"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", t.Remote, "+refs/heads/" + t.Branch + ":" + t.ref()}
@@ -138,15 +241,28 @@ func (t *Trunk) Fetch(ctx context.Context) error {
 		switch {
 		case err == nil:
 			return nil
+		case ctx.Err() != nil:
+			return err
 		case strings.Contains(err.Error(), "couldn't find remote ref"):
 			return unknownBranch(t.Remote, fmt.Sprintf("%s has no branch %q any more", t.Remote, t.Branch))
-		case !strings.Contains(err.Error(), "cannot lock ref"):
-			return err
-		case try == fetchTries:
-			// The server is fine, so this is not ErrNoAnswer.
-			return fmt.Errorf("trunk: git cannot update %s; when no other git runs in this repository, delete the lock file that git names: %s", t.ref(), gitWords(err))
-		default:
+		case strings.Contains(err.Error(), "cannot lock ref") && (isTransientRefLockErr(err) || strings.Contains(err.Error(), "but expected")):
+			if try == fetchTries {
+				if strings.Contains(err.Error(), ".lock") {
+					// The server is fine, so this is not ErrNoAnswer.
+					return fmt.Errorf("trunk: git cannot update %s; when no other git runs in this repository, delete the lock file that git names: %s", t.ref(), gitWords(err))
+				}
+				return err
+			}
 			// Another process updated the ref first.
+		case isTransientWorktreeErr(err), isTransientRefLockErr(err):
+			if try == fetchTries {
+				return err
+			}
+		default:
+			return err
+		}
+		if waitErr := transientBackoff(ctx, try); waitErr != nil {
+			return fmt.Errorf("%w: %w", ErrNoAnswer, waitErr)
 		}
 	}
 }

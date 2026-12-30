@@ -600,6 +600,8 @@ type server struct {
 	lastPrune               time.Time
 	upkeepBusy              bool
 	upkeepRetryAfter        time.Time
+	upkeepWakeView          string
+	upkeepWakeTrigs         map[string]bool
 	startedAt               time.Time
 	lastDailyCheckCompleted time.Time
 }
