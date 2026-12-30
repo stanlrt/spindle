@@ -399,7 +399,8 @@ func (j *job) review(ctx context.Context) []lifecycle.Change {
 	}
 	rKey := reviewDiffKey(t, stats, reviewKey)
 	allFiles := candidateFiles(nonPartPaths, id)
-	qs := j.allReviewQuestions(ctx, t, v, allFiles, nonPartPaths)
+	pluginQs, reviewCaps := j.pluginReviewContext(ctx, v, nonPartPaths)
+	qs := append(reviewQuestions(t, v, allFiles, nonPartPaths), pluginQs...)
 	dual := requiresDualVendor(v, allFiles, nil)
 
 	reviewerProfiles, sameVendorNote, err := selectReviewerProfiles(v.control, bp, dual)
@@ -434,7 +435,7 @@ func (j *job) review(ctx context.Context) []lifecycle.Change {
 	runVendorPass := func(passIdx int, rp Profile) (task.Review, error) {
 		var shardReviews []task.Review
 		for _, shard := range shards {
-			sr, rerr := j.runReviewerShard(ctx, rp, t, cand, shard, len(shards), passIdx, qs, priorFindings, builderAnswers)
+			sr, rerr := j.runReviewerShard(ctx, rp, t, cand, shard, len(shards), passIdx, qs, reviewCaps, priorFindings, builderAnswers)
 			if rerr != nil {
 				return task.Review{}, rerr
 			}
@@ -541,6 +542,7 @@ func (j *job) runReviewerShard(
 	totalShards int,
 	passIdx int,
 	qs []task.Question,
+	caps []reviewCapability,
 	priorFindings []task.Finding,
 	builderAnswers []task.FindingAnswer,
 ) (task.Review, error) {
@@ -590,7 +592,7 @@ func (j *job) runReviewerShard(
 	if err != nil {
 		return task.Review{}, fmt.Errorf("read candidate diff: %w", err)
 	}
-	prompt := buildReviewerPrompt(t, j.record, shard, totalShards, qs, priorFindings, builderAnswers, diffText)
+	prompt := buildReviewerPrompt(t, j.record, shard, totalShards, qs, caps, priorFindings, builderAnswers, diffText)
 	if err := atomicfile.Write(inWorkspace(dir), reviewPromptFile, []byte(prompt), 0o644); err != nil {
 		return task.Review{}, err
 	}
@@ -786,6 +788,7 @@ func buildReviewerPrompt(
 	shard review.Shard,
 	totalShards int,
 	qs []task.Question,
+	caps []reviewCapability,
 	priorFindings []task.Finding,
 	builderAnswers []task.FindingAnswer,
 	diffText string,
@@ -814,6 +817,28 @@ func buildReviewerPrompt(
 	b.WriteString("\n## Files in scope\n")
 	for _, p := range shard.Paths() {
 		fmt.Fprintf(&b, "- %s\n", p)
+	}
+	if len(caps) > 0 {
+		b.WriteString("\n## Shared review capabilities\n")
+		b.WriteString("Execute all review questions that share a capability in one shared session of its bound tool for efficiency instead of launching separate sessions per plugin or question.\n")
+		for _, capInfo := range caps {
+			var details []string
+			if len(capInfo.Plugins) > 0 {
+				details = append(details, "plugins: "+strings.Join(capInfo.Plugins, ", "))
+			}
+			if len(capInfo.Questions) > 0 {
+				details = append(details, "questions: "+strings.Join(capInfo.Questions, ", "))
+			}
+			detailText := ""
+			if len(details) > 0 {
+				detailText = " (" + strings.Join(details, "; ") + ")"
+			}
+			if capInfo.Tool != "" {
+				fmt.Fprintf(&b, "- %s: bound to %q%s\n", capInfo.Name, capInfo.Tool, detailText)
+			} else {
+				fmt.Fprintf(&b, "- %s: unbound in %s [capabilities]%s — record what could not be verified live in not_checked if no tool is available\n", capInfo.Name, controlFile, detailText)
+			}
+		}
 	}
 	b.WriteString("\n## Questions to answer\n")
 	for _, q := range qs {

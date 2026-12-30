@@ -1,8 +1,9 @@
 name = "ux"
-version = "0.1.0"
+version = "0.2.0"
 api_version = 1
-description = "UI and UX spec sections, accessibility and state review questions, and review skills"
+description = "UX design principles, structured userflows, browser-verified walkthroughs, and accessibility/state review"
 matches = ["**/*.tsx", "**/*.jsx", "**/*.css", "**/*.scss", "**/*.html", "**/*.vue", "**/*.svelte"]
+requires = ["browser"]
 
 [commands]
 enrich = "bin/enrich"

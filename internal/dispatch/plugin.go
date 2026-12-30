@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -26,22 +27,45 @@ import (
 
 const (
 	maxPluginEnrichCacheEntries = 128
-	maxPluginSkillEmbedBytes    = 4096
-	maxPluginGuidanceBytes      = 16384
+	maxPluginSkillEmbedBytes    = 8192
+	maxPluginGuidanceBytes      = 32768
 	maxBuilderGuidancePaths     = 256
 )
 
 type pluginEnrichKey struct {
-	commit      string
-	dirs        string
-	fingerprint string
-	paths       string
+	commit       string
+	dirs         string
+	fingerprint  string
+	capabilities string
+	paths        string
 }
 
 type cachedPluginEnrich struct {
-	result     plugin.EnrichResult
-	pluginDirs map[string]string
-	expiresAt  time.Time
+	result         plugin.EnrichResult
+	pluginDirs     map[string]string
+	pluginRequires map[string][]string
+	expiresAt      time.Time
+}
+
+type reviewCapability struct {
+	Name      string
+	Tool      string
+	Plugins   []string
+	Questions []string
+}
+
+func canonicalCapabilitiesKey(caps map[string]string) string {
+	if len(caps) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, k := range slices.Sorted(maps.Keys(caps)) {
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(caps[k])
+		b.WriteByte('\x00')
+	}
+	return b.String()
 }
 
 // pluginEnrichCache caches deterministic plugin enrich outputs per immutable
@@ -328,36 +352,37 @@ func (r *Repo) putPluginEnrichCache(key pluginEnrichKey, entry cachedPluginEnric
 }
 
 // enrichForPaths invokes matching plugins' enrich commands for paths and
-// caches the result per (commit, configured dirs, dir fingerprint, normalized
-// paths). Empty discovery, execution errors, and warning outcomes are cached
-// with a bounded backoff TTL so broken/timing-out plugins never block serve's
-// main loop on every pass. Returns immediately with zero overhead when no
-// plugin directories are configured.
-func (r *Repo) enrichForPaths(ctx context.Context, v *view, paths []string) (plugin.EnrichResult, map[string]string) {
+// caches the result per (commit, configured dirs, dir fingerprint,
+// capabilities, normalized paths). Empty discovery, execution errors, and
+// warning outcomes are cached with a bounded backoff TTL so broken/timing-out
+// plugins never block serve's main loop on every pass. Returns immediately
+// with zero overhead when no plugin directories are configured.
+func (r *Repo) enrichForPaths(ctx context.Context, v *view, paths []string) (plugin.EnrichResult, map[string]string, map[string][]string) {
 	if v == nil || len(v.control.Plugins.Dirs) == 0 {
-		return plugin.EnrichResult{}, nil
+		return plugin.EnrichResult{}, nil, nil
 	}
 	normPaths := normalizePluginPaths(paths)
 	if len(normPaths) == 0 {
-		return plugin.EnrichResult{}, nil
+		return plugin.EnrichResult{}, nil, nil
 	}
 	roots := resolvePluginDirs(r.main, "", v.control.Plugins.Dirs)
 	if len(roots) == 0 {
-		return plugin.EnrichResult{}, nil
+		return plugin.EnrichResult{}, nil, nil
 	}
 	now := r.Now()
 	key := pluginEnrichKey{
-		commit:      v.Commit,
-		dirs:        strings.Join(v.control.Plugins.Dirs, "\x00"),
-		fingerprint: pluginDirsFingerprint(roots),
-		paths:       strings.Join(normPaths, "\x00"),
+		commit:       v.Commit,
+		dirs:         strings.Join(v.control.Plugins.Dirs, "\x00"),
+		fingerprint:  pluginDirsFingerprint(roots),
+		capabilities: canonicalCapabilitiesKey(v.control.Capabilities),
+		paths:        strings.Join(normPaths, "\x00"),
 	}
 	if r.pluginEnrichCache != nil {
 		r.pluginEnrichCache.mu.Lock()
 		if cached, ok := r.pluginEnrichCache.byKey[key]; ok {
 			if cached.expiresAt.IsZero() || now.Before(cached.expiresAt) {
 				r.pluginEnrichCache.mu.Unlock()
-				return cached.result, cached.pluginDirs
+				return cached.result, cached.pluginDirs, cached.pluginRequires
 			}
 		}
 		r.pluginEnrichCache.mu.Unlock()
@@ -373,52 +398,114 @@ func (r *Repo) enrichForPaths(ctx context.Context, v *view, paths []string) (plu
 			entry.expiresAt = now.Add(r.pluginEnrichBackoff())
 		}
 		r.putPluginEnrichCache(key, entry)
-		return plugin.EnrichResult{}, nil
+		return plugin.EnrichResult{}, nil, nil
 	}
 	pluginDirs := make(map[string]string, len(plugins))
+	pluginRequires := make(map[string][]string, len(plugins))
 	for _, p := range plugins {
 		pluginDirs[p.Manifest.Name] = p.Dir
+		if len(p.Manifest.Requires) > 0 {
+			pluginRequires[p.Manifest.Name] = slices.Clone(p.Manifest.Requires)
+		}
 	}
 
 	res, err := pluginRunner(v.control.Plugins).Enrich(ctx, plugins, plugin.EnrichRequest{
 		RepoRoot:     r.main,
 		ChangedPaths: normPaths,
+		Capabilities: v.control.Capabilities,
 	})
 	if err != nil {
 		r.Log(fmt.Sprintf("plugin enrich failed: %v", err))
 		r.putPluginEnrichCache(key, cachedPluginEnrich{
-			pluginDirs: pluginDirs,
-			expiresAt:  now.Add(r.pluginEnrichBackoff()),
+			pluginDirs:     pluginDirs,
+			pluginRequires: pluginRequires,
+			expiresAt:      now.Add(r.pluginEnrichBackoff()),
 		})
-		return plugin.EnrichResult{}, pluginDirs
+		return plugin.EnrichResult{}, pluginDirs, pluginRequires
 	}
 	for _, w := range res.Warnings {
 		r.Log(w.String())
 	}
 
-	entry := cachedPluginEnrich{result: res, pluginDirs: pluginDirs}
+	entry := cachedPluginEnrich{
+		result:         res,
+		pluginDirs:     pluginDirs,
+		pluginRequires: pluginRequires,
+	}
 	if len(res.Warnings) > 0 || len(warns) > 0 {
 		entry.expiresAt = now.Add(r.pluginEnrichBackoff())
 	}
 	r.putPluginEnrichCache(key, entry)
-	return res, pluginDirs
+	return res, pluginDirs, pluginRequires
 }
 
-// pluginReviewQuestions collects path-matched review questions from configured
-// plugins without mutating any core types or lifecycle states.
-func (r *Repo) pluginReviewQuestions(ctx context.Context, v *view, changedPaths []string) []task.Question {
-	if v == nil || len(v.control.Plugins.Dirs) == 0 || len(changedPaths) == 0 {
+// missingPluginCapabilities inspects discovered plugin manifests (without
+// spawning any plugin subprocesses) and returns actionable warnings for any
+// required capability that has no binding under [capabilities] in control.toml.
+func (r *Repo) missingPluginCapabilities(v *view) []string {
+	if v == nil || len(v.control.Plugins.Dirs) == 0 {
 		return nil
+	}
+	plugins, _ := r.discoverPlugins(r.main, "", v.control.Plugins)
+	if len(plugins) == 0 {
+		return nil
+	}
+	byCap := map[string][]string{}
+	for _, p := range plugins {
+		for _, capName := range p.Manifest.Requires {
+			if strings.TrimSpace(v.control.Capabilities[capName]) == "" {
+				byCap[capName] = append(byCap[capName], p.Manifest.Name)
+			}
+		}
+	}
+	if len(byCap) == 0 {
+		return nil
+	}
+	var out []string
+	for _, capName := range slices.Sorted(maps.Keys(byCap)) {
+		names := byCap[capName]
+		slices.Sort(names)
+		names = slices.Compact(names)
+		if len(names) == 1 {
+			out = append(out, fmt.Sprintf("plugin %q requires capability %q (bind %s = \"<tool>\" under [capabilities] in %s)", names[0], capName, capName, controlFile))
+			continue
+		}
+		quoted := make([]string, len(names))
+		for i, n := range names {
+			quoted[i] = fmt.Sprintf("%q", n)
+		}
+		out = append(out, fmt.Sprintf("plugins %s require capability %q (bind %s = \"<tool>\" under [capabilities] in %s)", strings.Join(quoted, ", "), capName, capName, controlFile))
+	}
+	return out
+}
+
+// pluginReviewContext collects path-matched review questions and any required
+// or question-tagged capabilities from configured plugins so end review can
+// fold questions sharing a capability into a single tool session.
+func (r *Repo) pluginReviewContext(ctx context.Context, v *view, changedPaths []string) ([]task.Question, []reviewCapability) {
+	if v == nil || len(v.control.Plugins.Dirs) == 0 || len(changedPaths) == 0 {
+		return nil, nil
 	}
 	normPaths := normalizePluginPaths(changedPaths)
 	if len(normPaths) == 0 {
-		return nil
+		return nil, nil
 	}
-	res, _ := r.enrichForPaths(ctx, v, normPaths)
-	if len(res.ReviewQuestions) == 0 {
-		return nil
+	res, _, pluginRequires := r.enrichForPaths(ctx, v, normPaths)
+
+	byCap := map[string]*reviewCapability{}
+	ensureCap := func(capName string) *reviewCapability {
+		c, ok := byCap[capName]
+		if !ok {
+			c = &reviewCapability{
+				Name: capName,
+				Tool: strings.TrimSpace(v.control.Capabilities[capName]),
+			}
+			byCap[capName] = c
+		}
+		return c
 	}
 	var out []task.Question
+	matchedPlugins := map[string]bool{}
 	idxByPlugin := map[string]int{}
 	for _, pq := range res.ReviewQuestions {
 		idxByPlugin[pq.Plugin]++
@@ -428,8 +515,43 @@ func (r *Repo) pluginReviewQuestions(ctx context.Context, v *view, changedPaths 
 		}
 		name := fmt.Sprintf("plugin/%s/%d", pq.Plugin, idx)
 		out = append(out, task.RuleQuestion(name, pq.Question.Question, pq.Question.Question))
+		matchedPlugins[pq.Plugin] = true
+		for _, capName := range pq.Question.Capabilities {
+			c := ensureCap(capName)
+			if !slices.Contains(c.Plugins, pq.Plugin) {
+				c.Plugins = append(c.Plugins, pq.Plugin)
+			}
+			if !slices.Contains(c.Questions, name) {
+				c.Questions = append(c.Questions, name)
+			}
+		}
 	}
-	return out
+	for _, pName := range slices.Sorted(maps.Keys(matchedPlugins)) {
+		for _, capName := range pluginRequires[pName] {
+			c := ensureCap(capName)
+			if !slices.Contains(c.Plugins, pName) {
+				c.Plugins = append(c.Plugins, pName)
+			}
+		}
+	}
+
+	if len(byCap) == 0 {
+		return out, nil
+	}
+	caps := make([]reviewCapability, 0, len(byCap))
+	for _, capName := range slices.Sorted(maps.Keys(byCap)) {
+		c := *byCap[capName]
+		slices.Sort(c.Plugins)
+		caps = append(caps, c)
+	}
+	return out, caps
+}
+
+// pluginReviewQuestions collects path-matched review questions from configured
+// plugins without mutating any core types or lifecycle states.
+func (r *Repo) pluginReviewQuestions(ctx context.Context, v *view, changedPaths []string) []task.Question {
+	qs, _ := r.pluginReviewContext(ctx, v, changedPaths)
+	return qs
 }
 
 // pluginBuilderGuidance gathers path-matched advisory SpecSections and Skills
@@ -469,7 +591,7 @@ func (j *job) pluginBuilderGuidance(ctx context.Context, t task.Task, base, head
 			candidates = append(candidates, capRepresentativePaths(matched, maxBuilderGuidancePaths)...)
 		}
 	}
-	res, pluginDirs := j.enrichForPaths(ctx, j.view, candidates)
+	res, pluginDirs, _ := j.enrichForPaths(ctx, j.view, candidates)
 	return formatPluginGuidance(res, pluginDirs)
 }
 
@@ -570,8 +692,8 @@ func formatPluginGuidance(res plugin.EnrichResult, pluginDirs map[string]string)
 				line += ": " + desc
 			}
 			b.WriteString(line + "\n")
-			if skillPath != "" && b.Len() < maxPluginGuidanceBytes-maxPluginSkillEmbedBytes {
-				if text, ok := readBoundedRegularFile(skillPath, maxPluginSkillEmbedBytes); ok {
+			if skillPath != "" {
+				if text, ok := readBoundedRegularFile(skillPath, maxPluginSkillEmbedBytes); ok && b.Len()+len(text)+2 <= maxPluginGuidanceBytes {
 					b.WriteString("\n" + text + "\n")
 				}
 			}

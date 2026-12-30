@@ -1,0 +1,9 @@
+name = "frontend"
+version = "0.1.0"
+api_version = 1
+description = "Frontend engineering contract: real-browser verification, compile-time style/bundle gates, and enclosing lifecycle/reactivity review"
+matches = ["**/*.tsx", "**/*.jsx", "**/*.css", "**/*.scss", "**/*.html", "**/*.vue", "**/*.svelte"]
+requires = ["browser"]
+
+[commands]
+enrich = "bin/enrich"

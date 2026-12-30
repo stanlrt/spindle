@@ -722,3 +722,52 @@ func TestObservationFromPayload(t *testing.T) {
 		})
 	}
 }
+
+func TestStatusShowsPluginWarningsOnIdleRepo(t *testing.T) {
+	remote := t.TempDir()
+	testutil.RunGit(t, remote, "init", "-q", "--bare", "-b", "main")
+
+	repo := initNudgeRepo(t)
+	testutil.RunGit(t, repo, "remote", "add", "origin", remote)
+
+	plugDir := t.TempDir()
+	writeTestFile(t, filepath.Join(plugDir, "needs-browser", "plugin.toml"), `name = "needs-browser"
+version = "0.1.0"
+api_version = 1
+description = "needs browser capability"
+matches = ["**/*.html"]
+requires = ["browser"]
+`)
+
+	ctrl := fmt.Sprintf("max_tasks = 2\n\n[plugins]\ndirs = [%q]\n", filepath.ToSlash(plugDir))
+	writeTestFile(t, filepath.Join(repo, "docs/spindle/control.toml"), ctrl)
+	testutil.RunGit(t, repo, "add", "docs/spindle/control.toml")
+	testutil.RunGit(t, repo, "commit", "-q", "-m", "add control")
+	testutil.RunGit(t, repo, "push", "-q", "-u", "origin", "main")
+	testutil.RunGit(t, repo, "remote", "set-head", "origin", "--auto")
+
+	t.Chdir(repo)
+
+	oldRan := false
+	old := cli.Command{Name: "status", Run: func(context.Context, []string, io.Writer, io.Writer) int {
+		oldRan = true
+		return ok
+	}}
+	cmd := Status(func() dispatch.Options {
+		return dispatch.Options{Now: time.Now, Limits: dispatch.DefaultLimits()}
+	}, old, func() bool { return false })
+
+	var out, errs bytes.Buffer
+	code := cmd.Run(context.Background(), nil, &out, &errs)
+	if code != ok || errs.String() != "" {
+		t.Fatalf("status on idle repo with plugin warnings: code=%d stderr=%q stdout=%q", code, errs.String(), out.String())
+	}
+	if oldRan {
+		t.Fatalf("expected new-engine status overview to run instead of old status fallback")
+	}
+	for _, want := range []string{"warnings:", `plugin "needs-browser" requires capability "browser"`, "[capabilities]", "docs/spindle/control.toml"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("idle status output missing %q:\n%s", want, out.String())
+		}
+	}
+}

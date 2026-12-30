@@ -60,7 +60,7 @@ func Status(options func() dispatch.Options, old cli.Command, running func() boo
 		if len(pos) == 1 {
 			return c.detail(r, b, pos[0])
 		}
-		if !b.Busy() {
+		if !b.Busy() && len(b.PluginWarnings) == 0 {
 			return run(ctx, nil, stdout, stderr)
 		}
 		fmt.Fprint(stdout, taskstatus.Overview(b.Input))

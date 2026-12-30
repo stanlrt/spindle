@@ -183,41 +183,68 @@ fast_tier_threshold = "90s"
 	if plugCfg.Plugins.FastTierThreshold != 90*time.Second {
 		t.Errorf("plugins.fast_tier_threshold = %v, want 90s", plugCfg.Plugins.FastTierThreshold)
 	}
+	// Optional [capabilities] bindings.
+	capCfg, err := parseControl([]byte(`
+[capabilities]
+browser = "chrome-devtools-axi"
+mobile-sim = "simctl"
+`))
+	if err != nil {
+		t.Fatalf("capabilities control failed: %v", err)
+	}
+	wantCaps := map[string]string{
+		"browser":    "chrome-devtools-axi",
+		"mobile-sim": "simctl",
+	}
+	if !reflect.DeepEqual(capCfg.Capabilities, wantCaps) {
+		t.Errorf("capabilities = %v, want %v", capCfg.Capabilities, wantCaps)
+	}
 	for text, want := range map[string]string{
-		"max_tasks = 0":                            "max_tasks: 0 lets no task start; write 1 or more",
-		"max_task = 1":                             "max_task: is not a known key; remove it, or update spindle",
-		"nudge_tokens = 100":                       "nudge_tokens: is not a known key; remove it, or update spindle",
-		"[profiles.big]\nnudge_tokens = -1":        "profiles.big.nudge_tokens: -1 cannot be negative",
-		"Merge = \"ask\"":                          `Merge: is not a known key; write "merge" in lower case`,
-		"[review]\ncross_vendor = \"bad\"":         `review.cross_vendor: "bad" is not a known word`,
-		"[review]\nshard_lines = -1":               "review.shard_lines: -1 cannot be negative",
-		"[review.fast_path]\nmax_lines = 0":        "review.fast_path.max_lines: 0 must be above zero",
-		"[plugins]\ndirs = [\"\"]":                 "plugins.dirs: cannot contain an empty path",
-		"[plugins]\ndirs = [\" plugins \"]":        `plugins.dirs: " plugins " starts or ends with whitespace`,
-		"[plugins]\ndirs = [\"bad\\tdir\"]":        "plugins.dirs: ",
-		"[plugins]\ndirs = [\"a\\\\b\"]":           `plugins.dirs: "a\\b" holds a backslash`,
-		"[plugins]\ntimeout = \"0s\"":              `plugins.timeout: "0s" is not a time above zero`,
-		"[plugins]\ntimeout = \"-5s\"":             `plugins.timeout: "-5s" is not a time above zero`,
-		"[plugins]\ntimeout = \"soon\"":            `plugins.timeout: "soon" is not a time above zero`,
-		"[plugins]\nfast_tier_threshold = \"0s\"":  `plugins.fast_tier_threshold: "0s" is not a time above zero`,
-		"[plugins]\nfast_tier_threshold = \"bad\"": `plugins.fast_tier_threshold: "bad" is not a time above zero`,
-		"[plugins]\nunknown = true":                "plugins.unknown: is not a known key",
-		"[profiles.big]\nreviewer = \"no\"":        `profiles.big.reviewer: there is no profile "no"`,
-		"[profiles.big]\nmerge = \"bad\"":          `profiles.big.merge: "bad" is not a known word`,
-		"[profiles.big]\nspeed = 1":                "profiles.big.speed: is not a known key",
-		"max_tasks = ":                             "syntax: ",
-		"max_tasks = \"2\"":                        "syntax: ",
-		"shared = [\"a[\"]":                        `shared: the glob "a[" is malformed`,
-		"profile = \"x\"":                          `profile: there is no profile "x"`,
-		"[profiles.big]\nlease = \"soon\"":         `profiles.big.lease: "soon" is not a time above zero`,
-		"[profiles.big]\nlease = \"-1m\"":          `"-1m" is not a time above zero`,
-		"profile = \"\"":                           `profile: cannot be empty`,
-		"[profiles.\"\"]\nmodel = \"x\"":           `profiles: a profile name cannot be empty`,
-		"[profiles.big]\npermission = \"\"":        `profiles.big.permission: cannot be empty`,
-		"[profiles.big]\nexecutor = \"\"":          `profiles.big.executor: cannot be empty`,
-		"[profiles.big]\nharness = \"\"":           `profiles.big.harness: cannot be empty`,
-		"worktrees = \"/tmp/wt\"":                  `worktrees: "/tmp/wt" must be relative to the main checkout`,
-		"worktrees = \"../bad\\tdir\"":             `has a control character`,
+		"max_tasks = 0":                                                  "max_tasks: 0 lets no task start; write 1 or more",
+		"max_task = 1":                                                   "max_task: is not a known key; remove it, or update spindle",
+		"nudge_tokens = 100":                                             "nudge_tokens: is not a known key; remove it, or update spindle",
+		"[profiles.big]\nnudge_tokens = -1":                              "profiles.big.nudge_tokens: -1 cannot be negative",
+		"Merge = \"ask\"":                                                `Merge: is not a known key; write "merge" in lower case`,
+		"[review]\ncross_vendor = \"bad\"":                               `review.cross_vendor: "bad" is not a known word`,
+		"[review]\nshard_lines = -1":                                     "review.shard_lines: -1 cannot be negative",
+		"[review.fast_path]\nmax_lines = 0":                              "review.fast_path.max_lines: 0 must be above zero",
+		"[plugins]\ndirs = [\"\"]":                                       "plugins.dirs: cannot contain an empty path",
+		"[plugins]\ndirs = [\" plugins \"]":                              `plugins.dirs: " plugins " starts or ends with whitespace`,
+		"[plugins]\ndirs = [\"bad\\tdir\"]":                              "plugins.dirs: ",
+		"[plugins]\ndirs = [\"a\\\\b\"]":                                 `plugins.dirs: "a\\b" holds a backslash`,
+		"[plugins]\ntimeout = \"0s\"":                                    `plugins.timeout: "0s" is not a time above zero`,
+		"[plugins]\ntimeout = \"-5s\"":                                   `plugins.timeout: "-5s" is not a time above zero`,
+		"[plugins]\ntimeout = \"soon\"":                                  `plugins.timeout: "soon" is not a time above zero`,
+		"[plugins]\nfast_tier_threshold = \"0s\"":                        `plugins.fast_tier_threshold: "0s" is not a time above zero`,
+		"[plugins]\nfast_tier_threshold = \"bad\"":                       `plugins.fast_tier_threshold: "bad" is not a time above zero`,
+		"[plugins]\nunknown = true":                                      "plugins.unknown: is not a known key",
+		"[capabilities]\nBrowser = \"tool\"":                             `capabilities.Browser: "Browser" is not kebab-case`,
+		"[capabilities]\nbad_cap = \"tool\"":                             `capabilities.bad_cap: "bad_cap" is not kebab-case`,
+		"[capabilities]\nbrowser = \"\"":                                 "capabilities.browser: cannot be empty",
+		"[capabilities]\nbrowser = \"   \"":                              "capabilities.browser: cannot be empty",
+		"[capabilities]\nbrowser = \" tool \"":                           `capabilities.browser: " tool " starts or ends with whitespace`,
+		"[capabilities]\nbrowser = \"a\\nb\"":                            "capabilities.browser: ",
+		"[capabilities]\nbrowser = \"a\\u0085b\"":                        "has a control character",
+		"[capabilities]\nbrowser = \"a\\u009bb\"":                        "has a control character",
+		"[capabilities]\nbrowser = \"tool`id`\"":                         "holds a backtick",
+		"[capabilities]\nbrowser = \"" + strings.Repeat("x", 121) + "\"": "at most 120 are allowed",
+		"[capabilities]\nbrowser = 42":                                   "syntax: ",
+		"[profiles.big]\nreviewer = \"no\"":                              `profiles.big.reviewer: there is no profile "no"`,
+		"[profiles.big]\nmerge = \"bad\"":                                `profiles.big.merge: "bad" is not a known word`,
+		"[profiles.big]\nspeed = 1":                                      "profiles.big.speed: is not a known key",
+		"max_tasks = ":                                                   "syntax: ",
+		"max_tasks = \"2\"":                                              "syntax: ",
+		"shared = [\"a[\"]":                                              `shared: the glob "a[" is malformed`,
+		"profile = \"x\"":                                                `profile: there is no profile "x"`,
+		"[profiles.big]\nlease = \"soon\"":                               `profiles.big.lease: "soon" is not a time above zero`,
+		"[profiles.big]\nlease = \"-1m\"":                                `"-1m" is not a time above zero`,
+		"profile = \"\"":                                                 `profile: cannot be empty`,
+		"[profiles.\"\"]\nmodel = \"x\"":                                 `profiles: a profile name cannot be empty`,
+		"[profiles.big]\npermission = \"\"":                              `profiles.big.permission: cannot be empty`,
+		"[profiles.big]\nexecutor = \"\"":                                `profiles.big.executor: cannot be empty`,
+		"[profiles.big]\nharness = \"\"":                                 `profiles.big.harness: cannot be empty`,
+		"worktrees = \"/tmp/wt\"":                                        `worktrees: "/tmp/wt" must be relative to the main checkout`,
+		"worktrees = \"../bad\\tdir\"":                                   `has a control character`,
 	} {
 		if _, err := parseControl([]byte(text)); err == nil || !strings.Contains(err.Error(), "docs/spindle/control.toml: "+want) && !strings.Contains(err.Error(), want) {
 			t.Errorf("%q gives %v, want %q", text, err, want)

@@ -19,6 +19,7 @@ version = "0.1.0-beta.1+build.42"
 api_version = 1
 description = "Full plugin with all commands"
 matches = ["src/**", "config.toml"]
+requires = ["browser", "mobile-sim"]
 
 [commands]
 enrich = "bin/enrich"
@@ -274,6 +275,41 @@ enrich = "bin/enrich\u001b"
 enrich = "./bin/enrich"
 `,
 			wantErrSubs: []string{"commands.enrich", "not a clean relative path"},
+		},
+		{
+			name:       "valid empty requires",
+			folderName: "sample-plugin",
+			toml:       validMinimal + "requires = []\n",
+		},
+		{
+			name:        "requires wrong type",
+			toml:        validMinimal + "requires = \"browser\"\n",
+			wantErrSubs: []string{"requires", "not a list of strings"},
+		},
+		{
+			name:        "requires empty entry",
+			toml:        validMinimal + "requires = [\"  \"]\n",
+			wantErrSubs: []string{"requires", "empty capability"},
+		},
+		{
+			name:        "requires invalid kebab-case",
+			toml:        validMinimal + "requires = [\"Web_Browser\"]\n",
+			wantErrSubs: []string{"requires", "kebab-case"},
+		},
+		{
+			name:        "requires overlong entry",
+			toml:        validMinimal + "requires = [\"" + strings.Repeat("a", 61) + "\"]\n",
+			wantErrSubs: []string{"requires", "at most 60 characters"},
+		},
+		{
+			name:        "requires duplicate entry",
+			toml:        validMinimal + "requires = [\"browser\", \"browser\"]\n",
+			wantErrSubs: []string{"requires", "duplicate capability"},
+		},
+		{
+			name:        "requires control character",
+			toml:        validMinimal + "requires = [\"browser\\n\"]\n",
+			wantErrSubs: []string{"requires", "U+000A"},
 		},
 	}
 

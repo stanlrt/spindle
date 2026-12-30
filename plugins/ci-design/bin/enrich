@@ -90,10 +90,21 @@ def main():
                 "heading": "CI and Gate Parity",
                 "body": (
                     "Keep CI aligned with landing verification by running "
-                    "`spindle gate run --tier full`. Use fast tiers (`edited` and `affected`) "
-                    "for inner-loop feedback without relaxing landing gates."
+                    "`spindle gate run --tier full` as the single landing authority. "
+                    "Use fast tiers (`edited` < 10s and `affected` < 60s) with fail-closed "
+                    "fallback to `full` for inner-loop feedback without relaxing landing gates."
                 ),
-            }
+            },
+            {
+                "heading": "Metric Validity (Negative-Control Contract)",
+                "body": (
+                    "Every success metric (tests, lint/architecture gates, userflows, "
+                    "performance budgets, or non-software acceptance criteria) is valid only "
+                    "when it passes on clean output and fails on at least one planted negative "
+                    "control (counterexample). Re-validate metrics when authored/edited, when "
+                    "their target substrate drifts, or after any post-land escape."
+                ),
+            },
         ],
         "review_questions": [
             {
@@ -124,7 +135,12 @@ def main():
             {
                 "name": "ci-design",
                 "path": "skills/ci-design.md",
-                "description": "Design fast gate tiers and landing-parity CI workflows",
+                "description": "Design 3-tier verification, compiled helpers, shared-git-dir caching, and landing-parity CI",
+            },
+            {
+                "name": "metric-validity",
+                "path": "skills/metric-validity.md",
+                "description": "Validate any success metric with planted negative controls and re-validation triggers",
             },
             {
                 "name": "debugging",

@@ -416,3 +416,62 @@ func TestTruncateUTF8PreservesValidity(t *testing.T) {
 		t.Fatalf("got %d runes, want 243", utf8.RuneCountInString(got))
 	}
 }
+
+func TestRunnerRejectsUndeclaredQuestionCapability(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	writeTempPlugin(t, root, "undeclared-cap", `
+name = "undeclared-cap"
+version = "0.1.0"
+api_version = 1
+description = "Tags question with undeclared capability"
+matches = ["**/*.txt"]
+requires = ["browser"]
+
+[commands]
+enrich = "bin/enrich"
+`, map[string]string{
+		"bin/enrich": `#!/bin/sh
+printf '{"review_questions":[{"question":"Check secret tool?","inputs":["**/*.txt"],"capabilities":["browser","secret-tool"]}]}\n'
+`,
+	})
+	writeTempPlugin(t, root, "declared-cap", `
+name = "declared-cap"
+version = "0.1.0"
+api_version = 1
+description = "Tags question with declared capability"
+matches = ["**/*.txt"]
+requires = ["browser"]
+
+[commands]
+enrich = "bin/enrich"
+`, map[string]string{
+		"bin/enrich": `#!/bin/sh
+printf '{"review_questions":[{"question":"Check browser?","inputs":["**/*.txt"],"capabilities":["browser"]}]}\n'
+`,
+	})
+
+	plugins, problems, err := Discover(root)
+	if err != nil || len(problems) > 0 {
+		t.Fatalf("Discover failed: err=%v problems=%v", err, problems)
+	}
+
+	res, err := (Runner{}).Enrich(ctx, plugins, EnrichRequest{
+		RepoRoot:     t.TempDir(),
+		ChangedPaths: []string{"app.txt"},
+		Capabilities: map[string]string{"browser": "tool-a"},
+	})
+	if err != nil {
+		t.Fatalf("Enrich error: %v", err)
+	}
+	if len(res.ReviewQuestions) != 1 || res.ReviewQuestions[0].Plugin != "declared-cap" {
+		t.Fatalf("expected only declared-cap question to survive, got %+v", res.ReviewQuestions)
+	}
+	if len(res.Warnings) != 1 {
+		t.Fatalf("expected 1 warning for undeclared-cap, got %+v", res.Warnings)
+	}
+	w := res.Warnings[0]
+	if w.Plugin != "undeclared-cap" || w.Kind != WarningInvalidOutput || !strings.Contains(w.Message, `capability "secret-tool" is not declared in plugin.toml requires`) {
+		t.Fatalf("unexpected warning: %+v", w)
+	}
+}

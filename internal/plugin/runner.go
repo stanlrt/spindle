@@ -228,11 +228,25 @@ func (r Runner) EnrichOne(ctx context.Context, p Plugin, req EnrichRequest) (Enr
 }
 
 func (r Runner) runEnrich(ctx context.Context, p Plugin, req EnrichRequest) (EnrichResponse, *Warning) {
+	req.Capabilities = filterCapabilities(req.Capabilities, p.Manifest.Requires)
 	var resp EnrichResponse
 	if warn := r.execJSON(ctx, p, CommandEnrich, req.RepoRoot, req, &resp); warn != nil {
 		return EnrichResponse{}, warn
 	}
-	if problems := ValidateEnrichResponse(p.Dir, resp); len(problems) > 0 {
+	problems := ValidateEnrichResponse(p.Dir, resp)
+	for i, q := range resp.ReviewQuestions {
+		for j, capName := range q.Capabilities {
+			if !slices.Contains(p.Manifest.Requires, capName) {
+				problems = append(problems, Problem{
+					File: "enrich",
+					Key:  fmt.Sprintf("review_questions[%d].capabilities[%d]", i, j),
+					Rule: fmt.Sprintf("capability %q is not declared in plugin.toml requires", capName),
+					Fix:  fmt.Sprintf("add %q to requires in plugin.toml or remove it from this review question", capName),
+				})
+			}
+		}
+	}
+	if len(problems) > 0 {
 		return EnrichResponse{}, &Warning{
 			Plugin:  p.Manifest.Name,
 			Command: CommandEnrich,
@@ -241,6 +255,22 @@ func (r Runner) runEnrich(ctx context.Context, p Plugin, req EnrichRequest) (Enr
 		}
 	}
 	return resp, nil
+}
+
+func filterCapabilities(all map[string]string, required []string) map[string]string {
+	if len(all) == 0 || len(required) == 0 {
+		return nil
+	}
+	var filtered map[string]string
+	for _, capName := range required {
+		if val := strings.TrimSpace(all[capName]); val != "" {
+			if filtered == nil {
+				filtered = make(map[string]string)
+			}
+			filtered[capName] = val
+		}
+	}
+	return filtered
 }
 
 // Affected runs the affected command for every plugin matching

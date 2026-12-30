@@ -559,9 +559,14 @@ func (b *board) rest(p *page) {
 	if len(lines) > 0 {
 		p.section("also: " + strings.Join(lines, "; "))
 	}
-	if len(b.PolicyWarnings) > 0 {
+	if len(b.PolicyWarnings) > 0 || len(b.PluginWarnings) > 0 {
 		p.section("warnings:")
-		p.text(2, "merge policy types without paths (reviewer only; add paths = [] to silence): "+strings.Join(b.PolicyWarnings, ", "))
+		if len(b.PolicyWarnings) > 0 {
+			p.text(2, "merge policy types without paths (reviewer only; add paths = [] to silence): "+strings.Join(b.PolicyWarnings, ", "))
+		}
+		for _, w := range b.PluginWarnings {
+			p.text(2, w)
+		}
 	}
 	if len(b.SetAside) == 0 {
 		return

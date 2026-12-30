@@ -60,6 +60,7 @@ type Manifest struct {
 	APIVersion  int
 	Description string
 	Matches     []string
+	Requires    []string
 	Commands    Commands
 }
 
@@ -91,6 +92,12 @@ var (
 	bareTOMLKey   = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 )
 
+// ValidCapabilityName reports whether name is a valid non-empty kebab-case
+// capability identifier of at most 60 characters.
+func ValidCapabilityName(name string) bool {
+	return !tomlread.Blank(name) && len(name) <= maxNameLength && namePattern.MatchString(name)
+}
+
 // ParseManifest parses and strictly validates a plugin.toml manifest.
 // All validation problems are collected and returned together.
 func ParseManifest(file string, data []byte) (Manifest, []Problem) {
@@ -112,7 +119,7 @@ func ParseManifestForFolder(folderName, file string, data []byte) (Manifest, []P
 		return Manifest{}, c.Problems
 	}
 
-	knownTop := []string{"name", "version", "api_version", "description", "matches", "commands"}
+	knownTop := []string{"name", "version", "api_version", "description", "matches", "requires", "commands"}
 	for _, key := range slices.Sorted(maps.Keys(values)) {
 		if !slices.Contains(knownTop, key) {
 			c.RefuseAt(primitiveLine(&md, values[key]), formatTOMLKey("", key), "is not a known key", "remove it, or use one of "+strings.Join(knownTop, ", "))
@@ -209,6 +216,33 @@ func ParseManifestForFolder(folderName, file string, data []byte) (Manifest, []P
 		}
 	} else {
 		c.Refuse("matches", "is missing", `list at least one file glob, or "**" for all files`)
+	}
+
+	if raw, ok := values["requires"]; ok {
+		var reqs []string
+		if md.PrimitiveDecode(raw, &reqs) != nil {
+			c.Mistyped = true
+			c.RefuseAt(primitiveLine(&md, raw), "requires", "is not a list of strings", `write it like ["browser"]`)
+		} else {
+			m.Requires = reqs
+			seen := map[string]bool{}
+			for _, capName := range reqs {
+				checkSingleLine(c, "requires", capName)
+				if tomlread.Blank(capName) {
+					c.Refuse("requires", "cannot contain an empty capability", `use kebab-case capability names like "browser"`)
+					continue
+				}
+				if !ValidCapabilityName(capName) {
+					c.Refuse("requires", fmt.Sprintf("%q is not kebab-case with at most %d characters", capName, maxNameLength), `use lowercase letters, digits, and hyphens, for example "browser"`)
+					continue
+				}
+				if seen[capName] {
+					c.Refuse("requires", fmt.Sprintf("duplicate capability %q", capName), "remove duplicate capability entries")
+					continue
+				}
+				seen[capName] = true
+			}
+		}
 	}
 
 	if raw, ok := values["commands"]; ok {

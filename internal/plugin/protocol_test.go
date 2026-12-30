@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -183,4 +184,79 @@ func TestValidateEnrichResponseDuplicatesAndRepoRelativePath(t *testing.T) {
 			t.Errorf("problems %q missing %q", joined, want)
 		}
 	}
+}
+
+func TestCapabilitiesProtocolAndValidation(t *testing.T) {
+	t.Run("EnrichRequest marshals capabilities only when non-empty", func(t *testing.T) {
+		emptyReq := EnrichRequest{APIVersion: 1, RepoRoot: "/repo", ChangedPaths: []string{"a.txt"}}
+		rawEmpty, err := json.Marshal(emptyReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(rawEmpty), `"capabilities"`) {
+			t.Fatalf("empty capabilities should be omitted: %s", rawEmpty)
+		}
+
+		withCaps := EnrichRequest{
+			APIVersion:   1,
+			RepoRoot:     "/repo",
+			ChangedPaths: []string{"a.txt"},
+			Capabilities: map[string]string{"browser": "tool-a"},
+		}
+		rawWith, err := json.Marshal(withCaps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(rawWith), `"capabilities":{"browser":"tool-a"}`) {
+			t.Fatalf("expected marshaled capabilities, got %s", rawWith)
+		}
+	})
+
+	t.Run("ReviewQuestion capabilities validation", func(t *testing.T) {
+		valid := EnrichResponse{
+			ReviewQuestions: []ReviewQuestion{
+				{
+					Question:     "Works in real browser?",
+					Inputs:       []string{"**/*.html"},
+					Capabilities: []string{"browser", "mobile-sim"},
+				},
+			},
+		}
+		if probs := ValidateEnrichResponse("", valid); len(probs) > 0 {
+			t.Fatalf("unexpected problems for valid capabilities: %v", probs)
+		}
+
+		invalid := EnrichResponse{
+			ReviewQuestions: []ReviewQuestion{
+				{
+					Question: "Broken capability tags?",
+					Inputs:   []string{"**/*.html"},
+					Capabilities: []string{
+						"",
+						"Bad_Cap",
+						strings.Repeat("x", maxNameLength+1),
+						"browser",
+						"browser",
+						"bad\nline",
+					},
+				},
+			},
+		}
+		probs := ValidateEnrichResponse("", invalid)
+		joined := joinProblems(probs)
+		for _, want := range []string{
+			"review_questions[0].capabilities[0]",
+			"review_questions[0].capabilities[1]",
+			"kebab-case",
+			"review_questions[0].capabilities[2]",
+			"at most 60 characters",
+			"review_questions[0].capabilities[4]",
+			"duplicate capability",
+			"U+000A",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("problems %q missing %q", joined, want)
+			}
+		}
+	})
 }

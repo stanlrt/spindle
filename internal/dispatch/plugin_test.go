@@ -20,6 +20,7 @@ import (
 	"github.com/stanlrt/spindle/internal/plugin"
 	"github.com/stanlrt/spindle/internal/session/fake"
 	"github.com/stanlrt/spindle/internal/task"
+	"github.com/stanlrt/spindle/internal/taskstatus"
 	"github.com/stanlrt/spindle/internal/trunk"
 )
 
@@ -472,12 +473,14 @@ fast_tier_threshold = "60s"
 	}
 }
 
-// TestPR12UXPluginEnrichmentReviewAndBuilderLaunch verifies both first-party
-// plugins (plugins/ux and plugins/ci-design) end-to-end through dispatch:
-//   - A UI task touching *.tsx/*.css gets UX SpecSections & Skills in its
-//     builder launch prompt and path-matched UX ReviewQuestions in end review.
+// TestPR12UXPluginEnrichmentReviewAndBuilderLaunch verifies the first-party
+// plugins (plugins/ux, plugins/frontend, and plugins/ci-design) end-to-end
+// through dispatch:
+//   - A UI task touching *.tsx/*.css gets UX + frontend SpecSections & Skills
+//     in its builder launch prompt, bound capability injection, and path-matched
+//     ReviewQuestions folded into one shared-browser end-review prompt.
 //   - A Go-only task touching *.go gets ci-design guidance/questions and NEVER
-//     invokes plugins/ux.
+//     invokes plugins/ux or plugins/frontend.
 func TestPR12UXPluginEnrichmentReviewAndBuilderLaunch(t *testing.T) {
 	t.Parallel()
 	pluginsDir := firstPartyPluginsDir(t)
@@ -490,9 +493,12 @@ harness = "fake"
 
 [plugins]
 dirs = [%q]
+
+[capabilities]
+browser = "chrome-devtools-axi"
 `, pluginsDir)
 
-	t.Run("UI task gets UX builder guidance and UX review questions", func(t *testing.T) {
+	t.Run("UI task gets UX and frontend builder guidance and slot-folded review questions", func(t *testing.T) {
 		t.Parallel()
 		files := append([]string{
 			"web/Dialog.tsx", "export function Dialog() { return <div />; }\n",
@@ -511,9 +517,12 @@ dirs = [%q]
 			"pass", "full",
 			[]string{"web/Dialog.tsx", "web/dialog.css"},
 			map[string]string{
-				"plugin/ux/1": "yes",
-				"plugin/ux/2": "yes",
-				"plugin/ux/3": "yes",
+				"plugin/frontend/1": "yes",
+				"plugin/frontend/2": "yes",
+				"plugin/frontend/3": "yes",
+				"plugin/ux/1":       "yes",
+				"plugin/ux/2":       "yes",
+				"plugin/ux/3":       "yes",
 			},
 			nil,
 		)))
@@ -524,14 +533,29 @@ dirs = [%q]
 
 		w.landed("ui-dialog")
 
-		// Inspect the builder launch prompt: must include UX guidance & skill,
+		// Inspect the builder launch prompt: must include UX + frontend guidance & skills,
 		// and NOT ci-design guidance.
 		builderRuns := w.runs("ui-dialog")
 		if len(builderRuns) == 0 {
 			t.Fatal("expected at least one builder run for ui-dialog")
 		}
 		builderPrompt := builderRuns[0].Launch.Prompt
-		for _, want := range []string{"UX States and Accessibility", "ux-review", "Advisory plugin guidance"} {
+		for _, want := range []string{
+			"UX Design Principles",
+			"Structured Userflows",
+			"ux-review",
+			"userflow-spec",
+			"Perceptual Clarity",
+			"[[userflows]]",
+			"Real-Browser Verification Contract",
+			"Frontend Build, Style & Lifecycle Contract",
+			"frontend-browser-verify",
+			"frontend-review",
+			"No Simulated-DOM Substitution",
+			"Enclosing Lifecycle, Remount & Reactivity Review",
+			"chrome-devtools-axi",
+			"Advisory plugin guidance",
+		} {
 			if !strings.Contains(builderPrompt, want) {
 				t.Errorf("builder prompt missing %q:\n%s", want, builderPrompt)
 			}
@@ -540,19 +564,37 @@ dirs = [%q]
 			t.Errorf("UI builder prompt unexpectedly included ci-design guidance:\n%s", builderPrompt)
 		}
 
-		// Inspect the reviewer prompt: must include all 3 UX review questions
-		// and NOT ci-design review questions.
-		var revPrompt string
+		// Inspect the reviewer prompt: must fold all ux + frontend review questions
+		// into ONE reviewer session with shared browser capability guidance, and
+		// NOT include ci-design review questions.
+		var (
+			revPrompt string
+			revRuns   int
+		)
 		for _, r := range w.fake.Runs() {
 			if strings.Contains(r.Launch.Prompt, `You are the read-only end reviewer for task "ui-dialog"`) {
+				revRuns++
 				revPrompt = r.Launch.Prompt
-				break
 			}
 		}
-		if revPrompt == "" {
-			t.Fatal("expected reviewer run for ui-dialog")
+		if revRuns != 1 || revPrompt == "" {
+			t.Fatalf("expected exactly 1 slot-folded reviewer run for ui-dialog, got %d", revRuns)
 		}
-		for _, want := range []string{"plugin/ux/1", "plugin/ux/2", "plugin/ux/3", "keyboard-accessible", "empty data", "horizontal overflow"} {
+		for _, want := range []string{
+			"## Shared review capabilities",
+			"one shared session",
+			`browser: bound to "chrome-devtools-axi"`,
+			"plugins: frontend, ux",
+			"plugin/frontend/1",
+			"plugin/frontend/2",
+			"plugin/frontend/3",
+			"plugin/ux/1",
+			"plugin/ux/2",
+			"plugin/ux/3",
+			"keyboard-accessible",
+			"empty data",
+			"horizontal overflow",
+		} {
 			if !strings.Contains(revPrompt, want) {
 				t.Errorf("reviewer prompt missing %q:\n%s", want, revPrompt)
 			}
@@ -562,7 +604,7 @@ dirs = [%q]
 		}
 	})
 
-	t.Run("Go-only task never invokes UX plugin", func(t *testing.T) {
+	t.Run("Go-only task never invokes UX or frontend plugins", func(t *testing.T) {
 		t.Parallel()
 		files := append([]string{
 			"web/Dialog.tsx", "export function Dialog() { return <div />; }\n",
@@ -595,11 +637,21 @@ dirs = [%q]
 			t.Fatal("expected at least one builder run for go-only")
 		}
 		builderPrompt := builderRuns[0].Launch.Prompt
-		if strings.Contains(builderPrompt, "UX States and Accessibility") || strings.Contains(builderPrompt, "ux-review") {
-			t.Errorf("Go-only builder prompt must NOT include UX plugin guidance:\n%s", builderPrompt)
+		if strings.Contains(builderPrompt, "UX Design Principles") || strings.Contains(builderPrompt, "ux-review") || strings.Contains(builderPrompt, "frontend-review") {
+			t.Errorf("Go-only builder prompt must NOT include UX/frontend plugin guidance:\n%s", builderPrompt)
 		}
 		if !strings.Contains(builderPrompt, "CI and Gate Parity") {
 			t.Errorf("Go-only builder prompt missing ci-design guidance:\n%s", builderPrompt)
+		}
+		for _, want := range []string{
+			"git-common-dir",
+			"Mandatory Re-Validation Triggers",
+			"Lock the bug with a negative control",
+			"Specify observable contracts first",
+		} {
+			if !strings.Contains(builderPrompt, want) {
+				t.Errorf("Go-only builder prompt missing embedded skill snippet %q:\n%s", want, builderPrompt)
+			}
 		}
 
 		var revPrompt string
@@ -612,8 +664,11 @@ dirs = [%q]
 		if revPrompt == "" {
 			t.Fatal("expected reviewer run for go-only")
 		}
-		if strings.Contains(revPrompt, "plugin/ux/") {
-			t.Errorf("Go-only reviewer prompt must NOT include UX review questions:\n%s", revPrompt)
+		if strings.Contains(revPrompt, "plugin/ux/") || strings.Contains(revPrompt, "plugin/frontend/") {
+			t.Errorf("Go-only reviewer prompt must NOT include UX/frontend review questions:\n%s", revPrompt)
+		}
+		if strings.Contains(revPrompt, "## Shared review capabilities") {
+			t.Errorf("Go-only reviewer prompt should not include shared review capabilities:\n%s", revPrompt)
 		}
 		if !strings.Contains(revPrompt, "plugin/ci-design/1") {
 			t.Errorf("Go-only reviewer prompt missing plugin/ci-design/1:\n%s", revPrompt)
@@ -634,16 +689,21 @@ dirs = [%q]
 			w.finish("dialog styles"),
 		))
 		// First reviewer attempt omits plugin/ux/3 (which matches *.css), gets
-		// refused by `task finish`, and exits; second reviewer answers
-		// plugin/ux/3 and passes!
+		// refused by `task finish`, and exits; second reviewer answers all
+		// css-matched plugin questions and passes!
 		w.playReviewer("css-only",
 			w.script([]fake.Step{
-				fake.Write(reviewReportFile, reviewTOML("pass", "full", []string{"web/dialog.css"}, nil, nil)),
+				fake.Write(reviewReportFile, reviewTOML("pass", "full", []string{"web/dialog.css"}, map[string]string{
+					"plugin/frontend/1": "yes",
+					"plugin/frontend/2": "yes",
+				}, nil)),
 				fake.Exec(w.spindle("task", "finish", "--report", reviewReportFile)...),
 				fake.End(),
 			}),
 			w.reviewScript(reviewTOML("pass", "full", []string{"web/dialog.css"}, map[string]string{
-				"plugin/ux/3": "yes",
+				"plugin/frontend/1": "yes",
+				"plugin/frontend/2": "yes",
+				"plugin/ux/3":       "yes",
 			}, nil)),
 		)
 		w.add(plan{id: "css-only", touches: "web/dialog.css"})
@@ -663,11 +723,13 @@ dirs = [%q]
 		for _, r := range w.fake.Runs() {
 			if strings.Contains(r.Launch.Prompt, `You are the read-only end reviewer for task "css-only"`) {
 				revCount++
-				if strings.Contains(r.Launch.Prompt, "plugin/ux/1") || strings.Contains(r.Launch.Prompt, "plugin/ux/2") {
-					t.Errorf("css-only reviewer should only get css-matched plugin/ux/3, got:\n%s", r.Launch.Prompt)
+				if strings.Contains(r.Launch.Prompt, "plugin/ux/1") || strings.Contains(r.Launch.Prompt, "plugin/ux/2") || strings.Contains(r.Launch.Prompt, "plugin/frontend/3") {
+					t.Errorf("css-only reviewer should only get css-matched plugin questions, got:\n%s", r.Launch.Prompt)
 				}
-				if !strings.Contains(r.Launch.Prompt, "plugin/ux/3") {
-					t.Errorf("css-only reviewer missing plugin/ux/3:\n%s", r.Launch.Prompt)
+				for _, want := range []string{"plugin/ux/3", "plugin/frontend/1", "plugin/frontend/2"} {
+					if !strings.Contains(r.Launch.Prompt, want) {
+						t.Errorf("css-only reviewer missing %s:\n%s", want, r.Launch.Prompt)
+					}
 				}
 				for _, line := range r.Log {
 					if strings.Contains(line, `has no entry for the question "plugin/ux/3"`) {
@@ -1427,4 +1489,230 @@ func TestPR12GuidanceHelpersUTF8AndSweepCap(t *testing.T) {
 			t.Errorf("capped sweep paths missed distinct file type %q: %v", want, capped)
 		}
 	}
+}
+
+// TestPluginCapabilitiesBindingStatusWarningAndSlotFolding verifies:
+//  1. Dispatch passes only required capability bindings from control.toml to
+//     each plugin's EnrichRequest (never leaking unrequested bindings).
+//  2. Missing required capabilities surface in Board().PluginWarnings and
+//     rendered spindle status output, and disappear once bound.
+//  3. Unbound capabilities are surfaced in the reviewer prompt's Shared review
+//     capabilities section.
+func TestPluginCapabilitiesBindingStatusWarningAndSlotFolding(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("enrich receives only capabilities declared in plugin requires", func(t *testing.T) {
+		t.Parallel()
+		plugRoot := t.TempDir()
+		writePluginWithRequires := func(name string, reqs []string) {
+			dir := filepath.Join(plugRoot, name)
+			if err := os.MkdirAll(filepath.Join(dir, "bin"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			var reqLine string
+			if len(reqs) > 0 {
+				var q []string
+				for _, r := range reqs {
+					q = append(q, strconv.Quote(r))
+				}
+				reqLine = "requires = [" + strings.Join(q, ", ") + "]\n"
+			}
+			manifest := fmt.Sprintf("name = %q\nversion = \"0.1.0\"\napi_version = 1\ndescription = \"cap test\"\nmatches = [\"**/*.txt\"]\n%s\n[commands]\nenrich = \"bin/enrich\"\n", name, reqLine)
+			if err := os.WriteFile(filepath.Join(dir, "plugin.toml"), []byte(manifest), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			script := "#!/usr/bin/env python3\nimport json, sys\nreq = json.load(sys.stdin)\ncaps = req.get('capabilities') or {}\nbody = ','.join(f'{k}={v}' for k, v in sorted(caps.items())) or 'none'\nsys.stdout.write(json.dumps({'spec_sections': [{'heading': 'caps', 'body': body}]}) + '\\n')\n"
+			if err := os.WriteFile(filepath.Join(dir, "bin", "enrich"), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writePluginWithRequires("needs-browser", []string{"browser"})
+		writePluginWithRequires("no-caps", nil)
+
+		ctrl := fmt.Sprintf(`max_tasks = 2
+
+[profiles.big]
+harness = "fake"
+
+[plugins]
+dirs = [%q]
+
+[capabilities]
+browser = "playwright"
+database = "secret-db-tool"
+`, filepath.ToSlash(plugRoot))
+		w := newWorld(t, controlFile, ctrl)
+		r := w.open()
+		tr, err := r.openTrunk(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err := r.readView(ctx, tr, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, _, _ := r.enrichForPaths(ctx, v, []string{"app.txt"})
+		got := map[string]string{}
+		for _, s := range res.SpecSections {
+			got[s.Plugin] = s.Section.Body
+		}
+		if got["needs-browser"] != "browser=playwright" {
+			t.Errorf("needs-browser saw %q, want %q", got["needs-browser"], "browser=playwright")
+		}
+		if got["no-caps"] != "none" {
+			t.Errorf("no-caps saw %q, want %q", got["no-caps"], "none")
+		}
+	})
+
+	t.Run("missing capabilities appear in status warnings and clear when bound", func(t *testing.T) {
+		t.Parallel()
+		pluginsDir := firstPartyPluginsDir(t)
+		unboundCtrl := fmt.Sprintf(`max_tasks = 2
+
+[profiles.big]
+harness = "fake"
+
+[plugins]
+dirs = [%q]
+`, pluginsDir)
+		wUnbound := newWorld(t, controlFile, unboundCtrl)
+		boardUnbound, err := wUnbound.open().Board(ctx)
+		if err != nil {
+			t.Fatalf("Board(unbound) error: %v", err)
+		}
+		if len(boardUnbound.PluginWarnings) != 1 {
+			t.Fatalf("expected 1 missing capability warning, got %v", boardUnbound.PluginWarnings)
+		}
+		if !boardUnbound.Used() {
+			t.Errorf("expected idle board with PluginWarnings to report Used() == true")
+		}
+		overview := taskstatus.Overview(boardUnbound.Input)
+		for _, want := range []string{"warnings:", "frontend", "ux", "browser", "[capabilities]", "docs/spindle/control.toml"} {
+			if !strings.Contains(overview, want) {
+				t.Errorf("status overview missing %q:\n%s", want, overview)
+			}
+		}
+
+		boundCtrl := unboundCtrl + "\n[capabilities]\nbrowser = \"playwright\"\n"
+		wBound := newWorld(t, controlFile, boundCtrl)
+		boardBound, err := wBound.open().Board(ctx)
+		if err != nil {
+			t.Fatalf("Board(bound) error: %v", err)
+		}
+		if len(boardBound.PluginWarnings) != 0 {
+			t.Fatalf("expected 0 plugin warnings when browser is bound, got %v", boardBound.PluginWarnings)
+		}
+	})
+
+	t.Run("unbound capability still folds into reviewer prompt with unbound note", func(t *testing.T) {
+		t.Parallel()
+		pluginsDir := firstPartyPluginsDir(t)
+		unboundCtrl := fmt.Sprintf(`max_tasks = 2
+merge = "by-type"
+
+[profiles.big]
+harness = "fake"
+
+[plugins]
+dirs = [%q]
+`, pluginsDir)
+		w := newPR5World(t, unboundCtrl, "web/App.tsx", "export function App() { return <div />; }\n")
+		w.play("ui-unbound", w.script(
+			[]fake.Step{
+				fake.Commit("web/App.tsx", "export function App() { return <main>Hi</main>; }\n"),
+			},
+			w.finish("App shell"),
+		))
+		w.playReviewer("ui-unbound", w.reviewScript(reviewTOML(
+			"pass", "full",
+			[]string{"web/App.tsx"},
+			map[string]string{
+				"plugin/frontend/1": "yes",
+				"plugin/frontend/2": "yes",
+				"plugin/frontend/3": "yes",
+				"plugin/ux/1":       "yes",
+				"plugin/ux/2":       "yes",
+				"plugin/ux/3":       "yes",
+			},
+			nil,
+		)))
+		w.add(plan{id: "ui-unbound", touches: "web/**"})
+
+		stop := w.serve()
+		defer stop()
+
+		w.landed("ui-unbound")
+
+		var revPrompt string
+		for _, r := range w.fake.Runs() {
+			if strings.Contains(r.Launch.Prompt, `You are the read-only end reviewer for task "ui-unbound"`) {
+				revPrompt = r.Launch.Prompt
+				break
+			}
+		}
+		if revPrompt == "" {
+			t.Fatal("expected reviewer run for ui-unbound")
+		}
+		for _, want := range []string{
+			"## Shared review capabilities",
+			"browser: unbound in docs/spindle/control.toml [capabilities]",
+			"plugins: frontend, ux",
+			"not_checked",
+		} {
+			if !strings.Contains(revPrompt, want) {
+				t.Errorf("unbound reviewer prompt missing %q:\n%s", want, revPrompt)
+			}
+		}
+	})
+
+	t.Run("faulted or zero-question plugins emit no phantom review capabilities", func(t *testing.T) {
+		t.Parallel()
+		plugRoot := t.TempDir()
+		writeCapPlugin := func(name, req, script string) {
+			dir := filepath.Join(plugRoot, name)
+			if err := os.MkdirAll(filepath.Join(dir, "bin"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			manifest := fmt.Sprintf("name = %q\nversion = \"0.1.0\"\napi_version = 1\ndescription = \"phantom test\"\nmatches = [\"**/*.txt\"]\nrequires = [%q]\n\n[commands]\nenrich = \"bin/enrich\"\n", name, req)
+			if err := os.WriteFile(filepath.Join(dir, "plugin.toml"), []byte(manifest), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "bin", "enrich"), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeCapPlugin("faulted-cap", "browser", "#!/bin/sh\nexit 1\n")
+		writeCapPlugin("zero-q-cap", "mobile-sim", "#!/bin/sh\nprintf '{\"spec_sections\":[{\"heading\":\"Note\",\"body\":\"ok\"}]}\\n'\n")
+
+		ctrl := fmt.Sprintf(`max_tasks = 2
+
+[profiles.big]
+harness = "fake"
+
+[plugins]
+dirs = [%q]
+
+[capabilities]
+browser = "playwright"
+mobile-sim = "simctl"
+`, filepath.ToSlash(plugRoot))
+		w := newWorld(t, controlFile, ctrl)
+		r := w.open()
+		tr, err := r.openTrunk(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err := r.readView(ctx, tr, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		qs, caps := r.pluginReviewContext(ctx, v, []string{"app.txt"})
+		if len(qs) != 0 {
+			t.Fatalf("expected 0 questions, got %+v", qs)
+		}
+		if len(caps) != 0 {
+			t.Fatalf("faulted/zero-question plugins must not emit phantom review capabilities, got %+v", caps)
+		}
+	})
 }

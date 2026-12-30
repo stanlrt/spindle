@@ -29,11 +29,12 @@ type GateRuntimeInfo struct {
 
 // EnrichRequest is sent as JSON on stdin to a plugin's enrich command.
 type EnrichRequest struct {
-	APIVersion   int              `json:"api_version"`
-	RepoRoot     string           `json:"repo_root"`
-	ChangedPaths []string         `json:"changed_paths"`
-	RepoFiles    []string         `json:"repo_files,omitempty"`
-	GateRuntime  *GateRuntimeInfo `json:"gate_runtime,omitempty"`
+	APIVersion   int               `json:"api_version"`
+	RepoRoot     string            `json:"repo_root"`
+	ChangedPaths []string          `json:"changed_paths"`
+	RepoFiles    []string          `json:"repo_files,omitempty"`
+	GateRuntime  *GateRuntimeInfo  `json:"gate_runtime,omitempty"`
+	Capabilities map[string]string `json:"capabilities,omitempty"`
 }
 
 // EnrichResponse is the pure declarative JSON output returned on stdout by a
@@ -56,9 +57,10 @@ type SpecSection struct {
 
 // ReviewQuestion is a path-scoped question for the end reviewer.
 type ReviewQuestion struct {
-	Question string   `json:"question"`
-	Inputs   []string `json:"inputs"`
-	Source   string   `json:"source,omitempty"`
+	Question     string   `json:"question"`
+	Inputs       []string `json:"inputs"`
+	Source       string   `json:"source,omitempty"`
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 // SkillRef points to a declarative skill file inside the plugin folder.
@@ -189,6 +191,24 @@ func ValidateEnrichResponse(pluginDir string, resp EnrichResponse) []Problem {
 		}
 		if q.Source != "" {
 			checkSingleLine(c, prefix+".source", q.Source)
+		}
+		seenCaps := map[string]int{}
+		for j, capName := range q.Capabilities {
+			capKey := fmt.Sprintf("%s.capabilities[%d]", prefix, j)
+			checkSingleLine(c, capKey, capName)
+			if tomlread.Blank(capName) {
+				c.Refuse(capKey, "is empty", `provide a kebab-case capability name like "browser"`)
+				continue
+			}
+			if !ValidCapabilityName(capName) {
+				c.Refuse(capKey, fmt.Sprintf("%q is not kebab-case with at most %d characters", capName, maxNameLength), `use lowercase letters, digits, and hyphens, for example "browser"`)
+				continue
+			}
+			if prev, dup := seenCaps[capName]; dup {
+				c.Refuse(capKey, fmt.Sprintf("duplicate capability %q (already declared at %s.capabilities[%d])", capName, prefix, prev), "remove duplicate capability entries")
+				continue
+			}
+			seenCaps[capName] = j
 		}
 	}
 

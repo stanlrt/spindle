@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/BurntSushi/toml"
 
@@ -99,6 +100,9 @@ type Control struct {
 	Review ReviewConfig
 	// Plugins holds optional [plugins] settings.
 	Plugins PluginsConfig
+	// Capabilities holds optional repository-level capability bindings from
+	// [capabilities], mapping kebab-case capability names to tool/command names.
+	Capabilities map[string]string
 }
 
 // Profile holds the choices that depend on the strength of a model.
@@ -139,7 +143,10 @@ func (p Profile) EffectiveVendor() string {
 	}
 }
 
-const defaultProfile = "big"
+const (
+	defaultProfile           = "big"
+	maxCapabilityValueLength = 120
+)
 
 // controlTOML is the file. A nil value is missing and gets its default.
 type controlTOML struct {
@@ -182,6 +189,7 @@ type controlTOML struct {
 		Timeout           *string  `toml:"timeout"`
 		FastTierThreshold *string  `toml:"fast_tier_threshold"`
 	} `toml:"plugins"`
+	Capabilities map[string]string `toml:"capabilities"`
 }
 
 // parseControl reads the file. An empty one gives the defaults.
@@ -286,6 +294,34 @@ func parseControl(data []byte) (Control, error) {
 		plugCfg.FastTierThreshold = d
 	}
 
+	var caps map[string]string
+	if len(f.Capabilities) > 0 {
+		caps = make(map[string]string, len(f.Capabilities))
+		for _, k := range slices.Sorted(maps.Keys(f.Capabilities)) {
+			if !plugin.ValidCapabilityName(k) {
+				return bad("capabilities."+k, fmt.Sprintf("%q is not kebab-case with at most 60 characters", k), `use lowercase letters, digits, and hyphens, for example "browser"`)
+			}
+			val := f.Capabilities[k]
+			if hasControlChar(val) || strings.ContainsRune(val, '\u2028') || strings.ContainsRune(val, '\u2029') {
+				return bad("capabilities."+k, fmt.Sprintf("%q has a control character", val), "write a single-line tool name or command")
+			}
+			trimmed := strings.TrimSpace(val)
+			if trimmed == "" {
+				return bad("capabilities."+k, "cannot be empty", "name the tool or command providing this capability, or remove the key")
+			}
+			if trimmed != val {
+				return bad("capabilities."+k, fmt.Sprintf("%q starts or ends with whitespace", val), fmt.Sprintf("write %q", trimmed))
+			}
+			if strings.ContainsRune(val, '`') {
+				return bad("capabilities."+k, fmt.Sprintf("%q holds a backtick", val), "write a plain tool name or command without backticks")
+			}
+			if len(val) > maxCapabilityValueLength {
+				return bad("capabilities."+k, fmt.Sprintf("has %d characters, but at most %d are allowed", len(val), maxCapabilityValueLength), "write a shorter tool name or command")
+			}
+			caps[k] = val
+		}
+	}
+
 	c := Control{
 		MaxTasks:  orDefault(f.MaxTasks, 2),
 		Shared:    f.Shared,
@@ -297,9 +333,10 @@ func parseControl(data []byte) (Control, error) {
 			Affected: strings.TrimSpace(f.Gates.Affected),
 			Full:     strings.TrimSpace(f.Gates.Full),
 		},
-		Policy:  policy,
-		Review:  revCfg,
-		Plugins: plugCfg,
+		Policy:       policy,
+		Review:       revCfg,
+		Plugins:      plugCfg,
+		Capabilities: caps,
 	}
 	for name, cmd := range map[string]string{"gates.edited": f.Gates.Edited, "gates.affected": f.Gates.Affected, "gates.full": f.Gates.Full} {
 		if hasControlChar(cmd) {
@@ -420,7 +457,7 @@ func orDefault[T any](v *T, other T) T {
 
 func hasControlChar(s string) bool {
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) {
 			return true
 		}
 	}

@@ -53,6 +53,9 @@ type Input struct {
 	Conditions map[string][]ConditionStatus
 	// PolicyWarnings lists change types in control.toml that have no paths line.
 	PolicyWarnings []string
+	// PluginWarnings lists advisory plugin configuration warnings (such as
+	// unbound required capabilities).
+	PluginWarnings []string
 	// AutoLand reports whether a landing backend is active.
 	AutoLand bool
 	// Telemetry holds the rolling behavioral telemetry summary when records

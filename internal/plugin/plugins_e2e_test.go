@@ -65,11 +65,18 @@ func TestFirstPartyPluginsDiscoveryAndEndToEnd(t *testing.T) {
 	if len(problems) > 0 {
 		t.Fatalf("Discover(plugins) problems: %v", problems)
 	}
-	if len(plugins) != 2 {
-		t.Fatalf("got %d first-party plugins, want 2", len(plugins))
+	if len(plugins) != 3 {
+		t.Fatalf("got %d first-party plugins, want 3", len(plugins))
 	}
-	if plugins[0].Manifest.Name != "ci-design" || plugins[1].Manifest.Name != "ux" {
-		t.Fatalf("got plugins %q, %q; want ci-design, ux", plugins[0].Manifest.Name, plugins[1].Manifest.Name)
+	if plugins[0].Manifest.Name != "ci-design" || plugins[1].Manifest.Name != "frontend" || plugins[2].Manifest.Name != "ux" {
+		t.Fatalf("got plugins %q, %q, %q; want ci-design, frontend, ux",
+			plugins[0].Manifest.Name, plugins[1].Manifest.Name, plugins[2].Manifest.Name)
+	}
+	if !slices.Equal(plugins[1].Manifest.Requires, []string{"browser"}) {
+		t.Fatalf("frontend requires = %v, want [browser]", plugins[1].Manifest.Requires)
+	}
+	if !slices.Equal(plugins[2].Manifest.Requires, []string{"browser"}) {
+		t.Fatalf("ux requires = %v, want [browser]", plugins[2].Manifest.Requires)
 	}
 
 	runner := plugin.Runner{}
@@ -318,31 +325,45 @@ func TestFirstPartyPluginsDiscoveryAndEndToEnd(t *testing.T) {
 		if err := plugin.VerifyTemplate(ctx, res.GateTemplates[0].Template, realProver); err != nil {
 			t.Fatalf("real VerifyTemplate failed for ci-design go-vet template: %v", err)
 		}
-		if len(res.Skills) != 3 {
-			t.Fatalf("expected 3 skills (ci-design, debugging, test-first), got %+v", res.Skills)
+		if len(res.Skills) != 4 {
+			t.Fatalf("expected 4 skills (ci-design, metric-validity, debugging, test-first), got %+v", res.Skills)
+		}
+		var skillNames []string
+		for _, sk := range res.Skills {
+			skillNames = append(skillNames, sk.Skill.Name)
+		}
+		for _, want := range []string{"ci-design", "metric-validity", "debugging", "test-first"} {
+			if !slices.Contains(skillNames, want) {
+				t.Errorf("ci-design skills %v missing %q", skillNames, want)
+			}
 		}
 		if len(res.ProposedTasks) != 1 || res.ProposedTasks[0].Task.ID != "add-fast-gate-tiers" {
 			t.Fatalf("expected fast-tier proposed task from enrich, got %+v", res.ProposedTasks)
 		}
 	})
 
-	t.Run("ux plugin activates only on matching UI paths", func(t *testing.T) {
-		// Go path: UX must not run.
+	t.Run("ux and frontend plugins activate on UI paths and consume browser capability", func(t *testing.T) {
+		// Go path: neither UX nor frontend runs.
 		goRes, err := runner.Enrich(ctx, plugins, plugin.EnrichRequest{
 			RepoRoot:     synthRepo,
 			ChangedPaths: []string{"pkg/core/core.go"},
+			Capabilities: map[string]string{"browser": "chrome-devtools-axi"},
 		})
 		if err != nil {
 			t.Fatalf("Enrich(go) error: %v", err)
 		}
-		if slices.Contains(goRes.Invoked, "ux") {
-			t.Fatalf("ux plugin should not activate for Go paths: invoked=%v", goRes.Invoked)
+		if slices.Contains(goRes.Invoked, "ux") || slices.Contains(goRes.Invoked, "frontend") {
+			t.Fatalf("UI plugins should not activate for Go paths: invoked=%v", goRes.Invoked)
 		}
 
-		// UI path: UX runs, ci-design does not.
+		// UI path: both frontend and ux run, ci-design does not.
 		uiRes, err := runner.Enrich(ctx, plugins, plugin.EnrichRequest{
 			RepoRoot:     synthRepo,
 			ChangedPaths: []string{"web/components/Dialog.tsx", "web/styles/dialog.css"},
+			Capabilities: map[string]string{
+				"browser":   "chrome-devtools-axi",
+				"unrelated": "should-not-leak",
+			},
 		})
 		if err != nil {
 			t.Fatalf("Enrich(ui) error: %v", err)
@@ -350,27 +371,139 @@ func TestFirstPartyPluginsDiscoveryAndEndToEnd(t *testing.T) {
 		if len(uiRes.Warnings) > 0 {
 			t.Fatalf("unexpected warnings: %v", uiRes.Warnings)
 		}
-		if !slices.Equal(uiRes.Invoked, []string{"ux"}) {
-			t.Fatalf("Invoked = %v, want [ux]", uiRes.Invoked)
+		if !slices.Equal(uiRes.Invoked, []string{"frontend", "ux"}) {
+			t.Fatalf("Invoked = %v, want [frontend ux]", uiRes.Invoked)
 		}
-		if len(uiRes.SpecSections) == 0 || len(uiRes.ReviewQuestions) < 3 || len(uiRes.Skills) != 1 {
-			t.Fatalf("unexpected ux enrich outputs: %+v", uiRes)
-		}
-		allQuestions := strings.ToLower(
-			uiRes.ReviewQuestions[0].Question.Question + " " +
-				uiRes.ReviewQuestions[1].Question.Question + " " +
-				uiRes.ReviewQuestions[2].Question.Question,
+
+		var (
+			uxSections, feSections   []plugin.SpecSection
+			uxQuestions, feQuestions []plugin.ReviewQuestion
+			uxSkills, feSkills       []string
 		)
-		for _, topic := range []string{"keyboard", "empty", "responsive", "overflow"} {
-			if topic == "responsive" {
-				// Covered by viewport/overflow question and spec section.
-				if !strings.Contains(strings.ToLower(uiRes.SpecSections[0].Section.Body), "responsive") {
-					t.Errorf("UX spec section missing %q", topic)
-				}
-				continue
+		for _, s := range uiRes.SpecSections {
+			if s.Plugin == "ux" {
+				uxSections = append(uxSections, s.Section)
+			} else if s.Plugin == "frontend" {
+				feSections = append(feSections, s.Section)
 			}
-			if !strings.Contains(allQuestions, topic) {
-				t.Errorf("UX review questions missing topic %q: %s", topic, allQuestions)
+		}
+		for _, q := range uiRes.ReviewQuestions {
+			if q.Plugin == "ux" {
+				uxQuestions = append(uxQuestions, q.Question)
+			} else if q.Plugin == "frontend" {
+				feQuestions = append(feQuestions, q.Question)
+			}
+		}
+		for _, sk := range uiRes.Skills {
+			if sk.Plugin == "ux" {
+				uxSkills = append(uxSkills, sk.Skill.Name)
+			} else if sk.Plugin == "frontend" {
+				feSkills = append(feSkills, sk.Skill.Name)
+			}
+		}
+
+		if len(uxSections) < 2 || len(uxQuestions) < 3 || len(uxSkills) != 2 {
+			t.Fatalf("unexpected ux enrich outputs: sections=%d questions=%d skills=%v", len(uxSections), len(uxQuestions), uxSkills)
+		}
+		for _, want := range []string{"ux-review", "userflow-spec"} {
+			if !slices.Contains(uxSkills, want) {
+				t.Errorf("ux skills %v missing %q", uxSkills, want)
+			}
+		}
+		var uxAllQ strings.Builder
+		for _, q := range uxQuestions {
+			uxAllQ.WriteString(strings.ToLower(q.Question))
+			uxAllQ.WriteByte(' ')
+			if !slices.Contains(q.Capabilities, "browser") {
+				t.Errorf("ux review question missing browser capability tag: %+v", q)
+			}
+			if !strings.Contains(q.Question, "chrome-devtools-axi") {
+				t.Errorf("ux review question did not receive bound browser capability tool: %s", q.Question)
+			}
+		}
+		for _, topic := range []string{"userflow", "gestalt", "keyboard", "empty", "overflow"} {
+			if !strings.Contains(uxAllQ.String(), topic) {
+				t.Errorf("ux review questions missing topic %q: %s", topic, uxAllQ.String())
+			}
+		}
+		if !strings.Contains(strings.ToLower(uxSections[0].Body), "responsive") {
+			t.Errorf("ux spec section missing responsive guidance")
+		}
+
+		if len(feSections) < 2 || len(feQuestions) < 3 || len(feSkills) != 2 {
+			t.Fatalf("unexpected frontend enrich outputs: sections=%d questions=%d skills=%v", len(feSections), len(feQuestions), feSkills)
+		}
+		for _, want := range []string{"frontend-browser-verify", "frontend-review"} {
+			if !slices.Contains(feSkills, want) {
+				t.Errorf("frontend skills %v missing %q", feSkills, want)
+			}
+		}
+		if !slices.Contains(feQuestions[0].Capabilities, "browser") {
+			t.Errorf("frontend browser question missing browser capability tag: %+v", feQuestions[0])
+		}
+		if !strings.Contains(feQuestions[0].Question, "chrome-devtools-axi") {
+			t.Errorf("frontend browser question did not receive bound browser tool: %s", feQuestions[0].Question)
+		}
+		var feAllQ strings.Builder
+		for _, q := range feQuestions {
+			feAllQ.WriteString(strings.ToLower(q.Question))
+			feAllQ.WriteByte(' ')
+		}
+		for _, topic := range []string{"console", "compile-time", "enclosing"} {
+			if !strings.Contains(feAllQ.String(), topic) {
+				t.Errorf("frontend review questions missing topic %q: %s", topic, feAllQ.String())
+			}
+		}
+
+		// Raw Runner.Enrich passing malicious browser capability values (newlines,
+		// backticks, C1 control chars, line separators, and > 120 chars) must be
+		// cleanly sanitized by both ux and frontend without breaking validation.
+		malicious := "tool`rm -rf`\nline2\u0085c1\u009bcsi\u2028sep " + strings.Repeat("a", 150)
+		sanRes, err := runner.Enrich(ctx, plugins, plugin.EnrichRequest{
+			RepoRoot:     synthRepo,
+			ChangedPaths: []string{"web/components/Dialog.tsx"},
+			Capabilities: map[string]string{"browser": malicious},
+		})
+		if err != nil {
+			t.Fatalf("Enrich(malicious browser cap) error: %v", err)
+		}
+		if len(sanRes.Warnings) > 0 {
+			t.Fatalf("malicious capability caused plugin warnings: %v", sanRes.Warnings)
+		}
+		if !slices.Equal(sanRes.Invoked, []string{"frontend", "ux"}) {
+			t.Fatalf("Invoked = %v, want [frontend ux]", sanRes.Invoked)
+		}
+		for _, q := range sanRes.ReviewQuestions {
+			if strings.ContainsAny(q.Question.Question, "\n\r\u0085\u009b\u2028\u2029") {
+				t.Errorf("plugin %s question retained control chars: %q", q.Plugin, q.Question.Question)
+			}
+			// Any backtick-delimited tool name must be sanitized and <= 120 chars.
+			if idx := strings.IndexByte(q.Question.Question, '`'); idx >= 0 {
+				rest := q.Question.Question[idx+1:]
+				end := strings.IndexByte(rest, '`')
+				if end < 0 {
+					t.Errorf("plugin %s question has unbalanced backtick: %q", q.Plugin, q.Question.Question)
+				} else if end > 120 {
+					t.Errorf("plugin %s sanitized capability length = %d, want <= 120", q.Plugin, end)
+				}
+			}
+		}
+
+		// Capability containing only backticks and control chars falls back cleanly.
+		emptyRes, err := runner.Enrich(ctx, plugins, plugin.EnrichRequest{
+			RepoRoot:     synthRepo,
+			ChangedPaths: []string{"web/components/Dialog.tsx"},
+			Capabilities: map[string]string{"browser": "```\n\u0085\u009b```"},
+		})
+		if err != nil {
+			t.Fatalf("Enrich(empty sanitized cap) error: %v", err)
+		}
+		if len(emptyRes.Warnings) > 0 {
+			t.Fatalf("empty sanitized capability caused warnings: %v", emptyRes.Warnings)
+		}
+		for _, q := range emptyRes.ReviewQuestions {
+			if slices.Contains(q.Question.Capabilities, "browser") && !strings.Contains(q.Question.Question, "the configured browser capability tool") {
+				t.Errorf("plugin %s did not fall back to default browser phrase: %q", q.Plugin, q.Question.Question)
 			}
 		}
 	})

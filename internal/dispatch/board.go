@@ -50,8 +50,9 @@ type Board struct {
 	closed []task.ClosedFile
 }
 
-// Used reports whether the repository has or had tasks.
-func (b Board) Used() bool { return b.Busy() || len(b.closed) > 0 }
+// Used reports whether the repository has or had tasks, or has advisory plugin
+// configuration warnings to report.
+func (b Board) Used() bool { return b.Busy() || len(b.closed) > 0 || len(b.PluginWarnings) > 0 }
 
 // Busy reports whether a task is open, or something is left of a closed one.
 func (b Board) Busy() bool {
@@ -161,6 +162,7 @@ func (r *Repo) readBoard(ctx context.Context) (b Board, err error) {
 	b.Live = s.live(b.Records)
 	b.Refused = s.refusedTasks(b.Graph.Views(b.Live))
 	b.PolicyWarnings = v.control.Policy.WithoutPaths()
+	b.PluginWarnings = r.missingPluginCapabilities(v)
 	b.AutoLand = r.Backend != nil
 	b.Decisions = map[string]mergepolicy.Decision{}
 	b.Conditions = map[string][]taskstatus.ConditionStatus{}
