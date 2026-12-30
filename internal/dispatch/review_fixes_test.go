@@ -85,7 +85,7 @@ func TestSetupStopsOldSessionFirst(t *testing.T) {
 	w.reaches("a", lifecycle.Building)
 	// Add a failing setup command and send reply --now.
 	w.push(controlFile, "setup = \"exit 7\"\n"+control)
-	w.git("fetch", "-q")
+	w.fetch()
 	w.reply("a", lifecycle.Reply{Text: "redo", Now: true})
 	r := w.reaches("a", lifecycle.Blocked)
 	if r.BlockedBy != lifecycle.EventSetupFailed {

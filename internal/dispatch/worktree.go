@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -168,6 +169,26 @@ func readProofs(worktree, nonce string) ([]lifecycle.Proof, error) {
 		var p proof
 		if json.Unmarshal(line, &p) == nil && p.Nonce == nonce && nonce != "" {
 			out = append(out, p.Proof)
+		}
+	}
+	return out, nil
+}
+
+// readAllProofSessions returns every distinct non-empty session ID recorded in
+// seen.jsonl regardless of nonce, skipping corrupt or truncated lines.
+func readAllProofSessions(worktree string) ([]string, error) {
+	data, err := os.ReadFile(inWorkspace(worktree, seenFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for line := range bytes.Lines(data) {
+		var p proof
+		if json.Unmarshal(line, &p) == nil && p.Session != "" && !slices.Contains(out, p.Session) {
+			out = append(out, p.Session)
 		}
 	}
 	return out, nil

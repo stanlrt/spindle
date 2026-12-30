@@ -184,7 +184,8 @@ type world struct {
 	mu   sync.Mutex
 	logs []string
 	// probe is that of the serve in this process.
-	probe func(point string)
+	probe     func(point string)
+	childStop childStopConfig
 }
 
 const control = "max_tasks = 2\n\n[profiles.big]\nharness = \"fake\"\n"
@@ -267,6 +268,7 @@ func (w *world) openIn(dir string) *Repo {
 	w.t.Helper()
 	o := w.options()
 	o.probe = w.probe
+	o.childStop = w.childStop
 	o.Log = func(line string) {
 		w.mu.Lock()
 		defer w.mu.Unlock()
@@ -346,6 +348,34 @@ func (w *world) when(id, what string, cond func(lifecycle.Record) bool) (r lifec
 func (w *world) git(args ...string) string {
 	w.t.Helper()
 	return testutil.RunGit(w.t, w.Repo, args...)
+}
+
+// fetch updates refs/remotes/origin/main to match the test server without
+// failing if a running serve goroutine wins the ref lock concurrently.
+func (w *world) fetch() {
+	w.t.Helper()
+	want := strings.TrimSpace(testutil.RunGit(w.t, w.Server.Repo, "rev-parse", "refs/heads/main"))
+	deadline := time.Now().Add(5 * time.Second)
+	var lastErr error
+	var lastOut []byte
+	for {
+		if got := strings.TrimSpace(w.git("rev-parse", "refs/remotes/origin/main")); got == want {
+			return
+		}
+		cmd := exec.Command("git", "-C", w.Repo, "fetch", "-q")
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			return
+		}
+		lastErr, lastOut = err, out
+		if got := strings.TrimSpace(w.git("rev-parse", "refs/remotes/origin/main")); got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			w.t.Fatalf("git fetch -q: %v\n%s", lastErr, lastOut)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 // worktree is where the task is built.

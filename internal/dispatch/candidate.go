@@ -222,6 +222,24 @@ func (j *job) removeWork(ctx context.Context, dir string) (kept string, err erro
 	if err := endChild(ctx, j.childLock(id)); err != nil {
 		return "", err
 	}
+	if err := j.endWorktreeChildren(ctx, dir); err != nil {
+		var busy busyError
+		var refused refusedError
+		switch {
+		case errors.As(err, &busy):
+			if dir != "" {
+				return fmt.Sprintf("the worktree %s: %s", dir, busy.why), nil
+			}
+			return busy.why, nil
+		case errors.As(err, &refused):
+			if dir != "" {
+				return fmt.Sprintf("the worktree %s: %s", dir, refused.why), nil
+			}
+			return refused.why, nil
+		default:
+			return "", err
+		}
+	}
 	branch := trunk.BuilderBranch(id)
 	trees, err := listWorktrees(ctx, git)
 	if err != nil {

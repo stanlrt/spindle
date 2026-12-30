@@ -48,6 +48,9 @@ type Options struct {
 	// probe is called before and after each outside call of an effect. The crash
 	// test ends the process there.
 	probe func(point string)
+	// childStop overrides the wait durations for ending leftover background
+	// children of stopped sessions in tests. Zero fields use the defaults.
+	childStop childStopConfig
 }
 
 // Limits holds every limit of the dispatcher. All are starting values, not

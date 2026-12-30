@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -78,7 +79,7 @@ func (j *job) tryLaunch(ctx context.Context) (lifecycle.Change, error) {
 	// Stop any existing session before checks that can refuse or setup runs,
 	// so no old session ever runs beside setup or survives a refused launch.
 	stoppedDir := j.record.Worktree
-	if stoppedDir != "" || j.record.Session.ID != "" {
+	if stoppedDir != "" || j.record.Session.ID != "" || j.record.Resume.ID != "" {
 		if err := j.endSessions(ctx, stoppedDir); err != nil {
 			return nil, err
 		}
@@ -500,13 +501,22 @@ func (j *job) worktreeFor(ctx context.Context) string {
 // stopStep is the wait between two looks at sessions that are being stopped.
 const stopStep = 200 * time.Millisecond
 
-// endSessions ends every session of the worktree and returns when none is left.
-// The error is a busyError when one does not end. All background sessions are
-// stopped before returning any ErrInTerminal busyError.
+// endSessions ends every session of the worktree and returns when none is left,
+// including leftover background child processes tagged with stopped session IDs.
+// The error is a busyError when a session or child does not end. All background
+// sessions are stopped before returning any ErrInTerminal busyError.
 func (j *job) endSessions(ctx context.Context, dir string) error {
+	return j.stopWorktreeSessions(ctx, dir, true, true)
+}
+
+// stopWorktreeSessions stops every non-terminal session in dir (and any bound
+// session, resume target, or last recorded attempt session), records any
+// ErrInTerminal sessions without killing their children, and terminates
+// leftover background child processes of stopped/observed non-terminal sessions.
+func (j *job) stopWorktreeSessions(ctx context.Context, dir string, waitUnproven, useProbes bool) error {
 	r := j.record
 	dirExists := dir != "" && exists(dir)
-	if r.Session.ID == "" && !dirExists {
+	if r.Session.ID == "" && r.Resume.ID == "" && !dirExists {
 		return nil
 	}
 	var last attempt
@@ -522,33 +532,53 @@ func (j *job) endSessions(ctx context.Context, dir string) error {
 		}
 	}
 	// An earlier start may still bring up a session that no list shows yet.
-	unproven := !r.Proven && (r.Attempt > 0 || wrote)
+	unproven := waitUnproven && !r.Proven && (r.Attempt > 0 || wrote)
 
 	limited, cancel := j.within(ctx, j.Limits.Stop)
 	defer cancel()
-	left := map[session.Ref]session.Harness{}
+	left := map[session.Ref]namedHarness{}
 	if r.Session.ID != "" {
 		h, err := j.harness(r.Session.Harness)
 		if err != nil {
 			return refusedError{err.Error()}
 		}
-		left[session.Ref{Harness: r.Session.Harness, ID: r.Session.ID, Dir: dir}] = h
+		left[session.Ref{Harness: r.Session.Harness, ID: r.Session.ID, Dir: dir}] = namedHarness{name: r.Session.Harness, harness: h}
 	}
-	var harnesses []session.Harness
+	seedOptional := func(name, id string) {
+		if id == "" || name == "" {
+			return
+		}
+		if h, err := j.harness(name); err == nil {
+			ref := session.Ref{Harness: name, ID: id, Dir: dir}
+			if _, ok := left[ref]; !ok {
+				left[ref] = namedHarness{name: name, harness: h}
+			}
+		}
+	}
+	seedOptional(cmp.Or(r.Resume.Harness, r.Harness), r.Resume.ID)
+	seedOptional(cmp.Or(last.Harness, r.Harness), last.Session)
+
+	var harnesses []namedHarness
 	seen := map[string]bool{}
 	for _, name := range distinct(r.Harness, r.Session.Harness) {
 		h, err := j.harness(name)
 		if err != nil {
 			return refusedError{err.Error()}
 		}
-		harnesses = append(harnesses, h)
+		harnesses = append(harnesses, namedHarness{name: name, harness: h})
 		seen[name] = true
+	}
+	if r.Resume.Harness != "" && !seen[r.Resume.Harness] {
+		if h, err := j.harness(r.Resume.Harness); err == nil {
+			harnesses = append(harnesses, namedHarness{name: r.Resume.Harness, harness: h})
+			seen[r.Resume.Harness] = true
+		}
 	}
 	// last.Harness comes from agent-writable attempt.json; an unknown name
 	// there must not wedge launches or cleanup forever.
 	if last.Harness != "" && !seen[last.Harness] {
 		if h, err := j.harness(last.Harness); err == nil {
-			harnesses = append(harnesses, h)
+			harnesses = append(harnesses, namedHarness{name: last.Harness, harness: h})
 			seen[last.Harness] = true
 		} else {
 			j.Log(fmt.Sprintf("task %s: ignoring unknown harness %q in %s", r.Task, last.Harness, attemptFile))
@@ -557,21 +587,28 @@ func (j *job) endSessions(ctx context.Context, dir string) error {
 	// After starting over from an unreadable record, r.Harness may be empty.
 	// Check all registered harnesses so no live session in dir is missed.
 	if len(harnesses) == 0 && dirExists {
-		for _, h := range j.Harnesses {
-			if h != nil {
-				harnesses = append(harnesses, h)
+		for _, name := range slices.Sorted(maps.Keys(j.Harnesses)) {
+			if h := j.Harnesses[name]; h != nil {
+				harnesses = append(harnesses, namedHarness{name: name, harness: h})
 			}
 		}
 	}
+	callOutside := func(name string, fn func() error) error {
+		if useProbes {
+			return j.outside(name, fn)
+		}
+		return fn()
+	}
+	stopped := map[session.Ref]namedHarness{}
 	terminal := map[session.Ref]busyError{}
 	var firstTerminal error
 	empty := false // a good poll has shown no non-terminal session
 	for {
 		var fault error
-		for ref, h := range left {
-			err := j.outside("stop the session", func() error { return h.Stop(limited, ref) })
+		for ref, nh := range left {
+			err := callOutside("stop the session", func() error { return nh.harness.Stop(limited, ref) })
 			if errors.Is(err, session.ErrInTerminal) {
-				b := busyError{fmt.Sprintf("%v; end it, then reply. It opens with: %s", err, h.OpenCommand(ref))}
+				b := busyError{fmt.Sprintf("%v; end it, then reply. It opens with: %s", err, nh.harness.OpenCommand(ref))}
 				terminal[ref] = b
 				if firstTerminal == nil {
 					firstTerminal = b
@@ -580,20 +617,21 @@ func (j *job) endSessions(ctx context.Context, dir string) error {
 				continue
 			}
 			if err == nil {
+				stopped[ref] = nh
 				delete(left, ref)
 			}
 			fault = errors.Join(fault, err)
 		}
 		found := 0
 		if dirExists {
-			for _, h := range harnesses {
-				err := j.outside("list the sessions", func() error {
-					refs, err := h.Find(limited, dir)
+			for _, nh := range harnesses {
+				err := callOutside("list the sessions", func() error {
+					refs, err := nh.harness.Find(limited, dir)
 					for _, ref := range refs {
 						if _, isTerm := terminal[ref]; isTerm {
 							continue
 						}
-						left[ref] = h
+						left[ref] = nh
 						found++
 					}
 					return err
@@ -606,6 +644,16 @@ func (j *job) endSessions(ctx context.Context, dir string) error {
 		case found > 0:
 			empty = false
 		case fault == nil && len(left) == 0 && (empty || !unproven || firstTerminal != nil):
+			groups := j.sessionGroups(dir, last, harnesses, stopped, terminal)
+			if err := endSessionChildren(limited, groups, j.childStop); err != nil {
+				if ctx.Err() != nil {
+					return errNoReport
+				}
+				if firstTerminal != nil {
+					return firstTerminal
+				}
+				return err
+			}
 			return firstTerminal
 		case fault == nil && len(left) == 0:
 			empty, wait = true, j.Limits.Gap
@@ -619,8 +667,8 @@ func (j *job) endSessions(ctx context.Context, dir string) error {
 		if firstTerminal != nil {
 			return firstTerminal
 		}
-		for ref, h := range left {
-			return busyError{fmt.Sprintf("the session %s did not end within %s. It opens with: %s", ref.ID, j.Limits.Stop, h.OpenCommand(ref))}
+		for ref, nh := range left {
+			return busyError{fmt.Sprintf("the session %s did not end within %s. It opens with: %s", ref.ID, j.Limits.Stop, nh.harness.OpenCommand(ref))}
 		}
 		return fmt.Errorf("nobody can tell whether a session still works in %s: %w", dir, cmp.Or(fault, errLate))
 	}
