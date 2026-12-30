@@ -13,10 +13,50 @@ import (
 
 	"github.com/stanlrt/spindle/internal/gate"
 	"github.com/stanlrt/spindle/internal/glob"
+	"github.com/stanlrt/spindle/internal/mergepolicy"
 )
 
 // controlFile names the settings of the control plane on trunk.
 const controlFile = "docs/spindle/control.toml"
+
+// CrossVendorMode configures whether the end reviewer must come from a
+// different vendor than the builder.
+type CrossVendorMode string
+
+const (
+	CrossVendorPrefer  CrossVendorMode = "prefer"
+	CrossVendorRequire CrossVendorMode = "require"
+	CrossVendorOff     CrossVendorMode = "off"
+)
+
+// FastPathConfig controls the optional zero-LLM-review fast path for tiny,
+// low-risk, tested changes. Off by default.
+type FastPathConfig struct {
+	Enabled     bool
+	MaxLines    int  // default 35
+	RequireTest bool // default true
+}
+
+// ReviewConfig holds repository-level end-review settings from [review].
+type ReviewConfig struct {
+	CrossVendor CrossVendorMode // default "prefer"
+	ShardLines  int             // default 3000; 0 disables sharding
+	DualVendor  bool            // default false
+	FastPath    FastPathConfig
+}
+
+// DefaultReviewConfig returns the safe defaults for [review].
+func DefaultReviewConfig() ReviewConfig {
+	return ReviewConfig{
+		CrossVendor: CrossVendorPrefer,
+		ShardLines:  3000,
+		FastPath: FastPathConfig{
+			Enabled:     false,
+			MaxLines:    35,
+			RequireTest: true,
+		},
+	}
+}
 
 // Control is the content of control.toml.
 type Control struct {
@@ -34,16 +74,47 @@ type Control struct {
 	Profiles map[string]Profile
 	// Gates holds optional repo-configured tier commands from [gates].
 	Gates gate.TierCommands
+	// Policy is the merge policy by type of change from merge and [types.*].
+	Policy mergepolicy.Policy
+	// Review holds [review] and [review.fast_path] settings.
+	Review ReviewConfig
 }
 
 // Profile holds the choices that depend on the strength of a model.
 type Profile struct {
-	Name       string
-	Executor   string
-	Harness    string
-	Model      string // empty: the harness's default
-	Permission string
-	Lease      time.Duration
+	Name             string
+	Executor         string
+	Harness          string
+	Model            string // empty: the harness's default
+	Permission       string
+	Lease            time.Duration
+	Vendor           string           // optional; inferred from Harness when empty
+	Reviewer         string           // optional profile name for end review
+	Merge            mergepolicy.Mode // optional override: "", "auto", "ask", "by-type"
+	ResolveConflicts bool             // default true
+}
+
+// EffectiveVendor returns the normalized vendor identifier for cross-vendor
+// comparison. Uses Profile.Vendor when explicitly configured; otherwise infers
+// the vendor family from the harness name without hardcoding any model names.
+func (p Profile) EffectiveVendor() string {
+	if v := strings.TrimSpace(p.Vendor); v != "" {
+		return strings.ToLower(v)
+	}
+	switch strings.ToLower(strings.TrimSpace(p.Harness)) {
+	case "claude-code":
+		return "anthropic"
+	case "codex":
+		return "openai"
+	case "agy":
+		return "google"
+	case "copilot":
+		return "github"
+	case "fake":
+		return "fake"
+	default:
+		return strings.ToLower(strings.TrimSpace(p.Harness))
+	}
 }
 
 const defaultProfile = "big"
@@ -55,18 +126,34 @@ type controlTOML struct {
 	Setup     string   `toml:"setup"`
 	Worktrees string   `toml:"worktrees"`
 	Profile   *string  `toml:"profile"`
+	Merge     any      `toml:"merge"`
+	Types     any      `toml:"types"`
 	Profiles  map[string]struct {
-		Executor   *string `toml:"executor"`
-		Harness    *string `toml:"harness"`
-		Model      string  `toml:"model"`
-		Permission *string `toml:"permission"`
-		Lease      *string `toml:"lease"`
+		Executor         *string `toml:"executor"`
+		Harness          *string `toml:"harness"`
+		Model            string  `toml:"model"`
+		Permission       *string `toml:"permission"`
+		Lease            *string `toml:"lease"`
+		Vendor           string  `toml:"vendor"`
+		Reviewer         string  `toml:"reviewer"`
+		Merge            string  `toml:"merge"`
+		ResolveConflicts *bool   `toml:"resolve_conflicts"`
 	} `toml:"profiles"`
 	Gates struct {
 		Edited   string `toml:"edited"`
 		Affected string `toml:"affected"`
 		Full     string `toml:"full"`
 	} `toml:"gates"`
+	Review struct {
+		CrossVendor *string `toml:"cross_vendor"`
+		ShardLines  *int    `toml:"shard_lines"`
+		DualVendor  bool    `toml:"dual_vendor"`
+		FastPath    struct {
+			Enabled     bool  `toml:"enabled"`
+			MaxLines    *int  `toml:"max_lines"`
+			RequireTest *bool `toml:"require_test"`
+		} `toml:"fast_path"`
+	} `toml:"review"`
 }
 
 // parseControl reads the file. An empty one gives the defaults.
@@ -74,14 +161,61 @@ func parseControl(data []byte) (Control, error) {
 	bad := func(key, rule, fix string) (Control, error) {
 		return Control{}, fmt.Errorf("%s: %s: %s; %s", controlFile, key, rule, fix)
 	}
+	var raw map[string]any
+	if len(data) > 0 {
+		if _, err := toml.Decode(string(data), &raw); err != nil {
+			return bad("syntax", strings.TrimPrefix(err.Error(), "toml: "), "write valid TOML")
+		}
+	}
+	policy, policyProblems := mergepolicy.Read(raw)
+	if len(policyProblems) > 0 {
+		var msgs []string
+		for _, p := range policyProblems {
+			msgs = append(msgs, p.Error())
+		}
+		return Control{}, fmt.Errorf("%s", strings.Join(msgs, "\n"))
+	}
+
 	f := controlTOML{Shared: []string{"go.sum"}}
 	md, err := toml.Decode(string(data), &f)
 	if err != nil {
 		return bad("syntax", strings.TrimPrefix(err.Error(), "toml: "), "write valid TOML")
 	}
-	if unknown := md.Undecoded(); len(unknown) > 0 {
-		return bad(unknown[0].String(), "is not a known key", "remove it, or update spindle")
+	for _, unknown := range md.Undecoded() {
+		if len(unknown) > 0 && unknown[0] == "types" {
+			continue // validated strictly by mergepolicy.Read above
+		}
+		return bad(unknown.String(), "is not a known key", "remove it, or update spindle")
 	}
+
+	revCfg := DefaultReviewConfig()
+	if f.Review.CrossVendor != nil {
+		mode := CrossVendorMode(*f.Review.CrossVendor)
+		switch mode {
+		case CrossVendorPrefer, CrossVendorRequire, CrossVendorOff:
+			revCfg.CrossVendor = mode
+		default:
+			return bad("review.cross_vendor", fmt.Sprintf("%q is not a known word", *f.Review.CrossVendor), `write one of "prefer", "require", "off"`)
+		}
+	}
+	if f.Review.ShardLines != nil {
+		if *f.Review.ShardLines < 0 {
+			return bad("review.shard_lines", fmt.Sprintf("%d cannot be negative", *f.Review.ShardLines), "write 0 to disable sharding or a positive line limit")
+		}
+		revCfg.ShardLines = *f.Review.ShardLines
+	}
+	revCfg.DualVendor = f.Review.DualVendor
+	revCfg.FastPath.Enabled = f.Review.FastPath.Enabled
+	if f.Review.FastPath.MaxLines != nil {
+		if *f.Review.FastPath.MaxLines <= 0 {
+			return bad("review.fast_path.max_lines", fmt.Sprintf("%d must be above zero", *f.Review.FastPath.MaxLines), "write a positive line limit such as 35")
+		}
+		revCfg.FastPath.MaxLines = *f.Review.FastPath.MaxLines
+	}
+	if f.Review.FastPath.RequireTest != nil {
+		revCfg.FastPath.RequireTest = *f.Review.FastPath.RequireTest
+	}
+
 	c := Control{
 		MaxTasks:  orDefault(f.MaxTasks, 2),
 		Shared:    f.Shared,
@@ -93,6 +227,8 @@ func parseControl(data []byte) (Control, error) {
 			Affected: strings.TrimSpace(f.Gates.Affected),
 			Full:     strings.TrimSpace(f.Gates.Full),
 		},
+		Policy: policy,
+		Review: revCfg,
 	}
 	for name, cmd := range map[string]string{"gates.edited": f.Gates.Edited, "gates.affected": f.Gates.Affected, "gates.full": f.Gates.Full} {
 		if hasControlChar(cmd) {
@@ -138,16 +274,44 @@ func parseControl(data []byte) (Control, error) {
 		if err != nil || lease <= 0 {
 			return bad("profiles."+name+".lease", fmt.Sprintf("%q is not a time above zero", *p.Lease), `write it like "60m"`)
 		}
+		if hasControlChar(p.Vendor) {
+			return bad("profiles."+name+".vendor", fmt.Sprintf("%q has a control character", p.Vendor), "write a plain vendor name")
+		}
+		var mergeMode mergepolicy.Mode
+		if p.Merge != "" {
+			switch mergepolicy.Mode(p.Merge) {
+			case mergepolicy.Auto, mergepolicy.Ask, mergepolicy.ByType:
+				mergeMode = mergepolicy.Mode(p.Merge)
+			default:
+				return bad("profiles."+name+".merge", fmt.Sprintf("%q is not a known word", p.Merge), `write one of "by-type", "auto", "ask"`)
+			}
+		} else if execName == "small" {
+			mergeMode = mergepolicy.Ask
+		}
+		defaultResolve := execName != "small"
 		c.Profiles[name] = Profile{
 			Name: name, Executor: execName, Harness: harnessName,
 			Model: p.Model, Permission: perm, Lease: lease,
+			Vendor: strings.TrimSpace(p.Vendor), Reviewer: strings.TrimSpace(p.Reviewer),
+			Merge: mergeMode, ResolveConflicts: orDefault(p.ResolveConflicts, defaultResolve),
 		}
 	}
 	if _, ok := c.Profiles[c.Profile]; !ok {
 		if c.Profile != defaultProfile {
 			return bad("profile", fmt.Sprintf("there is no profile %q", c.Profile), "add [profiles."+c.Profile+"], or name another one")
 		}
-		c.Profiles[defaultProfile] = Profile{Name: defaultProfile, Executor: "big", Harness: "claude-code", Permission: "auto", Lease: time.Hour}
+		c.Profiles[defaultProfile] = Profile{
+			Name: defaultProfile, Executor: "big", Harness: "claude-code",
+			Permission: "auto", Lease: time.Hour, ResolveConflicts: true,
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(c.Profiles)) {
+		p := c.Profiles[name]
+		if p.Reviewer != "" {
+			if _, ok := c.Profiles[p.Reviewer]; !ok {
+				return bad("profiles."+name+".reviewer", fmt.Sprintf("there is no profile %q", p.Reviewer), "add [profiles."+p.Reviewer+"], or name an existing profile")
+			}
+		}
 	}
 	return c, nil
 }

@@ -48,8 +48,8 @@ type Harness interface {
 	// SessionID is the id of the session that runs a command with this
 	// environment, or empty outside a session.
 	SessionID(getenv func(string) string) string
-	// DecodeHook reads what the harness passes to a hook. event is HookStart
-	// or HookStop.
+	// DecodeHook reads what the harness passes to a hook. event is HookStart,
+	// HookStop or HookPreToolUse.
 	DecodeHook(event string, payload []byte) (HookInput, error)
 }
 
@@ -131,8 +131,9 @@ type Observation struct {
 
 // The hook events, named as in `spindle hook <event>`.
 const (
-	HookStart = "session-start"
-	HookStop  = "stop"
+	HookStart      = "session-start"
+	HookStop       = "stop"
+	HookPreToolUse = "pre-tool-use"
 )
 
 // HookInput is what spindle's hooks need from the payload of a harness.

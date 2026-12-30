@@ -12,8 +12,10 @@ import (
 // Event is something that happens to a task.
 type Event string
 
-// The events of the chart. Reply is the only one that a person sends directly.
+// The events of the chart. Reply and Approve are sent by people directly.
+// EventComplete ("") triggers completion transitions without an external event.
 const (
+	EventComplete     Event = ""                   // completion step without an external event
 	EventDispatch     Event = "dispatch"           // the graph gives the task its first session
 	EventBranchFound  Event = "branch_found"       // its branch or worktree exists without a record
 	EventLaunch       Event = "launch"             // the asked session may start
@@ -32,7 +34,7 @@ const (
 	EventSpecChanged  Event = "spec_changed"       // trunk has other files for the task than the agent knows
 	EventInputGiven   Event = "input_given"        // a person woke the waiting session
 	EventConflict     Event = "conflict"           // the candidate no longer merges into trunk
-	EventPublishFail  Event = "publish_failed"     // the candidate could not be shown or taken back
+	EventPublishFail  Event = "publish_failed"     // the candidate could not be shown, landed or taken back
 	EventFolderGone   Event = "folder_gone"        // the task folder vanished from trunk without a closing line
 	EventClosed       Event = "closed_on_main"     // trunk has a closing line for the task
 	EventGatesPassed  Event = "gates_passed"       // every required gate and milestone check passed
@@ -41,6 +43,10 @@ const (
 	EventMainBroken   Event = "main_broken"        // every failing gate fails on trunk too, and none was repaired
 	EventMainMoved    Event = "main_moved"         // trunk moved to a new commit
 	EventGatesChanged Event = "gates_changed"      // a blocking gate applying to the candidate changed on trunk
+	EventReviewPassed Event = "review_passed"      // the end review passed with full coverage
+	EventFindings     Event = "findings"           // the end review found defects or failed questions
+	EventReviewerLost Event = "reviewer_lost"      // the reviewer session ended, hung, or left a question unanswered
+	EventApprove      Event = "approve"            // a person approved the candidate for landing
 )
 
 var events = []Event{
@@ -48,6 +54,7 @@ var events = []Event{
 	EventLaunchFailed, EventNeedsInput, EventFinish, EventBlock, EventRejected, EventIdle, EventLeaseExpired,
 	EventSessionLost, EventReply, EventSpecChanged, EventInputGiven, EventConflict, EventPublishFail, EventFolderGone, EventClosed,
 	EventGatesPassed, EventGatesFailed, EventGateError, EventMainBroken, EventMainMoved, EventGatesChanged,
+	EventReviewPassed, EventFindings, EventReviewerLost, EventApprove,
 }
 
 type (
@@ -86,8 +93,8 @@ func when(name string, fn func(*step) bool) guard {
 func act(name string, fn func(*step)) action { return action{Name: name, Fn: fn} }
 
 var (
-	active  = at(Starting, Building, Checking, MergeReady, Blocked)
-	notOver = at(Planned, Starting, Building, Checking, MergeReady, Blocked)
+	active  = at(Starting, Building, Checking, Reviewing, MergeReady, Blocked)
+	notOver = at(Planned, Starting, Building, Checking, Reviewing, MergeReady, Merging, Blocked)
 	always  guard
 )
 
@@ -106,17 +113,27 @@ var (
 	owesCorrection    = when("a correction is undelivered", func(s *step) bool { return len(s.r.Undelivered()) > 0 })
 	underNudgeLimit   = when("under 2 nudges", func(s *step) bool { return s.r.Counts.Nudges < s.f.Limits.Nudges })
 	nowAndLaunched    = when("--now, launched", func(s *step) bool { return s.now() && s.r.Launched })
-	candidateIsEnough = when("no text, no --fresh, no undelivered correction; blocked in checking or merge_ready, and not by a claim", func(s *step) bool {
+	candidateIsEnough = when("no text, no --fresh, no undelivered correction; blocked in checking, reviewing, merge_ready or merging, and not by a claim", func(s *step) bool {
 		return blank(s.in.Text) && !s.in.Fresh && len(s.r.Undelivered()) == 0 &&
-			(s.r.BlockedIn == Checking || s.r.BlockedIn == MergeReady) && s.r.BlockedBy != EventBlock && s.r.BlockedBy != EventRejected
+			(s.r.BlockedIn == Checking || s.r.BlockedIn == Reviewing || s.r.BlockedIn == MergeReady || s.r.BlockedIn == Merging) &&
+			s.r.BlockedBy != EventBlock && s.r.BlockedBy != EventRejected
 	})
 	blockedInStarting = when("blocked in starting", func(s *step) bool { return s.r.BlockedIn == Starting })
+	reviewNeeded      = when("review needed, no current one that passed", func(s *step) bool { return s.in.ReviewNeeded })
 	isSwing           = when("a swing between rules", func(s *step) bool { return s.gateDecision().Next == rounds.BlockedBySwing })
 	mayRetryGates     = when("no rule at its third failure, under 8 rounds", func(s *step) bool {
 		n := s.gateDecision().Next
 		return n == rounds.Retry || n == rounds.Redesign
 	})
-	firstGateError    = when("first gate error", func(s *step) bool { return s.r.Counts.GateErrors == 0 })
+	firstGateError        = when("first gate error", func(s *step) bool { return s.r.Counts.GateErrors == 0 })
+	firstReviewerLost     = when("first reviewer lost", func(s *step) bool { return s.r.Counts.ReviewerLosses == 0 })
+	cannotResolveConflict = when("the profile may not resolve conflicts", func(s *step) bool { return s.in.NoResolveConflicts })
+	mayLand               = when("allowed, holds a lane, proof and attempt current", func(s *step) bool {
+		return s.in.Allowed && s.r.Lane && s.in.ProofCurrent
+	})
+	mayRecheck = when("allowed, holds a lane", func(s *step) bool {
+		return s.in.Allowed && s.r.Lane
+	})
 	mainUnblocksCheck = when("broken main or resolved swing, no undelivered correction", func(s *step) bool {
 		return s.mainUnblocks() && len(s.r.Undelivered()) == 0
 	})
@@ -124,7 +141,7 @@ var (
 		return s.mainUnblocks() && len(s.r.Undelivered()) > 0
 	})
 	specClearsSwing = when("blocked by a swing, one of its checks or questions changed", func(s *step) bool {
-		return s.r.BlockedBy == EventGatesFailed && rounds.Cleared(s.r.Rounds, false, s.in.ChangedRules)
+		return (s.r.BlockedBy == EventGatesFailed || s.r.BlockedBy == EventFindings) && rounds.Cleared(s.r.Rounds, false, s.in.ChangedRules)
 	})
 	mayTryAgain = when("no answer from the server, under 8 tries", func(s *step) bool {
 		return s.in.NoAnswer && s.r.Counts.Publishes+1 < s.f.Limits.PublishTries
@@ -133,13 +150,14 @@ var (
 	closedCancelled = when("closed as cancelled", func(s *step) bool { return s.in.Outcome == task.Cancelled })
 )
 
-// table holds the rows of the first version. Rows for one state and event are
-// tried from top to bottom.
+// table holds the rows of the chart. Rows for one state and event are tried
+// from top to bottom.
 var table = []row{
 	{"ready", at(Planned), on(EventDispatch), mayDispatch, Starting, do(takeSlot, noteSpec)},
 	{"", at(Planned), on(EventBranchFound), always, Blocked, do(nameBranch, keepReason)},
 
 	{"", at(Starting), on(EventLaunch), always, same, do(takeSlot, startSession)},
+	{"", at(Reviewing), on(EventLaunch), always, same, do(takeSlot, startReview)},
 	{"seen", at(Starting), on(EventSessionSeen), proofMatches, Building, nil},
 	{"", at(Starting), on(EventWorktreeBusy), always, Blocked, do(keepReason)},
 	{"", at(Starting), on(EventSetupFailed), always, Blocked, do(keepReason, stopSession)},
@@ -160,14 +178,15 @@ var table = []row{
 	{"now", at(Starting, Building), on(EventReply), nowAndLaunched, Starting, do(resetCounts, keepText, askForSession)},
 	{"now", at(Starting, Building), on(EventSpecChanged), nowAndLaunched, Starting, do(keepChange, askForSession)},
 	{"else", at(Starting, Building), on(EventReply), always, same, do(resetCounts, keepText)},
-	{"", at(Checking, MergeReady), on(EventReply), always, Starting, do(resetCounts, keepText, askForSession)},
+	{"", at(Checking, Reviewing, MergeReady), on(EventReply), always, Starting, do(resetCounts, keepText, askForSession)},
 	{"empty", at(Blocked), on(EventReply), candidateIsEnough, Checking, do(resetCounts, runChecks)},
 	{"else", at(Blocked), on(EventReply), always, Starting, do(resetCounts, keepText, askForSession)},
 
 	{"starting", at(Blocked), on(EventInputGiven), blockedInStarting, Starting, do(takeSlot, renewWaits)},
 	{"else", at(Blocked), on(EventInputGiven), always, Building, do(takeSlot, renewWaits)},
 
-	{"", at(Checking), on(EventGatesPassed), always, MergeReady, do(publishCandidate)},
+	{"review", at(Checking), on(EventGatesPassed), reviewNeeded, Reviewing, do(dropChecks)},
+	{"else", at(Checking), on(EventGatesPassed), always, MergeReady, do(publishCandidate)},
 	{"", at(Checking), on(EventMainBroken), always, Blocked, do(keepReason)},
 	{"swing", at(Checking), on(EventGatesFailed), isSwing, Blocked, do(recordRound, keepDecisionReason)},
 	{"retry", at(Checking), on(EventGatesFailed), mayRetryGates, Starting, do(recordRound, sendGateReport, askForSession)},
@@ -176,10 +195,23 @@ var table = []row{
 	{"else", at(Checking), on(EventGateError), always, Blocked, do(keepReason)},
 	{"", at(Checking), on(EventMainMoved), always, Checking, do(runChecks)},
 
-	{"", at(Checking, MergeReady), on(EventConflict), always, Starting, do(askToMerge, askForSession)},
+	{"", at(Reviewing), on(EventReviewPassed), always, MergeReady, do(recordReview, publishCandidate)},
+	{"swing", at(Reviewing), on(EventFindings), isSwing, Blocked, do(recordReview, recordRound, keepDecisionReason)},
+	{"retry", at(Reviewing), on(EventFindings), mayRetryGates, Starting, do(recordReview, recordRound, sendFindingsReport, askForSession)},
+	{"else", at(Reviewing), on(EventFindings), always, Blocked, do(recordReview, recordRound, keepDecisionReason)},
+	{"first", at(Reviewing), on(EventReviewerLost), firstReviewerLost, Reviewing, do(countFailure, startReview)},
+	{"else", at(Reviewing), on(EventReviewerLost), always, Blocked, do(keepReason)},
+
+	{"blocked", at(Checking, MergeReady), on(EventConflict), cannotResolveConflict, Blocked, do(keepReason)},
+	{"else", at(Checking, MergeReady), on(EventConflict), always, Starting, do(askToMerge, askForSession)},
 	{"", at(MergeReady), on(EventGatesChanged), always, Checking, do(runChecks)},
-	{"again", at(MergeReady), on(EventPublishFail), mayTryAgain, same, do(countFailure, waitForServer)},
-	{"else", at(MergeReady), on(EventPublishFail), always, Blocked, do(keepReason, retryWithdrawal)},
+	{"", at(MergeReady), on(EventApprove), always, same, do(recordApproval)},
+	{"land", at(MergeReady), on(EventComplete), mayLand, Merging, do(handOver)},
+	{"recheck", at(MergeReady), on(EventComplete), mayRecheck, Checking, do(runChecks)},
+	{"again", at(Checking, MergeReady), on(EventPublishFail), mayTryAgain, same, do(countFailure, waitForServer)},
+	{"again", at(Merging), on(EventPublishFail), mayTryAgain, MergeReady, do(countFailure, backoffLanding)},
+	{"else", at(Checking, MergeReady, Merging), on(EventPublishFail), always, Blocked, do(keepReason, retryWithdrawal)},
+	{"", at(Merging), on(EventMainMoved), always, Checking, do(runChecks)},
 
 	{"check", at(Blocked), on(EventMainMoved), mainUnblocksCheck, Checking, do(clearSwingRounds, runChecks)},
 	{"correction", at(Blocked), on(EventMainMoved), mainUnblocksStart, Starting, do(clearSwingRounds, askForSession)},
@@ -187,9 +219,9 @@ var table = []row{
 	{"else", at(Starting, Building), on(EventSpecChanged), always, same, do(keepChange)},
 	{"swing", at(Blocked), on(EventSpecChanged), specClearsSwing, Starting, do(clearSwingRounds, keepChange, askForSession)},
 	{"else", at(Blocked), on(EventSpecChanged), always, same, do(keepChange)},
-	{"", at(Checking, MergeReady), on(EventSpecChanged), always, Starting, do(keepChange, askForSession)},
+	{"", at(Checking, Reviewing, MergeReady), on(EventSpecChanged), always, Starting, do(keepChange, askForSession)},
 
-	{"", at(Starting, Building, Checking, MergeReady), on(EventFolderGone), always, Blocked, do(keepReason, stopSession)},
+	{"", at(Starting, Building, Checking, Reviewing, MergeReady), on(EventFolderGone), always, Blocked, do(keepReason, stopSession)},
 
 	{"done", notOver, on(EventClosed), closedDone, Done, nil},
 	{"cancelled", notOver, on(EventClosed), closedCancelled, Cancelled, nil},
@@ -225,6 +257,9 @@ var ignored = map[State]map[Event]string{
 		EventMainBroken:   "no gates run for a planned task",
 		EventMainMoved:    "the task has no candidate yet",
 		EventGatesChanged: "the task has no candidate yet",
+		EventReviewPassed: "no review runs for a planned task",
+		EventFindings:     "no review runs for a planned task",
+		EventReviewerLost: "no review runs for a planned task",
 	},
 	Starting: {
 		EventDispatch:     "the task was dispatched",
@@ -243,6 +278,9 @@ var ignored = map[State]map[Event]string{
 		EventMainBroken:   "the gates were stopped when the task went back to work",
 		EventMainMoved:    "the next session or candidate will read the new trunk",
 		EventGatesChanged: "the task has no candidate yet",
+		EventReviewPassed: "the review was stopped when the task went back to work",
+		EventFindings:     "the review was stopped when the task went back to work",
+		EventReviewerLost: "the review was stopped when the task went back to work",
 	},
 	Building: {
 		EventDispatch:     "the task was dispatched",
@@ -262,6 +300,9 @@ var ignored = map[State]map[Event]string{
 		EventMainBroken:   "the gates run only after the session finishes",
 		EventMainMoved:    "the builder works on its branch; candidates meet trunk later",
 		EventGatesChanged: "gates are checked after the session finishes",
+		EventReviewPassed: "the review runs only after gates pass",
+		EventFindings:     "the review runs only after gates pass",
+		EventReviewerLost: "the review runs only after gates pass",
 	},
 	Checking: {
 		EventDispatch:     "the task was dispatched",
@@ -276,9 +317,33 @@ var ignored = map[State]map[Event]string{
 		EventLeaseExpired: "the session made its claim, so its lease is over",
 		EventSessionLost:  "the session is being stopped, because its claim was accepted",
 		EventInputGiven:   "the session is being stopped, because its claim was accepted",
-		EventPublishFail:  "a withdrawal that fails is tried again until it succeeds, and no next candidate waits for it",
 		EventGatesChanged: "trunk moved or the current check run already reads the new gates",
 		EventClosed:       "the closing line has an outcome that this version does not know",
+		EventReviewPassed: "the review runs only after gates pass",
+		EventFindings:     "the review runs only after gates pass",
+		EventReviewerLost: "the review runs only after gates pass",
+	},
+	Reviewing: {
+		EventDispatch:     "the task was dispatched",
+		EventBranchFound:  "the record knows the branch",
+		EventSessionSeen:  "the reviewer manages its own session",
+		EventWorktreeBusy: "the reviewer runs in its own clean worktree",
+		EventSetupFailed:  "no setup command runs for the reviewer",
+		EventLaunchFailed: "a reviewer that fails to start reports reviewer_lost",
+		EventNeedsInput:   "a reviewer that asks for input reports reviewer_lost",
+		EventIdle:         "the builder session made its claim",
+		EventLeaseExpired: "the builder session made its claim",
+		EventSessionLost:  "a reviewer that ends early reports reviewer_lost",
+		EventInputGiven:   "the task does not wait for a person",
+		EventConflict:     "merge_ready checks conflicts after review",
+		EventPublishFail:  "a withdrawal that fails is tried again until it succeeds",
+		EventClosed:       "the closing line has an outcome that this version does not know",
+		EventGatesPassed:  "the gates already passed",
+		EventGatesFailed:  "the gates already passed",
+		EventGateError:    "the gates already passed",
+		EventMainBroken:   "the gates already passed",
+		EventMainMoved:    "the review key is independent of unrelated trunk moves; merge_ready checks conflicts",
+		EventGatesChanged: "merge_ready sees any blocking gate change after review finishes",
 	},
 	MergeReady: {
 		EventDispatch:     "the task was dispatched",
@@ -299,6 +364,38 @@ var ignored = map[State]map[Event]string{
 		EventGateError:    "the gates already passed",
 		EventMainBroken:   "the gates already passed",
 		EventMainMoved:    "a candidate stays valid unless it conflicts or a blocking gate changed",
+		EventReviewPassed: "the review already passed",
+		EventFindings:     "the review already passed",
+		EventReviewerLost: "no review runs in merge_ready",
+	},
+	Merging: {
+		EventDispatch:     "the task is landing",
+		EventBranchFound:  "the record knows the branch",
+		EventLaunch:       "the candidate is being pushed to trunk",
+		EventSessionSeen:  "the candidate is being pushed to trunk",
+		EventWorktreeBusy: "no launch runs while landing",
+		EventSetupFailed:  "no setup command runs while landing",
+		EventLaunchFailed: "no session was asked for while landing",
+		EventNeedsInput:   "no session works while landing",
+		EventFinish:       "the claim comes too late while landing, and cleanup keeps the worktree",
+		EventBlock:        "the claim comes too late while landing",
+		EventRejected:     "the claim comes too late while landing",
+		EventIdle:         "no session works while landing",
+		EventLeaseExpired: "no session works while landing",
+		EventSessionLost:  "no session works while landing",
+		EventSpecChanged:  "the candidate is already being pushed to trunk",
+		EventInputGiven:   "the task does not wait for a person",
+		EventConflict:     "a push rejection because trunk moved reports main_moved",
+		EventFolderGone:   "trunk will show whether the push landed",
+		EventClosed:       "the closing line has an outcome that this version does not know",
+		EventGatesPassed:  "the gates already passed",
+		EventGatesFailed:  "the gates already passed",
+		EventGateError:    "the gates already passed",
+		EventMainBroken:   "the gates already passed",
+		EventGatesChanged: "a push rejection because trunk moved reports main_moved",
+		EventReviewPassed: "the review already passed",
+		EventFindings:     "the review already passed",
+		EventReviewerLost: "no review runs while landing",
 	},
 	Blocked: {
 		EventDispatch:     "the task was dispatched, or a branch was found instead",
@@ -322,6 +419,9 @@ var ignored = map[State]map[Event]string{
 		EventMainBroken:   "the task is already blocked",
 		EventMainMoved:    "the task waits for a person, not for trunk or a clashing gate change",
 		EventGatesChanged: "the task has no candidate waiting to merge",
+		EventReviewPassed: "the task is blocked and runs no review",
+		EventFindings:     "the task is blocked and runs no review",
+		EventReviewerLost: "the task is blocked and runs no review",
 	},
 	Done:      over,
 	Cancelled: over,
@@ -355,14 +455,23 @@ var over = map[Event]string{
 	EventMainBroken:   "the task is closed",
 	EventMainMoved:    "the task is closed",
 	EventGatesChanged: "the task is closed",
+	EventReviewPassed: "the task is closed",
+	EventFindings:     "the task is closed",
+	EventReviewerLost: "the task is closed",
 }
 
 // refused holds the events of persons that a state does not take. The person
 // gets the refusal of the command table, so these never pass in silence.
 var refused = map[State][]Event{
-	Planned:   {EventReply},
-	Done:      {EventReply},
-	Cancelled: {EventReply},
+	Planned:   {EventReply, EventApprove},
+	Starting:  {EventApprove},
+	Building:  {EventApprove},
+	Checking:  {EventApprove},
+	Reviewing: {EventApprove},
+	Merging:   {EventReply, EventApprove},
+	Blocked:   {EventApprove},
+	Done:      {EventReply, EventApprove},
+	Cancelled: {EventReply, EventApprove},
 }
 
 const root = "task"
@@ -410,7 +519,11 @@ func (r row) transition(from State, ev Event) chart.Transition[*step] {
 	if to == same {
 		to = from
 	}
-	id := string(from) + "/" + string(ev)
+	evName := string(ev)
+	if evName == "" {
+		evName = "completion"
+	}
+	id := string(from) + "/" + evName
 	if r.id != "" {
 		id += "/" + r.id
 	}

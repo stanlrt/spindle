@@ -33,9 +33,10 @@ const fakesEnv = "SPINDLE_TEST_FAKES"
 
 // fakes is the content of that file.
 type fakes struct {
-	Harness string // the address of the fake
-	Server  landtest.Server
-	Limits  dispatch.Limits
+	Harness  string // the address of the fake
+	Server   landtest.Server
+	Limits   dispatch.Limits
+	AutoLand bool // true: keep production Publisher (falls back to nil on local remote) + land.Direct Backend
 }
 
 // useFakes gives this process the fakes that the environment names.
@@ -57,8 +58,11 @@ func useFakes() {
 		taskOptions.Harnesses = map[string]session.Harness{fake.Name: fake.Connect(f.Harness)}
 	}
 	taskOptions.Limits = f.Limits
-	taskOptions.Publisher = func(_ context.Context, t *trunk.Trunk) (land.Publisher, error) {
-		return land.PullRequests{Trunk: t, Server: f.Server}, nil
+	if !f.AutoLand {
+		taskOptions.Publisher = func(_ context.Context, t *trunk.Trunk) (land.Publisher, error) {
+			return land.PullRequests{Trunk: t, Server: f.Server}, nil
+		}
+		taskOptions.Backend = nil
 	}
 }
 
@@ -205,7 +209,8 @@ func (s *site) own(args ...string) []string {
 	return slices.Concat([]string{"env"}, s.env, s.command(s.dir, args...).Args)
 }
 
-// builds is a session that does the steps, commits one file and claims the end.
+// builds is a session that does the steps, commits one file and claims the end,
+// paired with a read-only end reviewer script for the task.
 func (s *site) builds(id string, steps ...fake.Step) {
 	s.t.Helper()
 	const report = "summary = \"does it\"\ninterface = \"a file\"\nnot_done = \"None\"\n\n[[evidence]]\nrule = \"it works\"\nproof = \"ran it\"\n"
@@ -217,6 +222,50 @@ func (s *site) builds(id string, steps ...fake.Step) {
 			fake.Claim(s.own("task", "finish", "--report", ".spindle/report.toml")...),
 			fake.Hook(session.HookStop, s.own("hook", "stop")...),
 		})}}})
+	rev := fmt.Sprintf(`verdict = "pass"
+coverage = "full"
+reviewed_files = ["%s.txt"]
+not_checked = "None"
+
+[[answers]]
+question = "reached"
+answer = "yes"
+evidence = "checked"
+
+[[answers]]
+question = "unguarded-rule"
+answer = "no"
+evidence = "checked"
+
+[[answers]]
+question = "type/gates"
+answer = "no"
+evidence = "checked"
+
+[[answers]]
+question = "type/login"
+answer = "no"
+evidence = "checked"
+
+[[answers]]
+question = "type/migrations"
+answer = "no"
+evidence = "checked"
+
+[[answers]]
+question = "type/payments"
+answer = "no"
+evidence = "checked"
+`, id)
+	s.fake.Play(fake.Rule{
+		Prompt: fmt.Sprintf("You are the read-only end reviewer for task %q", id),
+		Scripts: []fake.Script{{Steps: []fake.Step{
+			fake.Hook(session.HookStart, s.own("hook", "session-start")...),
+			fake.Write(".spindle/review.toml", rev),
+			fake.Claim(s.own("task", "finish", "--report", ".spindle/review.toml")...),
+			fake.Hook(session.HookStop, s.own("hook", "stop")...),
+		}}},
+	})
 }
 
 func (s *site) runs(id string) []fake.Run {
@@ -607,9 +656,10 @@ func TestReleasedBinaryRegistersRealHarnesses(t *testing.T) {
 	if out := s.spindle("status"); !strings.Contains(out, "does not support") || !strings.Contains(out, `"fake"`) || !strings.Contains(out, "claude-code") || !strings.Contains(out, "codex") {
 		t.Errorf("status with fake harness:\n%s", out)
 	}
-	// Released serve gets past the harness check (no longer refuses with
-	// "no adapter for any harness yet") and reaches the GitHub remote check.
-	s.refuses(s.dir, []string{"serve", "--once"}, "not on github.com")
+	// Released serve supports local scratch remotes via land.Direct (no GitHub
+	// remote required), so it reaches control.toml validation directly and
+	// refuses "fake" while naming the registered real harnesses.
+	s.refuses(s.dir, []string{"serve", "--once"}, `does not support "fake"`, "claude-code", "codex")
 	// With the local PR server (and still using the real registered harnesses),
 	// serve refuses the fake harness and names claude-code and codex.
 	s.fakes.Limits = dispatch.DefaultLimits()
@@ -908,5 +958,32 @@ func TestAddCollisionsNowUpdateHookExitAndBlankReply(t *testing.T) {
 	}
 	if out := s.spindle("task", "reply", "gamma", "   "); !strings.Contains(out, "gamma goes on\n") || strings.Contains(out, "gets the text first") {
 		t.Errorf("blank reply on blocked task:\n%s", out)
+	}
+}
+
+// Shard B C1: Production spindle serve starts and lands directly on a local
+// bare scratch remote (non-GitHub URL) using land.Direct without gh/GitHub.
+func TestDirectLandOnLocalScratchRemote(t *testing.T) {
+	t.Parallel()
+	s := newSite(t)
+	s.fakes.AutoLand = true
+	data, err := json.Marshal(s.fakes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put(t, s.file, string(data))
+
+	s.builds("solo")
+	s.spindle("task", "add", s.draft("solo"))
+	v := s.serve()
+	v.says("solo: is cleaned up")
+	if code := v.interrupt(); code != 0 {
+		t.Fatalf("serve exit %d", code)
+	}
+	// Verify solo.txt landed directly onto origin/main!
+	testutil.RunGit(t, s.dir, "fetch", "-q", "origin")
+	out := testutil.RunGit(t, s.dir, "show", "origin/main:solo.txt")
+	if out != "work on solo" {
+		t.Errorf("origin/main:solo.txt = %q, want %q", out, "work on solo")
 	}
 }

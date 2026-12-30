@@ -46,6 +46,9 @@ func noAnswer(ctx context.Context, err error) bool {
 }
 
 func (j *job) tryPublish(ctx context.Context) (lifecycle.Change, error) {
+	if j.publisher == nil {
+		return nil, errNoReport
+	}
 	id := j.record.Task
 	// After a merge, the call would publish the work again.
 	if err := j.outside("fetch trunk", func() error { return j.trunk.Fetch(ctx) }); err != nil {
@@ -69,6 +72,15 @@ func (j *job) tryPublish(ctx context.Context) (lifecycle.Change, error) {
 	// Its problems were asked for before the claim was accepted.
 	report, _ := task.ParseReport("report", []byte(kept.Report), rules(t))
 	body := land.Describe(t, j.record.Accepted, report)
+	if j.record.Review != nil && j.record.Review.SameVendorNote {
+		body += "\n\n## Review note\n\nReviewed by a fresh session of the same vendor because only one vendor is configured (`review.cross_vendor = \"prefer\"`).\n"
+	}
+	if j.record.Candidate != nil && len(j.record.Candidate.GateDualNotes) > 0 {
+		body += "\n\n## Changed gate results\n\n"
+		for _, note := range j.record.Candidate.GateDualNotes {
+			body += "- " + note + "\n"
+		}
+	}
 	if j.record.Candidate == nil {
 		commit, err := j.trunk.Candidate(ctx, v.State, trunk.Claim{
 			ID: id, Commit: j.record.Accepted, Date: j.Now(), Message: t.Title + "\n\n" + body,
@@ -113,6 +125,9 @@ func rules(t task.Task) []string {
 
 // takeBack makes sure that nobody can merge the candidate any more.
 func (j *job) takeBack(ctx context.Context) error {
+	if j.publisher == nil {
+		return nil
+	}
 	return j.outside("withdraw the candidate", func() error { return j.publisher.Withdraw(ctx, j.record.Task) })
 }
 
@@ -179,6 +194,8 @@ func (j *job) cleanUp(ctx context.Context) []lifecycle.Change {
 			}
 		}
 	}
+	// Sweep any orphaned detached reviewer worktrees and sessions for this task.
+	j.sweepReviewWorktrees(ctx, j.record.Task)
 	dir := j.worktreeFor(ctx)
 	err := j.endSessions(ctx, dir)
 	var busy busyError

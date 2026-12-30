@@ -12,6 +12,7 @@ import (
 	"github.com/stanlrt/spindle/internal/gitx"
 	"github.com/stanlrt/spindle/internal/lifecycle"
 	"github.com/stanlrt/spindle/internal/session"
+	"github.com/stanlrt/spindle/internal/task"
 )
 
 // The functions in this file run inside the session of a builder. They write
@@ -61,7 +62,8 @@ func (r *Repo) speaker(getenv func(string) string) (attempt, error) {
 	return a, nil
 }
 
-// Finish is `task finish`: the session claims that the task is done.
+// Finish is `task finish`: the session claims that the task is done (or, for a
+// reviewer session, submits the validated review report).
 func (r *Repo) Finish(ctx context.Context, getenv func(string) string, reportFile string) error {
 	a, err := r.speaker(getenv)
 	if err != nil {
@@ -70,6 +72,9 @@ func (r *Repo) Finish(ctx context.Context, getenv func(string) string, reportFil
 	report, err := os.ReadFile(reportFile)
 	if err != nil {
 		return r.refuse(a.Task, lifecycle.Builder, "the report cannot be read: "+err.Error())
+	}
+	if a.Role == roleReviewer {
+		return r.finishReviewer(ctx, a, reportFile, report)
 	}
 	rec, err := r.store.Record(a.Task)
 	if err != nil {
@@ -105,11 +110,42 @@ func (r *Repo) Finish(ctx context.Context, getenv func(string) string, reportFil
 	return writeFile(r.here, claimFile, c)
 }
 
+func (r *Repo) finishReviewer(ctx context.Context, a attempt, reportFile string, report []byte) error {
+	spec, ok, err := readFile[reviewSpec](r.here, reviewQuestionsFile)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return r.refuse(a.Task, lifecycle.Builder, "reviewer questions file is missing from "+inWorkspace(r.here, reviewQuestionsFile))
+	}
+	parsed, problems := task.ParseReview(reportFile, report, spec.Questions)
+	if len(problems) == 0 {
+		problems = parsed.CheckCoverage(reportFile, spec.ExpectedFiles)
+	}
+	if len(problems) > 0 {
+		var all []string
+		for _, p := range problems {
+			all = append(all, p.Error())
+		}
+		return r.refuse(a.Task, lifecycle.Builder, strings.Join(all, "\n"))
+	}
+	c, err := r.newClaim(ctx, a, finishes)
+	if err != nil {
+		return err
+	}
+	c.Report = string(report)
+	_ = os.Remove(inWorkspace(r.here, waitingFile))
+	return writeFile(r.here, claimFile, c)
+}
+
 // Block is `task block`: the session cannot go on without a person.
 func (r *Repo) Block(ctx context.Context, getenv func(string) string, text string) error {
 	a, err := r.speaker(getenv)
 	if err != nil {
 		return err
+	}
+	if a.Role == roleReviewer {
+		return r.refuse(a.Task, lifecycle.Builder, "reviewers cannot run task block; write your TOML review report and run `spindle task finish --report .spindle/review.toml`")
 	}
 	if strings.TrimSpace(text) == "" {
 		return r.refuse(a.Task, lifecycle.Builder, "the reason or question is missing")
@@ -158,6 +194,9 @@ func (r *Repo) SessionStart(_ context.Context, payload []byte) (string, error) {
 		state = fmt.Sprintf(" (%s)", rec.State)
 	}
 	text := fmt.Sprintf("You are the %s of the task %s%s, attempt %d. Its files are in %s/.\n", role, a.Task, state, a.Attempt, taskDir)
+	if role == roleReviewer {
+		return text + reviewerHowToEnd, nil
+	}
 	return text + howToEnd, nil
 }
 
@@ -165,6 +204,11 @@ const howToEnd = `Work only in this worktree and on the branch that is checked o
 A turn ends with one of these commands, unless a command still runs in the background:
   spindle task finish --report <file>
   spindle task block "<reason or question>"
+`
+
+const reviewerHowToEnd = `This is a read-only end review checkout. Do not modify tracked files.
+End your turn by writing your TOML review report and running:
+  spindle task finish --report .spindle/review.toml
 `
 
 // Stop is the stop hook. A text that is not empty refuses the end of the turn.
@@ -199,11 +243,20 @@ func (r *Repo) Stop(ctx context.Context, payload []byte) (refusal string, err er
 		return "", err
 	}
 	if ok && c.Nonce == a.Nonce {
+		if a.Role == roleReviewer {
+			if c.Kind == finishes {
+				return "", nil
+			}
+			return fmt.Sprintf("The review of task %s needs a finish report, not a block claim.\n", a.Task) + reviewerHowToEnd, nil
+		}
 		head, err := (&gitx.Repo{Root: r.here}).Git(ctx, "rev-parse", "HEAD")
 		if err != nil || head == c.Commit {
 			return "", err
 		}
 		return "You committed after your claim, so it no longer counts. Claim again:\n" + howToEnd, nil
+	}
+	if a.Role == roleReviewer {
+		return fmt.Sprintf("The review of task %s has no report yet, so your turn must not end.\n", a.Task) + reviewerHowToEnd, nil
 	}
 	return fmt.Sprintf("The task %s has no claim yet, so your turn must not end.\n", a.Task) + howToEnd, nil
 }

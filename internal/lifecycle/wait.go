@@ -46,11 +46,25 @@ func (r Record) Waiting(f Facts) Wait {
 	case Checking:
 		return Wait{For: ForSpindle, Text: "gates and checks are running",
 			Ends: []Event{EventGatesPassed, EventGatesFailed, EventGateError, EventMainBroken, EventConflict}}
+	case Reviewing:
+		return r.waitInReviewing(f)
 	case MergeReady:
+		if !r.RetryAfter.IsZero() && f.Now.Before(r.RetryAfter) {
+			return Wait{For: ForSpindle, Text: "waiting before the next landing try", Until: r.RetryAfter, Ends: []Event{EventClosed, EventReply}}
+		}
 		if e, ok := r.candidateEffect(); ok {
 			return Wait{For: ForSpindle, Text: "the effect " + string(e.Kind) + " is under way" + e.lastTry(), Until: e.NotBefore, Ends: []Event{EventPublishFail}}
 		}
-		return Wait{For: ForPerson, Text: "merge " + r.candidateRef(), Ends: []Event{EventClosed, EventReply}}
+		if r.Lane {
+			return Wait{For: ForSpindle, Text: "holds a landing lane", Ends: []Event{EventClosed, EventReply}}
+		}
+		if r.Candidate != nil && r.Candidate.Ref != "" {
+			return Wait{For: ForPerson, Text: "merge " + r.candidateRef(), Ends: []Event{EventApprove, EventClosed, EventReply}}
+		}
+		return Wait{For: ForPerson, Text: "approve " + r.candidateRef(), Ends: []Event{EventApprove, EventClosed, EventReply}}
+	case Merging:
+		return Wait{For: ForSpindle, Text: "landing the candidate onto trunk",
+			Ends: []Event{EventClosed, EventMainMoved, EventPublishFail}}
 	case Blocked:
 		if r.BlockedBy == EventMainBroken {
 			return Wait{For: ForTrunk, Text: r.Reason, Ends: []Event{EventMainMoved, EventReply}}
@@ -91,6 +105,24 @@ func (r Record) waitInStarting(f Facts) Wait {
 	return Wait{For: ForSpindle, Text: "the launch is next", Ends: []Event{EventLaunch}}
 }
 
+func (r Record) waitInReviewing(f Facts) Wait {
+	name := r.activeHarness()
+	h := f.Harnesses[name]
+	switch {
+	case r.effect(Review) >= 0:
+		return Wait{For: ForSession, Text: "end review is running", Ends: []Event{EventReviewPassed, EventFindings, EventReviewerLost}}
+	case !r.harnessAllows(f):
+		return Wait{For: ForHarness, Text: fmt.Sprintf("%s was stopped after failures of %d tasks", name, len(h.Failures)), Ends: []Event{EventLaunch}}
+	case h.Refusal.Reason != "":
+		return Wait{For: ForPerson, Text: h.Refusal.Reason, Ends: []Event{EventLaunch}}
+	case r.Refusal.Reason != "":
+		return Wait{For: ForPerson, Text: r.Refusal.Reason, Ends: []Event{EventLaunch}}
+	case !r.Slot:
+		return Wait{For: ForSlot, Text: "waits for a slot to review", Ends: []Event{EventLaunch}}
+	}
+	return Wait{For: ForSpindle, Text: "end review starts next", Ends: []Event{EventLaunch}}
+}
+
 func (e Effect) lastTry() string {
 	if e.Reason == "" {
 		return ""
@@ -106,7 +138,7 @@ func (r Record) candidateEffect() (Effect, bool) {
 }
 
 func (r Record) candidateRef() string {
-	if r.Candidate == nil {
+	if r.Candidate == nil || r.Candidate.Ref == "" {
 		return "the candidate"
 	}
 	return r.Candidate.Ref

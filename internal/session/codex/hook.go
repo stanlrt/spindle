@@ -10,8 +10,9 @@ import (
 // hookEvents maps spindle hook names to Codex CLI hook_event_name values
 // observed in codex-cli 0.177.4 trials.
 var hookEvents = map[string]string{
-	session.HookStart: "SessionStart",
-	session.HookStop:  "Stop",
+	session.HookStart:      "SessionStart",
+	session.HookStop:       "Stop",
+	session.HookPreToolUse: "PreToolUse",
 }
 
 // DecodeHook implements session.Harness.

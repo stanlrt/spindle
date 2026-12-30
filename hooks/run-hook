@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Hook entry point for the spindle plugin.
-# Modes: session-start | stop | check-ask | check-shell | agent-stop. Fails open
+# Modes: session-start | stop | check-ask | check-shell | pre-tool-use | agent-stop. Fails open
 # unless a step is ready, the run idles with no wait armed, or a task-worktree
 # builder ends its turn without a claim (stop), the blocking question tool is
 # used while work is ready (check-ask), a raw flock is run while a run is
@@ -14,10 +14,10 @@ root="$(dirname "$here")"
 spindle="$root/bin/spindle"
 mode="${1:-}"
 
-# session-start, stop, check-shell and agent-stop pass the payload on to
+# session-start, stop, check-shell, pre-tool-use and agent-stop pass the payload on to
 # spindle; every other mode reads and discards it.
 case "$mode" in
-  session-start|stop|check-shell|agent-stop) ;;
+  session-start|stop|check-shell|pre-tool-use|agent-stop) ;;
   *) cat >/dev/null ;;
 esac
 
@@ -57,6 +57,14 @@ case "$mode" in
     ;;
   check-shell)
     "$spindle" check-shell
+    rc=$?
+    if [ "$rc" -eq 2 ]; then
+      exit 2
+    fi
+    exit 0
+    ;;
+  pre-tool-use)
+    "$spindle" hook pre-tool-use
     rc=$?
     if [ "$rc" -eq 2 ]; then
       exit 2
@@ -104,7 +112,7 @@ case "$mode" in
     exit 0
     ;;
   *)
-    echo "usage: run-hook <session-start|stop|check-ask|check-shell|agent-stop>" >&2
+    echo "usage: run-hook <session-start|stop|check-ask|check-shell|pre-tool-use|agent-stop>" >&2
     exit 0
     ;;
 esac

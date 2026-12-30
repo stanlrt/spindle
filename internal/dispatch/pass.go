@@ -57,19 +57,12 @@ func (r *Repo) readView(ctx context.Context, t *trunk.Trunk, old *view) (*view, 
 	}
 	v := r.newView(state)
 	v.builders = tips.Builders
-	gates, folders, gateProblems, gerr := gate.LoadFromTrunk(ctx, t, tips.Trunk)
+	cached, gerr := r.loadTrunkGates(ctx, t, tips.Trunk)
 	if gerr != nil {
 		return nil, fmt.Errorf("load gates from trunk: %w", gerr)
 	}
-	v.gates, v.gateFolders, v.gateProblems = gates, folders, gateProblems
-	if hasBlockingGate(gates) {
-		entries, eerr := t.Entries(ctx, tips.Trunk)
-		if eerr != nil {
-			return nil, fmt.Errorf("list trunk entries for gates: %w", eerr)
-		}
-		v.gateEntries = entries
-	}
-	v.gateKey = blockingGatesKey(gates, v.gateEntries)
+	v.gates, v.gateFolders, v.gateProblems = cached.gates, cached.folders, cached.problems
+	v.gateEntries, v.gateKey = cached.entries, cached.gateKey
 	if v.controlErr != nil && old != nil {
 		v.control = old.control
 	}
@@ -159,7 +152,8 @@ func (s *server) note() []lifecycle.Record {
 	records = s.phase(records, s.noteSession, s.noteTime)
 	if trunkErr == nil {
 		records = s.phase(records, s.followCandidate)
-		s.phase(records, s.followGates)
+		records = s.phase(records, s.followGates)
+		s.followLanes(records)
 		clear(s.looks.rejected)
 	}
 	s.trunkMoved, s.prevGates, s.prevGraph = false, nil, nil
@@ -507,7 +501,7 @@ func (s *server) followSpec(r lifecycle.Record) lifecycle.Record {
 		return r
 	}
 	var changedRules []rounds.Rule
-	if r.State == lifecycle.Blocked && r.BlockedBy == lifecycle.EventGatesFailed {
+	if r.State == lifecycle.Blocked && (r.BlockedBy == lifecycle.EventGatesFailed || r.BlockedBy == lifecycle.EventFindings) {
 		changedRules = s.changedSpecRules(r, now)
 	}
 	return s.change(r, lifecycle.Input{Event: lifecycle.EventSpecChanged, Blobs: now, Text: changedFiles(r, now), ChangedRules: changedRules})
@@ -539,13 +533,17 @@ func changedFiles(r lifecycle.Record, now lifecycle.Blobs) string {
 
 func (s *server) followCandidate(r lifecycle.Record) lifecycle.Record {
 	c := r.Candidate
-	if r.State != lifecycle.MergeReady || c == nil || c.Ref == "" {
+	if r.State != lifecycle.MergeReady || c == nil || (c.Ref == "" && c.Commit == "") {
 		return r
 	}
 	if m := s.merges[c.Commit]; m.Conflict {
-		return s.change(r, lifecycle.Input{Event: lifecycle.EventConflict, Commit: c.Commit, Text: s.askToMerge(m)})
+		noResolve := false
+		if _, p, err := s.plan(s.view, r.Task); err == nil {
+			noResolve = !p.ResolveConflicts
+		}
+		return s.change(r, lifecycle.Input{Event: lifecycle.EventConflict, Commit: c.Commit, NoResolveConflicts: noResolve, Text: s.askToMerge(m)})
 	}
-	if s.looks.rejected[r.Task] == c.Commit {
+	if c.Ref != "" && s.looks.rejected[r.Task] == c.Commit {
 		return s.change(r, lifecycle.Input{
 			Event: lifecycle.EventPublishFail, Commit: c.Commit,
 			Text: c.Ref + " was closed without a merge. A reply with a text sends the agent back to work, and one without a text publishes the same work again",

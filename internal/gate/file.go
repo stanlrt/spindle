@@ -105,6 +105,8 @@ type Gate struct {
 	Rule, Source, Owner string
 	// Cmd is the command that checks the rule, from the root of the repository.
 	Cmd string
+	// Question is the text for the end reviewer, in place of Cmd.
+	Question string
 	// Inputs are the globs of what the rule is about and all that Cmd reads.
 	Inputs []string
 	// Owns are the globs of the files that implement the check.
@@ -148,13 +150,15 @@ func Parse(f Folder) (Gate, []Problem) {
 		name.Refuse("name", fmt.Sprintf("%q is not kebab-case with at most %d characters", f.Name, maxName), `rename the folder, for example "core-imports"`)
 	}
 	file := &tomlread.File{Name: f.path("gate.toml")}
+	hasQuestion := false
 	if data, ok := f.file("gate.toml"); !ok {
 		file.Refuse("file", "is missing", "write the rule and its command there")
 	} else if top, ok := file.Open(data); ok {
+		hasQuestion = top.Has("question")
 		g.read(top)
 	}
 	plants := &tomlread.File{Name: f.path("plants")}
-	g.Plants = readPlants(plants, f)
+	g.Plants = readPlants(plants, f, hasQuestion)
 	return g, slices.Concat(name.Problems, file.Problems, plants.Problems)
 }
 
@@ -162,7 +166,6 @@ func Parse(f Folder) (Gate, []Problem) {
 // way out. To ignore one would drop a rule without a word.
 var later = []struct{ key, fix string }{
 	{"remote", "give a cmd that waits for the other system and returns its exit code"},
-	{"question", "give a cmd, or ask the question in an accept entry of each task"},
 	{"automate", "remove it"},
 	{"limit", "let the cmd compare the number and fail"},
 	{"better", "remove it"},
@@ -174,8 +177,8 @@ func (g *Gate) read(top tomlread.Table) {
 	for _, l := range later {
 		notYet = append(notYet, l.key)
 	}
-	top.Only([]string{"rule", "source", "owner", "cmd", "inputs", "owns", "versions", "env", "budget", "when", "blocks"}, notYet...)
-	g.Rule, g.Source, g.Owner, g.Cmd = top.Text("rule"), top.Text("source"), top.Text("owner"), top.Text("cmd")
+	top.Only([]string{"rule", "source", "owner", "cmd", "question", "inputs", "owns", "versions", "env", "budget", "when", "blocks"}, notYet...)
+	g.Rule, g.Source, g.Owner, g.Cmd, g.Question = top.Text("rule"), top.Text("source"), top.Text("owner"), top.Text("cmd"), top.Text("question")
 	g.Inputs, g.Owns = top.Texts("inputs"), top.Texts("owns")
 	g.Versions, g.Env = top.Text("versions"), top.Texts("env")
 	budget, when, blocks := top.Text("budget"), top.Text("when"), top.Text("blocks")
@@ -191,7 +194,12 @@ func (g *Gate) read(top tomlread.Table) {
 			top.Refuse(l.key, "is not supported by this version", l.fix)
 		}
 	}
-	if !top.Has("remote") && !top.Has("question") {
+	switch {
+	case top.Has("cmd") && top.Has("question"):
+		top.Refuse("question", "cannot be set beside cmd", "keep either cmd or question, not both")
+	case top.Has("question"):
+		top.Need("question", g.Question, "write the question for the end reviewer")
+	case !top.Has("remote"):
 		top.Need("cmd", g.Cmd, "write the command that checks the rule")
 	}
 	if len(g.Inputs) == 0 {
@@ -216,7 +224,11 @@ func (g *Gate) read(top tomlread.Table) {
 		g.Budget = top.Duration("budget", budget)
 	}
 	g.When = choice(top, "when", when, AtEdit, AtLanding)
-	g.Blocks = choice(top, "blocks", blocks, Proposed, Yes, No)
+	if top.Has("question") && !top.Has("blocks") {
+		g.Blocks = Yes
+	} else {
+		g.Blocks = choice(top, "blocks", blocks, Proposed, Yes, No)
+	}
 }
 
 // choice reads one of a few words. The first one is the default.
@@ -232,7 +244,7 @@ func choice[T ~string](top tomlread.Table, key, value string, words ...T) T {
 
 // readPlants refuses every file that belongs to no plant. A plant with a
 // mistake in its name would otherwise never be tried.
-func readPlants(c *tomlread.File, f Folder) []Plant {
+func readPlants(c *tomlread.File, f Folder, questionOnly bool) []Plant {
 	var out []Plant
 	names := map[string]bool{}
 	folders := map[string]int{}
@@ -275,7 +287,7 @@ func readPlants(c *tomlread.File, f Folder) []Plant {
 			c.Refuse(p.Name, `has no executable "run"`, `add the command that breaks the rule as "run" and make it executable`)
 		}
 	}
-	if len(out) == 0 && len(c.Problems) == 0 {
+	if len(out) == 0 && len(c.Problems) == 0 && !questionOnly {
 		c.Refuse("plants", "holds no plant, so nothing shows that the gate can fail", "add a patch or a command that breaks the rule")
 	}
 	return out

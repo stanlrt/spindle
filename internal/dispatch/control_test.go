@@ -5,12 +5,17 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stanlrt/spindle/internal/mergepolicy"
 )
 
 func TestParseControl(t *testing.T) {
+	defaultPolicy, _ := mergepolicy.Read(nil)
 	standard := Control{
 		MaxTasks: 2, Shared: []string{"go.sum"}, Profile: "big",
-		Profiles: map[string]Profile{"big": {Name: "big", Executor: "big", Harness: "claude-code", Permission: "auto", Lease: time.Hour}},
+		Profiles: map[string]Profile{"big": {Name: "big", Executor: "big", Harness: "claude-code", Permission: "auto", Lease: time.Hour, ResolveConflicts: true}},
+		Policy:   defaultPolicy,
+		Review:   DefaultReviewConfig(),
 	}
 	if got, err := parseControl(nil); err != nil || !reflect.DeepEqual(got, standard) {
 		t.Errorf("without a file: %+v, %v", got, err)
@@ -36,14 +41,61 @@ lease      = "60m"
 	got, err = parseControl([]byte("shared = []\nprofile = \"x\"\n[profiles.x]\nmodel = \"m\"\nlease = \"5m\"\n"))
 	want := Control{
 		MaxTasks: 2, Shared: []string{}, Profile: "x",
-		Profiles: map[string]Profile{"x": {Name: "x", Executor: "big", Harness: "claude-code", Model: "m", Permission: "auto", Lease: 5 * time.Minute}},
+		Profiles: map[string]Profile{"x": {Name: "x", Executor: "big", Harness: "claude-code", Model: "m", Permission: "auto", Lease: 5 * time.Minute, ResolveConflicts: true}},
+		Policy:   defaultPolicy,
+		Review:   DefaultReviewConfig(),
 	}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("another profile: %+v, %v", got, err)
 	}
+	// PR 5 settings: merge, types, [review], [review.fast_path], profile vendor/reviewer/merge/resolve_conflicts.
+	pr5, err := parseControl([]byte(`
+merge = "by-type"
+
+[types.payments]
+paths = ["internal/billing/**"]
+merge = "ask"
+dual_vendor = true
+
+[review]
+cross_vendor = "require"
+shard_lines = 1500
+
+[review.fast_path]
+enabled = true
+max_lines = 25
+require_test = false
+
+[profiles.big]
+harness = "claude-code"
+vendor = "vendor-a"
+reviewer = "other"
+merge = "by-type"
+resolve_conflicts = false
+
+[profiles.other]
+harness = "codex"
+vendor = "vendor-b"
+`))
+	if err != nil {
+		t.Fatalf("pr5 control failed: %v", err)
+	}
+	if pr5.Review.CrossVendor != CrossVendorRequire || pr5.Review.ShardLines != 1500 ||
+		!pr5.Review.FastPath.Enabled || pr5.Review.FastPath.MaxLines != 25 || pr5.Review.FastPath.RequireTest {
+		t.Errorf("pr5 review = %+v", pr5.Review)
+	}
+	if p := pr5.Profiles["big"]; p.EffectiveVendor() != "vendor-a" || p.Reviewer != "other" || p.Merge != mergepolicy.ByType || p.ResolveConflicts {
+		t.Errorf("pr5 profile big = %+v", p)
+	}
 	for text, want := range map[string]string{
 		"max_tasks = 0":                     "max_tasks: 0 lets no task start; write 1 or more",
 		"max_task = 1":                      "max_task: is not a known key; remove it, or update spindle",
+		"Merge = \"ask\"":                   `Merge: is not a known key; write "merge" in lower case`,
+		"[review]\ncross_vendor = \"bad\"":  `review.cross_vendor: "bad" is not a known word`,
+		"[review]\nshard_lines = -1":        "review.shard_lines: -1 cannot be negative",
+		"[review.fast_path]\nmax_lines = 0": "review.fast_path.max_lines: 0 must be above zero",
+		"[profiles.big]\nreviewer = \"no\"": `profiles.big.reviewer: there is no profile "no"`,
+		"[profiles.big]\nmerge = \"bad\"":   `profiles.big.merge: "bad" is not a known word`,
 		"[profiles.big]\nspeed = 1":         "profiles.big.speed: is not a known key",
 		"max_tasks = ":                      "syntax: ",
 		"max_tasks = \"2\"":                 "syntax: ",

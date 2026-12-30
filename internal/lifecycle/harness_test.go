@@ -159,7 +159,7 @@ func TestStopHoldsBackALaunch(t *testing.T) {
 // Only failures that may be the fault of the harness count.
 func TestWhatCountsAsHarnessFailure(t *testing.T) {
 	want := []string{
-		"building/idle_without_claim/else", "building/lease_expired/else", "building/session_lost/else", "starting/launch_failed/else",
+		"building/idle_without_claim/else", "building/lease_expired/else", "building/session_lost/else", "reviewing/reviewer_lost/else", "starting/launch_failed/else",
 	}
 	var got []string
 	for id, c := range rowCases() {

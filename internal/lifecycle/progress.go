@@ -1,6 +1,9 @@
 package lifecycle
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 // The changes below report how far an effect came. They move no state, except
 // Begin of a launch that was interrupted too often. Each one names the run that
@@ -36,6 +39,11 @@ func (c Begin) apply(s *step) error {
 		}
 		s.takeLaunchBack()
 		return drop("%s is stopped, so the launch is taken back", r.Harness)
+	}
+	if c.Kind == Review && !r.harnessAllows(s.f) {
+		r.drop(Review)
+		r.Slot = false
+		return drop("%s is stopped, so the review is taken back", r.activeHarness())
 	}
 	if c.Kind == Launch && r.Effects[i].Run != 0 {
 		if r.Counts.Interrupted++; r.Counts.Interrupted > s.f.Limits.Interruptions {
@@ -174,20 +182,34 @@ type LaunchRefused struct {
 func (c LaunchRefused) apply(s *step) error {
 	r := s.r
 	why := Refused{Reason: c.Reason, At: s.f.Now}
-	if c.Run != 0 && !r.current(Launch, c.Run) {
+	if c.Run != 0 && !r.current(Launch, c.Run) && !r.current(Review, c.Run) {
 		return drop("run %d is outdated", c.Run)
 	}
 	if c.Run == 0 && r.State == Starting && (r.Launched || r.effect(Launch) >= 0) {
 		return drop("the launch is under way")
+	}
+	if c.Run == 0 && r.State == Reviewing && r.effect(Review) >= 0 {
+		return drop("the review is under way")
 	}
 	if c.Harness != "" {
 		s.f.Harnesses = s.f.Harnesses.refused(c.Harness, why)
 		if r.State == Starting && !r.Launched && r.effect(Launch) < 0 {
 			r.Harness = c.Harness
 		}
+		if r.State == Reviewing && r.effect(Review) < 0 {
+			r.ReviewHarness = c.Harness
+		}
 	}
 	if r.State == Planned && c.Harness == "" {
 		r.Refusal = why
+		return nil
+	}
+	if r.State == Reviewing {
+		if c.Harness == "" {
+			r.Refusal = why
+		}
+		r.drop(Review)
+		r.Slot = false
 		return nil
 	}
 	if r.State != Starting {
@@ -228,6 +250,12 @@ func (c LaunchAccepted) apply(s *step) error {
 		}
 		s.r.Harness = c.Harness
 	}
+	if s.r.State == Reviewing && s.r.effect(Review) < 0 {
+		if s.r.activeHarness() != c.Harness {
+			s.r.Refusal = Refused{}
+		}
+		s.r.ReviewHarness = c.Harness
+	}
 	return nil
 }
 
@@ -238,14 +266,47 @@ type GiveSlotBack struct{}
 func (GiveSlotBack) apply(s *step) error {
 	r := s.r
 	switch {
-	case r.State != Starting || !r.Slot:
-		return drop("the task holds no slot in starting")
-	case r.Launched || r.effect(Launch) >= 0 || r.effect(Stop) >= 0:
+	case (r.State != Starting && r.State != Reviewing) || !r.Slot:
+		return drop("the task holds no slot in starting or reviewing")
+	case r.Launched || r.effect(Launch) >= 0 || r.effect(Review) >= 0 || r.effect(Stop) >= 0:
 		return drop("a session of the task may live")
 	case r.mayStart(s.f):
 		return drop("the task may start a session")
 	}
 	r.Slot = false
+	return nil
+}
+
+// AcquireLane grants a landing lane to an allowed task in merge_ready.
+type AcquireLane struct {
+	Lanes int `json:"lanes"`
+}
+
+func (c AcquireLane) apply(s *step) error {
+	r := s.r
+	switch {
+	case r.State != MergeReady:
+		return drop("only merge_ready tasks acquire a landing lane")
+	case r.Lane:
+		return drop("the task already holds a landing lane")
+	case c.Lanes <= 0 || s.f.LanesUsed >= c.Lanes:
+		return drop("no landing lane is free")
+	case s.f.Now.Before(r.RetryAfter):
+		return drop("waiting after a failed landing try")
+	}
+	r.Lane = true
+	return nil
+}
+
+// ReleaseLane frees a landing lane when a task in merge_ready is no longer
+// allowed to land (for example, after a policy change or voided approval).
+type ReleaseLane struct{}
+
+func (ReleaseLane) apply(s *step) error {
+	if !s.r.Lane {
+		return drop("the task holds no landing lane")
+	}
+	s.r.Lane = false
 	return nil
 }
 
@@ -329,16 +390,35 @@ func (c Progress) apply(s *step) error {
 
 // Built reports the commit of a candidate, before anything publishes it.
 type Built struct {
-	Run    int    `json:"run"`
-	Commit string `json:"commit"`
-	Base   string `json:"base"`
+	Run           int      `json:"run"`
+	Commit        string   `json:"commit"`
+	Base          string   `json:"base"`
+	ReviewKey     string   `json:"review_key,omitempty"`
+	GateDualNotes []string `json:"gate_dual_notes,omitempty"`
 }
 
 func (c Built) apply(s *step) error {
-	if !s.r.current(Publish, c.Run) && !s.r.current(CheckGates, c.Run) {
+	if !s.r.current(Publish, c.Run) && !s.r.current(CheckGates, c.Run) && !s.r.current(Review, c.Run) {
 		return drop("run %d is outdated", c.Run)
 	}
-	s.r.Candidate = &Candidate{Commit: c.Commit, Base: c.Base, Attempt: s.r.Attempt}
+	reviewKey := c.ReviewKey
+	dualNotes := c.GateDualNotes
+	if s.r.Candidate != nil && s.r.Candidate.Commit == c.Commit {
+		if reviewKey == "" {
+			reviewKey = s.r.Candidate.ReviewKey
+		}
+		if len(dualNotes) == 0 {
+			dualNotes = s.r.Candidate.GateDualNotes
+		}
+	}
+	s.r.Candidate = &Candidate{
+		Commit:        c.Commit,
+		Base:          c.Base,
+		Attempt:       s.r.Attempt,
+		Nonce:         s.r.Nonce,
+		ReviewKey:     reviewKey,
+		GateDualNotes: slices.Clone(dualNotes),
+	}
 	return nil
 }
 
@@ -370,7 +450,7 @@ type Finished struct {
 
 func (c Finished) apply(s *step) error {
 	switch {
-	case c.Kind == Publish || c.Kind == Cleanup || c.Kind == CheckGates:
+	case c.Kind == Publish || c.Kind == Cleanup || c.Kind == CheckGates || c.Kind == Review || c.Kind == Land:
 		return drop("the effect %q ends with a report of its own", c.Kind)
 	case !s.r.current(c.Kind, c.Run):
 		return drop("run %d of the effect %q is outdated", c.Run, c.Kind)

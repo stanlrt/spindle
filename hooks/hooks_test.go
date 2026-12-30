@@ -122,6 +122,22 @@ func TestCheckShell(t *testing.T) {
 	}
 }
 
+func TestPreToolUse(t *testing.T) {
+	payload := `{"hook_event_name":"PreToolUse","session_id":"s1","tool_name":"Bash","tool_input":{"command":"spindle task approve a"}}`
+	code, _, errOut := runHookStdin(t, fakeArgsEcho(t, "2"), "pre-tool-use", payload)
+	if code != 2 || !strings.Contains(errOut, "args hook pre-tool-use") || !strings.Contains(errOut, payload) {
+		t.Fatalf("rc 2: code %d stderr %q", code, errOut)
+	}
+	for _, rc := range []string{"0", "1"} {
+		if code, _, _ := runHookStdin(t, fakeArgsEcho(t, rc), "pre-tool-use", payload); code != 0 {
+			t.Errorf("pre-tool-use rc %s: hook code %d, want 0", rc, code)
+		}
+	}
+	if code, _, _ := runHookStdin(t, t.TempDir(), "pre-tool-use", payload); code != 0 {
+		t.Errorf("missing binary: code %d, want 0", code)
+	}
+}
+
 func TestAgentStop(t *testing.T) {
 	payload := `{"hook_event_name":"SubagentStop","agent_id":"a1"}`
 	code, _, errOut := runHookStdin(t, fakeArgsEcho(t, "2"), "agent-stop", payload)
@@ -391,6 +407,7 @@ func TestHooksJSON(t *testing.T) {
 		{"AskUserQuestion", "check-ask"},
 		{"Bash", "check-shell"},
 		{"Agent", "check-shell"},
+		{"", "pre-tool-use"},
 	}
 	pre := doc.Hooks["PreToolUse"]
 	if len(pre) != len(wantPre) {

@@ -297,8 +297,8 @@ blocks = "proposed"
 	w.add(plan{id: "a", touches: "a.txt"})
 	w.serve()
 	w.openPull("a")
-	if !slices.Contains(w.rows("a"), "checking/gates_passed") {
-		t.Errorf("expected checking/gates_passed in rows %v", w.rows("a"))
+	if !slices.Contains(w.rows("a"), "checking/gates_passed/else") {
+		t.Errorf("expected checking/gates_passed/else in rows %v", w.rows("a"))
 	}
 }
 

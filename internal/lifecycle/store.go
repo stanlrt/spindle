@@ -286,6 +286,7 @@ func (s *Store) Facts() (Facts, error) {
 	f := Facts{Now: s.now(), Limits: s.limits, Harnesses: harnesses}
 	records, err := s.Records()
 	f.Slots = CountSlots(records, f)
+	f.LanesUsed = CountLanes(records)
 	if joined, ok := err.(interface{ Unwrap() []error }); ok {
 		for _, e := range joined.Unwrap() {
 			if unreadable := (*UnreadableError)(nil); !errors.As(e, &unreadable) {

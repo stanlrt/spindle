@@ -9,5 +9,6 @@ pull request: https://github.com/example/app/pull/41
 commands:
   spindle status dark-mode
   spindle task reply dark-mode "<text>" [--fresh]
+  spindle task approve dark-mode
   spindle task add --now <dir>
   spindle task cancel dark-mode

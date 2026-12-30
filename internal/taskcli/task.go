@@ -13,7 +13,7 @@ import (
 )
 
 func (c *call) task() int {
-	usage := strings.Join([]string{addUsage, replyUsage, cancelUsage, finishUsage, blockUsage}, "\n       ")
+	usage := strings.Join([]string{addUsage, replyUsage, approveUsage, cancelUsage, finishUsage, blockUsage}, "\n       ")
 	if len(c.args) == 0 {
 		return c.misused(usage, "task needs a command")
 	}
@@ -23,6 +23,8 @@ func (c *call) task() int {
 		return c.add(args)
 	case "reply":
 		return c.reply(args)
+	case "approve":
+		return c.approve(args)
 	case "cancel":
 		return c.cancel(args)
 	case "finish":
@@ -131,6 +133,43 @@ func (c *call) reply(args []string) int {
 	return ok
 }
 
+func (c *call) approve(args []string) int {
+	rest, code, done := c.parse(approveUsage, newFlags(), args, false)
+	if done {
+		return code
+	}
+	if len(rest) != 1 {
+		return c.misused(approveUsage, "task approve needs the id of one task or gate/<name>")
+	}
+	id := rest[0]
+	if gateName, isGate := strings.CutPrefix(id, "gate/"); isGate && strings.TrimSpace(gateName) == "" {
+		return c.misused(approveUsage, "gate name cannot be empty after gate/")
+	}
+	r, err := c.open()
+	if err != nil {
+		return c.fail(err)
+	}
+	if gateName, isGate := strings.CutPrefix(id, "gate/"); isGate {
+		res, gerr := r.GateApprove(c.ctx, gateName)
+		if gerr != nil {
+			return c.fail(gerr, statusUsage)
+		}
+		c.say("approved gate %s as blocking (commit %.12s)", res.Gate.Name, res.Commit)
+		return ok
+	}
+	res, err := r.Approve(c.ctx, id)
+	if err = c.warned(err); err != nil {
+		return c.failTask(r, id, err)
+	}
+	if res.Record.Approval.ReviewKey != "" {
+		c.say("approved %s (review key %.12s)", id, res.Record.Approval.ReviewKey)
+	} else {
+		c.say("approved %s", id)
+	}
+	c.sayServe(r)
+	return ok
+}
+
 func (c *call) cancel(args []string) int {
 	rest, code, done := c.parse(cancelUsage, newFlags(), args, false)
 	if done {
@@ -212,7 +251,7 @@ func (c *call) finish(args []string) int {
 	if err != nil {
 		return c.failBuilder(err)
 	}
-	c.say("noted; end your turn now. spindle serve checks the work again and opens the pull request")
+	c.say("noted; end your turn now. spindle serve continues from here")
 	return ok
 }
 

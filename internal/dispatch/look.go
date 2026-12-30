@@ -136,7 +136,7 @@ func (s *server) lookAtServer(records []lifecycle.Record) {
 	}
 	s.look(s.Limits.ServerRun, func(ctx context.Context) func() {
 		published, lookupErr := map[string]land.Published(nil), error(nil)
-		if len(asked) > 0 {
+		if len(asked) > 0 && s.publisher != nil {
 			published, lookupErr = s.publisher.Lookup(ctx)
 		}
 		fetchErr := s.trunk.Fetch(ctx)

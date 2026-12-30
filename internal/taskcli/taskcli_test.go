@@ -44,8 +44,8 @@ func words(line string) []string {
 // Every refusal lists commands. Each one must be typed like that.
 func TestEveryListedCommandIsUnderstood(t *testing.T) {
 	t.Chdir(t.TempDir()) // in no repository, so a command ends after its arguments
-	lines := map[string]bool{addUsage: true, finishUsage: true, blockUsage: true, replyUsage: true, cancelUsage: true}
-	states := []lifecycle.State{lifecycle.Planned, lifecycle.Starting, lifecycle.Building, lifecycle.MergeReady, lifecycle.Blocked, lifecycle.Done, lifecycle.Cancelled}
+	lines := map[string]bool{addUsage: true, finishUsage: true, blockUsage: true, replyUsage: true, approveUsage: true, cancelUsage: true}
+	states := []lifecycle.State{lifecycle.Planned, lifecycle.Starting, lifecycle.Building, lifecycle.Checking, lifecycle.Reviewing, lifecycle.MergeReady, lifecycle.Merging, lifecycle.Blocked, lifecycle.Done, lifecycle.Cancelled}
 	for _, state := range states {
 		for _, by := range []lifecycle.Role{lifecycle.User, lifecycle.Builder} {
 			r := lifecycle.Record{Task: "export-csv", State: state, Kept: "a worktree"}
@@ -74,7 +74,9 @@ func TestWrongUsage(t *testing.T) {
 		{`serve --max-tasks 0`, "1 or more", ""},
 		{`serve --max-tasks`, "needs an argument", "put -- before"},
 		{`task`, "needs a command", ""},
-		{`task approve a`, "no command task approve", ""},
+		{`task bogus a`, "no command task bogus", ""},
+		{`task approve`, "the id of one task", ""},
+		{`task approve a b`, "the id of one task", ""},
 		{`task add`, "needs a folder", ""},
 		{`task add a --force`, "-force", "put -- before"},
 		{`task reply`, "needs the id", ""},
@@ -162,5 +164,33 @@ func TestTellWritesOneLine(t *testing.T) {
 		if got := tell(tc.h); got != tc.want {
 			t.Errorf("got %q, want %q", got, tc.want)
 		}
+	}
+}
+
+func TestHookPreToolUseAndExtractCommand(t *testing.T) {
+	if got := extractHookCommand([]byte(`{"tool_input":{"command":"spindle task approve a"}}`)); got != "spindle task approve a" {
+		t.Errorf("extractHookCommand tool_input = %q", got)
+	}
+	if got := extractHookCommand([]byte(`{"command":"spindle gate approve x"}`)); got != "spindle gate approve x" {
+		t.Errorf("extractHookCommand top-level = %q", got)
+	}
+	if got := extractHookCommand([]byte(`not json`)); got != "" {
+		t.Errorf("extractHookCommand bad json = %q", got)
+	}
+	// Outside a git repo, `spindle hook pre-tool-use` succeeds cleanly (exit 0).
+	t.Chdir(t.TempDir())
+	code, _, stderr := runHere(t, "hook", "pre-tool-use")
+	if code != ok || stderr != "" {
+		t.Errorf("hook pre-tool-use outside repo: exit %d, stderr=%q", code, stderr)
+	}
+}
+
+func TestTaskApproveGateRefusal(t *testing.T) {
+	// Empty gate name after gate/ is refused with usage exit code 2.
+	dir := t.TempDir()
+	t.Chdir(dir)
+	code, _, stderr := runHere(t, "task", "approve", "gate/")
+	if code != refused || !strings.Contains(stderr, "cannot be empty") {
+		t.Errorf("task approve gate/: exit=%d stderr=%q, want exit 2", code, stderr)
 	}
 }

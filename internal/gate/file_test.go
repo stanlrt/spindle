@@ -39,7 +39,7 @@ func TestParseRefuses(t *testing.T) {
 			"docs/spindle/gates/x/gate.toml: rule: is missing", "source: is missing", "owner: is missing", "cmd: is missing", "inputs: is missing"}},
 		{"syntax", "rule = ", []string{"gate.toml:1: syntax: "}},
 		{"wrong type", strings.Replace(shortTOML, `["src/**"]`, `"src/**"`, 1), []string{"gate.toml:5: inputs: is not a list of strings"}},
-		{"unknown key", shortTOML + "input = []", []string{"gate.toml:6: input: is not a known key; remove it, or use one of rule, source, owner, cmd, inputs, owns, versions, env, budget, when, blocks"}},
+		{"unknown key", shortTOML + "input = []", []string{"gate.toml:6: input: is not a known key; remove it, or use one of rule, source, owner, cmd, question, inputs, owns, versions, env, budget, when, blocks"}},
 		{"blank command", strings.Replace(shortTOML, `"true"`, `" "`, 1), []string{"cmd: is missing or empty"}},
 		{"control character", strings.Replace(shortTOML, `"true"`, `"a\u001b"`, 1), []string{"cmd: holds the character U+001B"}},
 		{"no inputs", strings.Replace(shortTOML, `["src/**"]`, `[]`, 1), []string{"inputs: is missing or empty"}},
@@ -53,7 +53,8 @@ func TestParseRefuses(t *testing.T) {
 		{"when", shortTOML + `when = "always"`, []string{`when: is "always"; write one of ["edit" "land"]`}},
 		{"blocks", shortTOML + `blocks = "Yes"`, []string{`blocks: is "Yes"; write one of ["proposed" "yes" "no"]`}},
 		{"remote", strings.Replace(shortTOML, "cmd", "remote", 1), []string{"remote: is not supported by this version; "}},
-		{"question", strings.Replace(shortTOML, "cmd", "question", 1), []string{"question: is not supported by this version; "}},
+		{"both cmd and question", shortTOML + "question = \"Does it hold?\"\n", []string{"question: cannot be set beside cmd"}},
+		{"blank question", strings.Replace(strings.Replace(shortTOML, "cmd", "question", 1), `"true"`, `" "`, 1), []string{"question: is missing or empty"}},
 		{"keys of a number", shortTOML + "limit = 3\nbetter = \"lower\"\nratchet = true\nautomate = true", []string{"automate: is not supported", "limit: is not supported", "better: is not supported", "ratchet: is not supported"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -115,4 +116,52 @@ func TestFolders(t *testing.T) {
 		"docs/spindle/gates: A note: lies in the folder of no gate, so nothing reads it; move it to <name>/gate.toml")
 	_, problems = Folders([]trunk.File{{Path: Dir}})
 	wantProblems(t, problems, "file: is a file, but must be the folder of the gates; ")
+}
+
+func TestQuestionGateParseSelectAndProtect(t *testing.T) {
+	// Valid question-only gate without plants defaults to Blocks == Yes.
+	qTOML := `
+rule     = "No hardcoded secrets"
+source   = "security policy"
+owner    = "team"
+question = "Are all secrets loaded from config?"
+inputs   = ["pkg/**"]
+`
+	f := Folder{Name: "no-secrets", Files: []trunk.File{{Path: Dir + "/no-secrets/gate.toml", Data: []byte(qTOML)}}}
+	g, problems := Parse(f)
+	wantProblems(t, problems)
+	if g.Question != "Are all secrets loaded from config?" || g.Blocks != Yes {
+		t.Fatalf("got question=%q blocks=%q", g.Question, g.Blocks)
+	}
+
+	// Explicit blocks = "proposed" is accepted and excluded by SelectQuestions.
+	fProp := Folder{Name: "prop-q", Files: []trunk.File{{Path: Dir + "/prop-q/gate.toml", Data: []byte(qTOML + "blocks = \"proposed\"\n")}}}
+	gProp, problems := Parse(fProp)
+	wantProblems(t, problems)
+	if gProp.Blocks != Proposed {
+		t.Fatalf("expected Proposed, got %q", gProp.Blocks)
+	}
+
+	// Blank question without plants emits only question error, not spurious missing-plant error.
+	fBlank := Folder{Name: "blank-q", Files: []trunk.File{{Path: Dir + "/blank-q/gate.toml", Data: []byte(strings.Replace(qTOML, `"Are all secrets loaded from config?"`, `" "`, 1))}}}
+	_, problems = Parse(fBlank)
+	wantProblems(t, problems, "question: is missing or empty")
+
+	// Select skips question gates; SelectQuestions returns only blocking matching gates and ignores TaskFile.
+	if got := Select([]Gate{g, gProp}, []string{"pkg/a.go"}, true); len(got) != 0 {
+		t.Errorf("Select should skip question gates, got %+v", got)
+	}
+	if qs := SelectQuestions([]Gate{g, gProp}, []string{"pkg/a.go"}); len(qs) != 1 || qs[0].Name != "gate/no-secrets" {
+		t.Errorf("SelectQuestions matching = %+v", qs)
+	}
+	if qs := SelectQuestions([]Gate{g}, []string{"other/a.go", "docs/spindle/tasks/a/task.toml"}); len(qs) != 0 {
+		t.Errorf("SelectQuestions non-matching/taskfile = %+v", qs)
+	}
+
+	// CheckBranchGates catches tampering with Question on an existing blocking gate.
+	tampered := g
+	tampered.Question = "Is everything fine?"
+	if probs := CheckBranchGates([]Gate{g}, []Gate{tampered}); len(probs) == 0 {
+		t.Errorf("expected CheckBranchGates to flag modified Question field")
+	}
 }

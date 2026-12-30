@@ -257,7 +257,7 @@ func TestTrunkMovesBeforeThePublication(t *testing.T) {
 	w.add(plan{id: "a", touches: "app.txt"})
 	w.serve()
 	w.openPull("a")
-	if n := len(w.pulls("a")); n != 1 || !slices.Contains(w.rows("a"), "merge_ready/conflict") {
+	if n := len(w.pulls("a")); n != 1 || !slices.Contains(w.rows("a"), "merge_ready/conflict/else") {
 		t.Errorf("%d pull requests, rows %v", n, w.rows("a"))
 	}
 }

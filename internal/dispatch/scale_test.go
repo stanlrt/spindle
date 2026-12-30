@@ -1324,8 +1324,9 @@ func runSpindleScale(tb testing.TB, g scaleGraph) scaleMetrics {
 			Publisher: func(_ context.Context, t *trunk.Trunk) (land.Publisher, error) {
 				return scalePublisher{inner: land.PullRequests{Trunk: t, Server: server}, lander: lander}, nil
 			},
-			Limits: limits,
-			Now:    clock.Now,
+			Limits:        limits,
+			Now:           clock.Now,
+			disableReview: true,
 			Log: func(line string) {
 				logMu.Lock()
 				serveLogs = append(serveLogs, line)

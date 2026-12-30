@@ -20,14 +20,33 @@ func matchAny(globs []string, file string) bool {
 	return slices.ContainsFunc(globs, func(glob string) bool { return task.Matches(glob, file) })
 }
 
-// Select returns the gates that a change needs. changed lists the paths that it
-// adds, changes or deletes, for a renamed file both. The gates that run only
-// at landing are left out unless landing is set.
+// Select returns the command gates that a change needs. changed lists the paths
+// that it adds, changes or deletes, for a renamed file both. The gates that run
+// only at landing are left out unless landing is set. Question-only gates are
+// returned by SelectQuestions instead.
 func Select(gates []Gate, changed []string, landing bool) []Gate {
 	var out []Gate
 	for _, g := range gates {
+		if g.Question != "" {
+			continue
+		}
 		if (landing || g.When != AtLanding) && slices.ContainsFunc(changed, g.covers) {
 			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// SelectQuestions returns the end-reviewer questions for question gates whose
+// inputs match changed and that are active (Blocks == Yes).
+func SelectQuestions(gates []Gate, changed []string) []task.Question {
+	var out []task.Question
+	for _, g := range gates {
+		if g.Question == "" || g.Blocks != Yes {
+			continue
+		}
+		if slices.ContainsFunc(changed, g.covers) {
+			out = append(out, task.RuleQuestion("gate/"+g.Name, g.Rule, g.Question))
 		}
 	}
 	return out

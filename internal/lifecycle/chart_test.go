@@ -38,7 +38,7 @@ func TestIgnoredListIsExact(t *testing.T) {
 				t.Errorf("%s/%s may find no row and has no reason", s, ev)
 			case listed && strings.TrimSpace(reason) == "":
 				t.Errorf("%s/%s has an empty reason", s, ev)
-			case listed && ev == EventReply:
+			case listed && (ev == EventReply || ev == EventApprove):
 				t.Errorf("%s/%s: a person must get a refusal, not silence", s, ev)
 			}
 		}

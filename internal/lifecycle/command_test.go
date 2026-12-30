@@ -37,7 +37,7 @@ func typed(t *testing.T, line string) []Request {
 // TestEveryCommandInEveryState runs each command with each set of arguments.
 // It is allowed, or the refusal lists valid commands. Each listed one works.
 func TestEveryCommandInEveryState(t *testing.T) {
-	commands := []Command{CommandStatus, CommandAdd, CommandFinish, CommandBlock, CommandReply, CommandCancel}
+	commands := []Command{CommandStatus, CommandAdd, CommandFinish, CommandBlock, CommandReply, CommandApprove, CommandCancel}
 	records := recordInEachState()
 	for name, r := range map[string]Record{
 		"not launched":      dispatched(),
@@ -74,6 +74,12 @@ func checkAnswer(t *testing.T, name string, r Record, q Request, s Situation) {
 			t.Errorf("%s: %+v: the table says %v, the chart fired %q with %v", name, q, err, res.Row, applied)
 		}
 	}
+	if q.Command == CommandApprove && q.By == User {
+		res, applied := Apply(r, facts(), Approve{ReviewKey: "rk1", By: "user"})
+		if (applied == nil) != (err == nil) || applied == nil && res.Row == "" {
+			t.Errorf("%s: %+v: the table says %v, the chart fired %q with %v", name, q, err, res.Row, applied)
+		}
+	}
 	if err == nil {
 		return
 	}
@@ -99,7 +105,7 @@ func TestCommandsMatchChart(t *testing.T) {
 	for _, tc := range []struct {
 		command Command
 		event   Event
-	}{{CommandReply, EventReply}, {CommandFinish, EventFinish}, {CommandBlock, EventBlock}} {
+	}{{CommandReply, EventReply}, {CommandApprove, EventApprove}, {CommandFinish, EventFinish}, {CommandBlock, EventBlock}} {
 		for _, s := range states {
 			listed := slices.ContainsFunc(usages, func(u usage) bool {
 				return u.command == tc.command && slices.Contains(u.states, s)
@@ -126,7 +132,9 @@ func TestRefusalText(t *testing.T) {
 				"  spindle task reply a \"<text>\" [[--fresh] --now]\n  spindle task add [--now] <dir>"},
 		{"other tasks", published(), Request{Command: CommandCancel}, Situation{NeededBy: []string{"b", "c"}},
 			"refused: a is merge_ready; needed by b, c\nvalid now:\n  spindle status a\n" +
-				"  spindle task reply a \"<text>\" [--fresh]\n  spindle task add --now <dir>"},
+				"  spindle task reply a \"<text>\" [--fresh]\n  spindle task approve a\n  spindle task add --now <dir>"},
+		{"merging refuses reply", merging(), Request{Command: CommandReply, Text: "x"}, Situation{},
+			"refused: a is merging; reply is not possible now\nvalid now:\n  spindle status a"},
 		{"wrong role", building(), Request{Command: CommandCancel, By: Builder}, Situation{},
 			"refused: a is building; task cancel is for the user only\nvalid now:\n  spindle status a\n" +
 				"  spindle task finish --report <file>\n  spindle task block \"<reason or question>\""},

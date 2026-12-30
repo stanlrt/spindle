@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 
 	"github.com/stanlrt/spindle/internal/flock"
 	"github.com/stanlrt/spindle/internal/lifecycle"
+	"github.com/stanlrt/spindle/internal/mergepolicy"
 	"github.com/stanlrt/spindle/internal/task"
 	"github.com/stanlrt/spindle/internal/taskstatus"
 	"github.com/stanlrt/spindle/internal/trunk"
@@ -154,10 +156,34 @@ func (r *Repo) readBoard(ctx context.Context) (b Board, err error) {
 	s.readMerges(b.Records)
 	b.Live = s.live(b.Records)
 	b.Refused = s.refusedTasks(b.Graph.Views(b.Live))
+	b.PolicyWarnings = v.control.Policy.WithoutPaths()
+	b.AutoLand = r.Backend != nil
+	b.Decisions = map[string]mergepolicy.Decision{}
 	b.Open = map[string]string{}
 	for _, rec := range b.Records {
 		if c := r.openCommand(rec); c != "" {
 			b.Open[rec.Task] = c
+		}
+		if rec.State == lifecycle.MergeReady && rec.Candidate != nil {
+			if tk, open := v.graph.Task(rec.Task); open {
+				if bp, perr := v.control.profile(tk.Profile); perr == nil {
+					if _, stats, allFiles, nonClosing, ok := s.candidateReviewInfo(rec); ok {
+						unproven := r.unprovenBlockingGates(v, tk, nonClosing)
+						fastPath := fastPathEligible(v, tk, bp, stats, allFiles, rec, len(unproven) == 0)
+						dec := evaluateMergePolicy(v, rec, bp, allFiles, fastPath)
+						if len(unproven) > 0 {
+							dec.Waits = true
+							reason := "unproven blocking gate(s): " + strings.Join(unproven, ", ")
+							if dec.Reason != "" {
+								dec.Reason += "; " + reason
+							} else {
+								dec.Reason = reason
+							}
+						}
+						b.Decisions[rec.Task] = dec
+					}
+				}
+			}
 		}
 	}
 	if _, err := r.attemptHere(); !errors.Is(err, ErrNoTask) {

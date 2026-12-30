@@ -9,12 +9,14 @@ import (
 type EffectKind string
 
 // The effects. Launch, Stop and Cleanup work on the worktree and its sessions,
-// Publish and Withdraw on the candidate.
+// CheckGates, Review, Publish, Land and Withdraw on the candidate.
 const (
 	Launch     EffectKind = "launch"   // create what is missing, stop the old session, start or resume
 	Stop       EffectKind = "stop"     // end the session
 	CheckGates EffectKind = "check"    // build the candidate and run gates and milestone checks
+	Review     EffectKind = "review"   // run the end reviewer on the candidate
 	Publish    EffectKind = "publish"  // build the candidate and show it to people
+	Land       EffectKind = "land"     // hand the verified candidate over to the landing backend
 	Withdraw   EffectKind = "withdraw" // make sure that nobody can merge it any more
 	Cleanup    EffectKind = "clean up" // withdraw, end the sessions, remove worktree and branches
 )
@@ -103,7 +105,8 @@ func (s *step) askSession() {
 func (s *step) withdraw() {
 	r := s.r
 	hadPublish := r.effect(Publish) >= 0
-	r.drop(Publish, CheckGates)
+	r.drop(Publish, CheckGates, Review, Land)
+	r.RetryAfter = time.Time{}
 	soon := s.f.Now.Add(s.f.Limits.Retry)
 	if i := r.effect(Withdraw); i >= 0 && r.Effects[i].NotBefore.After(soon) {
 		r.Effects[i].NotBefore = soon

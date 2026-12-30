@@ -1,6 +1,7 @@
 package taskcli
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,7 +23,7 @@ func (c *call) hook() int {
 		c.say("usage: %s", hookUsage)
 		return ok
 	}
-	if len(c.args) != 1 || c.args[0] != session.HookStart && c.args[0] != session.HookStop {
+	if len(c.args) != 1 || (c.args[0] != session.HookStart && c.args[0] != session.HookStop && c.args[0] != session.HookPreToolUse) {
 		fmt.Fprintf(c.stderr, "spindle: hook %s is not known\nusage: %s\n", strings.Join(c.args, " "), hookUsage)
 		return failed
 	}
@@ -37,7 +38,8 @@ func (c *call) hook() int {
 	if err != nil {
 		return c.failHook(err)
 	}
-	if c.args[0] == session.HookStart {
+	switch c.args[0] {
+	case session.HookStart:
 		text, err := r.SessionStart(c.ctx, payload)
 		if errors.Is(err, dispatch.ErrNoTask) {
 			text, err = c.greeting(r)
@@ -52,6 +54,19 @@ func (c *call) hook() int {
 		}
 		fmt.Fprint(c.stdout, text)
 		return inTask
+	case session.HookPreToolUse:
+		cmd := extractHookCommand(payload)
+		refusal, err := r.PreToolUse(c.ctx, os.Getenv, cmd, payload)
+		switch {
+		case errors.Is(err, dispatch.ErrNoTask):
+			return ok
+		case err != nil:
+			return c.failHook(err)
+		case refusal != "":
+			fmt.Fprintln(c.stderr, refusal)
+			return refused
+		}
+		return ok
 	}
 	refusal, err := r.Stop(c.ctx, payload)
 	switch {
@@ -64,6 +79,24 @@ func (c *call) hook() int {
 		return refused
 	}
 	return ok
+}
+
+// extractHookCommand pulls tool_input.command or top-level command from a
+// PreToolUse JSON payload when present.
+func extractHookCommand(payload []byte) string {
+	var doc struct {
+		Command   string `json:"command"`
+		ToolInput struct {
+			Command string `json:"command"`
+		} `json:"tool_input"`
+	}
+	if err := json.Unmarshal(payload, &doc); err != nil {
+		return ""
+	}
+	if doc.ToolInput.Command != "" {
+		return doc.ToolInput.Command
+	}
+	return doc.Command
 }
 
 // greeting tells a session outside the task worktrees what waits while no serve

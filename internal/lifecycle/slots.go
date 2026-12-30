@@ -55,15 +55,42 @@ func ToLaunch(records []Record, f Facts) []string {
 	return ids
 }
 
+// CountLanes counts how many tasks currently hold a landing lane.
+func CountLanes(records []Record) int {
+	n := 0
+	for _, r := range records {
+		if r.Lane {
+			n++
+		}
+	}
+	return n
+}
+
 // waitsForLaunch reports whether only a slot is missing for a launch.
 func (r Record) waitsForLaunch(f Facts) bool {
-	return r.State == Starting && !r.Launched && r.effect(Launch) < 0 && r.mayStart(f)
+	switch r.State {
+	case Starting:
+		return !r.Launched && r.effect(Launch) < 0 && r.mayStart(f)
+	case Reviewing:
+		return r.effect(Review) < 0 && r.mayStart(f)
+	case Planned, Building, Checking, MergeReady, Merging, Blocked, Done, Cancelled:
+	}
+	return false
+}
+
+// activeHarness returns the harness governing the task's current state:
+// ReviewHarness when in Reviewing (if set), otherwise Harness.
+func (r Record) activeHarness() string {
+	if r.State == Reviewing && r.ReviewHarness != "" {
+		return r.ReviewHarness
+	}
+	return r.Harness
 }
 
 // harnessAllows reports whether no stop of its harness holds the task back.
-func (r Record) harnessAllows(f Facts) bool { return f.Harnesses[r.Harness].allows(r.Task) }
+func (r Record) harnessAllows(f Facts) bool { return f.Harnesses[r.activeHarness()].allows(r.Task) }
 
 // mayStart reports whether nothing refuses a session for the task.
 func (r Record) mayStart(f Facts) bool {
-	return f.Harnesses.mayStart(r.Harness, r.Task, f) && !r.Refusal.waits(f.Now, f.Limits.Retry)
+	return f.Harnesses.mayStart(r.activeHarness(), r.Task, f) && !r.Refusal.waits(f.Now, f.Limits.Retry)
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"os/exec"
 	"slices"
 	"strings"
 )
@@ -277,4 +278,63 @@ func (t *Trunk) remoteRefs(ctx context.Context, pattern string) (map[string]stri
 		refs[ref] = commit
 	}
 	return refs, nil
+}
+
+// PushTrunk performs a non-force push of commit directly onto the remote trunk
+// branch. If trunk moved ahead of commit, it returns ErrMoved. If the server
+// refuses direct pushes, it returns *RefusedError. Transient network or lock
+// errors wrap ErrNoAnswer.
+func (t *Trunk) PushTrunk(ctx context.Context, commit string) error {
+	if strings.TrimSpace(commit) == "" {
+		return errors.New("trunk: cannot push an empty commit to trunk")
+	}
+	ref := "refs/heads/" + t.Branch
+	err := t.push(ctx, ref, commit)
+	if err == nil {
+		return nil
+	}
+	var rej *rejection
+	if errors.As(err, &rej) {
+		switch {
+		case rej.locked():
+			return fmt.Errorf("%w: %s", ErrNoAnswer, rej.reason)
+		case !rej.byServer:
+			return fmt.Errorf("%w: %s", ErrMoved, rej.reason)
+		default:
+			return &RefusedError{Reason: rej.reason}
+		}
+	}
+	return err
+}
+
+// IsOnTrunk reports whether commit is an ancestor of the fetched trunk tip
+// (fetches trunk first).
+func (t *Trunk) IsOnTrunk(ctx context.Context, commit string) (bool, error) {
+	return t.onTrunk(ctx, commit)
+}
+
+// IsAncestor reports whether commit is an ancestor of ref without fetching.
+func (t *Trunk) IsAncestor(ctx context.Context, commit, ref string) (bool, error) {
+	_, err := t.repo.Git(ctx, "merge-base", "--is-ancestor", commit, ref)
+	if err == nil {
+		return true, nil
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return false, nil
+	}
+	return false, err
+}
+
+// Parent returns the first parent commit of commit, or "" for a root commit.
+func (t *Trunk) Parent(ctx context.Context, commit string) (string, error) {
+	out, err := t.repo.Git(ctx, "rev-list", "--parents", "-n", "1", commit)
+	if err != nil {
+		return "", err
+	}
+	fields := strings.Fields(out)
+	if len(fields) < 2 {
+		return "", nil
+	}
+	return fields[1], nil
 }

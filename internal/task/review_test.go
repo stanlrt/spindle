@@ -15,6 +15,7 @@ var asked = append([]Question{
 
 const passingReview = `
 verdict = "pass"
+coverage = "full"
 not_checked = "None"
 
 [[answers]]
@@ -75,13 +76,13 @@ func TestParseReview(t *testing.T) {
 		want      Review
 		passed    bool
 	}{
-		{"pass", passingReview, Review{Verdict: Pass, Answers: answers, NotChecked: "None"}, true},
-		{"fail", failing(t), Review{Verdict: Fail, Answers: answers, NotChecked: "None",
+		{"pass", passingReview, Review{Verdict: Pass, Coverage: CoverageFull, Answers: answers, NotChecked: "None"}, true},
+		{"fail", failing(t), Review{Verdict: Fail, Coverage: CoverageFull, Answers: answers, NotChecked: "None",
 			Findings: []Finding{{nil, "errors are wrapped", "export.go:12", "returns the bare error"}}}, false},
-		{"fail with a broken rule", explained, Review{Verdict: Fail, Answers: broken, NotChecked: "None",
+		{"fail with a broken rule", explained, Review{Verdict: Fail, Coverage: CoverageFull, Answers: broken, NotChecked: "None",
 			Findings: []Finding{{[]string{"accept/3"}, "errors are wrapped", "export.go:12", "returns the bare error"}}}, false},
 		{"blanks around rule and place", strings.NewReplacer(`"errors are wrapped"`, `" errors are wrapped\n"`, `"export.go:12"`, `" export.go:12 "`).Replace(failing(t)),
-			Review{Verdict: Fail, Answers: answers, NotChecked: "None",
+			Review{Verdict: Fail, Coverage: CoverageFull, Answers: answers, NotChecked: "None",
 				Findings: []Finding{{nil, "errors are wrapped", "export.go:12", "returns the bare error"}}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -141,13 +142,18 @@ func TestParseReviewRefuses(t *testing.T) {
 		{"pass with a broken rule", edit(`"yes"`, `"no"`), []string{`verdict: is "pass", but the answer to "accept/3" is "no"`}},
 		{"pass with an unsure rule", edit(`"yes"`, `"unsure"`), []string{`the answer to "accept/3" is "unsure"`}},
 		{"pass with an unguarded rule", edit(`"no"`, `"yes"`), []string{`the answer to "unguarded-rule" is "yes"`}},
+		{"pass with partial coverage", edit(`coverage = "full"`, `coverage = "partial"`), []string{`verdict: is "pass", but coverage is "partial"`}},
+		{"missing coverage", edit("coverage = \"full\"\n", ""), []string{`coverage: is missing or empty; write one of "full", "partial"`}},
+		{"empty coverage", edit(`coverage = "full"`, `coverage = ""`), []string{`coverage: is missing or empty; write one of "full", "partial"`}},
+		{"unknown coverage", edit(`coverage = "full"`, `coverage = "half"`), []string{`coverage: "half" is not a known word`}},
+		{"blank reviewed_files entry", "reviewed_files = [\"a.go\", \" \"]\n" + passingReview, []string{`reviewed_files: contains an empty path`}},
 		{"unknown key", "status = 1\n" + passingReview, []string{"review.toml:1: status: is not a known key"}},
 		{"unknown key in an answer", passingReview + "note = 1\n", []string{"answers[4].note: is not a known key"}},
 		{"unknown key in a finding", failing + "severity = \"minor\"\n", []string{"findings[1].severity: is not a known key"}},
 		{"control character", edit("TestColumns", `a\u001b`), []string{"answers[1].evidence: holds the character U+001B"}},
 		{"wrong type", edit(`"None"`, "[]"), []string{"not_checked: is not a string"}},
 		{"syntax error", "verdict = \n", []string{"review.toml:1: syntax: "}},
-		{"empty file", "", []string{"verdict: ", `"accept/3"`, `"type/payments"`, `"reached"`, `"unguarded-rule"`, "not_checked: "}},
+		{"empty file", "", []string{"verdict: ", "coverage: ", `"accept/3"`, `"type/payments"`, `"reached"`, `"unguarded-rule"`, "not_checked: "}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, problems := ParseReview("review.toml", []byte(tc.src), asked)
@@ -165,6 +171,7 @@ func TestOneFindingForTwoQuestions(t *testing.T) {
 	two := []Question{RuleQuestion("accept/1", "names are short", "Are they?"), RuleQuestion("gate/names", "names are short", "Are they?")}
 	const answers = `
 verdict = "fail"
+coverage = "full"
 not_checked = "None"
 [[answers]]
 question = "accept/1"
@@ -190,7 +197,7 @@ reason = "has 60 characters"
 
 func TestPassed(t *testing.T) {
 	review := func(v Verdict, name string, r Reply) Review {
-		out := Review{Verdict: v, NotChecked: "None"}
+		out := Review{Verdict: v, Coverage: CoverageFull, NotChecked: "None"}
 		for _, a := range []Answer{
 			{"accept/3", asked[0].Text, Yes, "e"}, {"type/payments", asked[1].Text, No, "e"},
 			{"reached", asked[2].Text, Yes, "e"}, {"unguarded-rule", asked[3].Text, No, "e"},
@@ -361,5 +368,44 @@ func TestCheckAnswers(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			wantProblems(t, CheckAnswers("report.toml", tc.answers, tc.findings), tc.want...)
 		})
+	}
+}
+
+func TestReviewCoverage(t *testing.T) {
+	fullSrc := "reviewed_files = [\"a.go\", \"././b.go\"]\n" + passingReview
+	r, problems := ParseReview("review.toml", []byte(fullSrc), asked)
+	wantProblems(t, problems)
+	if r.Coverage != CoverageFull || !slices.Equal(r.ReviewedFiles, []string{"a.go", "././b.go"}) {
+		t.Fatalf("got coverage=%q reviewed=%v", r.Coverage, r.ReviewedFiles)
+	}
+	wantProblems(t, r.CheckCoverage("review.toml", []string{"a.go", "b.go", "b.go"}))
+	wantProblems(t, r.CheckCoverage("review.toml", []string{"a.go", "b.go", "c.go", "c.go"}),
+		`review.toml: reviewed_files: omits 1 changed file(s): c.go`)
+
+	// Omitting reviewed_files or setting reviewed_files = [] must be refused when expectedFiles is non-empty!
+	rOmitted, problems := ParseReview("review.toml", []byte(passingReview), asked)
+	wantProblems(t, problems)
+	wantProblems(t, rOmitted.CheckCoverage("review.toml", []string{"a.go", "b.go"}),
+		`review.toml: reviewed_files: omits 2 changed file(s): a.go, b.go`)
+	rEmpty, problems := ParseReview("review.toml", []byte("reviewed_files = []\n"+passingReview), asked)
+	wantProblems(t, problems)
+	wantProblems(t, rEmpty.CheckCoverage("review.toml", []string{"a.go"}),
+		`review.toml: reviewed_files: omits 1 changed file(s): a.go`)
+
+	partialFail := strings.Replace(failing(t), `coverage = "full"`, `coverage = "partial"`, 1)
+	rf, problems := ParseReview("review.toml", []byte(partialFail), asked)
+	wantProblems(t, problems)
+	if rf.Passed(asked) {
+		t.Errorf("partial review should never pass")
+	}
+	// Passing verdict with partial, empty, or unknown coverage is refused in Passed() and CheckCoverage().
+	for _, badCov := range []Coverage{CoveragePartial, "", Coverage("unknown")} {
+		manual := r
+		manual.Coverage = badCov
+		if manual.Passed(asked) {
+			t.Errorf("Passed() should return false for coverage %q", badCov)
+		}
+		wantProblems(t, manual.CheckCoverage("review.toml", []string{"a.go"}),
+			`review.toml: coverage: is "`+string(badCov)+`", so verdict cannot be "pass"`)
 	}
 }

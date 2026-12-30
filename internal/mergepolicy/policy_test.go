@@ -89,15 +89,15 @@ func TestDefaults(t *testing.T) {
 }
 
 func TestTableKeepsTheDefaultsItDoesNotName(t *testing.T) {
-	p := policy(t, "[types.login]\npaths = [\"auth/**\"]\n[types.payments]\nmerge = \"auto\"")
+	p := policy(t, "[types.login]\npaths = [\"auth/**\"]\ndual_vendor = true\n[types.payments]\nmerge = \"auto\"")
 	for _, typ := range p.Types {
 		switch typ.Name {
 		case "login":
-			if typ.Merge != Ask || typ.Means == "" || !slices.Equal(typ.Paths, []string{"auth/**"}) {
+			if typ.Merge != Ask || typ.Means == "" || !slices.Equal(typ.Paths, []string{"auth/**"}) || !typ.DualVendor {
 				t.Errorf("login = %+v", typ)
 			}
 		case "payments":
-			if typ.Merge != Auto || typ.Means == "" || typ.Paths != nil {
+			if typ.Merge != Auto || typ.Means == "" || typ.Paths != nil || typ.DualVendor {
 				t.Errorf("payments = %+v", typ)
 			}
 		}
@@ -137,7 +137,8 @@ func TestRefusals(t *testing.T) {
 		{"types is no table", `types = ["login"]`, []string{"types: is not a table"}},
 		{"a type is no table", "[types]\nlogin = \"ask\"", []string{"types.login: is not a table"}},
 		{"a type is a list", "[[types.login]]\nmerge = \"auto\"", []string{"types.login: is not a table"}},
-		{"unknown key", "[types.login]\npath = [\"a\"]", []string{"types.login.path: is not a known key; remove it, or use one of means, paths, merge"}},
+		{"unknown key", "[types.login]\npath = [\"a\"]", []string{"types.login.path: is not a known key; remove it, or use one of means, paths, merge, dual_vendor"}},
+		{"dual_vendor non-bool", "[types.login]\ndual_vendor = \"yes\"", []string{"types.login.dual_vendor: is not a boolean; write true or false"}},
 		{"key in another case", "[types.login]\nMerge = \"auto\"", []string{"types.login.Merge: is not a known key"}},
 		{"name in another case", "[types.Login]\nmerge = \"auto\"", []string{`types: "Login" is not a kebab-case name`}},
 		{"a wrong name hides no other problem", "[types.Login]\nmerge = \"x\"\nfoo = 1",

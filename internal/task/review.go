@@ -2,6 +2,7 @@ package task
 
 import (
 	"fmt"
+	"path"
 	"slices"
 	"strings"
 
@@ -16,7 +17,22 @@ type Review struct {
 	// NotChecked says what the reviewer could not judge. It does not stop a
 	// review from passing.
 	NotChecked string
+	// Coverage records whether the reviewer read the full diff or only part of
+	// it. A partial coverage review can never pass.
+	Coverage Coverage
+	// ReviewedFiles optionally lists the diff files that the reviewer covered.
+	// When present on a passing review, CheckCoverage refuses any omitted file.
+	ReviewedFiles []string
 }
+
+// Coverage reports how much of the diff or shard the reviewer inspected.
+type Coverage string
+
+// The coverage values.
+const (
+	CoverageFull    Coverage = "full"
+	CoveragePartial Coverage = "partial"
+)
 
 // Verdict is the judgement on the whole change.
 type Verdict string
@@ -89,8 +105,15 @@ func ParseReview(file string, data []byte, asked []Question) (Review, []Problem)
 
 func readReview(top tomlread.Table, asked []Question) Review {
 	c := top.File
-	top.Only([]string{"verdict", "not_checked", "answers", "findings"})
-	r := Review{Verdict: Verdict(top.Text("verdict")), NotChecked: top.Text("not_checked")}
+	top.Only([]string{"verdict", "not_checked", "coverage", "reviewed_files", "answers", "findings"})
+	r := Review{
+		Verdict:    Verdict(top.Text("verdict")),
+		NotChecked: top.Text("not_checked"),
+		Coverage:   Coverage(top.Text("coverage")),
+	}
+	if top.Has("reviewed_files") {
+		r.ReviewedFiles = top.Texts("reviewed_files")
+	}
 	for _, e := range top.Entries("answers") {
 		e.Only([]string{"question", "answer", "evidence"})
 		name := e.Text("question")
@@ -105,6 +128,15 @@ func readReview(top tomlread.Table, asked []Question) Review {
 		return r
 	}
 	oneOf(c, "verdict", r.Verdict, Pass, Fail)
+	oneOf(c, "coverage", r.Coverage, CoverageFull, CoveragePartial)
+	if top.Has("reviewed_files") {
+		for _, f := range r.ReviewedFiles {
+			if tomlread.Blank(f) {
+				c.Refuse("reviewed_files", "contains an empty path", "list each reviewed file path without blanks")
+				break
+			}
+		}
+	}
 	checkReplies(c, r.Answers, asked)
 	checkFindings(c, r.Findings)
 	for i, e := range findings {
@@ -201,6 +233,9 @@ func checkVerdict(c *tomlread.File, r Review, asked []Question) {
 	}
 	switch r.Verdict {
 	case Pass:
+		if r.Coverage == CoveragePartial {
+			c.Refuse("verdict", fmt.Sprintf("is %q, but coverage is %q", Pass, CoveragePartial), `write "fail", or review the entire diff/shard so coverage is "full"`)
+		}
 		if n := len(r.Findings); n > 0 {
 			c.Refuse("verdict", fmt.Sprintf("is %q, but the number of findings is %d", Pass, n), `write "fail", because the builder must answer each finding, or remove what is no finding`)
 		}
@@ -219,6 +254,55 @@ func checkVerdict(c *tomlread.File, r Review, asked []Question) {
 	}
 }
 
+// CheckCoverage refuses a passing review whose coverage is not "full" or whose
+// reviewed_files omits any changed file in expectedFiles.
+func (r Review) CheckCoverage(file string, expectedFiles []string) []Problem {
+	if r.Verdict != Pass {
+		return nil
+	}
+	c := &tomlread.File{Name: file}
+	if r.Coverage != CoverageFull {
+		c.Refuse("coverage", fmt.Sprintf("is %q, so verdict cannot be %q", r.Coverage, Pass), `review every file in scope and set coverage = "full"`)
+	}
+	if len(expectedFiles) > 0 {
+		covered := map[string]bool{}
+		for _, f := range r.ReviewedFiles {
+			if norm := cleanReviewPath(f); norm != "" {
+				covered[norm] = true
+			}
+		}
+		var missing []string
+		seenExpected := map[string]bool{}
+		for _, f := range expectedFiles {
+			norm := cleanReviewPath(f)
+			if norm == "" || seenExpected[norm] {
+				continue
+			}
+			seenExpected[norm] = true
+			if !covered[norm] {
+				missing = append(missing, norm)
+			}
+		}
+		if len(missing) > 0 {
+			c.Refuse("reviewed_files", fmt.Sprintf("omits %d changed file(s): %s", len(missing), strings.Join(missing, ", ")),
+				"review every changed file in the diff/shard and include it in reviewed_files")
+		}
+	}
+	return c.Problems
+}
+
+func cleanReviewPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	norm := path.Clean(strings.ReplaceAll(p, "\\", "/"))
+	if norm == "." {
+		return ""
+	}
+	return strings.TrimPrefix(norm, "./")
+}
+
 // Reply is the reply to this question, or "" without one. A reply to another
 // text under the same name does not count.
 func (r Review) Reply(q Question) Reply {
@@ -235,7 +319,7 @@ func (r Review) Reply(q Question) Reply {
 // or worded differently, fails it. Such a type does not: the merge policy adds
 // each type whose reply is not "no".
 func (r Review) Passed(asked []Question) bool {
-	return r.Verdict == Pass && len(r.Findings) == 0 &&
+	return r.Verdict == Pass && r.Coverage == CoverageFull && len(r.Findings) == 0 &&
 		!slices.ContainsFunc(asked, func(q Question) bool { return !q.passes(r.Reply(q)) })
 }
 

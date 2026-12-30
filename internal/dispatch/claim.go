@@ -71,9 +71,6 @@ func (r *Repo) checkFinish(ctx context.Context, t *trunk.Trunk, v *view, rec lif
 	if why, err := r.checkTasks(ctx, t, v, m); why != "" || err != nil {
 		return why, err
 	}
-	if why, err := r.checkBranchGates(ctx, t, v, m); why != "" || err != nil {
-		return why, err
-	}
 	if problems := v.graph.Problems(rec.Task); len(problems) > 0 {
 		return "the task itself is not valid on trunk: " + problems[0].Error() + "; only a person can repair that, so run spindle task block", nil
 	}
@@ -81,11 +78,18 @@ func (r *Repo) checkFinish(ctx context.Context, t *trunk.Trunk, v *view, rec lif
 	if !ok {
 		return rec.Task + " has no folder on trunk; only a person can repair that, so run spindle task block", nil
 	}
+	if why, err := r.checkBranchGates(ctx, t, v, tk, m); why != "" || err != nil {
+		return why, err
+	}
 	// If an undelivered spec change is queued, the builder wrote its report
 	// against the older spec; let finish_claimed/correction deliver the new
 	// spec without burning a nudge on newly added accept rules.
 	if !hasUndeliveredSpec(rec) {
-		if _, problems := task.ParseReport("report", []byte(c.Report), rules(tk)); len(problems) > 0 {
+		rep, problems := task.ParseReport("report", []byte(c.Report), rules(tk))
+		if len(problems) == 0 && rec.Review != nil && !rec.Review.Passed && len(rec.Review.Report.Findings) > 0 {
+			problems = task.CheckAnswers("report", rep.Answers, rec.Review.Report.Findings)
+		}
+		if len(problems) > 0 {
 			var all []string
 			for _, p := range problems {
 				all = append(all, p.Error())
@@ -155,9 +159,10 @@ func (r *Repo) checkTasks(ctx context.Context, t *trunk.Trunk, v *view, m trunk.
 
 // checkBranchGates refuses a builder branch that modifies protected files
 // (control.toml, parity.toml, existing trunk gates and their owns, CI
-// workflows, hook settings) or activates blocks = "yes" / weakens trunk gates.
-func (r *Repo) checkBranchGates(ctx context.Context, t *trunk.Trunk, v *view, m trunk.Merge) (string, error) {
-	if protected := gate.CheckProtected(m.Changed, v.gates); len(protected) > 0 {
+// workflows, hook settings) unless explicitly scoped in the task's touches,
+// and always refuses turning blocks = "yes" on a branch.
+func (r *Repo) checkBranchGates(ctx context.Context, t *trunk.Trunk, v *view, tk task.Task, m trunk.Merge) (string, error) {
+	if protected := unauthorizedProtected(tk, m.Changed, v.gates); len(protected) > 0 {
 		var names []string
 		for _, p := range protected {
 			names = append(names, p.String())
@@ -174,7 +179,7 @@ func (r *Repo) checkBranchGates(ctx context.Context, t *trunk.Trunk, v *view, m 
 	if err != nil {
 		return "", err
 	}
-	problems := append(parseProblems, gate.CheckBranchGates(v.gates, branchGates)...)
+	problems := append(parseProblems, checkAuthorizedBranchGates(tk, v.gates, branchGates)...)
 	if len(problems) == 0 {
 		return "", nil
 	}
@@ -183,6 +188,64 @@ func (r *Repo) checkBranchGates(ctx context.Context, t *trunk.Trunk, v *view, m 
 		lines = append(lines, p.Error())
 	}
 	return strings.Join(lines, "\n"), nil
+}
+
+// unauthorizedProtected returns protected files modified by changed that are
+// NOT explicitly targeted by tk.Touches. A catch-all glob like "**" never
+// authorizes editing protected files; only an explicit path or gate-folder
+// scope in trunk's task.toml does (and those changes still wait under
+// mergepolicy type "gates").
+func unauthorizedProtected(tk task.Task, changed []string, trunkGates []gate.Gate) []gate.ProtectedFile {
+	all := gate.CheckProtected(changed, trunkGates)
+	if len(all) == 0 {
+		return nil
+	}
+	var out []gate.ProtectedFile
+	for _, pf := range all {
+		if !explicitlyTouches(tk.Touches, pf.Path) {
+			out = append(out, pf)
+		}
+	}
+	return out
+}
+
+// checkAuthorizedBranchGates enforces gate.CheckBranchGates while allowing a
+// task whose touches explicitly targets docs/spindle/gates/<name>/... to edit
+// that gate (which still waits for human approval under type "gates"). Turning
+// blocks = "yes" on any branch is ALWAYS refused.
+func checkAuthorizedBranchGates(tk task.Task, trunkGates, branchGates []gate.Gate) []gate.Problem {
+	all := gate.CheckBranchGates(trunkGates, branchGates)
+	var out []gate.Problem
+	for _, p := range all {
+		if p.Key == "blocks" {
+			out = append(out, p) // never allow blocks = "yes" on a branch
+			continue
+		}
+		if !explicitlyTouches(tk.Touches, p.File) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// explicitlyTouches reports whether touches contains a specific (non-wildcard
+// catch-all) entry targeting file (exact file match or exact gate folder glob
+// docs/spindle/gates/<name>/**).
+func explicitlyTouches(touches []string, file string) bool {
+	for _, g := range touches {
+		if g == file {
+			return true
+		}
+		if rest, ok := strings.CutPrefix(file, gate.Dir+"/"); ok {
+			if name, _, nested := strings.Cut(rest, "/"); nested && name != "" {
+				prefix := gate.Dir + "/" + name + "/"
+				if strings.HasPrefix(g, prefix) && task.Matches(g, file) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // some names the first few files.

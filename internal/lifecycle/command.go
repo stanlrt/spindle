@@ -11,12 +11,13 @@ type Command string
 
 // The commands.
 const (
-	CommandStatus Command = "status"
-	CommandAdd    Command = "task add"
-	CommandFinish Command = "task finish"
-	CommandBlock  Command = "task block"
-	CommandReply  Command = "task reply"
-	CommandCancel Command = "task cancel"
+	CommandStatus  Command = "status"
+	CommandAdd     Command = "task add"
+	CommandFinish  Command = "task finish"
+	CommandBlock   Command = "task block"
+	CommandReply   Command = "task reply"
+	CommandApprove Command = "task approve"
+	CommandCancel  Command = "task cancel"
 )
 
 // Role tells who may run a command.
@@ -73,19 +74,21 @@ var usages = []usage{
 		}
 		return needsText(r, q)
 	}},
-	{CommandReply, User, at(Checking, MergeReady), `<id> "<text>" [--fresh]`, nil, needsText},
+	{CommandReply, User, at(Checking, Reviewing, MergeReady), `<id> "<text>" [--fresh]`, nil, needsText},
 	{CommandReply, User, at(Blocked), `<id> ["<text>"] [--fresh]`, nil, nil},
+
+	{CommandApprove, User, at(MergeReady), "<id>", nil, nil},
 
 	{CommandAdd, User, at(Planned, Blocked), "<dir>", nil, nil},
 	{CommandAdd, User, at(Starting, Building), "[--now] <dir>", nil, nil},
-	{CommandAdd, User, at(Checking, MergeReady), "--now <dir>", nil, func(_ Record, q Request) string {
+	{CommandAdd, User, at(Checking, Reviewing, MergeReady), "--now <dir>", nil, func(_ Record, q Request) string {
 		if !q.Now {
 			return "the change discards the finished candidate, so it needs --now"
 		}
 		return ""
 	}},
 
-	{CommandCancel, User, notOver, "<id>", func(_ Record, s Situation) string {
+	{CommandCancel, User, at(Planned, Starting, Building, Checking, Reviewing, MergeReady, Blocked), "<id>", func(_ Record, s Situation) string {
 		if len(s.NeededBy) > 0 {
 			return "needed by " + strings.Join(s.NeededBy, ", ")
 		}

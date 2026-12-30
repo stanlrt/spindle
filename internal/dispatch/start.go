@@ -11,10 +11,10 @@ import (
 )
 
 // startSessions gives the free slots away, first to the tasks that wait in
-// starting, then to new ones.
+// starting or reviewing, then to new ones.
 func (s *server) startSessions() {
 	for _, r := range s.records() {
-		if r.State == lifecycle.Starting {
+		if r.State == lifecycle.Starting || r.State == lifecycle.Reviewing {
 			s.apply(r.Task, lifecycle.GiveSlotBack{})
 			s.askHarness(r)
 		}
@@ -28,7 +28,7 @@ func (s *server) startSessions() {
 		if err != nil {
 			continue
 		}
-		if s.claimed(r) {
+		if r.State == lifecycle.Starting && s.claimed(r) {
 			continue // the claim is dealt with first
 		}
 		if name, ok := s.mayStart(r); ok {
@@ -40,24 +40,49 @@ func (s *server) startSessions() {
 }
 
 // askHarness follows a change of the profile, and asks a harness that refused
-// whether it still does.
+// whether it still does (in both Starting and Reviewing).
 func (s *server) askHarness(r lifecycle.Record) {
 	f, err := s.store.Facts()
-	if err != nil || r.Launched {
+	if err != nil {
+		return
+	}
+	if r.State == lifecycle.Starting && r.Launched {
+		return
+	}
+	if _, active := r.Effect(lifecycle.Review); r.State == lifecycle.Reviewing && active {
 		return
 	}
 	_, p, err := s.plan(s.view, r.Task)
 	if err != nil {
 		return // mayStart tells it
 	}
-	refusal := f.Harnesses[p.Harness].Refusal
-	if p.Harness == r.Harness && (refusal.Reason == "" || waits(refusal, f)) {
+	wantHarness := p.Harness
+	curHarness := r.Harness
+	if r.State == lifecycle.Reviewing {
+		curHarness = r.ReviewHarness
+		if curHarness == "" {
+			curHarness = r.Harness
+		}
+		dual := false
+		if r.Candidate != nil {
+			if _, _, allFiles, _, ok := s.candidateReviewInfo(r); ok {
+				dual = requiresDualVendor(s.view, allFiles, nil)
+			}
+		}
+		profiles, _, selErr := selectReviewerProfiles(s.view.control, p, dual)
+		if selErr != nil || len(profiles) == 0 {
+			return
+		}
+		wantHarness = profiles[0].Harness
+	}
+	refusal := f.Harnesses[wantHarness].Refusal
+	if wantHarness == curHarness && (refusal.Reason == "" || waits(refusal, f)) {
 		return
 	}
-	if why, ok := s.mayPreflight(p.Harness); ok && why == nil {
-		s.apply(r.Task, lifecycle.LaunchAccepted{Harness: p.Harness})
+	if why, ok := s.mayPreflight(wantHarness); ok && why == nil {
+		s.apply(r.Task, lifecycle.LaunchAccepted{Harness: wantHarness})
 	} else if ok && !waits(refusal, f) {
-		s.apply(r.Task, lifecycle.LaunchRefused{Harness: p.Harness, Reason: why.Error()})
+		s.apply(r.Task, lifecycle.LaunchRefused{Harness: wantHarness, Reason: why.Error()})
 	}
 }
 
@@ -70,6 +95,41 @@ func waits(r lifecycle.Refused, f lifecycle.Facts) bool {
 // refusal. ok is false also while an answer is on its way.
 func (s *server) mayStart(r lifecycle.Record) (harness string, ok bool) {
 	t, p, err := s.plan(s.view, r.Task)
+	if r.State == lifecycle.Reviewing {
+		if err != nil {
+			s.apply(r.Task, lifecycle.LaunchRefused{Reason: err.Error()})
+			return "", false
+		}
+		dual := false
+		if r.Candidate != nil {
+			if _, _, allFiles, _, infoOK := s.candidateReviewInfo(r); infoOK {
+				dual = requiresDualVendor(s.view, allFiles, nil)
+			}
+		}
+		profiles, _, selErr := selectReviewerProfiles(s.view.control, p, dual)
+		if selErr != nil {
+			// Configuration refusal (e.g. cross_vendor = "require" or dual_vendor
+			// with only one vendor): record refusal without starting Review or
+			// blaming any healthy harness.
+			s.apply(r.Task, lifecycle.LaunchRefused{Reason: selErr.Error()})
+			return "", false
+		}
+		if len(profiles) == 0 {
+			return p.Harness, true
+		}
+		// Preflight EVERY selected reviewer harness (for dual-vendor too).
+		for _, rp := range profiles {
+			why, known := s.mayPreflight(rp.Harness)
+			if !known {
+				return "", false
+			}
+			if why != nil {
+				s.apply(r.Task, lifecycle.LaunchRefused{Harness: rp.Harness, Reason: why.Error()})
+				return "", false
+			}
+		}
+		return profiles[0].Harness, true
+	}
 	if err == nil {
 		_, err = s.prepare(t, p, s.sample(t))
 	}

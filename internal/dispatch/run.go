@@ -23,7 +23,7 @@ func linesOf(id string, k lifecycle.EffectKind) []line {
 	switch k {
 	case lifecycle.Launch, lifecycle.Stop:
 		return []line{{id, false}}
-	case lifecycle.CheckGates, lifecycle.Publish, lifecycle.Withdraw:
+	case lifecycle.CheckGates, lifecycle.Review, lifecycle.Publish, lifecycle.Land, lifecycle.Withdraw:
 		return []line{{id, true}}
 	case lifecycle.Cleanup:
 	}
@@ -69,6 +69,21 @@ func (s *server) startEffects() {
 }
 
 func (s *server) start(id string, e lifecycle.Effect) {
+	if e.Kind == lifecycle.Publish {
+		if s.publisher == nil {
+			return
+		}
+		// When a landing backend is configured and the task is already allowed
+		// to land automatically (e.g. just queued behind a lane), skip opening
+		// a spurious pull request that would immediately be abandoned.
+		if s.backend != nil {
+			if rec, err := s.store.Record(id); err == nil && rec.State == lifecycle.MergeReady {
+				if allowed, _ := s.isAllowedToLand(rec); allowed {
+					return
+				}
+			}
+		}
+	}
 	lines := linesOf(id, e.Kind)
 	for _, l := range lines {
 		if s.runs[l] != nil {
@@ -91,7 +106,7 @@ func (s *server) start(id string, e lifecycle.Effect) {
 	if e.Kind == lifecycle.Launch {
 		s.launches[id] = r.number
 	}
-	j := &job{Repo: s.Repo, trunk: s.trunk, publisher: s.publisher, view: s.view, record: res.Record, effect: begun}
+	j := &job{Repo: s.Repo, trunk: s.trunk, publisher: s.publisher, backend: s.backend, view: s.view, record: res.Record, effect: begun}
 	s.beside(func() func() {
 		reported, published, retrySoon := j.do(ctx)
 		return func() {
@@ -102,7 +117,7 @@ func (s *server) start(id string, e lifecycle.Effect) {
 			if !reported && !retrySoon {
 				s.ended[lines[0]] = endedRun{number: r.number, again: s.Now().Add(s.Limits.Retry)}
 			}
-			if e.Kind == lifecycle.Publish && published {
+			if (e.Kind == lifecycle.Publish && published) || e.Kind == lifecycle.Land {
 				s.looks.server.next = time.Time{}
 			}
 		}
@@ -114,6 +129,7 @@ type job struct {
 	*Repo
 	trunk     *trunk.Trunk
 	publisher land.Publisher
+	backend   land.Backend
 	view      *view
 	record    lifecycle.Record
 	effect    lifecycle.Effect
@@ -133,8 +149,12 @@ func (j *job) do(ctx context.Context) (reported, published, retrySoon bool) {
 		report = j.stop(ctx)
 	case lifecycle.CheckGates:
 		report = j.check(ctx)
+	case lifecycle.Review:
+		report = j.review(ctx)
 	case lifecycle.Publish:
 		report = j.publish(ctx)
+	case lifecycle.Land:
+		report = j.land(ctx)
 	case lifecycle.Withdraw:
 		report = j.withdraw(ctx)
 	case lifecycle.Cleanup:

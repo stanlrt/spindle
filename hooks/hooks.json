@@ -16,7 +16,8 @@
       {"matcher": "Bash",
        "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook\" check-shell"}]},
       {"matcher": "Agent",
-       "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook\" check-shell"}]}
+       "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook\" check-shell"}]},
+      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook\" pre-tool-use"}]}
     ]
   }
 }

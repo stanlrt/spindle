@@ -79,10 +79,24 @@ func checking() Record {
 	return r
 }
 
+func reviewing() Record {
+	r := checking()
+	r.State, r.Slot, r.Candidate = Reviewing, true, &Candidate{Commit: "m1", Base: "b1", Attempt: 1, ReviewKey: "rk1"}
+	r.Effects, r.Runs = []Effect{{Kind: Review, Run: 2}}, 2
+	return r
+}
+
 func published() Record {
 	r := building()
 	r.State, r.Slot, r.Accepted, r.LastClaim = MergeReady, false, "c1", "k0"
-	r.Candidate = &Candidate{Commit: "m1", Base: "b1", Attempt: 1, Ref: "pr/1"}
+	r.Candidate = &Candidate{Commit: "m1", Base: "b1", Attempt: 1, ReviewKey: "rk1", Ref: "pr/1"}
+	return r
+}
+
+func merging() Record {
+	r := published()
+	r.State, r.Lane = Merging, true
+	r.Effects, r.Runs = []Effect{{Kind: Land, Run: 2}}, 2
 	return r
 }
 
@@ -99,6 +113,14 @@ func blockedIn(s State, by Event) Record {
 	case MergeReady:
 		r = published()
 		r.Candidate = nil
+	case Merging:
+		r = merging()
+		r.Candidate = nil
+		r.Effects = nil
+	case Reviewing:
+		r = reviewing()
+		r.Candidate = nil
+		r.Effects = nil
 	case Checking:
 		r = checking()
 		r.Effects = nil

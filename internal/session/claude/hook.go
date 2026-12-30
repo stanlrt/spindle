@@ -8,7 +8,11 @@ import (
 )
 
 // hookEvents holds the names that Claude Code gives to the events.
-var hookEvents = map[string]string{session.HookStart: "SessionStart", session.HookStop: "Stop"}
+var hookEvents = map[string]string{
+	session.HookStart:      "SessionStart",
+	session.HookStop:       "Stop",
+	session.HookPreToolUse: "PreToolUse",
+}
 
 // DecodeHook implements session.Harness.
 func (h *harness) DecodeHook(event string, payload []byte) (session.HookInput, error) {

@@ -13,6 +13,7 @@ import (
 	"unicode"
 
 	"github.com/stanlrt/spindle/internal/lifecycle"
+	"github.com/stanlrt/spindle/internal/mergepolicy"
 	"github.com/stanlrt/spindle/internal/task"
 	"github.com/stanlrt/spindle/internal/termwidth"
 )
@@ -799,5 +800,95 @@ func TestDetailShowsBrokenMainReason(t *testing.T) {
 	}
 	if !strings.Contains(got, "waits for the main branch") || !strings.Contains(got, "lint fails on trunk") {
 		t.Errorf("Detail missing broken-main reason:\n%s", got)
+	}
+}
+
+func TestPR5AutoLandApprovalAndNotes(t *testing.T) {
+	// 1. Task waiting for approval shows types, GateDualNotes, SameVendorNote, PolicyWarnings, and spindle task approve.
+	recWait := lifecycle.Record{
+		Task:      "pay",
+		State:     lifecycle.MergeReady,
+		Candidate: &lifecycle.Candidate{Commit: "c1", Base: "b1", ReviewKey: "rk1", GateDualNotes: []string{"gate strict: trunk=passed, candidate=passed"}},
+		Review:    &lifecycle.ReviewState{Key: "rk1", Passed: true, SameVendor: true, SameVendorNote: true},
+	}
+	// 2. Task ALREADY approved and waiting for a landing lane with AutoLand=true must be in "in progress", NOT "waiting on you"!
+	recApproved := lifecycle.Record{
+		Task:      "approved",
+		State:     lifecycle.MergeReady,
+		Candidate: &lifecycle.Candidate{Commit: "c2", Base: "b1", ReviewKey: "rk2"},
+		Approval:  lifecycle.Approval{ReviewKey: "rk2", By: "user", At: now},
+	}
+	// 3. Auto-landing task needing no approval waiting for a lane must be in "in progress", NOT "waiting on you"!
+	recAuto := lifecycle.Record{
+		Task:      "auto",
+		State:     lifecycle.MergeReady,
+		Candidate: &lifecycle.Candidate{Commit: "c3", Base: "b1", ReviewKey: "rk3"},
+	}
+
+	in := Input{
+		Now:            now,
+		Width:          40,
+		Serving:        true,
+		AutoLand:       true,
+		PolicyWarnings: []string{"login", "migrations"},
+		Graph: task.NewGraph([]task.Folder{
+			open("pay", "Billing change"),
+			open("approved", "Approved change"),
+			open("auto", "Routine cleanup"),
+		}, nil),
+		Records: []lifecycle.Record{recWait, recApproved, recAuto},
+		Decisions: map[string]mergepolicy.Decision{
+			"pay": {
+				Waits:  true,
+				Reason: "merge = ask",
+				Types:  []mergepolicy.Match{{Type: "payments", Answer: task.Yes}},
+			},
+			"approved": {
+				Waits:  true,
+				Reason: "types: login",
+				Types:  []mergepolicy.Match{{Type: "login", Files: []string{"auth/a.go"}}},
+			},
+			"auto": {Waits: false},
+		},
+	}
+
+	in.Width = 80
+	ov := Overview(in)
+	for _, want := range []string{
+		"1 waiting on you, 2 in progress",
+		"spindle task approve pay",
+		"payments (reviewer: yes)",
+		"gate strict: trunk=passed, candidate=passed",
+		"same-vendor fresh session",
+		"finished, waiting for a landing lane",
+		"login, migrations",
+	} {
+		if !strings.Contains(ov, want) {
+			t.Errorf("Overview(80) missing %q:\n%s", want, ov)
+		}
+	}
+	if strings.Contains(ov, "spindle task approve approved") || strings.Contains(ov, "merge its pull request") {
+		t.Errorf("Overview falsely asked user to approve/merge auto-landing or already-approved task:\n%s", ov)
+	}
+
+	// Narrow 40-column output stays cleanly wrapped without breaking commands.
+	in.Width = 40
+	ovNarrow := Overview(in)
+	if !strings.Contains(ovNarrow, "spindle task approve pay") {
+		t.Errorf("Overview(40) mangled approve command:\n%s", ovNarrow)
+	}
+	for line := range strings.Lines(ovNarrow) {
+		trimmed := strings.TrimRight(line, "\n")
+		if termwidth.Width(trimmed) > 40 {
+			t.Errorf("Overview(40) line exceeds 40 cols (%d): %q", termwidth.Width(trimmed), trimmed)
+		}
+	}
+
+	det, ok := Detail(in, "approved", nil)
+	if !ok {
+		t.Fatal("Detail(approved) returned false")
+	}
+	if strings.Contains(det, "waits for your approval") || !strings.Contains(det, "approved by user") {
+		t.Errorf("Detail(approved) inconsistent:\n%s", det)
 	}
 }

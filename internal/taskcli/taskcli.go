@@ -14,6 +14,7 @@ import (
 
 	"github.com/stanlrt/spindle/internal/cli"
 	"github.com/stanlrt/spindle/internal/dispatch"
+	"github.com/stanlrt/spindle/internal/gate"
 	"github.com/stanlrt/spindle/internal/lifecycle"
 	"github.com/stanlrt/spindle/internal/trunk"
 )
@@ -27,7 +28,7 @@ func Commands(options func() dispatch.Options) []cli.Command {
 	}
 	return []cli.Command{
 		{Name: "serve", Summary: "run the tasks of this repository until Ctrl-C", Run: bind((*call).serve)},
-		{Name: "task", Summary: "add, answer, cancel, finish or block a task", Run: bind((*call).task)},
+		{Name: "task", Summary: "add, answer, approve, cancel, finish or block a task", Run: bind((*call).task)},
 		{Name: "hook", Summary: "called by the hooks of a harness", Hidden: true, Run: bind((*call).hook)},
 	}
 }
@@ -65,8 +66,9 @@ const (
 	finishUsage    = "spindle task finish --report <file>"
 	blockUsage     = `spindle task block "<reason or question>"`
 	replyUsage     = `spindle task reply <id> ["<text>"] [--fresh] [--now]`
+	approveUsage   = "spindle task approve <id>"
 	cancelUsage    = "spindle task cancel <id>"
-	hookUsage      = "spindle hook session-start|stop"
+	hookUsage      = "spindle hook session-start|stop|pre-tool-use"
 	statusUsage    = "spindle status [<id>]"
 	statusOldUsage = "spindle status [--line | --brief] [--since RFC3339] [--color=auto|always|never]"
 )
@@ -152,17 +154,21 @@ func (c *call) refuse(why string, valid ...string) int {
 // commands that fit after a refusal that is not about one task.
 func (c *call) fail(err error, valid ...string) int {
 	var (
-		task       *lifecycle.Refusal
-		unreadable *lifecycle.UnreadableError
-		invalid    *dispatch.InvalidError
-		draft      *dispatch.DraftError
-		control    *dispatch.ControlError
-		setup      *trunk.SetupError
-		displaced  *trunk.DisplacedError
-		server     *trunk.RefusedError
+		task        *lifecycle.Refusal
+		gateRefusal *gate.ApprovalRefusal
+		unreadable  *lifecycle.UnreadableError
+		invalid     *dispatch.InvalidError
+		draft       *dispatch.DraftError
+		control     *dispatch.ControlError
+		setup       *trunk.SetupError
+		displaced   *trunk.DisplacedError
+		server      *trunk.RefusedError
 	)
 	switch {
 	case errors.As(err, &task):
+		fmt.Fprintln(c.stderr, err)
+		return refused
+	case errors.As(err, &gateRefusal):
 		fmt.Fprintln(c.stderr, err)
 		return refused
 	case errors.As(err, &unreadable):

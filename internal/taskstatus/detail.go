@@ -81,6 +81,9 @@ func (b *board) stateOf(it *item) (state, reason string) {
 		}
 		switch r := it.record; {
 		case r.State == lifecycle.MergeReady:
+			if b.waitsForApproval(it) {
+				return "finished, waits for your approval", formatDecision(b.Decisions[it.id])
+			}
 			return "finished, waits for you to merge its pull request", ""
 		case r.State.Final():
 			return "closed, but something is left for you", it.wait.Text
@@ -190,6 +193,15 @@ func (b *board) work(p *page, it *item) {
 			p.fieldExact("pull request", ref)
 		}
 	}
+	if r.Candidate != nil && len(r.Candidate.GateDualNotes) > 0 {
+		p.field("changed gates", strings.Join(r.Candidate.GateDualNotes, "; "))
+	}
+	if r.Review != nil && r.Review.SameVendorNote {
+		p.field("review", "same-vendor fresh session (configure another vendor profile for cross-vendor review)")
+	}
+	if r.Approval.ReviewKey != "" && r.Candidate != nil && r.Approval.ReviewKey == r.Candidate.ReviewKey {
+		p.field("approval", "approved by "+r.Approval.By)
+	}
 	for i, m := range r.Undelivered() {
 		label := ""
 		if i == 0 {
@@ -251,6 +263,8 @@ func (b *board) commands(it *item) []string {
 // eventWords says what happened in words for a person.
 func eventWords(e lifecycle.Event) string {
 	switch e {
+	case lifecycle.EventComplete:
+		return ""
 	case lifecycle.EventDispatch:
 		return "chosen to start"
 	case lifecycle.EventBranchFound:
@@ -305,6 +319,14 @@ func eventWords(e lifecycle.Event) string {
 		return "the main branch moved"
 	case lifecycle.EventGatesChanged:
 		return "the blocking gates changed on the main branch"
+	case lifecycle.EventReviewPassed:
+		return "the end review passed"
+	case lifecycle.EventFindings:
+		return "the end review found issues"
+	case lifecycle.EventReviewerLost:
+		return "the end reviewer session failed"
+	case lifecycle.EventApprove:
+		return "you approved the change"
 	}
 	return string(e)
 }

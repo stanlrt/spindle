@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/stanlrt/spindle/internal/lifecycle"
+	"github.com/stanlrt/spindle/internal/mergepolicy"
 	"github.com/stanlrt/spindle/internal/task"
 )
 
@@ -44,6 +45,12 @@ type Input struct {
 	Refused map[string]string
 	// Open holds the command that opens the session of a task, by task id.
 	Open map[string]string
+	// Decisions holds the mergepolicy decision for merge_ready tasks, by task id.
+	Decisions map[string]mergepolicy.Decision
+	// PolicyWarnings lists change types in control.toml that have no paths line.
+	PolicyWarnings []string
+	// AutoLand reports whether a landing backend is active.
+	AutoLand bool
 	// By says who asks. The valid commands depend on it. Empty is the user.
 	By lifecycle.Role
 }
@@ -111,6 +118,10 @@ func newBoard(in Input) *board {
 		switch {
 		case !it.inTree && !r.State.Final():
 			it.place = gone
+		case b.waitsForApproval(it):
+			it.place = onPerson
+		case b.AutoLand && r.State == lifecycle.MergeReady:
+			it.place = running
 		case it.wait.For == lifecycle.ForPerson && !b.refusedByHarness(it):
 			it.place = onPerson
 		case r.State.Final():
@@ -182,6 +193,23 @@ func placeOf(v task.View) place {
 		return ready
 	}
 	return waiting
+}
+
+// waitsForApproval reports whether a merge_ready task is held back by merge
+// policy and does not yet have a current approval bound to its review key.
+func (b *board) waitsForApproval(it *item) bool {
+	if it.record == nil || it.record.State != lifecycle.MergeReady {
+		return false
+	}
+	dec, ok := b.Decisions[it.id]
+	if !ok || !dec.Waits {
+		return false
+	}
+	if it.record.Candidate != nil && it.record.Candidate.ReviewKey != "" &&
+		it.record.Approval.ReviewKey == it.record.Candidate.ReviewKey {
+		return false
+	}
+	return true
 }
 
 // refusedByHarness reports whether the task waits only because its harness

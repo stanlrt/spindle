@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/stanlrt/spindle/internal/lifecycle"
+	"github.com/stanlrt/spindle/internal/mergepolicy"
 	"github.com/stanlrt/spindle/internal/task"
 	"github.com/stanlrt/spindle/internal/termwidth"
 )
@@ -212,7 +213,26 @@ func (b *board) personEntry(p *page, it *item) {
 			b.command(p, 4, it, q)
 		}
 	case r.State == lifecycle.MergeReady:
+		if b.waitsForApproval(it) {
+			dec := b.Decisions[it.id]
+			p.text(4, "is finished and waits for your approval:")
+			p.quote(4, formatDecision(dec), 0)
+			if r.Candidate != nil && len(r.Candidate.GateDualNotes) > 0 {
+				p.quote(4, "changed gates: "+strings.Join(r.Candidate.GateDualNotes, "; "), 0)
+			}
+			if r.Review != nil && r.Review.SameVendorNote {
+				p.text(4, "note: reviewed by a same-vendor fresh session (only one vendor configured)")
+			}
+			b.command(p, 4, it, lifecycle.Request{Command: lifecycle.CommandApprove})
+			if r.Candidate != nil && r.Candidate.Ref != "" {
+				p.address(4, r.Candidate.Ref)
+			}
+			return
+		}
 		p.text(4, "is finished; merge its pull request:")
+		if r.Review != nil && r.Review.SameVendorNote {
+			p.text(4, "note: reviewed by a same-vendor fresh session (only one vendor configured)")
+		}
 		if r.Candidate != nil && r.Candidate.Ref != "" {
 			p.address(4, r.Candidate.Ref)
 		}
@@ -364,6 +384,12 @@ func (b *board) doing(it *item) string {
 	}
 	switch it.wait.For {
 	case lifecycle.ForPerson:
+		if b.AutoLand && r.State == lifecycle.MergeReady && !b.waitsForApproval(it) {
+			if r.Lane {
+				return "finished, holds a landing lane"
+			}
+			return "finished, waiting for a landing lane"
+		}
 		if b.refusedByHarness(it) {
 			return "waits, because " + r.Harness + " cannot start sessions"
 		}
@@ -380,6 +406,9 @@ func (b *board) doing(it *item) string {
 	case lifecycle.ForSession:
 		if r.State == lifecycle.Starting {
 			return b.lasting("starting", r)
+		}
+		if r.State == lifecycle.Reviewing {
+			return "reviewing"
 		}
 		out := b.lasting("working", r)
 		if a, ok := age(b.Now, r.Lease.Renewed); ok {
@@ -414,10 +443,20 @@ func (b *board) underWay(it *item) string {
 		return "closed, the cleanup is under way"
 	case r.State == lifecycle.Checking:
 		return "checking gates and milestones"
+	case r.State == lifecycle.Reviewing:
+		return "starting end review"
+	case r.State == lifecycle.Merging:
+		return "landing onto the main branch"
 	case r.State == lifecycle.MergeReady:
-		out = "finished, its pull request comes next"
-		if _, ok := r.Effect(lifecycle.Withdraw); ok {
-			out = "finished, its old pull request is being closed"
+		if r.Lane {
+			out = "finished, holds a landing lane"
+		} else if b.AutoLand && !b.waitsForApproval(it) {
+			out = "finished, waiting for a landing lane"
+		} else {
+			out = "finished, its pull request comes next"
+			if _, ok := r.Effect(lifecycle.Withdraw); ok {
+				out = "finished, its old pull request is being closed"
+			}
 		}
 	case r.Launched:
 		return b.lasting("starting", r)
@@ -497,6 +536,10 @@ func (b *board) rest(p *page) {
 	if len(lines) > 0 {
 		p.section("also: " + strings.Join(lines, "; "))
 	}
+	if len(b.PolicyWarnings) > 0 {
+		p.section("warnings:")
+		p.text(2, "merge policy types without paths (reviewer only; add paths = [] to silence): "+strings.Join(b.PolicyWarnings, ", "))
+	}
 	if len(b.SetAside) == 0 {
 		return
 	}
@@ -507,4 +550,19 @@ func (b *board) rest(p *page) {
 	if n := len(b.SetAside) - mostOthers; n > 0 {
 		p.text(2, fmt.Sprintf("and %d more in the same folder", n))
 	}
+}
+
+func formatDecision(d mergepolicy.Decision) string {
+	var parts []string
+	if d.Reason != "" {
+		parts = append(parts, d.Reason)
+	}
+	for _, m := range d.Types {
+		if len(m.Files) > 0 {
+			parts = append(parts, fmt.Sprintf("%s: %s", m.Type, strings.Join(m.Files, ", ")))
+		} else if m.Answer != "" && !strings.Contains(d.Reason, m.Type) {
+			parts = append(parts, fmt.Sprintf("%s (reviewer: %s)", m.Type, m.Answer))
+		}
+	}
+	return strings.Join(parts, "; ")
 }

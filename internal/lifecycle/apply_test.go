@@ -1,6 +1,7 @@
 package lifecycle
 
 import (
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -90,7 +91,7 @@ func TestLife(t *testing.T) {
 	wantState(t, r, MergeReady)
 	r = steps(t, r, f, Begin{Publish}).Record
 	publish, _ := r.Effect(Publish)
-	r = steps(t, r, f, Built{publish.Run, "m1", "b1"}, Published{publish.Run, "pr/1"}).Record
+	r = steps(t, r, f, Built{Run: publish.Run, Commit: "m1", Base: "b1"}, Published{publish.Run, "pr/1"}).Record
 	if w := r.Waiting(f); w.For != ForPerson || w.Text != "merge pr/1" {
 		t.Errorf("waits for %+v", w)
 	}
@@ -988,5 +989,88 @@ func TestReplyIsNoInput(t *testing.T) {
 	}
 	if _, err := Apply(building(), facts(), Cancel{}); err == nil {
 		t.Error("cancel closes an open task without trunk")
+	}
+}
+
+func TestPR5ReviewHarnessRefusalAndRetryAfter(t *testing.T) {
+	// I1 + I2: Reviewing uses ReviewHarness without clobbering builder Harness,
+	// handles Begin on stopped harness, LaunchRefused, and LaunchAccepted.
+	r := reviewing()
+	r.Harness = "builder-h"
+	r.ReviewHarness = ""
+	r.Effects = nil
+	r.Slot = false
+	f := facts()
+
+	// LaunchAccepted in Reviewing switches ReviewHarness without touching builder Harness.
+	res := must(t, r, f, LaunchAccepted{Harness: "reviewer-h"})
+	if res.Record.ReviewHarness != "reviewer-h" || res.Record.Harness != "builder-h" {
+		t.Fatalf("LaunchAccepted in Reviewing: harness=%q reviewHarness=%q", res.Record.Harness, res.Record.ReviewHarness)
+	}
+	// LaunchRefused in Reviewing records refusal and drops Review + Slot.
+	r2 := must(t, res.Record, f, Input{Event: EventLaunch, Harness: "reviewer-h", MaxTasks: 2}).Record
+	if !r2.Slot || r2.effect(Review) < 0 {
+		t.Fatalf("expected Review effect and Slot, got %+v", r2)
+	}
+	r2 = must(t, r2, f, Begin{Review}).Record
+	run := r2.Runs
+	rRef := must(t, r2, f, LaunchRefused{Run: run, Reason: "config error"}).Record
+	if rRef.Slot || rRef.effect(Review) >= 0 || rRef.Refusal.Reason != "config error" {
+		t.Fatalf("LaunchRefused in Reviewing: slot=%v effects=%+v refusal=%+v", rRef.Slot, rRef.Effects, rRef.Refusal)
+	}
+	// Begin{Review} on a stopped reviewer harness drops Review and releases Slot.
+	r3 := must(t, res.Record, f, Input{Event: EventLaunch, Harness: "reviewer-h", MaxTasks: 2}).Record
+	fStopped := f
+	fStopped.Harnesses = Harnesses{"reviewer-h": {StoppedAt: t0, Failures: []Failure{{Task: "other"}}}}
+	resDrop := wantDropped(t, r3, fStopped, Begin{Review}, "is stopped")
+	if resDrop.Record.Slot || resDrop.Record.effect(Review) >= 0 {
+		t.Fatalf("Begin{Review} on stopped harness did not release slot/effect: %+v", resDrop.Record)
+	}
+
+	// I3: RetryAfter is cleared on Reply, acceptClaim, and withdraw.
+	m := with(published(), func(r *Record) { r.RetryAfter = t0.Add(time.Hour) })
+	if got := must(t, m, f, Reply{Text: "fix"}).Record; !got.RetryAfter.IsZero() {
+		t.Errorf("Reply did not clear RetryAfter: %v", got.RetryAfter)
+	}
+	if got := must(t, m, f, Input{Event: EventConflict, Commit: "m1", Text: "merge"}).Record; !got.RetryAfter.IsZero() {
+		t.Errorf("withdraw did not clear RetryAfter: %v", got.RetryAfter)
+	}
+
+	// M1: candidateRef() returns "the candidate" when Ref is empty.
+	noRef := with(published(), func(r *Record) { r.Candidate.Ref = "" })
+	if w := noRef.Waiting(f); w.Text != "approve the candidate" {
+		t.Errorf("Waiting text without Ref = %q, want %q", w.Text, "approve the candidate")
+	}
+
+	// M2: Checking -> Reviewing drops Publish too (and caps Withdraw backoff).
+	chkPub := with(checking(), func(r *Record) {
+		r.Effects = append(r.Effects, Effect{Kind: Publish}, Effect{Kind: Withdraw, NotBefore: t0.Add(time.Hour)})
+	})
+	chkRun, _ := chkPub.Effect(CheckGates)
+	gotRev := must(t, chkPub, f, Input{Event: EventGatesPassed, Run: chkRun.Run, ReviewNeeded: true}).Record
+	if gotRev.effect(Publish) >= 0 {
+		t.Errorf("Publish effect leaked into Reviewing: %+v", gotRev.Effects)
+	}
+	if e, ok := gotRev.Effect(Withdraw); !ok || !e.NotBefore.Equal(t0.Add(f.Limits.Retry)) {
+		t.Errorf("Withdraw NotBefore not capped: %+v", e)
+	}
+
+	// M4: Built preserves existing ReviewKey for the same commit when omitted.
+	pub := with(publishing(), func(r *Record) { r.Candidate = &Candidate{Commit: "c1", Base: "b1", ReviewKey: "rk-keep"} })
+	pubRun, _ := pub.Effect(Publish)
+	gotBuilt := must(t, pub, f, Built{Run: pubRun.Run, Commit: "c1", Base: "b1"}).Record
+	if gotBuilt.Candidate.ReviewKey != "rk-keep" {
+		t.Errorf("Built erased ReviewKey: %+v", gotBuilt.Candidate)
+	}
+
+	// Shard B I7 + R-M1: Approve refuses empty or mismatched ReviewKey with non-empty Valid commands.
+	var ref *Refusal
+	if _, err := Apply(published(), f, Approve{ReviewKey: "", By: "user"}); !errors.As(err, &ref) || len(ref.Valid) == 0 {
+		t.Errorf("Approve with empty ReviewKey = %v (valid=%v), want *Refusal with Valid commands", err, ref)
+	}
+	ref = nil
+	pubWithKey := with(published(), func(r *Record) { r.Candidate.ReviewKey = "rk-new" })
+	if _, err := Apply(pubWithKey, f, Approve{ReviewKey: "rk-old", By: "user"}); !errors.As(err, &ref) || len(ref.Valid) == 0 {
+		t.Errorf("Approve with stale ReviewKey = %v (valid=%v), want *Refusal with Valid commands", err, ref)
 	}
 }

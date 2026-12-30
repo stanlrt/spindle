@@ -79,6 +79,9 @@ func (r *Repo) builderCaller(ctx context.Context, getenv func(string) string) (t
 	if getenv == nil {
 		return "", false, nil
 	}
+	if getenv("SPINDLE_ROLE") == roleReviewer {
+		return "", true, nil
+	}
 	sids := r.callerSessionIDs(getenv)
 	if len(sids) == 0 {
 		return "", false, nil
@@ -94,6 +97,32 @@ func (r *Repo) builderCaller(ctx context.Context, getenv func(string) string) (t
 		if rec.Worktree != "" {
 			if a, ok, aerr := readFile[attempt](rec.Worktree, attemptFile); aerr == nil && ok && a.Session != "" && slices.Contains(sids, a.Session) {
 				return rec.Task, true, nil
+			}
+		}
+	}
+	// Also check active detached reviewer worktrees (.review-*) across both the
+	// default worktree directory and any custom worktree parent dirs from active
+	// records so a reviewer that cd'd out cannot run user-only commands.
+	wtDirs := []string{r.main + ".spindle"}
+	for _, rec := range records {
+		if rec.Worktree != "" {
+			if parent := filepath.Dir(rec.Worktree); !slices.Contains(wtDirs, parent) {
+				wtDirs = append(wtDirs, parent)
+			}
+		}
+	}
+	for _, wtBase := range wtDirs {
+		if !exists(wtBase) {
+			continue
+		}
+		if entries, err := os.ReadDir(wtBase); err == nil {
+			for _, ent := range entries {
+				if !ent.IsDir() || !strings.HasPrefix(ent.Name(), ".review-") {
+					continue
+				}
+				if a, ok, aerr := readFile[attempt](filepath.Join(wtBase, ent.Name()), attemptFile); aerr == nil && ok && a.Session != "" && slices.Contains(sids, a.Session) {
+					return a.Task, true, nil
+				}
 			}
 		}
 	}
@@ -160,6 +189,39 @@ func (r *Repo) Reply(ctx context.Context, id string, reply lifecycle.Reply) (lif
 		}
 	}
 	return r.store.Apply(id, reply)
+}
+
+// Approve is `task approve <id>`: binds human approval to the task's current
+// candidate review key under state.lock, whether or not Serve runs.
+func (r *Repo) Approve(ctx context.Context, id string) (lifecycle.Result, error) {
+	if err := r.forUser(ctx, lifecycle.CommandApprove); err != nil {
+		return lifecycle.Result{}, err
+	}
+	if !r.hasStoreData() {
+		if _, err := r.openTrunk(ctx); err != nil {
+			return lifecycle.Result{}, err
+		}
+	}
+	rec, err := r.store.Record(id)
+	if err != nil {
+		return lifecycle.Result{}, err
+	}
+	reviewKey := ""
+	if rec.Candidate != nil {
+		reviewKey = rec.Candidate.ReviewKey
+		if reviewKey == "" && rec.Candidate.Commit != "" && rec.Candidate.Base != "" {
+			if t, terr := r.openTrunk(ctx); terr == nil {
+				if rk, _, rerr := t.ReviewKey(ctx, rec.Candidate.Base, rec.Candidate.Commit, id); rerr == nil {
+					reviewKey = rk
+				}
+			}
+		}
+	}
+	by := "user"
+	if sids := r.callerSessionIDs(os.Getenv); len(sids) > 0 {
+		by = "session:" + sids[0]
+	}
+	return r.store.Apply(id, lifecycle.Approve{ReviewKey: reviewKey, By: by})
 }
 
 var errAlreadyClosed = errors.New("already closed on trunk")

@@ -27,11 +27,13 @@ type step struct {
 // row that stays in its state does not run them.
 var (
 	entry = map[State][]action{
-		Starting:  do(giveUpCandidate),
-		Checking:  do(giveSlotBack),
-		Blocked:   do(noteState, giveSlotBack, giveUpCandidate, giveUpLaunch),
-		Done:      do(giveSlotBack, cleanUp),
-		Cancelled: do(giveSlotBack, cleanUp),
+		Starting:   do(releaseLane, giveUpCandidate),
+		Checking:   do(giveSlotBack),
+		Reviewing:  do(releaseLane),
+		MergeReady: do(giveSlotBack, noteMergeReady),
+		Blocked:    do(noteState, giveSlotBack, releaseLane, giveUpCandidate, giveUpLaunch),
+		Done:       do(giveSlotBack, releaseLane, cleanUp),
+		Cancelled:  do(giveSlotBack, releaseLane, cleanUp),
 	}
 	exit = map[State][]action{
 		Blocked: do(clearReason),
@@ -41,8 +43,10 @@ var (
 var (
 	takeSlot        = act("take a slot", func(s *step) { s.r.Slot = true })
 	giveSlotBack    = act("give the slot back", func(s *step) { s.r.Slot = false })
+	releaseLane     = act("release the landing lane", func(s *step) { s.r.Lane = false })
+	noteMergeReady  = act("note when merge_ready began", func(s *step) { s.r.MergeReadyAt = s.f.Now })
 	giveUpCandidate = act("withdraw the candidate", (*step).withdraw)
-	giveUpLaunch    = act("give up the launch", func(s *step) { s.r.drop(Launch) })
+	giveUpLaunch    = act("give up the launch", func(s *step) { s.r.drop(Launch, Review) })
 	noteState       = act("note the state", func(s *step) { s.r.BlockedIn = s.from })
 	clearReason     = act("clear the reason", func(s *step) { s.r.Reason, s.r.BlockedBy, s.r.BlockedIn, s.r.BlockedCommit = "", "", "", "" })
 
@@ -62,6 +66,20 @@ var (
 		}
 		s.ask(Effect{Kind: Launch})
 	})
+	startReview = act("start the reviewer", func(s *step) {
+		if s.in.Harness != "" {
+			s.r.ReviewHarness = s.in.Harness
+		}
+		s.r.Refusal = Refused{}
+		s.ask(Effect{Kind: Review})
+	})
+	dropChecks = act("drop check effect", func(s *step) {
+		s.r.drop(CheckGates, Publish)
+		soon := s.f.Now.Add(s.f.Limits.Retry)
+		if i := s.r.effect(Withdraw); i >= 0 && s.r.Effects[i].NotBefore.After(soon) {
+			s.r.Effects[i].NotBefore = soon
+		}
+	})
 	askForSession = act("ask for a session", (*step).askSession)
 	stopSession   = act("stop the session if it lives", func(s *step) {
 		if s.r.Attempt > 0 {
@@ -73,6 +91,7 @@ var (
 	resetCounts  = act("reset the counts", func(s *step) {
 		s.r.Counts = Counts{}
 		s.r.Rounds = nil
+		s.r.RetryAfter = time.Time{}
 		s.f.Harnesses = s.f.Harnesses.tried(s.r.Task)
 	})
 	keepText = act("keep the text to send", func(s *step) {
@@ -81,6 +100,7 @@ var (
 		}
 		if !blank(s.in.Text) {
 			s.r.Corrections = append(s.r.Corrections, Message{Kind: FromReply, Text: s.in.Text, At: s.f.Now})
+			s.r.Approval = Approval{}
 		}
 	})
 	keepChange = act("keep the change to send", func(s *step) {
@@ -89,6 +109,7 @@ var (
 		}
 		s.r.Told = s.in.Blobs
 		s.r.Corrections = append(s.r.Corrections, Message{Kind: SpecChanged, Text: s.in.Text, At: s.f.Now})
+		s.r.Approval = Approval{}
 	})
 	consumeClaim = act("consume the claim", func(s *step) { s.r.LastClaim = s.in.Claim.ID })
 	acceptClaim  = act("accept the claim", func(s *step) {
@@ -98,6 +119,7 @@ var (
 			r.Accepted = s.in.Claim.Commit
 		}
 		r.Counts = Counts{}
+		r.RetryAfter = time.Time{}
 		r.Notes = slices.DeleteFunc(r.Notes, func(m Message) bool { return m.Kind == Nudge || m.Kind == ClaimRefused })
 		s.f.Harnesses = s.f.Harnesses.worked(r.Session.Harness, r.LaunchedAt)
 	})
@@ -122,11 +144,52 @@ var (
 	sendGateReport = act("send the gate report", func(s *step) {
 		s.r.Notes = append(s.r.Notes, Message{Kind: GateReport, Text: s.in.Text, At: s.f.Now})
 	})
+	sendFindingsReport = act("send the findings report", func(s *step) {
+		s.r.Notes = append(s.r.Notes, Message{Kind: ReviewFindings, Text: s.in.Text, At: s.f.Now})
+	})
+	recordReview = act("record the review result", func(s *step) {
+		s.r.drop(Review)
+		if s.in.Review != nil {
+			rv := *s.in.Review
+			if rv.At.IsZero() {
+				rv.At = s.f.Now
+			}
+			s.r.Review = &rv
+		}
+	})
+	recordApproval = act("bind the approval to the content", func(s *step) {
+		key := s.in.ReviewKey
+		if key == "" && s.r.Candidate != nil {
+			key = s.r.Candidate.ReviewKey
+		}
+		s.r.Approval = Approval{ReviewKey: key, At: s.f.Now, By: s.in.Text}
+	})
+	handOver = act("hand over to the landing backend", func(s *step) {
+		s.r.RetryAfter = time.Time{}
+		s.r.drop(Publish)
+		soon := s.f.Now.Add(s.f.Limits.Retry)
+		if i := s.r.effect(Withdraw); i >= 0 && s.r.Effects[i].NotBefore.After(soon) {
+			s.r.Effects[i].NotBefore = soon
+		}
+		s.ask(Effect{Kind: Land})
+	})
+	backoffLanding = act("back off before next landing try", func(s *step) {
+		wait := s.f.Limits.Retry
+		for range s.r.Counts.Publishes - 1 {
+			wait *= 2
+		}
+		s.r.RetryAfter = s.f.Now.Add(wait)
+		s.r.Lane = false
+		s.r.drop(Land)
+	})
 	keepDecisionReason = act("keep the decision reason", func(s *step) {
 		d := rounds.Decide(s.r.Rounds)
 		reason := d.Text(s.r.Task)
 		if reason == "" {
-			reason = reasons[EventGatesFailed]
+			reason = reasons[s.in.Event]
+			if reason == "" {
+				reason = reasons[EventGatesFailed]
+			}
 		}
 		if text := strings.TrimSpace(s.in.Text); text != "" {
 			reason += "\n" + text
@@ -139,7 +202,7 @@ var (
 		}
 	})
 	publishCandidate = act("publish the verified candidate", func(s *step) {
-		s.r.drop(CheckGates)
+		s.r.drop(CheckGates, Review)
 		s.ask(Effect{Kind: Publish})
 	})
 	renewWaits = act("renew the lease and the wait for a proof", func(s *step) {
@@ -163,7 +226,7 @@ var (
 			e.Ref = s.r.Candidate.Ref
 		}
 		s.r.Candidate = nil
-		s.r.drop(Publish, CheckGates, Withdraw)
+		s.r.drop(Publish, CheckGates, Review, Land, Withdraw)
 		s.ask(e)
 		s.f.Harnesses = s.f.Harnesses.closed(s.r.Task)
 	})
@@ -184,17 +247,17 @@ func (s *step) gateDecision() rounds.Decision {
 	return rounds.Decide(append(slices.Clone(s.r.Rounds), s.in.Round))
 }
 
-// redesign reports whether the just-recorded gate failure requires a fresh
-// session for a redesign.
+// redesign reports whether the just-recorded gate or review failure requires a
+// fresh session for a redesign.
 func (s *step) redesign() bool {
-	return s.in.Event == EventGatesFailed && rounds.Decide(s.r.Rounds).Next == rounds.Redesign
+	return (s.in.Event == EventGatesFailed || s.in.Event == EventFindings) && rounds.Decide(s.r.Rounds).Next == rounds.Redesign
 }
 
 // mainUnblocks reports whether trunk moving ends a broken-main or resolved
 // swing block.
 func (s *step) mainUnblocks() bool {
 	return s.r.BlockedBy == EventMainBroken ||
-		(s.r.BlockedBy == EventGatesFailed && rounds.Cleared(s.r.Rounds, false, s.in.ChangedRules))
+		((s.r.BlockedBy == EventGatesFailed || s.r.BlockedBy == EventFindings) && rounds.Cleared(s.r.Rounds, false, s.in.ChangedRules))
 }
 
 // failures returns the count for the event.
@@ -206,12 +269,13 @@ func (s *step) failures() *int {
 		EventLeaseExpired: &c.Leases,
 		EventPublishFail:  &c.Publishes,
 		EventGateError:    &c.GateErrors,
+		EventReviewerLost: &c.ReviewerLosses,
 	}[s.in.Event]
 }
 
 // harnessFailures lists the events that may be the fault of the harness. So
 // may a needs_input without a prompt.
-var harnessFailures = []Event{EventLaunchFailed, EventSessionLost, EventLeaseExpired, EventIdle}
+var harnessFailures = []Event{EventLaunchFailed, EventSessionLost, EventLeaseExpired, EventIdle, EventReviewerLost}
 
 // reasons begin the text that a blocked task shows. The report of the event
 // follows. For branch_found see leftovers.
@@ -230,6 +294,9 @@ var reasons = map[Event]string{
 	EventGatesFailed:  "gates or checks failed",
 	EventGateError:    "a gate or check could not run, for the second time",
 	EventMainBroken:   "the main branch fails the same gates",
+	EventConflict:     "the candidate conflicts with trunk, and the profile does not resolve conflicts",
+	EventFindings:     "the end review found issues",
+	EventReviewerLost: "the end reviewer failed, for the second time",
 }
 
 func (s *step) keepReason() {
@@ -257,7 +324,11 @@ func (s *step) keepReason() {
 	}
 	s.r.Reason, s.r.BlockedBy, s.r.BlockedCommit = reason, ev, s.in.Commit
 	if slices.Contains(harnessFailures, ev) && !s.in.Interrupted || ev == EventNeedsInput && s.in.NoPrompt {
-		s.f.Harnesses = s.f.Harnesses.blocked(s.r.Harness, Failure{Task: s.r.Task, Reason: reason, At: s.f.Now}, s.f.Limits.HarnessFailures)
+		h := s.r.Harness
+		if ev == EventReviewerLost && s.r.ReviewHarness != "" {
+			h = s.r.ReviewHarness
+		}
+		s.f.Harnesses = s.f.Harnesses.blocked(h, Failure{Task: s.r.Task, Reason: reason, At: s.f.Now}, s.f.Limits.HarnessFailures)
 	}
 }
 

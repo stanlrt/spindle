@@ -145,7 +145,7 @@ func TestUnreadableRecords(t *testing.T) {
 	}
 	for name, content := range map[string]string{
 		"newer schema":   strings.Replace(string(good), `"schema":1`, `"schema":2,"moon":true`, 1),
-		"newer state":    strings.Replace(string(good), `"starting"`, `"reviewing"`, 1),
+		"newer state":    strings.Replace(string(good), `"starting"`, `"packing"`, 1),
 		"newer field":    strings.Replace(string(good), `"schema":1`, `"schema":1,"approvals":[]`, 1),
 		"damaged":        string(good[:len(good)/2]),
 		"another task":   strings.Replace(string(good), `"task":"a"`, `"task":"b"`, 1),

@@ -59,11 +59,21 @@ type setting struct {
 	// Points is a file that gets each point that serve passes. At Kill, serve
 	// stops and waits to be killed.
 	Points, Kill string `json:",omitempty"`
+	// EnableReview runs real end reviews (used by PR 5 tests).
+	EnableReview bool `json:",omitempty"`
+	// EnableDirectLand uses land.Direct backend (used by PR 5 tests).
+	EnableDirectLand bool `json:",omitempty"`
+	// ExtraHarnesses maps additional harness names to fake harness addresses.
+	ExtraHarnesses map[string]string `json:",omitempty"`
 }
 
 func (s setting) options() Options {
+	harnesses := map[string]session.Harness{fake.Name: fake.Connect(s.Harness)}
+	for name, addr := range s.ExtraHarnesses {
+		harnesses[name] = fake.Connect(addr)
+	}
 	return Options{
-		Harnesses: map[string]session.Harness{fake.Name: fake.Connect(s.Harness)},
+		Harnesses: harnesses,
 		Executors: map[string]func(Profile) executor.Executor{
 			"big": func(p Profile) executor.Executor { return big.Executor{Model: p.Model, Permission: p.Permission} },
 		},
@@ -76,6 +86,7 @@ func (s setting) options() Options {
 			ahead, _ := time.ParseDuration(string(data))
 			return time.Now().Add(ahead)
 		},
+		disableReview: !s.EnableReview,
 	}
 }
 
@@ -97,6 +108,11 @@ func playRole(file string, args []string) int {
 	ctx := context.Background()
 	o := s.options()
 	if args[0] == "serve" {
+		if s.EnableDirectLand {
+			o.Backend = func(_ context.Context, t *trunk.Trunk) (land.Backend, error) {
+				return land.Direct{Trunk: t}, nil
+			}
+		}
 		return playServe(s, o)
 	}
 	r, err := Open(ctx, ".", o)
@@ -186,6 +202,10 @@ type world struct {
 	// probe is that of the serve in this process.
 	probe     func(point string)
 	childStop childStopConfig
+	// backend overrides Backend in openIn when non-nil.
+	backend func(context.Context, *trunk.Trunk) (land.Backend, error)
+	// extraHarnesses registers additional harnesses (e.g. second vendor) in openIn.
+	extraHarnesses map[string]session.Harness
 }
 
 const control = "max_tasks = 2\n\n[profiles.big]\nharness = \"fake\"\n"
@@ -267,6 +287,17 @@ func (w *world) open() *Repo { w.t.Helper(); return w.openIn(w.Repo) }
 func (w *world) openIn(dir string) *Repo {
 	w.t.Helper()
 	o := w.options()
+	if w.EnableDirectLand && w.backend == nil {
+		o.Backend = func(_ context.Context, t *trunk.Trunk) (land.Backend, error) {
+			return land.Direct{Trunk: t}, nil
+		}
+	}
+	if w.backend != nil {
+		o.Backend = w.backend
+	}
+	for name, h := range w.extraHarnesses {
+		o.Harnesses[name] = h
+	}
 	o.probe = w.probe
 	o.childStop = w.childStop
 	o.Log = func(line string) {

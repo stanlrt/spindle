@@ -135,7 +135,7 @@ func CheckBranchGates(trunkGates, branchGates []Gate) []Problem {
 }
 
 func sameGateEnforcement(a, b Gate) bool {
-	if a.Rule != b.Rule || a.Cmd != b.Cmd || a.Versions != b.Versions ||
+	if a.Rule != b.Rule || a.Cmd != b.Cmd || a.Question != b.Question || a.Versions != b.Versions ||
 		a.Budget != b.Budget || a.When != b.When || a.Blocks != b.Blocks ||
 		!slices.Equal(a.Inputs, b.Inputs) || !slices.Equal(a.Owns, b.Owns) ||
 		!slices.Equal(a.Env, b.Env) || len(a.Plants) != len(b.Plants) {

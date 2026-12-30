@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/stanlrt/spindle/internal/rounds"
+	"github.com/stanlrt/spindle/internal/task"
 )
 
 // schema is the number of the record format. New states and fields keep it, or
@@ -33,13 +34,15 @@ const (
 	Starting   State = "starting"    // waits for a slot, the harness or the hook proof
 	Building   State = "building"    // a session works
 	Checking   State = "checking"    // the candidate is built, its gates and checks run
-	MergeReady State = "merge_ready" // the candidate waits for a person
+	Reviewing  State = "reviewing"   // waits for a slot, then the end reviewer works
+	MergeReady State = "merge_ready" // the candidate is good and waits for a person, a pull request or a landing lane
+	Merging    State = "merging"     // the push may have happened
 	Blocked    State = "blocked"     // has a reason, and waits for a person or trunk
 	Done       State = "done"        // read from trunk
 	Cancelled  State = "cancelled"   // read from trunk
 )
 
-var states = []State{Planned, Starting, Building, Checking, MergeReady, Blocked, Done, Cancelled}
+var states = []State{Planned, Starting, Building, Checking, Reviewing, MergeReady, Merging, Blocked, Done, Cancelled}
 
 // Final reports whether nothing leaves the state.
 func (s State) Final() bool { return s == Done || s == Cancelled }
@@ -63,11 +66,20 @@ type Record struct {
 
 	// Slot tells whether the task counts against max_tasks.
 	Slot bool `json:"slot,omitempty"`
+	// Lane tells whether the task holds a landing lane.
+	Lane bool `json:"lane,omitempty"`
+	// MergeReadyAt records when the task entered merge_ready (for lane arrival order).
+	MergeReadyAt time.Time `json:"merge_ready_at,omitzero"`
+	// RetryAfter holds the backoff deadline after a transient landing failure.
+	RetryAfter time.Time `json:"retry_after,omitzero"`
 	// Refusal is why Prepare refused the last launch.
 	Refusal Refused `json:"refusal,omitzero"`
 
-	// Harness runs the next session or the present one.
-	Harness string `json:"harness,omitempty"`
+	// Harness runs the next builder session or the present one. ReviewHarness
+	// holds the harness selected for end review so cross-vendor reviews never
+	// clobber the builder's harness across rounds.
+	Harness       string `json:"harness,omitempty"`
+	ReviewHarness string `json:"review_harness,omitempty"`
 	// Attempt numbers the launches and resumes. With Nonce it is the claim
 	// number.
 	Attempt int    `json:"attempt,omitempty"`
@@ -108,6 +120,8 @@ type Record struct {
 	Accepted  string         `json:"accepted,omitempty"`
 	LastClaim string         `json:"last_claim,omitempty"`
 	Candidate *Candidate     `json:"candidate,omitempty"`
+	Review    *ReviewState   `json:"review,omitempty"`
+	Approval  Approval       `json:"approval,omitzero"`
 	Counts    Counts         `json:"counts,omitzero"`
 	Rounds    []rounds.Round `json:"rounds,omitempty"`
 
@@ -157,24 +171,52 @@ type Blobs struct {
 
 // Candidate is a commit on top of trunk that holds the finished work.
 type Candidate struct {
-	Commit  string `json:"commit"`
-	Base    string `json:"base"`
-	Attempt int    `json:"attempt"`
+	Commit    string `json:"commit"`
+	Base      string `json:"base"`
+	Attempt   int    `json:"attempt"`
+	Nonce     string `json:"nonce,omitempty"`
+	ReviewKey string `json:"review_key,omitempty"`
+	// GateDualNotes summarizes trunk vs candidate outcomes for any changed
+	// gates on this candidate so status and PR approval show both results.
+	GateDualNotes []string `json:"gate_dual_notes,omitempty"`
 	// Ref is what a person opens to see it. Empty: not known to be published.
 	Ref string `json:"ref,omitempty"`
 	// PublishedAt is when Publish returned and Ref was recorded.
 	PublishedAt time.Time `json:"published_at,omitzero"`
 }
 
+// ReviewState holds the latest end-review outcome for a task.
+type ReviewState struct {
+	Key             string      `json:"key"`
+	TaskBlob        string      `json:"task_blob,omitempty"`
+	SpecBlob        string      `json:"spec_blob,omitempty"`
+	Passed          bool        `json:"passed"`
+	Report          task.Review `json:"report,omitzero"`
+	Vendors         []string    `json:"vendors,omitempty"`
+	SameVendor      bool        `json:"same_vendor,omitempty"`
+	SameVendorNote  bool        `json:"same_vendor_note,omitempty"`
+	CorrectionCount int         `json:"correction_count,omitempty"`
+	Shards          int         `json:"shards,omitempty"`
+	At              time.Time   `json:"at,omitzero"`
+}
+
+// Approval binds a human approval to a specific candidate review key.
+type Approval struct {
+	ReviewKey string    `json:"review_key,omitempty"`
+	At        time.Time `json:"at,omitzero"`
+	By        string    `json:"by,omitempty"`
+}
+
 // Counts are kept per task. Any reply resets them, and so does an accepted
 // claim.
 type Counts struct {
-	Launches   int `json:"launches,omitempty"` // failed ones
-	Nudges     int `json:"nudges,omitempty"`   // rejected claims included
-	Losses     int `json:"losses,omitempty"`
-	Leases     int `json:"leases,omitempty"`
-	Publishes  int `json:"publishes,omitempty"`   // tries without an answer
-	GateErrors int `json:"gate_errors,omitempty"` // gates or checks that could not run
+	Launches       int `json:"launches,omitempty"` // failed ones
+	Nudges         int `json:"nudges,omitempty"`   // rejected claims included
+	Losses         int `json:"losses,omitempty"`
+	Leases         int `json:"leases,omitempty"`
+	Publishes      int `json:"publishes,omitempty"`       // tries without an answer
+	GateErrors     int `json:"gate_errors,omitempty"`     // gates or checks that could not run
+	ReviewerLosses int `json:"reviewer_losses,omitempty"` // reviewer sessions lost
 	// Interrupted counts the runs of launches in a row that left no report. A
 	// hook proof resets it too.
 	Interrupted int `json:"interrupted,omitempty"`
@@ -185,13 +227,14 @@ type MessageKind string
 
 // The kinds of messages. The first two are corrections.
 const (
-	FromReply    MessageKind = "reply"
-	SpecChanged  MessageKind = "spec"
-	Nudge        MessageKind = "nudge"
-	ClaimRefused MessageKind = "claim refused"
-	MergeTrunk   MessageKind = "merge trunk"
-	GateReport   MessageKind = "gate report"
-	GoOn         MessageKind = "go on" // never recorded, see Messages
+	FromReply      MessageKind = "reply"
+	SpecChanged    MessageKind = "spec"
+	Nudge          MessageKind = "nudge"
+	ClaimRefused   MessageKind = "claim refused"
+	MergeTrunk     MessageKind = "merge trunk"
+	GateReport     MessageKind = "gate report"
+	ReviewFindings MessageKind = "review findings"
+	GoOn           MessageKind = "go on" // never recorded, see Messages
 )
 
 // Message is a text for the agent.
@@ -265,7 +308,23 @@ func (r Record) clone() Record {
 	}
 	if r.Candidate != nil {
 		c := *r.Candidate
+		c.GateDualNotes = slices.Clone(c.GateDualNotes)
 		r.Candidate = &c
+	}
+	if r.Review != nil {
+		rv := *r.Review
+		rv.Vendors = slices.Clone(rv.Vendors)
+		rv.Report.Answers = slices.Clone(rv.Report.Answers)
+		rv.Report.ReviewedFiles = slices.Clone(rv.Report.ReviewedFiles)
+		if len(rv.Report.Findings) > 0 {
+			fs := make([]task.Finding, len(rv.Report.Findings))
+			for i, f := range rv.Report.Findings {
+				f.Questions = slices.Clone(f.Questions)
+				fs[i] = f
+			}
+			rv.Report.Findings = fs
+		}
+		r.Review = &rv
 	}
 	return r
 }

@@ -53,6 +53,9 @@ type Type struct {
 	// when the line says that the repository has no such files.
 	Paths []string
 	Merge Mode // Ask or Auto
+	// DualVendor requires two distinct-vendor reviewer passes when a change
+	// matches this type.
+	DualVendor bool
 }
 
 // builtIn returns the types that every repository has. A table in the file
@@ -178,8 +181,10 @@ func (r *reader) readType(key string, t Type, values map[string]any) Type {
 			t.Merge = r.mode(at, v, Ask, Auto)
 		case "paths":
 			t.Paths = r.paths(at, v)
+		case "dual_vendor":
+			t.DualVendor = r.boolean(at, v)
 		default:
-			r.refuse(at, "is not a known key", "remove it, or use one of means, paths, merge")
+			r.refuse(at, "is not a known key", "remove it, or use one of means, paths, merge, dual_vendor")
 		}
 	}
 	// A key that is there but wrong is refused above.
@@ -199,6 +204,15 @@ func (r *reader) sentence(key string, v any) string {
 		r.refuse(key, "is not one line of text", "write one sentence in quotes")
 	}
 	return s
+}
+
+func (r *reader) boolean(key string, v any) bool {
+	b, ok := v.(bool)
+	if !ok {
+		r.refuse(key, "is not a boolean", "write true or false")
+		return false
+	}
+	return b
 }
 
 func (r *reader) paths(key string, v any) []string {

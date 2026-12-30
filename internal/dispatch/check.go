@@ -84,8 +84,8 @@ func applicableBlockingGates(gates []gate.Gate, changed []string, acceptGates []
 	return out
 }
 
-// changedGateRules returns the gate rules whose definition or blocking status
-// changed (or that were removed/withdrawn) between before and after.
+// changedGateRules returns the gate and question-gate rules whose definition or
+// blocking status changed (or that were removed/withdrawn) between before and after.
 func changedGateRules(before, after []gate.Gate) []rounds.Rule {
 	afterMap := map[string]gate.Gate{}
 	for _, g := range after {
@@ -94,19 +94,22 @@ func changedGateRules(before, after []gate.Gate) []rounds.Rule {
 	var out []rounds.Rule
 	for _, bg := range before {
 		ag, ok := afterMap[bg.Name]
-		if !ok || ag.Blocks != bg.Blocks || ag.Rule != bg.Rule || ag.Cmd != bg.Cmd ||
-			!slices.Equal(ag.Inputs, bg.Inputs) || !slices.Equal(ag.Owns, bg.Owns) {
+		changed := !ok || ag.Blocks != bg.Blocks || ag.Rule != bg.Rule || ag.Cmd != bg.Cmd || ag.Question != bg.Question ||
+			!slices.Equal(ag.Inputs, bg.Inputs) || !slices.Equal(ag.Owns, bg.Owns)
+		if !changed {
+			continue
+		}
+		if bg.Question != "" || (ok && ag.Question != "") {
+			out = append(out, rounds.Rule{Kind: rounds.Question, Name: "gate/" + bg.Name})
+		} else {
 			out = append(out, rounds.Rule{Kind: rounds.Gate, Name: bg.Name})
 		}
 	}
 	return out
 }
 
-// changedSpecRules returns the task accept check and gate rules that changed
-// between the task files the agent was told about (r.Told) and now. It works
-// both when checks/ scripts change without modifying task.toml and across serve
-// restarts (reading the old task.toml blob directly from git when prevGraph is
-// absent).
+// changedSpecRules returns the task accept check, gate, and question rules that
+// changed between the task files the agent was told about (r.Told) and now.
 func (s *server) changedSpecRules(r lifecycle.Record, now lifecycle.Blobs) []rounds.Rule {
 	var oldTask task.Task
 	var hasOld bool
@@ -129,13 +132,17 @@ func (s *server) changedSpecRules(r lifecycle.Record, now lifecycle.Blobs) []rou
 	}
 	newChecks := map[string]string{}
 	newGates := map[string]bool{}
+	newQuestions := map[string]task.Accept{}
 	if hasNew {
-		for _, a := range newTask.Accept {
+		for i, a := range newTask.Accept {
 			if a.Check != "" {
 				newChecks[a.Rule] = a.Check
 			}
 			if a.Gate != "" {
 				newGates[a.Gate] = true
+			}
+			if a.Question != "" {
+				newQuestions[fmt.Sprintf("accept/%d", i+1)] = a
 			}
 		}
 	}
@@ -146,7 +153,7 @@ func (s *server) changedSpecRules(r lifecycle.Record, now lifecycle.Blobs) []rou
 		}
 	}
 	checksTreeChanged := r.Told.Checks != now.Checks
-	for _, a := range oldTask.Accept {
+	for i, a := range oldTask.Accept {
 		if a.Check != "" {
 			if cmd, ok := newChecks[a.Rule]; !ok || cmd != a.Check || checksTreeChanged {
 				add(rounds.Rule{Kind: rounds.Check, Name: a.Rule})
@@ -157,8 +164,60 @@ func (s *server) changedSpecRules(r lifecycle.Record, now lifecycle.Blobs) []rou
 				add(rounds.Rule{Kind: rounds.Gate, Name: a.Gate})
 			}
 		}
+		if a.Question != "" {
+			qName := fmt.Sprintf("accept/%d", i+1)
+			if na, ok := newQuestions[qName]; !ok || na.Rule != a.Rule || na.Question != a.Question {
+				add(rounds.Rule{Kind: rounds.Question, Name: qName})
+			}
+		}
 	}
 	return out
+}
+
+// onlyTaskFilesChanged reports whether every path changed between base and tip
+// is a task/closing file (docs/spindle/tasks/... or docs/spindle/closed/...).
+// Per spec, adding, cancelling, or closing tasks never restarts running gates.
+func (s *server) onlyTaskFilesChanged(base, tip string) bool {
+	if base == "" || tip == "" || base == tip {
+		return true
+	}
+	k := taskOnlyLookup{base: base, tip: tip}
+	if s.taskOnlyCache != nil {
+		s.taskOnlyCache.mu.Lock()
+		if v, ok := s.taskOnlyCache.byKey[k]; ok {
+			s.taskOnlyCache.mu.Unlock()
+			return v
+		}
+		s.taskOnlyCache.mu.Unlock()
+	}
+	out, err := s.git().Run(s.ctx, nil, "diff-tree", "-r", "--name-only", "-z", base, tip)
+	if err != nil {
+		return false
+	}
+	onlyTasks := true
+	for _, p := range strings.Split(string(out), "\x00") {
+		if p == "" {
+			continue
+		}
+		if !trunk.TaskFile(p) {
+			onlyTasks = false
+			break
+		}
+	}
+	if s.taskOnlyCache != nil {
+		s.taskOnlyCache.mu.Lock()
+		if _, exists := s.taskOnlyCache.byKey[k]; !exists {
+			if len(s.taskOnlyCache.order) >= maxTaskOnlyCacheEntries {
+				evict := s.taskOnlyCache.order[0]
+				s.taskOnlyCache.order = s.taskOnlyCache.order[1:]
+				delete(s.taskOnlyCache.byKey, evict)
+			}
+			s.taskOnlyCache.order = append(s.taskOnlyCache.order, k)
+		}
+		s.taskOnlyCache.byKey[k] = onlyTasks
+		s.taskOnlyCache.mu.Unlock()
+	}
+	return onlyTasks
 }
 
 // followGates emits main_moved and gates_changed when trunk moves or blocking
@@ -167,7 +226,9 @@ func (s *server) followGates(r lifecycle.Record) lifecycle.Record {
 	switch r.State {
 	case lifecycle.Checking:
 		if r.Candidate != nil && r.Candidate.Base != "" && r.Candidate.Base != s.view.Commit {
-			return s.change(r, lifecycle.Input{Event: lifecycle.EventMainMoved})
+			if !s.onlyTaskFilesChanged(r.Candidate.Base, s.view.Commit) {
+				return s.change(r, lifecycle.Input{Event: lifecycle.EventMainMoved})
+			}
 		}
 	case lifecycle.MergeReady:
 		if r.Candidate != nil && r.Candidate.Base != "" && r.Candidate.Base != s.view.Commit {
@@ -183,17 +244,17 @@ func (s *server) followGates(r lifecycle.Record) lifecycle.Record {
 		if r.BlockedBy == lifecycle.EventMainBroken {
 			return s.change(r, lifecycle.Input{Event: lifecycle.EventMainMoved})
 		}
-		if r.BlockedBy == lifecycle.EventGatesFailed {
+		if r.BlockedBy == lifecycle.EventGatesFailed || r.BlockedBy == lifecycle.EventFindings {
 			prev := s.prevGates
 			if prev == nil && r.BlockedCommit != "" {
-				if loaded, _, _, err := gate.LoadFromTrunk(s.ctx, s.trunk, r.BlockedCommit); err == nil {
-					prev = loaded
+				if cached, err := s.loadTrunkGates(s.ctx, s.trunk, r.BlockedCommit); err == nil {
+					prev = cached.gates
 				}
 			}
 			changed := changedGateRules(prev, s.view.gates)
 			return s.change(r, lifecycle.Input{Event: lifecycle.EventMainMoved, ChangedRules: changed})
 		}
-	case lifecycle.Planned, lifecycle.Starting, lifecycle.Building, lifecycle.Done, lifecycle.Cancelled:
+	case lifecycle.Planned, lifecycle.Starting, lifecycle.Building, lifecycle.Reviewing, lifecycle.Merging, lifecycle.Done, lifecycle.Cancelled:
 	}
 	return r
 }
@@ -227,19 +288,13 @@ func (s *server) relevantGatesChanged(r lifecycle.Record) bool {
 			}
 		}
 	}
-	baseGates, _, _, err := gate.LoadFromTrunk(s.ctx, s.trunk, r.Candidate.Base)
+	cached, err := s.loadTrunkGates(s.ctx, s.trunk, r.Candidate.Base)
 	if err != nil {
 		return true // fail closed on load error
 	}
-	var baseEntries []trunk.Entry
-	if hasBlockingGate(baseGates) {
-		if entries, err := s.trunk.Entries(s.ctx, r.Candidate.Base); err == nil {
-			baseEntries = entries
-		}
-	}
-	before := applicableBlockingGates(baseGates, changed, acceptGates)
+	before := applicableBlockingGates(cached.gates, changed, acceptGates)
 	after := applicableBlockingGates(s.view.gates, changed, acceptGates)
-	return blockingGatesKey(before, baseEntries) != blockingGatesKey(after, s.view.gateEntries)
+	return blockingGatesKey(before, cached.entries) != blockingGatesKey(after, s.view.gateEntries)
 }
 
 func (s *server) gateKeyAt(commit string) string {
@@ -253,19 +308,12 @@ func (s *server) gateKeyAt(commit string) string {
 		s.gateKeys[commit] = ""
 		return ""
 	}
-	gates, _, _, err := gate.LoadFromTrunk(s.ctx, s.trunk, commit)
+	cached, err := s.loadTrunkGates(s.ctx, s.trunk, commit)
 	if err != nil {
 		return "" // fail closed: mismatch triggers re-check
 	}
-	var entries []trunk.Entry
-	if hasBlockingGate(gates) {
-		if es, err := s.trunk.Entries(s.ctx, commit); err == nil {
-			entries = es
-		}
-	}
-	key := blockingGatesKey(gates, entries)
-	s.gateKeys[commit] = key
-	return key
+	s.gateKeys[commit] = cached.gateKey
+	return cached.gateKey
 }
 
 // check runs the checking stage for a candidate: builds the candidate if
@@ -302,13 +350,19 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 	hasChecksDir := v.Blobs[id].Checks != ""
 	hasAcceptCheck := slices.ContainsFunc(t.Accept, func(a task.Accept) bool { return a.Check != "" })
 	hasFullCmd := strings.TrimSpace(v.control.Gates.Full) != ""
-	if len(v.gates) == 0 && !hasAcceptGate && !hasChecksDir && !hasAcceptCheck && !hasFullCmd {
+	if len(v.gates) == 0 && !hasAcceptGate && !hasChecksDir && !hasAcceptCheck && !hasFullCmd && j.disableReview && j.backend == nil {
 		return []lifecycle.Change{lifecycle.Input{Event: lifecycle.EventGatesPassed, Run: j.effect.Run}}
 	}
 
+	bp, profErr := v.control.profile(t.Profile)
+	if profErr != nil {
+		return []lifecycle.Change{lifecycle.Input{Event: lifecycle.EventGateError, Run: j.effect.Run, Text: profErr.Error()}}
+	}
+	noResolve := !bp.ResolveConflicts
+
 	// Build candidate commit on current trunk if not yet built or base moved.
 	candCommit := ""
-	if j.record.Candidate != nil && j.record.Candidate.Base == v.Commit {
+	if j.record.Candidate != nil && j.record.Candidate.Base == v.Commit && j.record.Candidate.ReviewKey != "" {
 		candCommit = j.record.Candidate.Commit
 	} else {
 		kept, err := j.keptClaim(j.record)
@@ -329,11 +383,15 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 			var conflict *trunk.ConflictError
 			if errors.As(err, &conflict) {
 				text := "Trunk has moved, and your work conflicts with it. " + mergeCommand(j.trunk, trunk.Merge{ConflictFiles: conflict.Files})
-				return []lifecycle.Change{lifecycle.Input{Event: lifecycle.EventConflict, Run: j.effect.Run, Text: text}}
+				return []lifecycle.Change{lifecycle.Input{Event: lifecycle.EventConflict, Run: j.effect.Run, NoResolveConflicts: noResolve, Text: text}}
 			}
 			return []lifecycle.Change{lifecycle.Input{Event: lifecycle.EventGateError, Run: j.effect.Run, Text: err.Error()}}
 		}
-		res, ok := j.apply(lifecycle.Built{Run: j.effect.Run, Commit: commit, Base: v.Commit})
+		reviewKey, _, rkErr := j.cachedReviewKey(ctx, j.trunk, v.Commit, commit, id)
+		if rkErr != nil {
+			return []lifecycle.Change{lifecycle.Input{Event: lifecycle.EventGateError, Run: j.effect.Run, Text: rkErr.Error()}}
+		}
+		res, ok := j.apply(lifecycle.Built{Run: j.effect.Run, Commit: commit, Base: v.Commit, ReviewKey: reviewKey})
 		if !ok {
 			return nil
 		}
@@ -348,13 +406,15 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 	}
 	if merges[0].Conflict {
 		text := "Trunk has moved, and your work conflicts with it. " + mergeCommand(j.trunk, merges[0])
-		return []lifecycle.Change{lifecycle.Input{Event: lifecycle.EventConflict, Run: j.effect.Run, Text: text}}
+		return []lifecycle.Change{lifecycle.Input{Event: lifecycle.EventConflict, Run: j.effect.Run, NoResolveConflicts: noResolve, Text: text}}
 	}
 	changed := merges[0].Changed
 
 	// Re-enforce anti-tamper protection on the candidate before executing any
 	// gate or milestone check (catches newly approved gates or owns scripts).
-	if protected := gate.CheckProtected(changed, v.gates); len(protected) > 0 {
+	// Protected paths explicitly named in task.toml touches are allowed through
+	// under trunk's mergepolicy type "gates" (and still cannot set blocks="yes").
+	if protected := unauthorizedProtected(t, changed, v.gates); len(protected) > 0 {
 		var names []string
 		for _, p := range protected {
 			names = append(names, p.String())
@@ -370,12 +430,82 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 			Text:   formatGateFailureReport(j.record, rd, []string{msg}),
 		}}
 	}
-	if slices.ContainsFunc(changed, func(f string) bool { return f == gate.Dir || strings.HasPrefix(f, gate.Dir+"/") }) {
-		branchGates, _, parseProblems, gerr := gate.LoadFromTrunk(ctx, j.trunk, candCommit)
+	type changedGatePair struct {
+		trunkGate  gate.Gate
+		branchGate gate.Gate
+		ownsEdited []string
+	}
+	var modifiedGates []changedGatePair
+	touchesGateOrOwns := slices.ContainsFunc(changed, func(f string) bool {
+		if f == gate.Dir || strings.HasPrefix(f, gate.Dir+"/") {
+			return true
+		}
+		for _, tg := range v.gates {
+			for _, o := range tg.Owns {
+				if task.Matches(o, f) {
+					return true
+				}
+			}
+		}
+		return false
+	})
+	if touchesGateOrOwns {
+		branchGates, branchFolders, parseProblems, gerr := gate.LoadFromTrunk(ctx, j.trunk, candCommit)
 		if gerr != nil {
 			return []lifecycle.Change{lifecycle.Input{Event: lifecycle.EventGateError, Run: j.effect.Run, Text: gerr.Error()}}
 		}
-		problems := append(parseProblems, gate.CheckBranchGates(v.gates, branchGates)...)
+		problems := append(parseProblems, checkAuthorizedBranchGates(t, v.gates, branchGates)...)
+		// Per spec: a changed blocking gate is compared with its overlapping rules again.
+		trunkByName := map[string]gate.Gate{}
+		for _, g := range v.gates {
+			trunkByName[g.Name] = g
+		}
+		folderByName := map[string]gate.Folder{}
+		for _, f := range branchFolders {
+			folderByName[f.Name] = f
+		}
+		for _, bg := range branchGates {
+			tg, existed := trunkByName[bg.Name]
+			if !existed {
+				continue
+			}
+			folderTouched := slices.ContainsFunc(changed, func(f string) bool {
+				return strings.HasPrefix(f, gate.Dir+"/"+bg.Name+"/")
+			})
+			var ownsEdited []string
+			for _, f := range changed {
+				for _, o := range tg.Owns {
+					if task.Matches(o, f) && !slices.Contains(ownsEdited, f) {
+						ownsEdited = append(ownsEdited, f)
+					}
+				}
+			}
+			gateChanged := folderTouched || len(ownsEdited) > 0 ||
+				bg.Cmd != tg.Cmd || bg.Rule != tg.Rule || bg.Question != tg.Question ||
+				bg.Versions != tg.Versions || bg.Budget != tg.Budget || bg.When != tg.When ||
+				!slices.Equal(bg.Inputs, tg.Inputs) || !slices.Equal(bg.Owns, tg.Owns) || !slices.Equal(bg.Env, tg.Env)
+			if !gateChanged {
+				continue
+			}
+			if tg.Blocks == gate.Yes {
+				var others []gate.Gate
+				for _, og := range v.gates {
+					if og.Name != bg.Name && og.Blocks == gate.Yes {
+						others = append(others, og)
+					}
+				}
+				if overlaps := gate.Overlaps(bg, others); len(overlaps) > 0 {
+					if _, cprobs := gate.Comparisons(folderByName[bg.Name], overlaps); len(cprobs) > 0 {
+						problems = append(problems, cprobs...)
+					}
+				}
+			}
+			modifiedGates = append(modifiedGates, changedGatePair{
+				trunkGate:  tg,
+				branchGate: bg,
+				ownsEdited: ownsEdited,
+			})
+		}
 		if len(problems) > 0 {
 			var msgs []string
 			for _, p := range problems {
@@ -402,8 +532,9 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 		}
 	}
 
-	// Select landing gates matching changed files, excluding withdrawn gates
-	// and gates already run as task accept.gate milestones.
+	// Select landing gates matching changed files, excluding withdrawn gates,
+	// gates already run as task accept.gate milestones, and modified existing
+	// gates (which run explicitly as dual trunk+candidate below).
 	selected := gate.Select(v.gates, changed, true)
 	var extraGates []gate.Gate
 	inMilestone := map[string]bool{}
@@ -412,8 +543,12 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 			inMilestone[a.Gate] = true
 		}
 	}
+	isModified := map[string]bool{}
+	for _, mg := range modifiedGates {
+		isModified[mg.trunkGate.Name] = true
+	}
 	for _, g := range selected {
-		if g.Blocks != gate.No && !inMilestone[g.Name] {
+		if g.Blocks != gate.No && !inMilestone[g.Name] && !isModified[g.Name] {
 			extraGates = append(extraGates, g)
 		}
 	}
@@ -427,9 +562,14 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 	var (
 		milestoneResults []gate.MilestoneResult
 		gateResults      []gate.GateRunResult
+		candEntries      []trunk.Entry
+		dualNotes        []string
 		fullRes          gate.Result
 		fullRan          bool
 	)
+	if len(extraGates) > 0 {
+		candEntries, _ = j.trunk.Entries(ctx, candCommit)
+	}
 
 	err = j.outside("run checks", func() error {
 		// Run milestones in their own clean checkout so untracked files created
@@ -444,16 +584,61 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 				return mErr
 			}
 		}
-		// Run trunk-selected gates and [gates].full in a separate clean checkout.
-		if len(extraGates) > 0 || hasFullCmd {
+		// Run unchanged trunk-selected gates, candidate versions of modified
+		// gates, and [gates].full in a separate clean checkout.
+		if len(extraGates) > 0 || len(modifiedGates) > 0 || hasFullCmd {
+			candOutcomes := map[string]gate.Outcome{}
 			gErr := j.inCleanCheckout(ctx, candCommit, v.control.Setup, filepath.Join(logsDir, "setup-gates.log"), func(c gate.Checkout) error {
 				for _, g := range extraGates {
+					var resKey string
+					if g.Versions == "" && len(candEntries) > 0 {
+						resKey = g.ResultKey(gate.Facts{Entries: candEntries, Setup: v.control.Setup, Env: os.LookupEnv})
+						if cachedRes, ok := j.lookupGateResult(resKey); ok {
+							gateResults = append(gateResults, gate.GateRunResult{Gate: g, Result: cachedRes})
+							continue
+						}
+					}
 					logPath := filepath.Join(logsDir, "gate-"+g.Name+".log")
 					res, rerr := gate.Run(ctx, runner, c, g, logPath)
 					if rerr != nil {
 						return rerr
 					}
+					j.saveGateResult(resKey, res)
 					gateResults = append(gateResults, gate.GateRunResult{Gate: g, Result: res, Log: logPath})
+				}
+				// Candidate versions of modified gates run against candCommit.
+				for _, mg := range modifiedGates {
+					if mg.branchGate.Cmd == "" {
+						continue
+					}
+					logPath := filepath.Join(logsDir, "gate-candidate-"+mg.branchGate.Name+".log")
+					res, rerr := gate.Run(ctx, runner, c, mg.branchGate, logPath)
+					if rerr != nil {
+						return rerr
+					}
+					candOutcomes[mg.branchGate.Name] = res.Outcome
+					candGate := mg.branchGate
+					// Candidate must always pass its own version of a changed gate.
+					candGate.Blocks = gate.Yes
+					gateResults = append(gateResults, gate.GateRunResult{Gate: candGate, Result: res, Log: logPath})
+				}
+				// Trunk versions of modified gates whose owns files were NOT edited can run here;
+				// those with edited owns files run in a separate checkout with trunk's owns restored.
+				for _, mg := range modifiedGates {
+					if mg.trunkGate.Cmd == "" || len(mg.ownsEdited) > 0 {
+						continue
+					}
+					logPath := filepath.Join(logsDir, "gate-trunk-"+mg.trunkGate.Name+".log")
+					res, rerr := gate.Run(ctx, runner, c, mg.trunkGate, logPath)
+					if rerr != nil {
+						return rerr
+					}
+					note := fmt.Sprintf("gate %s: trunk=%s, candidate=%s", mg.trunkGate.Name, res.Outcome, candOutcomes[mg.trunkGate.Name])
+					dualNotes = append(dualNotes, note)
+					// Trunk version result is recorded for approval visibility; candidate version enforces pass.
+					trunkInfo := mg.trunkGate
+					trunkInfo.Blocks = gate.Proposed
+					gateResults = append(gateResults, gate.GateRunResult{Gate: trunkInfo, Result: res, Log: logPath})
 				}
 				if hasFullCmd {
 					logPath := filepath.Join(logsDir, "tier-full.log")
@@ -469,6 +654,30 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 			if gErr != nil {
 				return gErr
 			}
+			// Run trunk versions of modified gates whose owns scripts were edited
+			// with trunk's owns files restored so trunk's gate uses trunk's script.
+			for _, mg := range modifiedGates {
+				if mg.trunkGate.Cmd == "" || len(mg.ownsEdited) == 0 {
+					continue
+				}
+				tErr := j.inCleanCheckout(ctx, candCommit, v.control.Setup, filepath.Join(logsDir, "setup-trunk-gate-"+mg.trunkGate.Name+".log"), func(c gate.Checkout) error {
+					wtGit := &gitx.Repo{Root: c.Dir}
+					args := append([]string{"checkout", v.Commit, "--"}, mg.ownsEdited...)
+					if _, cerr := wtGit.Git(ctx, args...); cerr != nil {
+						return cerr
+					}
+					logPath := filepath.Join(logsDir, "gate-trunk-"+mg.trunkGate.Name+".log")
+					res, rerr := gate.Run(ctx, runner, c, mg.trunkGate, logPath)
+					if rerr != nil {
+						return rerr
+					}
+					dualNotes = append(dualNotes, fmt.Sprintf("gate %s: trunk=%s (restored owns), candidate=%s", mg.trunkGate.Name, res.Outcome, candOutcomes[mg.trunkGate.Name]))
+					return nil
+				})
+				if tErr != nil {
+					return tErr
+				}
+			}
 		}
 		return nil
 	})
@@ -477,6 +686,17 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 			return nil
 		}
 		return []lifecycle.Change{lifecycle.Input{Event: lifecycle.EventGateError, Run: j.effect.Run, Text: err.Error()}}
+	}
+	if len(dualNotes) > 0 && j.record.Candidate != nil {
+		if res, ok := j.apply(lifecycle.Built{
+			Run:           j.effect.Run,
+			Commit:        candCommit,
+			Base:          v.Commit,
+			ReviewKey:     j.record.Candidate.ReviewKey,
+			GateDualNotes: dualNotes,
+		}); ok {
+			j.record = res.Record
+		}
 	}
 
 	// Evaluate results:
@@ -550,6 +770,72 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 		}
 	}
 
+	gatesPassed := func(allGatesGreen bool) []lifecycle.Change {
+		// On green trunk, verify & cache proofs for applicable blocking cmd
+		// gates so unproven blocking gates prevent automatic landing under
+		// every merge policy (including merge = "auto"). On broken-main repair
+		// (allGatesGreen == false), trunk itself fails the broken gates so
+		// trunk-level proving is skipped until trunk is repaired.
+		if j.backend != nil && allGatesGreen {
+			prover := gate.Prover{
+				Trunk:  j.trunk,
+				Runner: runner,
+				Setup:  v.control.Setup,
+				Logs:   filepath.Join(j.dir, "gate-proofs"),
+			}
+			var toProve []gate.Gate
+			seenProve := map[string]bool{}
+			for _, g := range passedTrunkGates {
+				if g.Blocks == gate.Yes && g.Cmd != "" && !seenProve[g.Name] {
+					seenProve[g.Name] = true
+					toProve = append(toProve, g)
+				}
+			}
+			for _, mr := range milestoneResults {
+				if mr.Kind == gate.MilestoneGate && mr.Result.Outcome == gate.Passed && !seenProve[mr.Gate] {
+					if g, ok := gateByName[mr.Gate]; ok && g.Blocks == gate.Yes && g.Cmd != "" {
+						seenProve[g.Name] = true
+						toProve = append(toProve, g)
+					}
+				}
+			}
+			for _, g := range toProve {
+				if _, ok := j.lookupCommitGateProof(v.Commit, g.Name); ok {
+					continue
+				}
+				if g.Versions == "" {
+					key := g.ProofKey(gate.Facts{Entries: v.gateEntries, Setup: v.control.Setup, Env: os.LookupEnv})
+					if p, ok := j.loadCachedGateProof(key); ok {
+						j.saveCachedGateProof(v.Commit, g.Name, p)
+						continue
+					}
+				}
+				p, perr := prover.Prove(ctx, g, v.Commit)
+				if perr != nil {
+					if ctx.Err() != nil {
+						return nil
+					}
+					// Fail closed on proof errors (e.g. broken/empty versions or
+					// missing plants) so unproven gates hold tasks for approval.
+					p = gate.Proof{Faults: []string{perr.Error()}}
+				} else if !p.Proven() && slices.ContainsFunc(p.Faults, func(f string) bool { return strings.HasPrefix(f, "on the unmodified commit") }) {
+					// If g failed on unmodified trunk (e.g. this task is repairing
+					// the last broken gate on trunk), verify g's proof against
+					// candCommit so a legitimate repair task can still land.
+					if pc, cerr := prover.Prove(ctx, g, candCommit); cerr == nil && pc.Proven() {
+						p = pc
+					}
+				}
+				j.saveCachedGateProof(v.Commit, g.Name, p)
+			}
+		}
+		needed, _, rerr := j.reviewNeeded(ctx, j.trunk, v, j.record, t, bp, v.Commit, candCommit, allGatesGreen)
+		if rerr != nil {
+			return []lifecycle.Change{lifecycle.Input{Event: lifecycle.EventGateError, Run: j.effect.Run, Text: rerr.Error()}}
+		}
+		return []lifecycle.Change{lifecycle.Input{Event: lifecycle.EventGatesPassed, Run: j.effect.Run, ReviewNeeded: needed}}
+	}
+
 	if len(errorMsgs) > 0 {
 		return []lifecycle.Change{lifecycle.Input{
 			Event: lifecycle.EventGateError,
@@ -558,7 +844,7 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 		}}
 	}
 	if len(failMsgs) == 0 {
-		return []lifecycle.Change{lifecycle.Input{Event: lifecycle.EventGatesPassed, Run: j.effect.Run}}
+		return gatesPassed(true)
 	}
 
 	// Broken main check (spec "Broken main"):
@@ -586,7 +872,7 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 		}
 		if trunkStatus.allFailedOnTrunk && failedTaskAccept == 0 {
 			if trunkStatus.repairedAny {
-				return []lifecycle.Change{lifecycle.Input{Event: lifecycle.EventGatesPassed, Run: j.effect.Run}}
+				return gatesPassed(false)
 			}
 			var names []string
 			for _, g := range failedTrunkGates {
@@ -1006,7 +1292,11 @@ func (r *Repo) GateProve(ctx context.Context, name string) (gate.Proof, error) {
 		Setup:  v.control.Setup,
 		Logs:   filepath.Join(r.dir, "gate-proofs"),
 	}
-	return prover.Prove(ctx, v.gates[idx], v.Commit)
+	proof, err := prover.Prove(ctx, v.gates[idx], v.Commit)
+	if err == nil {
+		r.saveCachedGateProof(v.Commit, v.gates[idx].Name, proof)
+	}
+	return proof, err
 }
 
 // GateApprove promotes a proposed gate to blocks = "yes" on trunk. Refused
@@ -1058,8 +1348,16 @@ func (r *Repo) PreToolUse(ctx context.Context, getenv func(string) string, comma
 		sid := ""
 		if len(payload) > 0 {
 			if h, herr := r.harness(a.Harness); herr == nil {
-				if in, derr := h.DecodeHook(session.HookStart, payload); derr == nil && in.SessionID != "" {
+				if in, derr := h.DecodeHook(session.HookPreToolUse, payload); derr == nil && in.SessionID != "" {
 					sid = in.SessionID
+				}
+			}
+			if sid == "" {
+				var raw struct {
+					SessionID string `json:"session_id"`
+				}
+				if json.Unmarshal(payload, &raw) == nil && raw.SessionID != "" {
+					sid = raw.SessionID
 				}
 			}
 		}
@@ -1088,8 +1386,53 @@ func (r *Repo) PreToolUse(ctx context.Context, getenv func(string) string, comma
 	return "", nil
 }
 
+// shellTokens splits a shell command string on whitespace and shell control
+// operators (;, &, |, (, ), newlines) while stripping matching outer quotes,
+// preventing trivial shell-syntax bypasses like `;spindle task approve a`,
+// `(spindle task approve a)`, or `spindle "task" "approve" a`.
+func shellTokens(cmd string) []string {
+	var tokens []string
+	var cur strings.Builder
+	var quote byte
+	flush := func() {
+		if cur.Len() > 0 {
+			tokens = append(tokens, cur.String())
+			cur.Reset()
+		}
+	}
+	for i := 0; i < len(cmd); i++ {
+		ch := cmd[i]
+		if quote != 0 {
+			if ch == quote {
+				quote = 0
+			} else if ch == '\\' && quote == '"' && i+1 < len(cmd) {
+				i++
+				cur.WriteByte(cmd[i])
+			} else {
+				cur.WriteByte(ch)
+			}
+			continue
+		}
+		switch ch {
+		case '"', '\'':
+			quote = ch
+		case ' ', '\t', '\r', '\n', ';', '&', '|', '(', ')':
+			flush()
+		case '\\':
+			if i+1 < len(cmd) {
+				i++
+				cur.WriteByte(cmd[i])
+			}
+		default:
+			cur.WriteByte(ch)
+		}
+	}
+	flush()
+	return tokens
+}
+
 func privilegedSpindleCommand(cmd string) string {
-	fields := strings.Fields(cmd)
+	fields := shellTokens(cmd)
 	for i := 0; i+2 < len(fields); i++ {
 		if filepath.Base(fields[i]) != "spindle" {
 			continue

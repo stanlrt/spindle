@@ -16,6 +16,7 @@ type Facts struct {
 	Limits    Limits
 	Harnesses Harnesses
 	Slots     Slots
+	LanesUsed int
 }
 
 // Change is one thing that happened to a task: an Input for the chart, a
@@ -124,16 +125,33 @@ type Input struct {
 	// Fresh and Now belong to reply.
 	Fresh bool `json:"fresh,omitempty"`
 	Now   bool `json:"now,omitempty"`
-	// Round belongs to gates_failed: the verdicts of the rules judged in this round.
+	// Round belongs to gates_failed and findings: the verdicts of the rules
+	// judged in this round.
 	Round rounds.Round `json:"round,omitempty"`
 	// ChangedRules belongs to main_moved and spec_changed when checking whether a
 	// swing block is resolved.
 	ChangedRules []rounds.Rule `json:"changed_rules,omitempty"`
+	// ReviewNeeded belongs to gates_passed: true when the candidate requires an
+	// end review and has no current passing review.
+	ReviewNeeded bool `json:"review_needed,omitempty"`
+	// Review belongs to review_passed and findings: the recorded review state.
+	Review *ReviewState `json:"review,omitempty"`
+	// NoResolveConflicts belongs to conflict: true when the profile has
+	// resolve_conflicts = false.
+	NoResolveConflicts bool `json:"no_resolve_conflicts,omitempty"`
+	// ReviewKey belongs to approve: the review key the approval binds to.
+	ReviewKey string `json:"review_key,omitempty"`
+	// Allowed and ProofCurrent belong to completion in merge_ready.
+	Allowed      bool `json:"allowed,omitempty"`
+	ProofCurrent bool `json:"proof_current,omitempty"`
 }
 
 func (in Input) apply(s *step) error {
 	if in.Event == EventReply {
 		return errors.New("lifecycle: a reply goes through the change Reply, which checks the command")
+	}
+	if in.Event == EventApprove {
+		return errors.New("lifecycle: an approval goes through the change Approve, which checks the command")
 	}
 	s.in = in
 	return s.fire()
@@ -143,6 +161,9 @@ func (in Input) apply(s *step) error {
 func (s *step) fire() error {
 	ev, state := s.in.Event, s.r.State
 	if !hasRow(state, ev) {
+		if ev == EventComplete {
+			return dropped("no completion row in state " + string(state))
+		}
 		if why, ok := ignored[state][ev]; ok {
 			return dropped(why)
 		}
@@ -159,6 +180,9 @@ func (s *step) fire() error {
 		return err
 	}
 	if len(rows) == 0 {
+		if ev == EventComplete {
+			return dropped("the task is not allowed or does not hold a landing lane yet")
+		}
 		return dropped(ignored[state][ev])
 	}
 	next, _, err := machine.Step(cfg, string(ev), s)
@@ -176,11 +200,21 @@ func (s *step) fire() error {
 var reports = map[Event]func(*step) error{
 	EventLaunch: func(s *step) error {
 		r := s.r
+		switch r.State {
+		case Starting:
+			switch {
+			case r.Launched:
+				return drop("attempt %d is launched", r.Attempt)
+			case r.effect(Launch) >= 0:
+				return drop("a launch is already asked for")
+			}
+		case Reviewing:
+			if r.effect(Review) >= 0 {
+				return drop("a review is already asked for")
+			}
+		case Planned, Building, Checking, MergeReady, Merging, Blocked, Done, Cancelled:
+		}
 		switch {
-		case r.Launched:
-			return drop("attempt %d is launched", r.Attempt)
-		case r.effect(Launch) >= 0:
-			return drop("a launch is already asked for")
 		case !s.f.Harnesses.mayStart(s.in.Harness, r.Task, s.f) || r.Refusal.waits(s.f.Now, s.f.Limits.Retry):
 			return drop("%s takes no launch now", s.in.Harness)
 		case !r.Slot && s.f.Slots.Used >= s.in.MaxTasks:
@@ -233,7 +267,7 @@ var reports = map[Event]func(*step) error{
 		if s.in.NoAnswer && s.in.Run == 0 {
 			return drop("only a run can miss an answer")
 		}
-		return ofCandidate(s, Publish, Withdraw)
+		return ofCandidate(s, Publish, Withdraw, Land, CheckGates)
 	},
 	EventGatesPassed: ofRun(CheckGates),
 	EventGatesFailed: func(s *step) error {
@@ -249,6 +283,9 @@ var reports = map[Event]func(*step) error{
 	EventMainBroken: ofRun(CheckGates),
 	EventMainMoved: func(s *step) error {
 		if s.in.Run != 0 {
+			if s.r.State == Merging {
+				return ofRun(Land)(s)
+			}
 			return ofRun(CheckGates)(s)
 		}
 		return nil
@@ -259,6 +296,17 @@ var reports = map[Event]func(*step) error{
 		}
 		return nil
 	},
+	EventReviewPassed: ofRun(Review),
+	EventFindings: func(s *step) error {
+		if err := ofRun(Review)(s); err != nil {
+			return err
+		}
+		if !slices.ContainsFunc(s.in.Round, func(r rounds.Result) bool { return r.Verdict == rounds.Failed }) {
+			return drop("findings requires at least one failed rule in Round")
+		}
+		return nil
+	},
+	EventReviewerLost: ofRun(Review),
 }
 
 // ofRun takes only the report of the present run of k.
@@ -355,6 +403,49 @@ func (c Reply) apply(s *step) error {
 		return err
 	}
 	s.in = Input{Event: EventReply, Text: c.Text, Fresh: c.Fresh, Now: c.Now}
+	return s.fire()
+}
+
+// Approve is the command `task approve`.
+type Approve struct {
+	ReviewKey string `json:"review_key,omitempty"`
+	By        string `json:"by,omitempty"`
+}
+
+func (c Approve) apply(s *step) error {
+	if err := Check(*s.r, Request{Command: CommandApprove}, Situation{}); err != nil {
+		return err
+	}
+	if blank(c.ReviewKey) {
+		return &Refusal{
+			Task:  s.r.Task,
+			State: s.r.State,
+			Why:   "the candidate has no review key yet",
+			Valid: ValidCommands(*s.r, User, Situation{}),
+		}
+	}
+	if s.r.Candidate != nil && s.r.Candidate.ReviewKey != "" && c.ReviewKey != s.r.Candidate.ReviewKey {
+		return &Refusal{
+			Task:  s.r.Task,
+			State: s.r.State,
+			Why:   "the candidate changed before approval was recorded; inspect and approve again",
+			Valid: ValidCommands(*s.r, User, Situation{}),
+		}
+	}
+	s.in = Input{Event: EventApprove, ReviewKey: c.ReviewKey, Text: c.By}
+	return s.fire()
+}
+
+// Complete steps the completion transitions of the chart without an external
+// event (e.g., merge_ready -> merging or checking when a lane and permission
+// are present).
+type Complete struct {
+	Allowed      bool `json:"allowed,omitempty"`
+	ProofCurrent bool `json:"proof_current,omitempty"`
+}
+
+func (c Complete) apply(s *step) error {
+	s.in = Input{Event: EventComplete, Allowed: c.Allowed, ProofCurrent: c.ProofCurrent}
 	return s.fire()
 }
 

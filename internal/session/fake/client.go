@@ -130,7 +130,7 @@ type payload struct {
 }
 
 func (h harness) DecodeHook(event string, data []byte) (session.HookInput, error) {
-	if event != session.HookStart && event != session.HookStop {
+	if event != session.HookStart && event != session.HookStop && event != session.HookPreToolUse {
 		return session.HookInput{}, fmt.Errorf("fake: unknown hook event %q", event)
 	}
 	var p payload

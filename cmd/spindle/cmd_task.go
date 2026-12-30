@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/stanlrt/spindle/internal/cli"
@@ -30,7 +31,17 @@ var taskOptions = dispatch.Options{
 	},
 	Publisher: func(ctx context.Context, t *trunk.Trunk) (land.Publisher, error) {
 		server, err := land.NewGitHub(ctx, t)
-		return land.PullRequests{Trunk: t, Server: server}, err
+		if errors.As(err, new(*trunk.SetupError)) {
+			// Non-GitHub / local scratch remote: let Backend (land.Direct) handle landing.
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		return land.PullRequests{Trunk: t, Server: server}, nil
+	},
+	Backend: func(_ context.Context, t *trunk.Trunk) (land.Backend, error) {
+		return land.Direct{Trunk: t}, nil
 	},
 	Limits: dispatch.DefaultLimits(),
 	Now:    time.Now,

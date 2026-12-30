@@ -22,6 +22,12 @@ func Describe(t task.Task, builderCommit string, r task.Report) string {
 		fmt.Fprintf(&b, "- %s\n  - %s\n  - Evidence of the builder: %s\n", strings.TrimSpace(a.Rule), judge(a), indent(proof[a.Rule]))
 	}
 	fmt.Fprintf(&b, "\n"+interfaceTitle+"%s\n\n"+notDoneTitle+"%s\n", strings.TrimSpace(r.Interface), strings.TrimSpace(r.NotDone))
+	if len(r.Answers) > 0 {
+		b.WriteString("\n## Finding answers\n\n")
+		for _, a := range r.Answers {
+			fmt.Fprintf(&b, "- %s (%s): %s — %s\n", strings.TrimSpace(a.Rule), strings.TrimSpace(a.Place), a.Resolution, indent(strings.TrimSpace(a.Reason)))
+		}
+	}
 	return b.String()
 }
 
