@@ -13,6 +13,7 @@ Pick the entry point:
 - Fully specified code change with a clear scope: run `spindle new --quick <type> <slug>`, write the one-task plan, then follow the `spindle` skill (the loop).
 - Fully specified larger work: follow the writing-plans skill.
 - Settled spec for the task graph (`spindle serve`): follow the writing-tasks skill.
+- Adding, proving or configuring repository gates and rules: follow the metrics skill.
 - Active run (check with `spindle status`): follow the `spindle` skill (the loop).
 
 Questions to the user go through `spindle ask` with the `question` template. Do not use a blocking question tool while work is ready.

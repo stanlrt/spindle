@@ -7,8 +7,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stanlrt/spindle/internal/gate"
 	"github.com/stanlrt/spindle/internal/task"
 	"github.com/stanlrt/spindle/internal/testutil"
+	"github.com/stanlrt/spindle/internal/trunk"
 )
 
 var (
@@ -113,6 +115,92 @@ func TestWritingTasksIsReachable(t *testing.T) {
 		}
 	}
 	for _, caller := range []string{"using-spindle", "brainstorming"} {
+		cb, err := os.ReadFile(filepath.Join(caller, "SKILL.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(cb), name) {
+			t.Errorf("%s/SKILL.md does not link %s", caller, name)
+		}
+	}
+}
+
+// TestMetricsExample keeps the gate.toml and compared.toml examples in the
+// metrics skill valid against the real gate parser and overlap validator.
+func TestMetricsExample(t *testing.T) {
+	b, err := os.ReadFile("metrics/SKILL.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks := regexp.MustCompile("(?ms)^```toml\n(.*?)^```$").FindAllSubmatch(b, -1)
+	if len(blocks) != 2 {
+		t.Fatalf("%d toml blocks, want 2 (gate.toml and compared.toml)", len(blocks))
+	}
+	const name = "core-imports"
+	if !strings.Contains(string(b), "Example, `"+name+"`:") {
+		t.Errorf("the example is not named %q", name)
+	}
+	folder := gate.Folder{
+		Name: name,
+		Files: []trunk.File{
+			{Path: gate.Dir + "/" + name + "/gate.toml", Data: blocks[0][1]},
+			{Path: gate.Dir + "/" + name + "/compared.toml", Data: blocks[1][1]},
+			{Path: gate.Dir + "/" + name + "/plants/bad-import.patch", Data: []byte("diff --git a/src/a b/src/a\n")},
+		},
+	}
+	existing := []gate.Gate{{
+		Name:   "public-exports",
+		Rule:   "Every exported symbol is listed in the manifest",
+		Inputs: []string{"src/**"},
+		Blocks: gate.Yes,
+	}}
+	g, overlaps, problems := gate.ValidateAdd(folder, existing)
+	for _, p := range problems {
+		t.Error(p)
+	}
+	if g.Name != name || g.Blocks != gate.Proposed || len(overlaps) != 1 {
+		t.Errorf("validated example = (%+v, %d overlaps), want %q proposed with 1 overlap", g, len(overlaps), name)
+	}
+	compared, cmpProblems := gate.Comparisons(folder, overlaps)
+	for _, p := range cmpProblems {
+		t.Error(p)
+	}
+	if len(compared) != 1 || compared[0].Verdict != gate.Compatible {
+		t.Errorf("compared = %+v, want 1 compatible verdict", compared)
+	}
+	text := string(b)
+	for _, want := range []string{
+		"spindle gate add",
+		"spindle gate run",
+		"spindle gate prove",
+		"spindle gate approve",
+		"spindle task approve gate/",
+		"spindle gate withdraw",
+		"compared.toml",
+		"plants/",
+		"docs/spindle/control.toml",
+		"[gates]",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("metrics/SKILL.md does not mention %q", want)
+		}
+	}
+}
+
+// TestMetricsIsReachable verifies that the metrics skill is invocable and
+// linked from using-spindle, writing-tasks, and brainstorming.
+func TestMetricsIsReachable(t *testing.T) {
+	const name = "metrics"
+	b, err := os.ReadFile(filepath.Join(name, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"disable-model-invocation:", "user-invocable: false"} {
+		if strings.Contains(string(b), key) {
+			t.Errorf("%s/SKILL.md still contains %q", name, key)
+		}
+	}
+	for _, caller := range []string{"using-spindle", "writing-tasks", "brainstorming"} {
 		cb, err := os.ReadFile(filepath.Join(caller, "SKILL.md"))
 		if err != nil {
 			t.Fatal(err)

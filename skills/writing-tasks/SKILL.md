@@ -9,7 +9,7 @@ Start from a settled spec. Another session, which has not seen this conversation
 
 ## Size
 
-One task is one whole feature for a frontier model. Never split by file, layer or step. Split only when each part can land and be used alone, by a user or by another task.
+One task is one coherent, bounded feature one session can hold and verify end to end. Never split by file, layer or step, and avoid packing unrelated features together. Split only when each part can land and be used alone, by a user or another task.
 
 Leave a stub when the spec still needs the user or the result of another task. A stub has a `task.toml` with a `title`, but no `spec.md`. It never starts.
 
@@ -56,10 +56,11 @@ question = "Which sentence explains each column?"
 
 Give each entry one judge:
 
-- `check`: a command, run from the repository root. `SPINDLE_CHECKS` is the task's `checks/` folder.
-- `question`: for a rule that no command can check. Ask for evidence, not yes or no. Never drop the rule or fake a check.
+- `check`: a command from repo root (`SPINDLE_CHECKS` is `checks/`).
+- `gate`: a trunk gate. Lasting rules become gates via the `metrics` skill.
+- `question`: for a rule no command can check. Ask for evidence, not yes or no. Never drop the rule or fake a check.
 
-This version refuses `human` entries and has no gates: use `check` or `question`.
+This version refuses `human` entries; use `check`, `gate` or `question`.
 
 Set `deliverable = true` on exactly one entry. It uses the real result as its user would, such as through the installed command.
 
@@ -68,10 +69,8 @@ Set `deliverable = true` on exactly one entry. It uses the real result as its us
 Write the checks now; the builder must not.
 
 1. Use only interfaces that the spec fixes: a command, a file, a page.
-2. Run each check on a clean checkout of trunk. It must fail because the work is missing, not because the check is broken.
-3. A check that passes there proves nothing. Sharpen or remove it.
-
-This version only prints checks and questions in the pull request. Tell the user that nothing runs or answers them.
+2. Run each check on a clean checkout of trunk; `spindle task add` refuses any check that already passes there.
+3. A check that passes on trunk proves nothing. Sharpen or remove it.
 
 ## Add
 

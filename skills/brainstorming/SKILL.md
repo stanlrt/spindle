@@ -17,7 +17,7 @@ Turn a request into a spec with no open questions.
 5. When more than one approach is plausible, ask about them in their own question through `spindle ask`: 2 or 3 approaches, the trade-offs of each, one recommendation.
 6. Propose one design through `spindle ask` that the human can approve in one reply.
 7. Before the spec is final, start one builder-check subagent. It reads the spec as its builder and lists what it would still need to ask. Answer each item in the spec, or ask it.
-8. Write the spec to the path from step 2. It has a `## Decisions` section that records each answer and each default taken. It has no open questions.
+8. Write the spec to the path from step 2. It has a `## Decisions` section that records each answer and each default taken. It has no open questions. Turn standing repository rules into gates with the `metrics` skill.
 9. A one-task change: run `spindle new --quick <type> <slug>`, write the one-task plan, copying the spec's `## Decisions` into the plan's task section (the implementer sees only that section), then follow the `spindle` skill. Larger work: follow the writing-plans skill, or the writing-tasks skill when dispatching through the task graph.
 
 Visual work (design spec §5.3, docs/specs/2026-12-13-spindle-design.md): when the repo has UI code, build the mock and the preview from its real components; otherwise build a standalone mock. Record the approved files in the spec.
