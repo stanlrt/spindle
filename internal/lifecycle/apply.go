@@ -112,6 +112,9 @@ type Input struct {
 	// NoPrompt belongs to needs_input: the harness names no question, as with
 	// an expired login.
 	NoPrompt bool `json:"no_prompt,omitempty"`
+	// Interrupted belongs to launch_failed: no harness failed, but serve ended
+	// during each try. Only Begin sets it.
+	Interrupted bool `json:"interrupted,omitempty"`
 	// NoAnswer belongs to publish_failed: a later try may succeed.
 	NoAnswer bool `json:"no_answer,omitempty"`
 	// Outcome belongs to closed_on_main.

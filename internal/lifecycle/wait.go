@@ -34,6 +34,9 @@ type Wait struct {
 func (r Record) Waiting(f Facts) Wait {
 	switch r.State {
 	case Planned:
+		if r.Refusal.Reason != "" {
+			return Wait{For: ForPerson, Text: r.Refusal.Reason, Ends: []Event{EventDispatch}}
+		}
 		return Wait{For: ForSlot, Text: "waits in the graph", Ends: []Event{EventDispatch}}
 	case Starting:
 		return r.waitInStarting(f)
@@ -42,7 +45,7 @@ func (r Record) Waiting(f Facts) Wait {
 			Ends: []Event{EventFinish, EventBlock, EventRejected, EventNeedsInput, EventIdle, EventSessionLost, EventLeaseExpired}}
 	case MergeReady:
 		if e, ok := r.candidateEffect(); ok {
-			return Wait{For: ForSpindle, Text: "the effect " + string(e.Kind) + " is under way", Until: e.NotBefore, Ends: []Event{EventPublishFail}}
+			return Wait{For: ForSpindle, Text: "the effect " + string(e.Kind) + " is under way" + e.lastTry(), Until: e.NotBefore, Ends: []Event{EventPublishFail}}
 		}
 		return Wait{For: ForPerson, Text: "merge " + r.candidateRef(), Ends: []Event{EventClosed, EventReply}}
 	case Blocked:
@@ -51,7 +54,7 @@ func (r Record) Waiting(f Facts) Wait {
 		e, cleaning := r.Effect(Cleanup)
 		switch {
 		case cleaning:
-			return Wait{For: ForSpindle, Text: "the cleanup is under way", Until: e.NotBefore}
+			return Wait{For: ForSpindle, Text: "the cleanup is under way" + e.lastTry(), Until: e.NotBefore}
 		case r.Kept != "":
 			return Wait{For: ForPerson, Text: "the cleanup left something behind: " + r.Kept}
 		case r.owesPerson():
@@ -80,6 +83,13 @@ func (r Record) waitInStarting(f Facts) Wait {
 		return Wait{For: ForSlot, Text: "waits for a slot", Ends: []Event{EventLaunch}}
 	}
 	return Wait{For: ForSpindle, Text: "the launch is next", Ends: []Event{EventLaunch}}
+}
+
+func (e Effect) lastTry() string {
+	if e.Reason == "" {
+		return ""
+	}
+	return "; the last try failed: " + e.Reason
 }
 
 func (r Record) candidateEffect() (Effect, bool) {

@@ -289,6 +289,8 @@ func eventWords(e lifecycle.Event) string {
 		return "the work conflicts with the main branch"
 	case lifecycle.EventPublishFail:
 		return "the pull request could not be opened or closed"
+	case lifecycle.EventFolderGone:
+		return "the task folder is gone from the main branch"
 	case lifecycle.EventClosed:
 		return "closed on the main branch"
 	}

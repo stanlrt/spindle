@@ -230,6 +230,25 @@ func TestLaunchRefused(t *testing.T) {
 	if res := must(t, newRecord("a"), facts(), LaunchRefused{Harness: "h", Reason: "old version"}); !reflect.DeepEqual(res.Record, newRecord("a")) {
 		t.Errorf("a planned task got a record: %+v", res.Record)
 	}
+	// A task-specific refusal (unknown profile / Prepare) is kept on Planned too.
+	res = must(t, newRecord("a"), facts(), LaunchRefused{Reason: "no profile big"})
+	if res.Record.Refusal.Reason != "no profile big" || res.Record.Waiting(facts()).For != ForPerson {
+		t.Errorf("planned refusal = %+v, wait = %+v", res.Record.Refusal, res.Record.Waiting(facts()))
+	}
+	// A launch run refused before Launched when an earlier session may live asks for Stop and keeps its slot.
+	retry := steps(t, building(), facts(), seen(EventIdle), Input{Event: EventLaunch, MaxTasks: 1, Harness: "h"}, Begin{Launch}).Record
+	res = must(t, retry, facts(), LaunchRefused{Run: retry.Runs, Reason: "no profile big"})
+	if !res.Record.Slot || res.Record.effect(Stop) < 0 || res.Record.effect(Launch) >= 0 {
+		t.Errorf("refused retry lost Stop or slot: slot=%v effects=%+v", res.Record.Slot, res.Record.Effects)
+	}
+	// Switching to a new harness whose preflight fails updates Record.Harness.
+	sw := steps(t, dispatched(), facts(), LaunchRefused{Harness: "new-h", Reason: "login needed"}).Record
+	if sw.Harness != "new-h" {
+		t.Errorf("harness = %q, want new-h", sw.Harness)
+	}
+	// Launched rejects stale Blobs when Record.Told has moved ahead.
+	stale := with(launching(), func(r *Record) { r.Told = newBlobs })
+	wantDropped(t, stale, facts(), Launched{Run: stale.Runs, Nonce: "n2", Head: "c1", Lease: time.Hour, Blobs: oldBlobs}, "changed")
 }
 
 // Results count only while the record names the run, and what was seen of a
@@ -273,6 +292,48 @@ func TestLaunchRunsAgain(t *testing.T) {
 	r = steps(t, r, f, Started{r.Runs, Session{"h", "s1"}}).Record
 	if !r.ProofBy.Equal(f.Now.Add(3 * time.Minute)) {
 		t.Errorf("the proof is due %s", r.ProofBy)
+	}
+}
+
+// serve is killed during every start. Each one may have cost a session, so the
+// repetition has a limit. No harness is to blame for it.
+func TestCrashingStartsHaveALimit(t *testing.T) {
+	f := facts()
+	starts := func(r Record) (Result, int) {
+		t.Helper()
+		for n := 1; ; n++ {
+			r = steps(t, r, f, Launched{Run: r.Runs, Nonce: string(rune('a' + n)), Lease: time.Hour}).Record
+			if res := must(t, r, f, Begin{Launch}); res.Row != "" || n > 9 {
+				return res, n
+			}
+			r = steps(t, r, f, Begin{Launch}).Record
+		}
+	}
+	res, n := starts(launching())
+	r := res.Record
+	wantState(t, r, Blocked)
+	if n != 1+f.Limits.Interruptions || res.Row != "starting/launch_failed/else" {
+		t.Errorf("blocked by %s after %d starts", res.Row, n)
+	}
+	if want := "spindle serve ended again and again while it started a session"; r.Reason != want {
+		t.Errorf("reason %q", r.Reason)
+	}
+	if len(res.Harnesses["h"].Failures) > 0 {
+		t.Errorf("the harness is blamed: %+v", res.Harnesses)
+	}
+	if e, ok := r.Effect(Stop); !ok || len(r.Effects) != 1 {
+		t.Errorf("a session that nobody saw may live, but the effects are %+v (%v)", r.Effects, e)
+	}
+
+	// A reply and a hook proof each begin a new count.
+	r = steps(t, r, f, Reply{}, Input{Event: EventLaunch, MaxTasks: 1, Harness: "h"}, Begin{Launch}).Record
+	r = steps(t, r, f, Launched{Run: r.Runs, Nonce: "x", Lease: time.Hour}, Begin{Launch}).Record
+	if r.Counts.Interrupted != 1 {
+		t.Errorf("counts after a reply and one crash: %+v", r.Counts)
+	}
+	r = steps(t, r, f, Launched{Run: r.Runs, Nonce: "y", Lease: time.Hour}, Started{r.Runs, Session{"h", "s9"}}, Proof{"y", "s9"}).Record
+	if r.Counts != (Counts{}) {
+		t.Errorf("counts after a proof: %+v", r.Counts)
 	}
 }
 
@@ -517,7 +578,7 @@ func TestClaims(t *testing.T) {
 	})
 	t.Run("resets the counts and drops only nudges", func(t *testing.T) {
 		r := building()
-		r.Counts = Counts{1, 2, 1, 1, 1}
+		r.Counts = Counts{1, 2, 1, 1, 1, 1}
 		r.Notes = []Message{{Kind: Nudge}, {Kind: MergeTrunk}, {Kind: ClaimRefused}}
 		r = steps(t, r, f, block()).Record
 		if r.Counts != (Counts{}) || texts(r.Notes) != "merge trunk:" {
@@ -864,7 +925,7 @@ func TestCleanupWithoutTheServer(t *testing.T) {
 	r := steps(t, published(), f, closing(task.Cancelled), Begin{Cleanup}).Record
 	r = steps(t, r, f, TryAgain{Cleanup, r.Runs, "no answer"}).Record
 	next := t0.Add(time.Minute)
-	if w := r.Waiting(f); w.For != ForSpindle || !w.Until.Equal(next) {
+	if w := r.Waiting(f); w.For != ForSpindle || !w.Until.Equal(next) || !strings.HasSuffix(w.Text, "the last try failed: no answer") {
 		t.Errorf("waits for %+v", w)
 	}
 	if len(r.Due(t0)) != 0 {

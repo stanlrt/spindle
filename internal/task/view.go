@@ -37,6 +37,9 @@ type Running struct {
 	// WaitsForPerson is set while only a person can move the task on. It then
 	// covers only its changed files.
 	WaitsForPerson bool
+	// Unknown is set when nobody can tell what its branch has changed. It then
+	// covers everything.
+	Unknown bool
 }
 
 // Entry is one open task with its view.
@@ -194,6 +197,8 @@ func (g *Graph) touches(id string, shared []string) footprint {
 func (g *Graph) runningFootprint(r Running, shared []string) footprint {
 	i, open := g.index[r.ID]
 	switch {
+	case r.Unknown:
+		return newFootprint([]string{"**"}, r.Changed, shared)
 	case r.WaitsForPerson || !open:
 		return newFootprint(nil, r.Changed, shared)
 	case !g.nodes[i].touchesReadable():

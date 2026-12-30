@@ -32,14 +32,16 @@ type State struct {
 	Control []byte
 }
 
-// Blobs are the object ids of the files of a task. "" stands for a missing
-// file.
-type Blobs struct{ Task, Spec string }
+// Blobs are the object ids of the files of a task and of its folder checks/. ""
+// stands for what is missing.
+type Blobs struct{ Task, Spec, Checks string }
 
 // Read reads the tasks, the closing files and control.toml from a commit or
 // tree, with two git processes.
 func (t *Trunk) Read(ctx context.Context, commit string) (State, error) {
-	files, err := t.list(ctx, commit, tasksDir, closedDir, ControlFile)
+	// With -t, the list has the folders too. It names the one with the checks as
+	// a single object.
+	files, err := t.lsTree(ctx, commit, []string{"-t"}, tasksDir, closedDir, ControlFile)
 	if err != nil {
 		return State{}, err
 	}
@@ -48,8 +50,16 @@ func (t *Trunk) Read(ctx context.Context, commit string) (State, error) {
 	var use []func(data []byte) // one for each wanted object
 	want := func(f treeFile, u func([]byte)) { wanted, use = append(wanted, f.oid), append(use, u) }
 	for _, f := range files {
-		if f.submodule {
-			continue // it has no content here
+		if f.kind == "commit" {
+			continue // a submodule has no content here
+		}
+		if f.kind == "tree" {
+			if id, name, _ := taskFile(f.path); name == "checks" {
+				blobs := s.Blobs[id]
+				blobs.Checks = f.oid
+				s.Blobs[id] = blobs
+			}
+			continue
 		}
 		if id, name, ok := taskFile(f.path); ok {
 			// All files of a folder follow each other.
@@ -150,16 +160,22 @@ func (t *Trunk) Files(ctx context.Context, commit, folder string) ([]File, error
 	return out, nil
 }
 
-// treeFile is one file or submodule in a tree.
+// treeFile is one entry of a tree.
 type treeFile struct {
 	mode, oid, path string
-	submodule       bool
+	// kind is that of the object: blob, commit for a submodule, or tree.
+	kind string
 }
 
 // list returns the files and submodules under the given files and folders of a
 // commit or tree.
 func (t *Trunk) list(ctx context.Context, tree string, paths ...string) ([]treeFile, error) {
-	out, err := t.repo.Run(ctx, nil, append([]string{"ls-tree", "-r", "-z", "--full-tree", tree, "--"}, paths...)...)
+	return t.lsTree(ctx, tree, nil, paths...)
+}
+
+func (t *Trunk) lsTree(ctx context.Context, tree string, options []string, paths ...string) ([]treeFile, error) {
+	args := append([]string{"ls-tree", "-r", "-z", "--full-tree"}, options...)
+	out, err := t.repo.Run(ctx, nil, append(append(args, tree, "--"), paths...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -170,7 +186,7 @@ func (t *Trunk) list(ctx context.Context, tree string, paths ...string) ([]treeF
 		if len(col) != 3 {
 			return nil, fmt.Errorf("trunk: unexpected ls-tree row %q", row)
 		}
-		files = append(files, treeFile{mode: col[0], oid: col[2], path: name, submodule: col[1] == "commit"})
+		files = append(files, treeFile{mode: col[0], oid: col[2], path: name, kind: col[1]})
 	}
 	return files, nil
 }

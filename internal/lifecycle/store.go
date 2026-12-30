@@ -95,12 +95,26 @@ func (s *Store) Apply(id string, c Change) (Result, error) {
 	var setAside string
 	var noLine *LogError
 	if unreadable := (*UnreadableError)(nil); errors.As(err, &unreadable) {
-		if reply, ok := c.(Reply); !ok || !reply.Fresh {
+		switch change := c.(type) {
+		case Reply:
+			if !change.Fresh {
+				return Result{}, err
+			}
+			// Without its line in the log, starting over counts all the same.
+			if r, setAside, err = s.startOver(id); errors.As(err, &noLine) {
+				err = nil
+			}
+		case Input:
+			if change.Event != EventClosed {
+				return Result{}, err
+			}
+			// Trunk closed the task; set the unreadable record aside and clean up.
+			if setAside, err = s.setAside(id); err == nil {
+				r = newRecord(id)
+				r.Branch, r.Worktree = change.Branch, change.Worktree
+			}
+		default:
 			return Result{}, err
-		}
-		// Without its line in the log, starting over counts all the same.
-		if r, setAside, err = s.startOver(id); errors.As(err, &noLine) {
-			err = nil
 		}
 	}
 	if err != nil {
@@ -228,7 +242,7 @@ func (s *Store) Records() ([]Record, error) {
 			errs = append(errs, err)
 			continue
 		}
-		if r.State == Planned && len(r.Corrections) == 0 {
+		if r.State == Planned && len(r.Corrections) == 0 && r.Refusal.Reason == "" {
 			continue // removed since the folder was listed
 		}
 		out = append(out, r)

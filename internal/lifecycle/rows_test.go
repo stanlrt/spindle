@@ -105,8 +105,8 @@ func rowCases() map[string]rowCase {
 	const lost, forTheSecond = "the session ended without a claim, for the second time", ", for the second time"
 
 	cases := map[string]rowCase{
-		"planned/dispatch/ready": {newRecord("a"), dispatch, Starting, nil, func(r *Record) {
-			r.Slot, r.Harness, r.Told = true, "h", oldBlobs
+		"planned/dispatch/ready": {with(newRecord("a"), func(r *Record) { r.Refusal = Refused{"no profile", t0} }), dispatch, Starting, nil, func(r *Record) {
+			r.Slot, r.Harness, r.Told, r.Refusal = true, "h", oldBlobs, Refused{}
 		}},
 		"planned/branch_found": {newRecord("a"), found, Blocked, asks(Withdraw), edits(
 			blocked(EventBranchFound, "found the branch spindle/a and the worktree /w/a, but no record of the work there; a reply starts a new session in it"),
@@ -119,8 +119,8 @@ func rowCases() map[string]rowCase {
 		"starting/session_seen/seen": {with(launched(), proven), seen(EventSessionSeen), Building, nil, nothing},
 		"starting/worktree_busy": {launching(), Input{Event: EventWorktreeBusy, Run: 1, Text: "session s0"}, Blocked, nil,
 			blocked(EventWorktreeBusy, "a session in the worktree did not end: session s0")},
-		"starting/setup_failed": {launching(), Input{Event: EventSetupFailed, Run: 1, Text: "exit 1"}, Blocked, nil,
-			blocked(EventSetupFailed, "the setup command failed: exit 1")},
+		"starting/setup_failed": {with(launching(), func(r *Record) { r.Attempt = 1 }), Input{Event: EventSetupFailed, Run: 1, Text: "exit 1"}, Blocked, asks(Stop),
+			edits(blocked(EventSetupFailed, "the setup command failed: exit 1"), effects(Effect{Kind: Stop}))},
 		"starting/launch_failed/first": {launched(), seen(EventLaunchFailed), Starting, asks(Stop),
 			edits(stopped, func(r *Record) { r.Counts.Launches = 1 })},
 		"starting/launch_failed/else": {with(launched(), counted), seen(EventLaunchFailed), Blocked, asks(Stop),
@@ -168,7 +168,20 @@ func rowCases() map[string]rowCase {
 			edits(effects(Effect{Kind: Publish, NotBefore: t0.Add(2 * time.Minute)}), func(r *Record) { r.Counts.Publishes = 2 })},
 		"merge_ready/publish_failed/else": {withdrawing, Input{Event: EventPublishFail, Run: 2, Text: "forbidden"}, Blocked, nil,
 			edits(blocked(EventPublishFail, "the candidate could not be published or taken back: forbidden; close pr/1 by hand"),
-				effects(Effect{Kind: Withdraw, Ref: "pr/1", NotBefore: t0.Add(time.Minute)}))},
+				effects(Effect{Kind: Withdraw, Ref: "pr/1", NotBefore: t0.Add(time.Minute), Reason: "forbidden"}))},
+	}
+	for s, r := range map[State]Record{
+		Starting:   with(launching(), func(r *Record) { r.Attempt = 1 }),
+		Building:   building(),
+		MergeReady: published(),
+	} {
+		want := edits(blocked(EventFolderGone, "the task folder is gone from trunk without a closing line: restore or cancel"), effects(Effect{Kind: Stop}))
+		wantAsks := asks(Stop)
+		if s == MergeReady {
+			want = edits(blocked(EventFolderGone, "the task folder is gone from trunk without a closing line: restore or cancel"), effects(Effect{Kind: Stop}, Effect{Kind: Withdraw, Ref: "pr/1"}), func(r *Record) { r.Candidate = nil })
+			wantAsks = asks(Stop, Withdraw)
+		}
+		cases[string(s)+"/folder_gone"] = rowCase{r, Input{Event: EventFolderGone, Text: "restore or cancel"}, Blocked, wantAsks, want}
 	}
 	// The rows for claims and for the end of the task are the same in several
 	// states.

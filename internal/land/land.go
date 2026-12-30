@@ -132,15 +132,47 @@ func (p PullRequests) update(ctx context.Context, branch string, c Candidate) (s
 	return "", nil
 }
 
-// Lookup asks the remote once for the candidate branches, and the server once
-// for each of them. How many other pull requests there are does not matter. The
-// commits are those of the remote, because the server may still list older ones.
+// batchServer is an optional interface that a Server may implement to fetch
+// open pull requests for several branches in fewer calls.
+type batchServer interface {
+	ListMany(ctx context.Context, branches []string) (map[string][]PullRequest, error)
+}
+
+// Lookup asks the remote once for the candidate branches, and the server for
+// only those branches (batched when supported). How many other pull requests
+// there are does not matter. The commits are those of the remote, because the
+// server may still list older ones.
 func (p PullRequests) Lookup(ctx context.Context) (map[string]Published, error) {
 	candidates, err := p.Trunk.Candidates(ctx)
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]Published{}
+	if len(candidates) == 0 {
+		return out, nil
+	}
+	if len(candidates) > 1 {
+		if batch, ok := p.Server.(batchServer); ok {
+			branches := make([]string, 0, len(candidates))
+			byBranch := make(map[string]string, len(candidates))
+			for id := range candidates {
+				br := trunk.CandidateBranch(id)
+				branches = append(branches, br)
+				byBranch[br] = id
+			}
+			listed, err := batch.ListMany(ctx, branches)
+			if err != nil {
+				return nil, err
+			}
+			for br, open := range listed {
+				if len(open) > 0 {
+					id := byBranch[br]
+					out[id] = Published{Commit: candidates[id], Ref: open[0].URL}
+				}
+			}
+			return out, nil
+		}
+	}
 	for id, commit := range candidates {
 		open, err := p.Server.List(ctx, trunk.CandidateBranch(id))
 		if err != nil {

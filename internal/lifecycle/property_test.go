@@ -94,7 +94,9 @@ type simTask struct {
 	told   map[string][]string
 	owed   []string
 	starts int
-	busy   bool // a launch of this task is under way
+	// repeats counts the starts in a row that a crash of serve repeated.
+	repeats int
+	busy    bool // a launch of this task is under way
 	// run is the last launch run that the present process of serve has begun.
 	run int
 	// habit is what the agents of this task do most of the time, if anything.
@@ -208,7 +210,7 @@ func (w *world) apply(t *simTask, c Change) Result {
 	if res.Row != "" {
 		w.fired[res.Row] = true
 		if in, ok := c.(Input); ok && slices.Contains([]Event{EventSpecChanged, EventFinish, EventBlock}, in.Event) {
-			t.starts = 0
+			t.starts, t.repeats = 0, 0
 		}
 	}
 	if res.Remove {
@@ -359,7 +361,7 @@ func (w *world) reply(t *simTask, reply Reply) {
 	if reply.Text != "" {
 		t.owed = append(t.owed, reply.Text)
 	}
-	t.starts = 0
+	t.starts, t.repeats = 0, 0
 	w.apply(t, reply)
 }
 
@@ -404,6 +406,8 @@ func (w *world) trunk(t *simTask) {
 	case n == 6 && r.State.Final():
 		t.closed, t.starts, t.told = "", 0, map[string][]string{}
 		w.apply(t, Reopened{})
+	case n == 7 && r.Running() && r.State != Blocked && t.closed == "":
+		w.apply(t, Input{Event: EventFolderGone, Text: "put it back or cancel"})
 	}
 }
 
@@ -505,6 +509,7 @@ func (w *world) readProofs(t *simTask) {
 		if t.r.ProofCounts(p, w.now) {
 			t.owed = slices.DeleteFunc(t.owed, func(text string) bool { return slices.Contains(t.told[p.Nonce], text) })
 			w.apply(t, p)
+			t.repeats = 0
 		}
 	}
 }
@@ -565,7 +570,7 @@ func (w *world) start(t *simTask) {
 func (w *world) effect(t *simTask, e Effect) {
 	begin := func() (int, bool) {
 		res := w.apply(t, Begin{e.Kind})
-		return t.r.Runs, res.Dropped == "" && !w.trouble(8) // serve may die here
+		return t.r.Runs, res.Dropped == "" && res.Row == "" && !w.trouble(8) // serve may die here
 	}
 	switch e.Kind {
 	case Launch:
@@ -644,6 +649,9 @@ func (w *world) launch(t *simTask, e Effect, begin func() (int, bool)) {
 		}
 		if t.session != nil && t.session.nonce == t.r.Nonce {
 			t.starts-- // the crash repeats this start, not a failure
+			if t.repeats++; t.repeats > DefaultLimits().Interruptions+1 {
+				w.fail("%s: %d crashes in a row repeated the start", t.id, t.repeats)
+			}
 		}
 	}
 	run, ok := begin()

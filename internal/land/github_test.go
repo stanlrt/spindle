@@ -52,6 +52,27 @@ func TestGitHubList(t *testing.T) {
 	}
 }
 
+func TestGitHubListMany(t *testing.T) {
+	const resp = `{"data":{"repository":{` +
+		`"p0":{"nodes":[{"headRefOid":"c1","isCrossRepository":false,"url":"https://github.com/o/r/pull/1","title":"T1","body":"B1"},{"headRefOid":"cf","isCrossRepository":true,"url":"https://github.com/o/r/pull/9"}]},` +
+		`"p1":{"nodes":[{"headRefOid":"c2","isCrossRepository":false,"url":"https://github.com/o/r/pull/2","title":"T2","body":"B2"}]}` +
+		`}}}`
+	g, args, _ := fakeGH(t, "echo '"+resp+"'")
+	got, err := g.ListMany(context.Background(), []string{"spindle-ready/b", "spindle-ready/a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got["spindle-ready/a"]) != 1 || got["spindle-ready/a"][0].URL != "https://github.com/o/r/pull/1" {
+		t.Errorf("a = %+v", got["spindle-ready/a"])
+	}
+	if len(got["spindle-ready/b"]) != 1 || got["spindle-ready/b"][0].URL != "https://github.com/o/r/pull/2" {
+		t.Errorf("b = %+v", got["spindle-ready/b"])
+	}
+	if !strings.Contains(args(), "api\ngraphql\n") || !strings.Contains(args(), "b0=spindle-ready/a\n") || !strings.Contains(args(), "b1=spindle-ready/b\n") {
+		t.Errorf("args = %q", args())
+	}
+}
+
 func TestGitHubOpenEditAndClose(t *testing.T) {
 	ctx := context.Background()
 	g, args, input := fakeGH(t, "echo; echo https://github.com/o/r/pull/3")

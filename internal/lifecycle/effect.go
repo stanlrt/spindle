@@ -29,6 +29,8 @@ type Effect struct {
 	NotBefore time.Time `json:"not_before,omitzero"`
 	// Ref is the published candidate that Withdraw and Cleanup take back.
 	Ref string `json:"ref,omitempty"`
+	// Reason is why the last try failed.
+	Reason string `json:"reason,omitempty"`
 }
 
 // ofWorktree reports whether the effect is one of the worktree and its
@@ -113,11 +115,12 @@ func (s *step) withdraw() {
 
 // failed ends the run that reported a failure. The effect stays and runs again
 // after wait.
-func (s *step) failed(run int, wait time.Duration) {
+func (s *step) failed(run int, reason string, wait time.Duration) {
 	for i, e := range s.r.Effects {
 		if e.Run == run && run != 0 {
 			s.r.Effects[i].Run = 0
 			s.r.Effects[i].NotBefore = s.f.Now.Add(wait)
+			s.r.Effects[i].Reason = reason
 		}
 	}
 }

@@ -64,6 +64,40 @@ func (s State) Close(id string, outcome task.Outcome, date time.Time) (Change, e
 	return Change{Remove: []string{folder.Dir}, Put: []File{{Path: file.Path(), Data: []byte(text)}}}, nil
 }
 
+// CloseMissing writes a cancelled closing line without blobs for a task whose
+// folder is already gone from trunk without a closing line.
+func (s State) CloseMissing(id string, date time.Time) (Change, error) {
+	for i := range s.Folders {
+		if s.Folders[i].ID() == id {
+			return s.Close(id, task.Cancelled, date)
+		}
+	}
+	for _, c := range s.Closed {
+		if c.ID == id {
+			return Change{}, fmt.Errorf("task %q already has %s; an id is never reused, so rename its folder", id, c.Path())
+		}
+	}
+	line := task.Closing{
+		Date: date, ID: id, Outcome: task.Cancelled,
+		TaskBlob: task.NoBlob, SpecBlob: task.NoBlob, Title: id,
+	}
+	text, err := line.Line()
+	if err != nil {
+		return Change{}, err
+	}
+	file := task.ClosedFile{ID: id}
+	return Change{Put: []File{{Path: file.Path(), Data: []byte(text)}}}, nil
+}
+
+// ClosingMessage returns the message of the commit that closed the task on the
+// given version of trunk, or "" when nothing closed it. It finds the candidate
+// also behind the commit with which a person merged it, and ignores a later
+// commit that packs and deletes the single-task closing file.
+func (t *Trunk) ClosingMessage(ctx context.Context, trunk, id string) (string, error) {
+	file := task.ClosedFile{ID: id}
+	return t.repo.Git(ctx, "log", "-1", "--diff-filter=AM", "--no-show-signature", "--format=%B", trunk, "--", file.Path())
+}
+
 // Claim is the finished work of a builder.
 type Claim struct {
 	ID     string

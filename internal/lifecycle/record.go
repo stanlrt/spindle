@@ -155,6 +155,8 @@ type Candidate struct {
 	Attempt int    `json:"attempt"`
 	// Ref is what a person opens to see it. Empty: not known to be published.
 	Ref string `json:"ref,omitempty"`
+	// PublishedAt is when Publish returned and Ref was recorded.
+	PublishedAt time.Time `json:"published_at,omitzero"`
 }
 
 // Counts are kept per task. Any reply resets them, and so does an accepted
@@ -165,6 +167,9 @@ type Counts struct {
 	Losses    int `json:"losses,omitempty"`
 	Leases    int `json:"leases,omitempty"`
 	Publishes int `json:"publishes,omitempty"` // tries without an answer
+	// Interrupted counts the runs of launches in a row that left no report. A
+	// hook proof resets it too.
+	Interrupted int `json:"interrupted,omitempty"`
 }
 
 // MessageKind says where a message for the agent comes from.

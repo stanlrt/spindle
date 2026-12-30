@@ -2,12 +2,18 @@ package lifecycle
 
 import "time"
 
-// The changes below report how far an effect came. They move no state. Each
-// one names the run that reports, and counts only while the record names it.
+// The changes below report how far an effect came. They move no state, except
+// Begin of a launch that was interrupted too often. Each one names the run that
+// reports, and counts only while the record names it.
 
 // Begin starts a run of an effect. The number of the run is in the record. A
 // harness that was stopped since the launch was asked for starts nothing: the
 // launch is then taken back, here or at Launched, and the task waits.
+//
+// A launch whose last run left no report was interrupted, and is repeated. It
+// may have started a session, which costs money. So after Limits.Interruptions
+// in a row without a hook proof, Begin starts nothing and blocks the task. The
+// Row of its result tells that.
 type Begin struct {
 	Kind EffectKind `json:"kind"`
 }
@@ -30,6 +36,12 @@ func (c Begin) apply(s *step) error {
 		}
 		s.takeLaunchBack()
 		return drop("%s is stopped, so the launch is taken back", r.Harness)
+	}
+	if c.Kind == Launch && r.Effects[i].Run != 0 {
+		if r.Counts.Interrupted++; r.Counts.Interrupted > s.f.Limits.Interruptions {
+			s.in = Input{Event: EventLaunchFailed, Run: r.Effects[i].Run, Interrupted: true}
+			return s.fire()
+		}
 	}
 	r.Runs++
 	r.Effects[i].Run = r.Runs
@@ -85,6 +97,10 @@ type Launched struct {
 	Head string `json:"head"`
 	// Lease is its length, from the profile.
 	Lease time.Duration `json:"lease"`
+	// Blobs are the task files written into the worktree for this attempt.
+	// When non-empty, they must match Record.Told so a delivered spec-change
+	// message always matches the files written to .spindle/task/.
+	Blobs Blobs `json:"blobs,omitzero"`
 }
 
 func (c Launched) apply(s *step) error {
@@ -99,6 +115,11 @@ func (c Launched) apply(s *step) error {
 	case !r.harnessAllows(s.f):
 		s.takeLaunchBack() // the run has ended every session before this step
 		return drop("%s is stopped, so the launch is taken back", r.Harness)
+	case c.Blobs != (Blobs{}) && r.Told != (Blobs{}) && c.Blobs != r.Told:
+		return drop("the files of the task on trunk changed while the launch was under way")
+	}
+	if c.Blobs != (Blobs{}) && r.Told == (Blobs{}) {
+		r.Told = c.Blobs
 	}
 	r.Attempt++
 	r.Nonce, r.Head = c.Nonce, c.Head
@@ -161,12 +182,24 @@ func (c LaunchRefused) apply(s *step) error {
 	}
 	if c.Harness != "" {
 		s.f.Harnesses = s.f.Harnesses.refused(c.Harness, why)
+		if r.State == Starting && !r.Launched && r.effect(Launch) < 0 {
+			r.Harness = c.Harness
+		}
+	}
+	if r.State == Planned && c.Harness == "" {
+		r.Refusal = why
+		return nil
 	}
 	if r.State != Starting {
 		return nil
 	}
 	if c.Harness == "" {
 		r.Refusal = why
+	}
+	if c.Run != 0 && !r.Launched && r.Attempt > 0 {
+		// The launch replaced the stop of the previous session, and was
+		// refused before Launched (so before the old session is known ended).
+		s.ask(Effect{Kind: Stop})
 	}
 	s.takeLaunchBack()
 	return nil
@@ -190,6 +223,9 @@ type LaunchAccepted struct {
 func (c LaunchAccepted) apply(s *step) error {
 	s.f.Harnesses = s.f.Harnesses.refused(c.Harness, Refused{})
 	if s.r.State == Starting && !s.r.Launched && s.r.effect(Launch) < 0 {
+		if s.r.Harness != c.Harness {
+			s.r.Refusal = Refused{}
+		}
 		s.r.Harness = c.Harness
 	}
 	return nil
@@ -248,7 +284,7 @@ func (c Proof) apply(s *step) error {
 	if r.Session.ID == "" && r.Launched {
 		r.drop(Launch) // the session is found, so no run needs to start one
 	}
-	r.Session.ID, r.Proven = c.Session, true
+	r.Session.ID, r.Proven, r.Counts.Interrupted = c.Session, true, 0
 	r.Lease.renew(s.f.Now)
 	for i := range r.Corrections {
 		if r.Corrections[i].Attempt == r.Attempt {
@@ -278,13 +314,16 @@ type Progress struct {
 
 func (c Progress) apply(s *step) error {
 	r := s.r
+	if !r.Launched {
+		return drop("no session is launched")
+	}
 	if c.Head != "" && c.Head != r.Head {
 		r.Head = c.Head
-		s.f.Harnesses = s.f.Harnesses.worked(r.Session.Harness, r.LaunchedAt)
+		if r.State == Starting || r.State == Building {
+			s.f.Harnesses = s.f.Harnesses.worked(r.Session.Harness, r.LaunchedAt)
+		}
 	}
-	if r.Launched {
-		r.Lease.renew(s.f.Now)
-	}
+	r.Lease.renew(s.f.Now)
 	return nil
 }
 
@@ -317,6 +356,7 @@ func (c Published) apply(s *step) error {
 		return drop("run %d has not named its candidate", c.Run)
 	}
 	s.r.Candidate.Ref = c.Ref
+	s.r.Candidate.PublishedAt = s.f.Now
 	s.r.drop(Publish)
 	return nil
 }
@@ -357,7 +397,7 @@ func (c TryAgain) apply(s *step) error {
 	case !s.r.current(c.Kind, c.Run):
 		return drop("run %d of the effect %q is outdated", c.Run, c.Kind)
 	}
-	s.failed(c.Run, s.f.Limits.Retry)
+	s.failed(c.Run, c.Reason, s.f.Limits.Retry)
 	return nil
 }
 

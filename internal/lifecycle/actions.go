@@ -45,7 +45,7 @@ var (
 	clearReason     = act("clear the reason", func(s *step) { s.r.Reason, s.r.BlockedBy, s.r.BlockedIn = "", "", "" })
 
 	noteSpec = act("note the files that the agent gets", func(s *step) {
-		s.r.Told, s.r.Harness = s.in.Blobs, s.in.Harness
+		s.r.Told, s.r.Harness, s.r.Refusal = s.in.Blobs, s.in.Harness, Refused{}
 	})
 	// Without a record nobody knows whether a candidate of the branch is
 	// published, so it is withdrawn in any case.
@@ -122,9 +122,9 @@ var (
 		for range s.r.Counts.Publishes - 1 {
 			wait *= 2
 		}
-		s.failed(s.in.Run, wait)
+		s.failed(s.in.Run, s.in.Text, wait)
 	})
-	retryWithdrawal = act("try the withdrawal again", func(s *step) { s.failed(s.in.Run, s.f.Limits.Retry) })
+	retryWithdrawal = act("try the withdrawal again", func(s *step) { s.failed(s.in.Run, s.in.Text, s.f.Limits.Retry) })
 	cleanUp         = act("clean up", func(s *step) {
 		e := Effect{Kind: Cleanup}
 		if old, ok := s.r.Effect(Withdraw); ok {
@@ -177,6 +177,7 @@ var reasons = map[Event]string{
 	EventLeaseExpired: "the session made no progress until its lease ended, for the second time",
 	EventSessionLost:  "the session ended without a claim, for the second time",
 	EventPublishFail:  "the candidate could not be published or taken back",
+	EventFolderGone:   "the task folder is gone from trunk without a closing line",
 }
 
 func (s *step) keepReason() {
@@ -188,6 +189,12 @@ func (s *step) keepReason() {
 	if ev == EventBranchFound {
 		reason = s.r.leftovers()
 	}
+	if ev == EventLaunchFailed && s.in.Interrupted {
+		reason = "spindle serve ended again and again while it started a session"
+	}
+	if ev == EventLeaseExpired && s.in.Interrupted {
+		reason = "the worktree files could not be checked"
+	}
 	if text := strings.TrimSpace(s.in.Text); text != "" {
 		reason += ": " + text
 	}
@@ -197,7 +204,7 @@ func (s *step) keepReason() {
 		}
 	}
 	s.r.Reason, s.r.BlockedBy = reason, ev
-	if slices.Contains(harnessFailures, ev) || ev == EventNeedsInput && s.in.NoPrompt {
+	if slices.Contains(harnessFailures, ev) && !s.in.Interrupted || ev == EventNeedsInput && s.in.NoPrompt {
 		s.f.Harnesses = s.f.Harnesses.blocked(s.r.Harness, Failure{Task: s.r.Task, Reason: reason, At: s.f.Now}, s.f.Limits.HarnessFailures)
 	}
 }
@@ -221,6 +228,7 @@ func (r Record) leftovers() string {
 type Limits struct {
 	Nudges          int           // sent before a task is blocked, rejected claims included
 	HarnessFailures int           // blocked tasks in a row that stop their harness
+	Interruptions   int           // launches in a row that ended without a report and are repeated
 	PublishTries    int           // without an answer from the server
 	StartWait       time.Duration // for a harness to report the session that it starts
 	ProofWait       time.Duration // for the hook proof of a started session
@@ -231,7 +239,7 @@ type Limits struct {
 // DefaultLimits returns the starting values. They are not measured.
 func DefaultLimits() Limits {
 	return Limits{
-		Nudges: 2, HarnessFailures: 2, PublishTries: 8,
+		Nudges: 2, HarnessFailures: 2, Interruptions: 3, PublishTries: 8,
 		StartWait: 5 * time.Minute, ProofWait: 3 * time.Minute, Retry: time.Minute, LockWait: 10 * time.Second,
 	}
 }

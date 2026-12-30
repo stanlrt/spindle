@@ -271,6 +271,17 @@ func TestFootprintWithoutAFolder(t *testing.T) {
 	}
 }
 
+// A branch without a commit in common with trunk may have changed any file.
+func TestFootprintOfAnUnknownBranch(t *testing.T) {
+	g := NewGraph([]Folder{valid("live", ``, `"b/**"`), valid("new", ``, `"a/**"`)}, nil)
+	for _, waits := range []bool{false, true} {
+		live := Live{Running: []Running{{ID: "live", Unknown: true, WaitsForPerson: waits}}}
+		if e := entry(t, g, live, "new"); e.View != Held {
+			t.Errorf("waits for a person %v: view = %s (%s), want held", waits, e.View, e.Reason)
+		}
+	}
+}
+
 // The file of a running task can be damaged on trunk while the task works.
 func TestFootprintOfARunningTaskWithAnInvalidFile(t *testing.T) {
 	for _, tc := range []struct {

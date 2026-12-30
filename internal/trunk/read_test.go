@@ -57,12 +57,19 @@ func TestRead(t *testing.T) {
 	if f := byID["b"]; !f.HasSpec || len(f.Spec) != 0 {
 		t.Errorf("b = %+v, want an empty spec", f)
 	}
-	if f := byID["odd"]; f.HasSpec || f.TOML != nil || got.Blobs["odd"] != (Blobs{}) {
+	if f := byID["odd"]; f.HasSpec || f.TOML != nil || got.Blobs["odd"] != (Blobs{Checks: got.Blobs["odd"].Checks}) {
 		t.Errorf("odd = %+v with %+v, want a folder without files", f, got.Blobs["odd"])
 	}
-	want := Blobs{Task: c.git("rev-parse", commit+":"+tasksDir+"/a/task.toml"), Spec: c.git("rev-parse", commit+":"+tasksDir+"/a/spec.md")}
+	want := Blobs{
+		Task:   c.git("rev-parse", commit+":"+tasksDir+"/a/task.toml"),
+		Spec:   c.git("rev-parse", commit+":"+tasksDir+"/a/spec.md"),
+		Checks: c.git("rev-parse", commit+":"+tasksDir+"/a/checks"),
+	}
 	if got.Blobs["a"] != want {
 		t.Errorf("blobs of a = %+v, want %+v", got.Blobs["a"], want)
+	}
+	if got.Blobs["a-stub"].Checks != "" {
+		t.Errorf("blobs of a-stub = %+v, but it has no checks", got.Blobs["a-stub"])
 	}
 	if len(got.Closed) != 1 || got.Closed[0].ID != "z" || string(got.Closed[0].Data) != closed {
 		t.Errorf("closed = %q, want only z", got.Closed)
@@ -137,5 +144,34 @@ func TestTaskFile(t *testing.T) {
 		if TaskFile(p) != want {
 			t.Errorf("TaskFile(%q) = %t", p, !want)
 		}
+	}
+}
+
+func TestPreviewReadsAChangeWithoutACommit(t *testing.T) {
+	ctx := context.Background()
+	s := newServer(t)
+	c := s.clone()
+	c.add(draft("a"), draft("b"))
+	before := c.state()
+
+	changed := draft("a")
+	changed.Files[2].Data = []byte("#!/bin/sh\nexit 1\n")
+	got, err := c.Preview(ctx, before, Add("docs: change a", changed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	was, is := before.Blobs["a"], got.Blobs["a"]
+	if is.Task != was.Task || is.Spec != was.Spec || is.Checks == was.Checks || is.Checks == "" {
+		t.Errorf("blobs of a = %+v, want those of trunk %+v with other checks", is, was)
+	}
+	if got.Blobs["b"] != before.Blobs["b"] {
+		t.Errorf("blobs of b = %+v, want %+v", got.Blobs["b"], before.Blobs["b"])
+	}
+	if s.tip() != before.Commit {
+		t.Error("a preview changed trunk")
+	}
+	commit := c.add(changed)
+	if after := c.state(); after.Commit != commit || after.Blobs["a"] != is {
+		t.Errorf("blobs of a after the commit = %+v, want those of the preview %+v", after.Blobs["a"], is)
 	}
 }

@@ -202,11 +202,39 @@ func (t *Trunk) onTrunk(ctx context.Context, commit string) (bool, error) {
 	return err == nil, err
 }
 
+// Preview returns what trunk would say about the tasks after the change, which
+// reaches no commit. The state names the tree that was made.
+func (t *Trunk) Preview(ctx context.Context, s State, c Change) (State, error) {
+	tree, err := t.apply(ctx, s.Commit, c)
+	if err != nil {
+		return State{}, err
+	}
+	return t.Read(ctx, tree)
+}
+
 // commitOn applies c to the content of tree and makes one commit of it on top
 // of parent. It returns parent when that changes nothing, and the error of guard
-// when it changes too much. A temporary index holds the files meanwhile, so no
-// checkout is touched.
+// when it changes too much.
 func (t *Trunk) commitOn(ctx context.Context, parent, tree string, c Change) (string, error) {
+	result, err := t.apply(ctx, tree, c)
+	if err != nil {
+		return "", err
+	}
+	before, err := t.repo.Git(ctx, "rev-parse", parent+"^{tree}")
+	if err != nil {
+		return "", err
+	}
+	if result == before {
+		return parent, nil
+	}
+	out, err := t.repo.RunInput(ctx, nil, []byte(strings.TrimRight(c.Message, "\n")+"\n"), "commit-tree", result, "-p", parent, "-F", "-")
+	return strings.TrimSpace(string(out)), err
+}
+
+// apply returns the tree that c makes of the content of tree, or the error of
+// guard. A temporary index holds the files meanwhile, so no checkout is
+// touched.
+func (t *Trunk) apply(ctx context.Context, tree string, c Change) (string, error) {
 	dir, err := os.MkdirTemp("", "spindle-index-*")
 	if err != nil {
 		return "", fmt.Errorf("trunk: temporary index: %w", err)
@@ -264,16 +292,9 @@ func (t *Trunk) commitOn(ctx context.Context, parent, tree string, c Change) (st
 	if err != nil {
 		return "", err
 	}
-	trees, err := git(nil, "rev-parse", parent+"^{tree}", tree+"^{tree}")
+	start, err := git(nil, "rev-parse", tree+"^{tree}")
 	if err != nil {
 		return "", err
 	}
-	before, start, _ := strings.Cut(trees, "\n")
-	if err := t.guard(ctx, start, result, c); err != nil {
-		return "", err
-	}
-	if result == before {
-		return parent, nil
-	}
-	return git([]byte(strings.TrimRight(c.Message, "\n")+"\n"), "commit-tree", result, "-p", parent, "-F", "-")
+	return result, t.guard(ctx, start, result, c)
 }

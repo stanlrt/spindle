@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -49,6 +50,78 @@ func (g GitHub) List(ctx context.Context, branch string) ([]PullRequest, error) 
 		}
 	}
 	return open, nil
+}
+
+// ListMany fetches open non-fork pull requests for several branches in a single
+// GraphQL query per batch, avoiding O(N) gh subprocesses while staying
+// independent of unrelated open pull requests.
+func (g GitHub) ListMany(ctx context.Context, branches []string) (map[string][]PullRequest, error) {
+	out := make(map[string][]PullRequest, len(branches))
+	if len(branches) == 0 {
+		return out, nil
+	}
+	parts := strings.Split(g.Repo, "/")
+	if len(parts) != 3 {
+		// Fall back to per-branch List if Repo is not host/owner/name.
+		for _, br := range branches {
+			prs, err := g.List(ctx, br)
+			if err != nil {
+				return nil, err
+			}
+			out[br] = prs
+		}
+		return out, nil
+	}
+	host, owner, name := parts[0], parts[1], parts[2]
+	sorted := slices.Clone(branches)
+	slices.Sort(sorted)
+	const chunkSize = 50
+	for start := 0; start < len(sorted); start += chunkSize {
+		chunk := sorted[start:min(start+chunkSize, len(sorted))]
+		var q strings.Builder
+		q.WriteString("query($owner:String!,$name:String!")
+		for i := range chunk {
+			fmt.Fprintf(&q, ",$b%d:String!", i)
+		}
+		q.WriteString("){repository(owner:$owner,name:$name){")
+		for i := range chunk {
+			fmt.Fprintf(&q, "p%d:pullRequests(states:OPEN,headRefName:$b%d,first:100){nodes{headRefOid isCrossRepository url title body}}", i, i)
+		}
+		q.WriteString("}}")
+		args := []string{"api", "graphql", "--hostname", host, "-f", "query=" + q.String(), "-f", "owner=" + owner, "-f", "name=" + name}
+		for i, br := range chunk {
+			args = append(args, "-f", fmt.Sprintf("b%d=%s", i, br))
+		}
+		raw, err := g.run(ctx, "", args...)
+		if err != nil {
+			return nil, err
+		}
+		var resp struct {
+			Data struct {
+				Repository map[string]struct {
+					Nodes []struct {
+						HeadRefOid        string `json:"headRefOid"`
+						IsCrossRepository bool   `json:"isCrossRepository"`
+						URL               string `json:"url"`
+						Title             string `json:"title"`
+						Body              string `json:"body"`
+					} `json:"nodes"`
+				} `json:"repository"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+			return nil, fmt.Errorf("land: output of gh api graphql: %w", err)
+		}
+		for i, br := range chunk {
+			alias := fmt.Sprintf("p%d", i)
+			for _, n := range resp.Data.Repository[alias].Nodes {
+				if !n.IsCrossRepository {
+					out[br] = append(out[br], PullRequest{Commit: n.HeadRefOid, URL: n.URL, Title: n.Title, Body: n.Body})
+				}
+			}
+		}
+	}
+	return out, nil
 }
 
 func (g GitHub) Open(ctx context.Context, pr NewPullRequest) (string, error) {

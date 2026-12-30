@@ -400,6 +400,29 @@ func TestStoreKeepsHarnesses(t *testing.T) {
 	kept("the end of a refusal", func(h Harness) bool { return h.Refusal == Refused{} && len(h.Failures) == 3 })
 }
 
+// An unreadable record whose task is closed on trunk is set aside, keeps its
+// worktree for cleanup, and no longer holds a slot.
+func TestUnreadableRecordClosedOnTrunk(t *testing.T) {
+	s := openStore(t)
+	dir := filepath.Join(s.dir, tasksDir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.json"), []byte(`{"schema":99,"task":"a"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := s.Facts(); err != nil || f.Slots.Used != 1 {
+		t.Fatalf("before close: slots = %+v, %v", f.Slots, err)
+	}
+	res := mustStore(t, s, "a", Input{Event: EventClosed, Outcome: task.Cancelled, Branch: "spindle/a", Worktree: "/wt/a"})
+	if res.SetAside == "" || res.Record.State != Cancelled || res.Record.Worktree != "/wt/a" || res.Record.effect(Cleanup) < 0 {
+		t.Fatalf("after close: %+v", res)
+	}
+	if f, err := s.Facts(); err != nil || f.Slots.Used != 0 {
+		t.Errorf("after close: slots = %+v, %v; want 0", f.Slots, err)
+	}
+}
+
 func put(t *testing.T, s *Store, r Record) {
 	t.Helper()
 	dir := filepath.Join(s.dir, tasksDir)

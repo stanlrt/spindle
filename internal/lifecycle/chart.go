@@ -32,13 +32,14 @@ const (
 	EventInputGiven   Event = "input_given"        // a person woke the waiting session
 	EventConflict     Event = "conflict"           // the candidate no longer merges into trunk
 	EventPublishFail  Event = "publish_failed"     // the candidate could not be shown or taken back
+	EventFolderGone   Event = "folder_gone"        // the task folder vanished from trunk without a closing line
 	EventClosed       Event = "closed_on_main"     // trunk has a closing line for the task
 )
 
 var events = []Event{
 	EventDispatch, EventBranchFound, EventLaunch, EventSessionSeen, EventWorktreeBusy, EventSetupFailed,
 	EventLaunchFailed, EventNeedsInput, EventFinish, EventBlock, EventRejected, EventIdle, EventLeaseExpired,
-	EventSessionLost, EventReply, EventSpecChanged, EventInputGiven, EventConflict, EventPublishFail, EventClosed,
+	EventSessionLost, EventReply, EventSpecChanged, EventInputGiven, EventConflict, EventPublishFail, EventFolderGone, EventClosed,
 }
 
 type (
@@ -92,8 +93,8 @@ var (
 	proofMatches = when("launched, proof matches this attempt and its session", func(s *step) bool {
 		return s.r.Launched && s.r.Proven
 	})
-	firstLaunch       = when("first", func(s *step) bool { return s.r.Counts.Launches == 0 })
-	firstOfItsKind    = when("first of its kind", func(s *step) bool { return *s.failures() == 0 })
+	firstLaunch       = when("first", func(s *step) bool { return s.r.Counts.Launches == 0 && !s.in.Interrupted })
+	firstOfItsKind    = when("first of its kind", func(s *step) bool { return *s.failures() == 0 && !s.in.Interrupted })
 	owesCorrection    = when("a correction is undelivered", func(s *step) bool { return len(s.r.Undelivered()) > 0 })
 	underNudgeLimit   = when("under 2 nudges", func(s *step) bool { return s.r.Counts.Nudges < s.f.Limits.Nudges })
 	nowAndLaunched    = when("--now, launched", func(s *step) bool { return s.now() && s.r.Launched })
@@ -118,7 +119,7 @@ var table = []row{
 	{"", at(Starting), on(EventLaunch), always, same, do(takeSlot, startSession)},
 	{"seen", at(Starting), on(EventSessionSeen), proofMatches, Building, nil},
 	{"", at(Starting), on(EventWorktreeBusy), always, Blocked, do(keepReason)},
-	{"", at(Starting), on(EventSetupFailed), always, Blocked, do(keepReason)},
+	{"", at(Starting), on(EventSetupFailed), always, Blocked, do(keepReason, stopSession)},
 	{"first", at(Starting), on(EventLaunchFailed), firstLaunch, Starting, do(countFailure, askForSession)},
 	{"else", at(Starting), on(EventLaunchFailed), always, Blocked, do(keepReason, stopSession)},
 	{"", at(Starting, Building), on(EventNeedsInput), always, Blocked, do(keepReason)},
@@ -151,6 +152,8 @@ var table = []row{
 	{"", at(Blocked), on(EventSpecChanged), always, same, do(keepChange)},
 	{"", at(MergeReady), on(EventSpecChanged), always, Starting, do(keepChange, askForSession)},
 
+	{"", at(Starting, Building, MergeReady), on(EventFolderGone), always, Blocked, do(keepReason, stopSession)},
+
 	{"done", notOver, on(EventClosed), closedDone, Done, nil},
 	{"cancelled", notOver, on(EventClosed), closedCancelled, Cancelled, nil},
 }
@@ -177,6 +180,7 @@ var ignored = map[State]map[Event]string{
 		EventInputGiven:   "the task has no session",
 		EventConflict:     "the task has no candidate",
 		EventPublishFail:  "the task has no candidate",
+		EventFolderGone:   "a planned task without a folder is not on trunk",
 		EventClosed:       "the closing line has an outcome that this version does not know",
 	},
 	Starting: {
@@ -233,6 +237,7 @@ var ignored = map[State]map[Event]string{
 		EventSessionLost:  "a reply resumes the session, also one that has ended",
 		EventConflict:     "the candidate was given up when the task was blocked",
 		EventPublishFail:  "a withdrawal that fails is tried again until it succeeds, and no next candidate waits for it",
+		EventFolderGone:   "the task is already blocked",
 		EventClosed:       "the closing line has an outcome that this version does not know",
 	},
 	Done:      over,
@@ -259,6 +264,7 @@ var over = map[Event]string{
 	EventInputGiven:   "the cleanup ends every session of the worktree",
 	EventConflict:     "the candidate has landed or was given up",
 	EventPublishFail:  "the cleanup withdraws the candidate and reports what it cannot do",
+	EventFolderGone:   "the task is closed",
 	EventClosed:       "the task is closed",
 }
 

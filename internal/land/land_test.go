@@ -527,3 +527,72 @@ func TestDescribe(t *testing.T) {
 		t.Errorf("text =\n%s\nwant\n%s", got, want)
 	}
 }
+
+func TestReadBack(t *testing.T) {
+	commit := strings.Repeat("ab", 20)
+	report := task.Report{Summary: "Adds it.", Interface: "func A()\n\n## Notes\n\nfunc B()", NotDone: "None"}
+	text := land.Describe(task.Task{ID: "a", Accept: []task.Accept{{Rule: "r", Check: "c"}}}, commit, report)
+	want := land.Landed{BuiltFrom: commit, Interface: report.Interface}
+	for name, message := range map[string]string{
+		"as written":       "Title\n\n" + text,
+		"squashed by hand": strings.ReplaceAll("Title (#7)\n\n"+text+"\nCo-authored-by: x\n", "\n", "\r\n"),
+	} {
+		if got := land.ReadBack("a", message); got != want {
+			t.Errorf("%s: got %+v, want %+v", name, got, want)
+		}
+	}
+	if got := land.ReadBack("a", "Merge the export\n"); got != (land.Landed{Interface: "Merge the export"}) {
+		t.Errorf("an edited message gives %+v, want the whole text", got)
+	}
+	// A heading like "## Interface" inside Summary must not corrupt Interface.
+	tricky := task.Report{Summary: "Before\n\n## Interface\n\nnot the real one", Interface: "real iface", NotDone: "None"}
+	trickyText := land.Describe(task.Task{ID: "a", Accept: []task.Accept{{Rule: "r", Check: "c"}}}, commit, tricky)
+	if got := land.ReadBack("a", "Title\n\n"+trickyText); got != (land.Landed{BuiltFrom: commit, Interface: "real iface"}) {
+		t.Errorf("heading in summary gave %+v", got)
+	}
+	// A batched landing message with several tasks scopes BuiltFrom and Interface per task.
+	commitB := strings.Repeat("cd", 20)
+	textB := land.Describe(task.Task{ID: "b", Accept: []task.Accept{{Rule: "r", Check: "c"}}}, commitB,
+		task.Report{Summary: "B.", Interface: "func B()", NotDone: "None"})
+	batch := "Batch landing\n\n" + text + "\n\n" + textB
+	if got := land.ReadBack("a", batch); got != want {
+		t.Errorf("batch a: got %+v, want %+v", got, want)
+	}
+	if got := land.ReadBack("b", batch); got != (land.Landed{BuiltFrom: commitB, Interface: "func B()"}) {
+		t.Errorf("batch b: got %+v", got)
+	}
+	if got := land.ReadBack("c", batch); got != (land.Landed{}) {
+		t.Errorf("batch missing c: got %+v, want empty", got)
+	}
+}
+
+func TestClosingMessageIsFoundBehindAMerge(t *testing.T) {
+	s := newSite(t, "a", "b")
+	c := s.candidate("a", "a\n")
+	if err := s.server.Merge(s.publish(c)); err != nil {
+		t.Fatal(err)
+	}
+	trunkCommit := s.state().Commit
+	if trunkCommit == c.Commit {
+		t.Fatal("the merge made no commit of its own")
+	}
+	for id, want := range map[string]string{"a": "a", "b": ""} {
+		if got, err := s.trunk.ClosingMessage(context.Background(), trunkCommit, id); err != nil || got != want {
+			t.Errorf("closing message of %s = %q, %v; want %q", id, got, err, want)
+		}
+	}
+	// A later commit that packs and deletes docs/spindle/closed/a.tsv must not hide the landing message.
+	packed, err := s.trunk.Commit(context.Background(), func(st trunk.State) (trunk.Change, error) {
+		return trunk.Change{
+			Message: "chore(spindle): pack closed tasks",
+			Remove:  []string{"docs/spindle/closed/a.tsv"},
+			Put:     []trunk.File{{Path: "docs/spindle/closed.tsv", Data: []byte("packed\n")}},
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.trunk.ClosingMessage(context.Background(), packed, "a"); err != nil || got != "a" {
+		t.Errorf("after packing delete: closing message of a = %q, %v; want %q", got, err, "a")
+	}
+}

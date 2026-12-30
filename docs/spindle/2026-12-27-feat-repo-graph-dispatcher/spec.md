@@ -217,7 +217,7 @@ Rows for one state and event are tried from top to bottom. "Active" stands for `
 | starting, reviewing | `launch` | | same | take a slot if none is held; launch or resume | |
 | starting | `session_seen` | launched, proof matches this attempt and its session | building | | |
 | starting | `worktree_busy` | | blocked | name the session that did not end | |
-| starting | `setup_failed` | | blocked | keep the end of the output | |
+| starting | `setup_failed` | | blocked | stop the session if it lives, keep the end of the output | |
 | starting | `launch_failed` | first | starting | launch again | |
 | starting | `launch_failed` | else | blocked | stop the session if it lives | |
 | starting, building | `needs_input` | | blocked | keep the session open | |
@@ -267,25 +267,26 @@ Rows for one state and event are tried from top to bottom. "Active" stands for `
 | blocked | `spec_changed` | blocked by a swing, one of its checks or questions changed | starting | clear the rounds, send the change | 4 |
 | starting, building, blocked | `spec_changed` | else | same | queue the change as a message | |
 | checking, reviewing, merge_ready | `spec_changed` | | starting | stop gates and reviewer, send the change | |
+| starting, building, merge_ready | `folder_gone` | | blocked | stop the session if it lives; put the folder back or cancel | |
 | any but done, cancelled | `closed_on_main` | closed as `done` | done | clean up | |
 | any but done, cancelled | `closed_on_main` | closed as `cancelled` | cancelled | clean up | |
 
 Every other pair, and every pair whose last row has a guard, stands in a hand-written list of ignored events with reasons. The user events `reply` and `approve` are refused instead, and so is a `reply` without text outside `blocked`. `task cancel` and `task reopen` commit to trunk, and the chart follows trunk.
 
 - Every row that leads to `starting` asks for a new session, stops the old one at once and records what to send. The task then does not count as launched until step 4 of the launch. Until then the previous session gives no event except its claims, but a failure of steps 1 to 3 does. `launch` fires when a slot is held or free and the harness may start. `input_given` is the exception: a session that was already launched has 3 more minutes for its proof, and no second one starts.
-- When `Preflight` or `Prepare` refuses a launch, the task waits in its state, at first `planned`. `status` shows the refusal and the fixing command under "waiting on you", and `serve` tries again once a minute. An unknown `profile` is such a refusal. So is a folder that is not trusted, also when only `Start` finds it, and never `launch_failed`. A launch that is open when its harness is stopped is taken back.
+- When `Preflight` or `Prepare` refuses a launch, the task waits in its state, at first `planned`. `status` shows the refusal and the fixing command under "waiting on you", and `serve` tries again once a minute. An unknown `profile` is such a refusal, and so is a worktree that git cannot create. So is a folder that is not trusted, also when only `Start` finds it, and never `launch_failed`. A launch that is open when its harness is stopped is taken back.
 - `branch_found` replaces `dispatch` when the task's branch or worktree exists without a record. A final record of a task that is open on trunk is dropped, except its undelivered corrections, and the task is `planned` again.
 - "Allowed" means that every human condition is approved, those of the merge policy included, every blocking gate that applies has a valid proof, and no wait after a failed try is running. For a part, only its own condition counts. If the backend cannot land in this repository, the user merges.
 - "Review needed" means that the candidate changes a file outside the parts and the profile has a reviewer. Without one, the human gets the questions with the approval request.
 - `gates_changed` means that a blocking gate that applies to the candidate was added or changed on trunk since the candidate was built. `reviewing` ignores it, because `merge_ready` sees it again.
-- `input_given` means that a builder session works again after it was seen idle or waiting, not that a turn goes on after its claim. It may exceed the slot limit.
+- `input_given` means that a builder session works again after it was seen idle or waiting, not that a turn goes on after its claim. It may exceed the slot limit. The record tells it only for a session that asked a person. If a person wakes a session that used `task block` while `serve` is down, the task stays `blocked` until the session claims, or goes idle and works again.
 - `reviewer_lost` covers a reviewer that ends, hangs, asks for input or leaves a question unanswered. Reviewers run in a mode that denies instead of asking.
 - `setup_failed` also fires when the setup command runs for more than 30 minutes.
 - `publish_failed` also fires when a pull request is closed without a merge, for the backend's outcome `Rejected`, and for a failed withdrawal while the next candidate waits for it. The reason then names the pull request to close by hand. A pull request counts as closed only when two `Lookup` calls at least a minute apart, both started after `Publish` returned, miss it, and a fetch of trunk after the second still shows the task open. The server's list can lag behind. "No answer" means none within 5 minutes. In `merging`, `serve` then reads trunk first.
 - `gate_error` covers a gate or a task's own check past its time limit, a gate that says it could not run, and a remote check that did not report in time. A milestone run reports such a check as "could not run", and `task add` refuses it.
 - When a task enters `starting` or `blocked`, or gets a new candidate, `serve` **withdraws** the published one: it closes the pull request. A candidate that is published only for a `remote` gate is a draft until `merge_ready`.
 - `task cancel` of an open task is refused in `merging`, and while another open task needs the id.
-- **Cleanup** withdraws a candidate that is still open, then ends every session in the worktree by step 2 of a launch, its two polls included. If a session does not end, the worktree is not clean, or the branch has commits after the landed claim (for a cancelled task, any commit), it keeps the rest and `status` reports it; `task cancel` on the closed task then runs the cleanup again. Without an answer from the server it tries again after a minute. Otherwise it removes the worktree, both branches and, last, the record. The record of a `done` task with an undelivered correction stays: `status` shows the text under "waiting on you" as not part of what landed, until `task cancel`, which then commits nothing, drops it.
+- **Cleanup** withdraws a candidate that is still open, then ends every session in the worktree by step 2 of a launch, its two polls included. If a session does not end, the worktree is not clean, or the branch has commits after the landed claim (for a cancelled task, any commit), it keeps the rest and `status` reports it; `task cancel` on the closed task then runs the cleanup again. The landed claim is read from the message of the commit that closed the task, because the user may merge a candidate just after a later claim was accepted. Without an answer from the server it tries again after a minute. Otherwise it removes the worktree, both branches and, last, the record. The record of a `done` task with an undelivered correction stays: `status` shows the text under "waiting on you" as not part of what landed, until `task cancel`, which then commits nothing, drops it.
 - `task reopen` on a closed task puts the folder back on trunk, and the task starts from `planned` with only that condition open. On an open task it acts as a `reply` with the reason.
 
 **Repeated failures.** What counts is the same gate, check or question failing again. The second failure goes to a fresh session, which gets the whole rule and each place where it broke, and must redesign, not patch. The third blocks the task, as do eight rounds.
@@ -308,11 +309,11 @@ A correction touches no other task.
 
 `spindle serve` holds `serve.lock`, one per repository. It repeats one pass:
 
-1. Fetch trunk and read the open pull requests, at most once a minute, and at once after its own push.
+1. Read the open pull requests and then fetch trunk, at most once a minute, and at once after a successful push. In this order, a candidate that was merged between the two is closed on trunk and does not look rejected. No new task starts before the first fetch succeeds.
 2. Read tasks, gates, closing lines and `control.toml` from trunk objects.
 3. Read claims and hook proofs from the task worktrees. Every 2 seconds.
 4. Poll harnesses that have live sessions. Every 15 seconds. A failed poll is not an observation.
-5. Turn what changed into events and step the charts: `closed_on_main` first, then hook proofs, claims, and at last session states and timers. Then step every chart once without an event, so that completion rows see a free lane or a new policy.
+5. Turn what changed into events and step the charts across all tasks in phases: `closed_on_main` and `folder_gone` first, then `spec_changed`, then hook proofs and claims, and at last session states, timers and candidates. Then step every chart once without an event, so that completion rows see a free lane or a new policy.
 6. Fill free slots, waiting tasks first.
 7. Start effects. Each runs beside the loop, so a pass never waits for one. A task has two lines of effects: one for its worktree and sessions, one for its candidate. Before the next effect of a line starts, `serve` ends the running one with its child processes and waits for it. Only a withdrawal is not ended by the next effect. Each run has 5 minutes, and `serve` repeats it every minute, also in `blocked`, until the pull request is closed. While the next candidate waits, the waits of the `publish_failed` row apply instead. The next candidate waits for that, a launch does not.
 
@@ -339,17 +340,17 @@ A correction touches no other task.
 
 A launch or a resume does this in order:
 
-1. It creates what is missing: branch, worktree, and a successful setup run.
-2. It stops the bound session by its reference, listed or not. Then it lists the sessions in the worktree, stops each one that the harness runs in the background, and waits until all have ended. If an earlier start has no accepted hook proof, two good polls at least 30 seconds apart must show no session. If one does not end within 3 minutes, or a person runs one there in a terminal, the event is `worktree_busy`. If the polls fail that long, it is `launch_failed`.
+1. If a worktree or session already exists for the task, it stops every session in it first (step 2), before any check that can refuse and before setup runs, so no old session ever runs beside setup or survives a refused launch. It then creates what is missing: branch, worktree, and a successful setup run.
+2. To stop old sessions, it stops the bound session by its reference, listed or not. Then it lists the sessions in the worktree, stops each one that the harness runs in the background (continuing to stop remaining background sessions even if a terminal session is also found), and waits until all have ended. If an earlier start has no accepted hook proof, two good polls at least 30 seconds apart must show no session. If one does not end within 3 minutes, or a person runs one there in a terminal, the event is `worktree_busy`. If the polls fail that long, it is `launch_failed`.
 3. If an unconsumed claim with its hook proof is there, it gives up the start, and the claim is handled first.
-4. It writes `.spindle/attempt.json` into the worktree: task, attempt number, harness, role (`builder` or `reviewer`) and a random nonce. Every launch and every resume gets new ones, which voids a claim without a proof. The session id is empty. The attempt now counts as launched.
-5. It starts the session, and adds the session id that the harness reports.
+4. It re-reads trunk right before writing trunk's version of `task.toml` and `spec.md` to `.spindle/task/` (where the prompt points: the copy on the branch is as old as the branch), checks `Prepare`, and notes the attempt and written blobs in the record (which refuses if trunk changed since). The task now counts as launched, and it writes `.spindle/attempt.json` into the worktree: task, attempt number, harness, role (`builder` or `reviewer`) and a random nonce. In this order, serve knows every attempt that a worktree names. Every launch and every resume gets new ones, which voids a claim without a proof. The session id is empty.
+5. It starts the session, records the session id that the harness reports, and writes it into `attempt.json`.
 
 The session-start hook appends its session id and the nonce to `.spindle/seen.jsonl`. A task leaves `starting` only when the proof has the nonce and the id of the session that `serve` started, which reveals hooks that are silently off. If no run can report that id any more, the nonce is enough, and `serve` writes the id into `attempt.json` before it accepts the proof. `attempt.json` is also the role marker, because the environment of a launch or resume does not reach the session reliably: Claude Code gives a session the environment of the command that started its background service, which may have been another launch **[O]**. The adapter therefore puts `Launch.Env` into the settings of the session, which every resume keeps **[O]**, and nothing that changes from launch to launch goes there.
 
 `task finish` and `task block` refuse a session whose id is not in `attempt.json`, and everyone while that field is empty. The adapter knows where a harness gives commands the id. For Claude Code it is `CLAUDE_CODE_SESSION_ID` **[O]**.
 
-**Lease.** Each attempt has a lease that ends 60 minutes after its last renewal. The hook proof, `input_given`, a new commit and, from PR 4, a running `spindle run` job of the worktree renew it. When it is about to end, `serve` runs `git status` there, and a changed file that is newer than the last renewal renews it too. The harness's word "working" does not. A session that keeps changing files never expires; `status` shows its age. A harness has 5 minutes to report the session that it starts, and the session then 3 minutes for its hook proof. After either limit the event is `launch_failed`. A start that an end of `serve` interrupted has no limit: it is repeated and counts as no failure.
+**Lease.** Each attempt has a lease that ends 60 minutes after its last renewal. The hook proof, `input_given`, a new commit and, from PR 4, a running `spindle run` job of the worktree renew it. When it has ended, `serve` runs `git status` there, and a changed file that is newer than the last renewal renews it too. The harness's word "working" does not. A session that keeps changing files never expires; `status` shows its age. A harness has 5 minutes to report the session that it starts, and the session then 3 minutes for its hook proof. After either limit the event is `launch_failed`. A start that an end of `serve` interrupted has no such limit and is no failure of the harness. It is repeated three times in a row without a hook proof, because each time may cost a session. After that the task is `blocked`.
 
 **Claim number.** This is the attempt number with its nonce. A candidate carries the number of the claim it was built from. The step to `merging` compares it with the record under `state.lock`, and trunk must have no `done` line for the task.
 
@@ -369,15 +370,17 @@ Trunk is trusted first, then the harness, then the store.
 
 | Interrupted effect | Lookup after restart | Then |
 |---|---|---|
-| create branch and worktree | `git worktree list --porcelain` | reuse, or create. A worktree locked as `initializing` is incomplete: `git worktree remove -f -f`, then create it again **[T]** |
+| create branch and worktree | `git worktree list --porcelain` | end a git that still runs, then reuse, or create. A worktree locked as `initializing` is incomplete: `git worktree remove -f -f`, then create it again **[T]** |
 | setup command | exit code 0 recorded? | end a setup process that still runs, then run it again |
 | launch, resume, send | a hook proof with this attempt's nonce | adopt that session, also if it has ended, and write its id into `attempt.json`. Without a proof, launch or send again from step 2, with a note that the text may repeat |
-| publish the candidate | is the task still open on trunk? | call `Publish` again, also when the branch and the pull request look right: the text may still be that of the earlier candidate. The call is repeatable |
+| publish the candidate | fetch trunk directly before every repeated call: is the task still open on trunk? | call `Publish` again, also when the branch and the pull request look right: the text may still be that of the earlier candidate. The call is repeatable |
 | withdraw the candidate | is the pull request open, or its branch there? | close it and delete the branch |
 | gates, checks, review | complete result for this candidate | accept, else run again |
 | landing | is the closing line on trunk? | done, else a new candidate |
 | another commit to trunk | its change on trunk | done, else again |
-| clean up | | run it again from its first step |
+| clean up | | run it again from its first step; a verified worktree is renamed aside atomically before pruning and deletion so an interruption mid-removal never looks like uncommitted work |
+
+**Commands that outlive `serve`.** `git worktree add` and the setup command go on when `serve` is killed **[T]**. Each runs under a small wrapper process that leads a process group of its own, holds a locked file with the number of the group, and closes that descriptor for the command itself so a daemon leaving the group never keeps the lock. While the lock is held, the wrapper process itself lives, so the next `serve` can end the group and never hits a reused number. Windows passes no lock on: there, the setup command may run beside its repetition.
 
 **Load.** Sessions count against `max_tasks`. From PR 4, gates run as jobs, and `serve` starts no session below the memory and disk floor of `admit`.
 
@@ -720,7 +723,7 @@ If consent for Codex is missing when PR 2 is done, PR 4 starts and PR 3 waits, i
 
 **Not in PR 1:** a real harness, gates, checks, end review, automatic merge, going on after an outage. `task add` refuses `human` entries and needs of the form `<task>/<condition>` by name. `check`, `gate` and `question` entries are validated in form only and printed in the pull request.
 
-**Settings**, `docs/spindle/control.toml`, read from trunk. Without the file, the values shown here apply. `serve` does not start with an invalid file. If it becomes invalid later, `serve` keeps the last valid version and starts no new task, and `status` shows the error under "waiting on you".
+**Settings**, `docs/spindle/control.toml`, read from trunk. Without the file, the values shown here apply. A file that names a harness or executor which this binary does not have is invalid too. `serve` does not start with an invalid file. If it becomes invalid later, `serve` keeps the last valid version and starts no new task, and `status` shows the error under "waiting on you".
 
 ```toml
 max_tasks = 2
