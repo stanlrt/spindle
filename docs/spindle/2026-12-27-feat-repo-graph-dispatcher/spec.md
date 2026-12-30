@@ -277,7 +277,7 @@ Every other pair, and every pair whose last row has a guard, stands in a hand-wr
 - When `Preflight` or `Prepare` refuses a launch, the task waits in its state, at first `planned`. `status` shows the refusal and the fixing command under "waiting on you", and `serve` tries again once a minute. An unknown `profile` is such a refusal, and so is a worktree that git cannot create. So is a folder that is not trusted, also when only `Start` finds it, and never `launch_failed`. A launch that is open when its harness is stopped is taken back.
 - `branch_found` replaces `dispatch` when the task's branch or worktree exists without a record. A final record of a task that is open on trunk is dropped, except its undelivered corrections, and the task is `planned` again.
 - "Allowed" means that every human condition is approved, those of the merge policy included, every blocking gate that applies has a valid proof, and no wait after a failed try is running. For a part, only its own condition counts. If the backend cannot land in this repository, the user merges.
-- "Review needed" means that the candidate changes a file outside the parts and the profile has a reviewer. Without one, the human gets the questions with the approval request.
+- "Review needed" means that the candidate changes a file outside the parts, does not qualify for an opt-in surgical fast-path, and the profile has a reviewer. Without one, the human gets the questions with the approval request.
 - `gates_changed` means that a blocking gate that applies to the candidate was added or changed on trunk since the candidate was built. `reviewing` ignores it, because `merge_ready` sees it again.
 - `input_given` means that a builder session works again after it was seen idle or waiting, not that a turn goes on after its claim. It may exceed the slot limit. The record tells it only for a session that asked a person. If a person wakes a session that used `task block` while `serve` is down, the task stays `blocked` until the session claims, or goes idle and works again.
 - `reviewer_lost` covers a reviewer that ends, hangs, asks for input or leaves a question unanswered. Reviewers run in a mode that denies instead of asking.
@@ -389,7 +389,7 @@ Trunk is trusted first, then the harness, then the store.
 A report is a TOML file with fixed fields. A missing or empty field is refused by name; "None" is valid.
 
 - **Builder**, in `.spindle/report.toml`: `summary`; `[[evidence]]` for each `accept` entry, with its exact `rule` and a `proof`; `interface`, the exact names, signatures or formats that other work can use; `not_done`, what was asked for and is missing, with the reason; from PR 5 an answer to each finding, `fixed` or `rebutted`, with its `rule`, `place` and a reason.
-- **Reviewer:** `verdict`, `pass` or `fail`; an answer with evidence for each question; the rule, place and reason of each finding; `not_checked`. Any finding means `fail`. Rule and place name a finding. Each answer that does not pass must be in the `questions` list of a finding. An answer counts only for the text that was asked.
+- **Reviewer:** `verdict`, `pass` or `fail`; `coverage` (`"full"` or `"partial"`) and the list of reviewed files; an answer with evidence for each question; the rule, place and reason of each finding; `not_checked`. Any finding means `fail`. Rule and place name a finding. Each answer that does not pass must be in the `questions` list of a finding. An answer counts only for the text that was asked. Spindle refuses `verdict = "pass"` when `coverage` is `"partial"` or any candidate diff file is omitted.
 
 `serve` adds links to the raw records: the session transcript if there is one, the full output of each gate, and the reviewer's report. A link without a target is refused. Raw records may hold private data, so they stay in `records/` on this machine, also after cleanup. From PR 8 they are deleted after 90 days.
 
@@ -427,7 +427,7 @@ type Harness interface {
 From PR 3, a harness without its own supervisor runs under spindle's job supervisor (`__supervise --plain`, without admission or cost recording), which writes process id, session id, launch settings and event stream under `<git common dir>/spindle/<harness>/<worktree-hash>/` (mode `0700`), outside the agent-writable worktree so a sandboxed session cannot tamper with its own permission mode, environment or job records and `git clean -fdx` cannot drop live session state. `Find` and `Observe` read them there, also after a restart.
 
 - **big** gives the whole spec to one session. It plans, delegates and reviews as it likes. Its own review is no proof.
-- **small** starts a session that drives the old engine in the same worktree. `MayFinish` asks whether that run is complete. It is not while a step runs, even one of a dropped plan entry. An accepted failed review is no pass for later edits. The engine reviews after each batch.
+- **small** starts a session that drives the old engine in the same worktree. `MayFinish` asks whether that run is complete. It is not while a step runs, even one of a dropped plan entry. An accepted failed review is no pass for later edits. The engine reviews after each batch. For JIT sub-splitting, `small` enforces a 1-level maximum sub-split depth, requires a configurable stronger `planner` profile (never hardcoded), and supports escalating high-risk change types to a stronger executor instead of micro-splitting below a minimum useful slice size.
 
 ### Profiles
 
@@ -437,12 +437,14 @@ Every choice that depends on a model's strength is a field of a **profile** in `
 |---|---|---|---|
 | `executor`, `harness`, `model`, `permission` | see "Settings" | | 1 |
 | `lease` | 60 minutes | to be measured | 1 |
+| `vendor` | optional vendor tag (inferred from harness family when omitted), used by cross-vendor review selection | same | 5 |
 | `reviewer` | another profile, or empty for a fresh session of the same one | must name a stronger profile. Without one, only tools and a human judge | 5 |
 | `merge` | the repository's policy | `ask`, so a human decides. The user can change it | 5 |
 | `resolve_conflicts` | true | false: a conflict blocks the task | 5 |
 | `nudge_tokens` | 20,000 | 0, which means off | 10 |
+| `planner` | unused | configurable stronger profile for 1-level JIT sub-splitting (never hardcoded) | 11 |
 
-The `big` values rest on use with frontier models only. PR 11 measures small and local ones. The limits for nudges, failures, rounds and tries stay constants unless PR 11 finds that they should differ.
+The `big` values rest on use with frontier models only. PR 11 measures small and local ones. The limits for nudges, failures, rounds and tries stay constants unless PR 11 finds that they should differ. No policy rule names a model in code; from PR 8, rolling behavioral telemetry lets profiles, ceilings and routing adapt from measured behavior rather than static model labels.
 
 ### Harnesses
 
@@ -492,7 +494,7 @@ blocks   = "proposed"
 | `owns` | empty | files that implement the check |
 | `versions`, `env` | empty | a command whose output, and variables whose values, are part of the key |
 | `budget` | `"60s"` | expected time. At three times the budget a run ends and counts as `gate_error` |
-| `when` | `"edit"` | `"land"`: only at landing and with `gate run --all` |
+| `when` | `"edit"` | `"land"`: only at landing and with `gate run --tier full` (or `--all`) |
 | `blocks` | `"proposed"` | `"yes"` only after a human approved it; `"no"` after a refusal |
 | `question` | | in place of `cmd`: the text for the end reviewer (PR 5) |
 | `automate` | false | for `question`: add a task that replaces it with a command (PR 8) |
@@ -531,7 +533,11 @@ The rule graph is not stored. Its edges are overlaps of the `inputs` of two gate
 
 ### Running gates
 
-`spindle gate run` is the fast tool for an agent at work. It compares the worktree with its merge base, selects gates whose `inputs` match, and reports all failures together.
+`spindle gate run [--tier edited|affected|full] [--all]` is the single CLI surface for an agent at work (`--all` is shorthand for `--tier full` and conflicts with `--tier edited|affected`). Optional commands under `[gates]` (`edited`, `affected`, `full`) in `control.toml` override or extend selection and receive `SPINDLE_COMMIT`, `SPINDLE_TIER` and `SPINDLE_CHANGED`.
+
+- **`edited` (default):** checks files changed since the last green run in the worktree (recorded under `<git-dir>/spindle/`, falling back to the merge base). Delegates to `[gates].edited` if set; otherwise selects active `when = "edit"` gates whose `inputs` match via git diff, and reports all failures together.
+- **`affected`:** delegates transitive dependency tracking to `[gates].affected` (the repository's build graph tool). When unset, falls back cleanly to `edited` selection with a note.
+- **`full`:** uncached whole-repo verification — runs all active gates (including `when = "land"`) plus `[gates].full` if set. `full` remains the authority for landing; `edited` and `affected` only accelerate the inner loop and pre-review.
 
 - At landing, `serve` runs the task's checks, the gates whose `inputs` match the change, and those named in `accept`. A `proposed` gate that fails there informs the reviewer and stops nothing.
 - A result belongs to the contents of the `inputs`, not to a commit or a pull request, and is reused only for the same key. The key of a result is the key of the proof with the files of the `inputs` in place of the plants. A commit that only adds, cancels or closes tasks keeps all results. If a file of `inputs` or `owns` differs from the commit, or git was told to skip it as in a sparse checkout, the gate does not run. If one changes during the run, nothing is recorded.
@@ -557,6 +563,10 @@ The rule graph is not stored. Its edges are overlaps of the `inputs` of two gate
 4. **Findings.** The builder fixes or rebuts each one, minor ones included. The same reviewer then checks the answers and the new changes. After a repeated failure the review covers the whole change.
 
 **Review key.** The key of a review is the raw diff without the closing edit: for each changed path, the mode and the blob before and after. It stays the same when trunk changes other files, and it changes when trunk touches a file of the patch **[T]**. `git patch-id` ignores whitespace **[T]**, so it is not used. A review is current when it passed, its key matches the candidate, the task and its spec are unchanged, it answered every question that matches now, and no correction came after it. A new question is answered alone. An approval is bound to the same key. A later correction voids the approval of the whole task, but not of other parts.
+
+**Cross-vendor review (policy-as-config).** `[review]` in `control.toml` sets `cross_vendor = "prefer" | "require" | "off"` (default `"prefer"`), matching profiles by `vendor` (or inferred harness family) with no hardcoded model names or static tiers. When `"prefer"` or `"require"`, `serve` picks a reviewer profile with `reviewer.vendor != builder.vendor` when available. Under `"prefer"`, if only one vendor is configured, it runs same-vendor and notes that in `status` and the pull request; under `"require"`, it blocks with a clear reason. Sensitive `[types.<name>]` policies may optionally require dual-vendor review.
+
+**Diff coverage and sharded review.** `[review] shard_lines` sets a configurable hand-written diff line ceiling (overridable per profile or repository). Diffs above the ceiling split into disjoint file or module shards reviewed independently before aggregating. Every reviewer report records `coverage` (`"full"` or `"partial"`) and the reviewed files against the candidate diff; spindle refuses `verdict = "pass"` on partial coverage or omitted diff files and forces sharding or re-review instead.
 
 ### Merge policy by type of change (PR 5)
 
@@ -602,6 +612,8 @@ merge = "ask"
 
 **Open from the start.** `merge = "auto"`, for one type or for all, can be set on the first day. Three things still wait: a human condition that a task names, a profile that says `ask`, and a task with an unproven blocking gate.
 
+**Tiny surgical fast-path (opt-in).** Off by default. A repository may opt in through `control.toml` policy to skip end LLM review for tiny, low-risk changes that stay within a configured line limit (`<= N` lines), include a regression test, pass full uncached gates, and touch no sensitive change type or path.
+
 If one matching type says `ask`, the change gets a human condition named by the bare id. `status` shows the types and the files that matched. The log records them for each landing, and who or what allowed it.
 
 **The type `gates`** covers `control.toml`, every existing gate folder, the `owns` files of every gate on trunk, the hook settings that a harness adapter names, and the globs of the type. A new `proposed` gate is not part of it. The candidate must pass its own version of a changed gate. Trunk's version also runs, and the approval request shows both results. A changed blocking gate is compared with its overlapping rules again.
@@ -635,10 +647,11 @@ The first backend:
 - `Submit` runs `git push <remote> <candidate>:<trunk>`, without force. If trunk moved, git refuses the push **[T]** and the outcome is `Moved`.
 - If the server refuses direct pushes, `serve` merges through a pull request, but only if the server demands an up-to-date branch. Otherwise the merged tree may differ from the checked one, so the user merges. `doctor` names the setting.
 - It has one lane, so it lands one task per run of the landing gates: 6 per hour with a suite of 10 minutes. The target of one per minute or more needs another backend or faster gates.
+- `land.Backend` and `dispatch` avoid single-branch-only assumptions so a future batched-landing backend (landing 2–4 disjoint accepted branches behind one full verification run with automatic bisection on red) and custom git backends plug in cleanly in PR 8+ without changing the core state machine.
 
 ## Plugins (PR 12)
 
-A plugin is a versioned folder with `plugin.toml` and commands that exchange JSON. When changed paths match, it may add spec sections, gate templates with plants, review questions, skills, and a language adapter for affected targets, mutants and measures. It cannot add states, write the store or land. The first two are **UX** and **CI design**, which holds everything that knows a language or CI vendor.
+A plugin is a versioned folder with `plugin.toml` and commands that exchange JSON. When changed paths match, it may add spec sections, gate templates with plants, review questions, skills, and a language adapter for affected targets, mutants and measures. It cannot add states, write the store or land. The first two are **UX** and **CI design**, which holds everything that knows a language or CI vendor. When measured `full` gate runtime exceeds a configured threshold (for example, 60 seconds) and no fast tier (`edited` or `affected`) is configured in `[gates]`, **CI design** proposes a DAG task to add them, respecting human gating on any new blocking check.
 
 ## CLI
 
@@ -653,7 +666,7 @@ A plugin is a versioned folder with `plugin.toml` and commands that exchange JSO
 | `spindle task cancel <id>` | user | 1 |
 | `spindle task approve <id>[/<name>]`, `gate/<name>` | user | 4 for gates, 5, `/<name>` in 9 |
 | `spindle task reopen <id>/<name> "<reason>"` | user | 9 |
-| `spindle gate run [--all]` | builder | 4 |
+| `spindle gate run [--tier edited\|affected\|full] [--all]` | builder | 4 |
 | `spindle gate add <dir>` | orchestrator, builder | 4 |
 | `spindle hook <event>` | hooks only, hidden from usage | 1 |
 
@@ -697,6 +710,7 @@ These rules stay in force, each with a planted violation:
 - In any order of events, every task ends, or names whom it waits for and accepts the event that ends the wait: a property test with fixed seeds (PR 1).
 - A pass without changes starts at most 6 git processes, for any number of tasks (PR 1).
 - The log shows the run time of `gate run`, the local miss rate and the blocking checks per landed task (PR 4).
+- Closed records and run logs record rolling behavioral telemetry per task and attempt (diff lines, wall time, compaction count when exposed, cross-vendor vs same-vendor first-pass review rate, diff coverage, and post-land fix or revert follow-ups) so routing and sizing never depend on static model labels (PR 8).
 - New code fits the architecture: a review question (PR 5). The number of commands grows only with approval (PR 8).
 - The nudge leads to delegation (PR 10). The small executor completes a share of a fixed set (PR 11).
 
@@ -740,7 +754,7 @@ permission = "auto"
 lease      = "60m"
 ```
 
-PR 4 adds `remote_timeout = "60m"`, PR 5 `merge` and `types`.
+PR 4 adds `remote_timeout = "60m"` and optional `[gates]` (`edited`, `affected`, `full`) tier commands; PR 5 adds `merge`, `types`, `[review]` (`cross_vendor`, `shard_lines`), and optional surgical fast-path policy settings.
 
 `auto` may stop and wait for a person, and then the task is `blocked` with the command that opens the session. `bypassPermissions` avoids that, but is documented for isolated environments only, so a user must choose it. Sessions need no right to push.
 
@@ -882,7 +896,7 @@ Trials: a commit in a linked worktree; hook and trust behaviour of `codex exec`;
 
 ### PR 4: gates, milestone checks, contradiction checks
 
-Scope: the extractions listed for PR 4; an explicit job folder for `spindle run` in a task worktree; `cmd` and `remote` gates; plants and proofs; `gate run`, `gate add`, the approval of a gate; overlap, comparison and swing; the task's checks after each commit; `checking`; the hook before tool calls; the sample repositories. The session-start text and the skills for brainstorming and task writing name `gate add` for rules that the user states. The user still merges.
+Scope: the extractions listed for PR 4; an explicit job folder for `spindle run` in a task worktree; `cmd` and `remote` gates; plants and proofs; three-tier `gate run` (`--tier edited|affected|full`, optional `[gates]` tier overrides), `gate add`, the approval of a gate; overlap, comparison and swing; the task's checks after each commit; `checking`; the hook before tool calls; the sample repositories. The session-start text and the skills for brainstorming and task writing name `gate add` for rules that the user states. The user still merges.
 
 **Done when:**
 
@@ -900,7 +914,7 @@ Scope: the extractions listed for PR 4; an explicit job folder for `spindle run`
 
 ### PR 5: end review, merge policy, landing
 
-Scope: the reviewer role; questions; `reviewing` and `merging`; types of change; `land.Backend` with its first implementation; `task approve` for a task.
+Scope: the reviewer role; questions; cross-vendor review selection, diff-coverage validation and sharded review; `reviewing` and `merging`; types of change and opt-in surgical fast-path; `land.Backend` with its first implementation; `task approve` for a task.
 
 **Done when:**
 
@@ -914,6 +928,7 @@ Scope: the reviewer role; questions; `reviewing` and `merging`; types of change;
 8. A branch that opens its own type in `control.toml` still waits. So does a loosened gate.
 9. A planted task whose tests pass but whose new part is never reached is stopped by its `deliverable` entry.
 10. A review of an earlier state is no proof, unlike in the old engine, where an accepted failed review also covered later repairs ("final review not current"). A review ends with findings. The next session commits a file that no finding names, and blocks. The user replies, and the task is finished. It does not land until a review has passed for a key with that file. A `reply` to a task that was blocked after failed reviews is not a pass.
+11. Cross-vendor review selection honors `[review].cross_vendor` (`"prefer"` falls back with a note when only one vendor is configured, `"require"` blocks); a reviewer report with partial coverage or omitted diff files is refused for `verdict = "pass"`; diffs above `shard_lines` shard cleanly by file or module; an opt-in surgical change skips LLM review only when within its line limit, backed by a regression test, green on full gates, and outside sensitive paths.
 
 ### PR 6: comparison
 
@@ -937,11 +952,11 @@ Scope: use spindle there as its owner would, when the user is ready.
 
 | PR | Scope | Done when |
 |---|---|---|
-| 8 | Measures, stored local results, upkeep tasks, a daily run of all gates on trunk because selection can miss, packing of closing lines, deletion of old raw records, mutants on changed lines as a report, planted bad diffs for questions, the metrics skill | a repeated `gate run` runs nothing; no skipped check fails after planted breaks; a reviewer flags each planted diff; one trigger can open a second task after the first closed, and a trigger that disappears cancels its task; packing beside an open candidate causes no conflict |
+| 8 | Measures and rolling behavioral telemetry in closed records / run logs (diff lines, wall time, compaction count when exposed, cross-vendor vs same-vendor first-pass review rate, diff coverage, post-land fix/revert follow-ups), stored local results, upkeep tasks, a daily run of all gates on trunk because selection can miss, packing of closing lines, deletion of old raw records, mutants on changed lines as a report, planted bad diffs for questions, the metrics skill | a repeated `gate run` runs nothing; no skipped check fails after planted breaks; a reviewer flags each planted diff; behavioral telemetry surfaces in `status` and upkeep reports without static model labels; one trigger can open a second task after the first closed, and a trigger that disappears cancels its task; packing beside an open candidate causes no conflict |
 | 9 | `human` entries, needs on a condition, parts, `approve` and `reply` in more states, `reopen`, recheck tasks | approving one of three parts lands only its files and starts its dependents; approvals and comments given meanwhile all take effect; a landed part can be reopened and landed again, also after the task closed; a reopened condition reaches running dependents and rechecks closed ones; no timeout ends the wait |
 | 10 | Adapters for Antigravity and Copilot CLI, the remaining five-second mechanisms, the delegation nudge. The present refusal of background commands in subagents is replaced | the contract test passes on each real CLI; no parity cell of a tested harness is `unknown`; where the rule applies, a 10-second command returns control within 6 seconds and its end wakes the agent; polls are counted; only an orchestrator past its limit gets a nudge, once per message |
-| 11 | `executor/small`, its profile, the engine changes. First compare the old process with a plain loop that has the same outside checks | a named small model completes a task and passes the core's gates; the share of completed tasks is measured for both processes; without a stronger reviewer, a profile never reviews itself at the end; each deleted rule has a named core test |
-| 12 | Plugin loading, CI design with one language adapter, gate detection and stack templates, UX, debugging and test-first skills | both plugins work without a core change that names them; a crashing adapter causes a full run; a template that fails its proof is not added; the generated CI runs the same gates as landing |
+| 11 | `executor/small`, its profile (1-level max JIT sub-split depth, configurable stronger `planner` role, high-risk change-type escalation), the engine changes. First compare the old process with a plain loop that has the same outside checks | a named small model completes a task and passes the core's gates; the share of completed tasks is measured for both processes; sub-splitting stops at 1 level and escalates high-risk change types instead of micro-splitting; without a stronger reviewer, a profile never reviews itself at the end; each deleted rule has a named core test |
+| 12 | Plugin loading, CI design with one language adapter, gate detection, stack templates and fast-tier DAG task proposals (when `full` exceeds threshold without `edited`/`affected`), UX, debugging and test-first skills | both plugins work without a core change that names them; a crashing adapter causes a full run; a template that fails its proof is not added; slow `full` suites without fast tiers propose a DAG task respecting human gating; the generated CI runs the same gates as landing |
 
 ## Decisions
 
@@ -975,7 +990,7 @@ Scope: use spindle there as its owner would, when the user is ready.
 ## Out of scope
 
 - Several machines that dispatch, and several repositories, which come later by the user's decision.
-- Automatic splitting of a task, stacked branches, and a second landing backend.
+- Automatic splitting of a task, stacked branches, and implementing a second landing backend in PR 5 (the `land.Backend` interface stays compatible with batched landing and custom git backends).
 - Opening a Codex, Antigravity or Copilot session while it runs. It needs an app server for Codex and a terminal multiplexer for the other two **[?]**.
 - Tasks that a human does without an agent.
 - Blocking mutation gates, until the false alarm rate is known, and selection finer than a package.
