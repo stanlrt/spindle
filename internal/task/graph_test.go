@@ -504,3 +504,56 @@ func TestWrongTypeGivesTheSameGraphEachTime(t *testing.T) {
 		}
 	}
 }
+
+func TestTrunkRepairUpkeepPriorityNeverHeld(t *testing.T) {
+	upkeep := Folder{
+		Dir:     "docs/spindle/tasks/upkeep-lint-a1b2c3d",
+		TOML:    []byte("title = \"Repair broken gate lint on trunk\"\ntouches = [\"**\"]\n[[accept]]\nrule = \"Gate lint passes\"\ngate = \"lint\"\ndeliverable = true\n"),
+		HasSpec: true,
+		Spec:    []byte("# Upkeep: repair broken gate `lint` on trunk\n\nTrigger: `trunk-broken:lint`\nTrunk commit: `a1b2c3d`\nPriority: `trunk-repair`\n\n## Goal\nFix lint.\n"),
+	}
+	// Build a graph where "blocker" unblocks 3 tasks and "sweep" is already
+	// running touching "**". Normally anything else would be held behind sweep,
+	// and blocker would sort first by Unblocks. Trunk-repair upkeep MUST sort
+	// first AND remain Ready (never Held)!
+	folders := []Folder{
+		valid("sweep", ``, `"**"`),
+		valid("blocker", ``, `"internal/a/**"`),
+		valid("dep-1", `"blocker"`, `"internal/b/**"`),
+		valid("dep-2", `"blocker"`, `"internal/c/**"`),
+		valid("dep-3", `"blocker"`, `"internal/d/**"`),
+		upkeep,
+	}
+	g := NewGraph(folders, nil)
+	if tk, ok := g.Task("upkeep-lint-a1b2c3d"); !ok || !tk.TrunkRepair {
+		t.Fatalf("expected TrunkRepair=true on upkeep task, got %+v, ok=%t", tk, ok)
+	}
+	live := Live{Running: []Running{{ID: "sweep"}}}
+	views := g.Views(live)
+	if len(views) == 0 || views[0].ID != "upkeep-lint-a1b2c3d" || views[0].View != Ready {
+		t.Fatalf("views[0] = %+v, want upkeep-lint-a1b2c3d Ready (highest priority and never held)", views[0])
+	}
+	// Non-priority ready tasks colliding with running sweep remain Held.
+	for _, e := range views {
+		if e.ID == "blocker" && e.View != Held {
+			t.Errorf("blocker view = %s, want held behind running sweep", e.View)
+		}
+	}
+
+	// M1: Priority: trunk-repair inside body section or fenced code block, or
+	// missing Trigger: trunk-broken:..., must NOT set TrunkRepair.
+	for name, spec := range map[string]string{
+		"in body section": "# Upkeep\n\n## Details\nPriority: `trunk-repair`\nTrigger: `trunk-broken:lint`\n",
+		"in code fence":   "# Upkeep\n\n```text\nTrigger: `trunk-broken:lint`\nPriority: `trunk-repair`\n```\n",
+		"missing trigger": "# Upkeep\n\nPriority: `trunk-repair`\n\n## Goal\nFix.\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := upkeep
+			f.Spec = []byte(spec)
+			parsed, _ := Parse(f)
+			if parsed.TrunkRepair {
+				t.Errorf("%s: TrunkRepair = true, want false", name)
+			}
+		})
+	}
+}

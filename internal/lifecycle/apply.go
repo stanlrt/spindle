@@ -28,6 +28,8 @@ type Change interface {
 // Result is what a change leads to.
 type Result struct {
 	Record    Record
+	From      State
+	PrevStep  int
 	Harnesses Harnesses
 	// Effects lists what the change asks for. The record names each of them
 	// until it is confirmed.
@@ -63,7 +65,7 @@ func Apply(r Record, f Facts, c Change) (Result, error) {
 	rec := r.clone()
 	s := &step{r: &rec, f: f, from: r.State, guards: map[string]bool{}}
 	err := c.apply(s)
-	res := Result{Record: rec, Harnesses: s.f.Harnesses, Effects: s.asked, Row: s.row, Guards: s.guards}
+	res := Result{Record: rec, From: r.State, PrevStep: r.Step, Harnesses: s.f.Harnesses, Effects: s.asked, Row: s.row, Guards: s.guards}
 	var d dropped
 	switch {
 	case errors.Is(err, errRemove):

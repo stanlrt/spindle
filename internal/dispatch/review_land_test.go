@@ -459,6 +459,10 @@ blocks = "yes"
 `)
 	w.play("unrelated", w.builds("unrelated"))
 	w.playReviewer("unrelated", w.reviewScript(reviewTOML("pass", "full", []string{"unrelated.txt"}, nil, nil)))
+	// PR 8 automatically opens upkeep tasks for broken trunk gates g1 and g2;
+	// yield their slots/footprints so this PR 5 test's manual fix1/fix2 tasks run.
+	w.fake.Play(fake.Rule{Prompt: "Repair broken gate g1", Scripts: []fake.Script{w.script(nil, w.block("deferred to fix1"))}})
+	w.fake.Play(fake.Rule{Prompt: "Repair broken gate g2", Scripts: []fake.Script{w.script(nil, w.block("deferred to fix2"))}})
 	w.play("fix1", w.script([]fake.Step{fake.Commit("f1.txt", "ok\n")}, w.finish("fixed f1")))
 	w.playReviewer("fix1", w.reviewScript(reviewTOML("pass", "full", []string{"f1.txt"}, nil, nil)))
 	w.play("fix2", w.script([]fake.Step{fake.Commit("f2.txt", "ok\n")}, w.finish("fixed f2")))

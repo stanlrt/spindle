@@ -202,7 +202,7 @@ func unauthorizedProtected(tk task.Task, changed []string, trunkGates []gate.Gat
 	}
 	var out []gate.ProtectedFile
 	for _, pf := range all {
-		if !explicitlyTouches(tk.Touches, pf.Path) {
+		if !explicitlyTouches(tk.Touches, pf.Path, trunkGates) {
 			out = append(out, pf)
 		}
 	}
@@ -221,7 +221,7 @@ func checkAuthorizedBranchGates(tk task.Task, trunkGates, branchGates []gate.Gat
 			out = append(out, p) // never allow blocks = "yes" on a branch
 			continue
 		}
-		if !explicitlyTouches(tk.Touches, p.File) {
+		if !explicitlyTouches(tk.Touches, p.File, trunkGates) {
 			out = append(out, p)
 		}
 	}
@@ -229,9 +229,10 @@ func checkAuthorizedBranchGates(tk task.Task, trunkGates, branchGates []gate.Gat
 }
 
 // explicitlyTouches reports whether touches contains a specific (non-wildcard
-// catch-all) entry targeting file (exact file match or exact gate folder glob
-// docs/spindle/gates/<name>/**).
-func explicitlyTouches(touches []string, file string) bool {
+// catch-all) entry targeting file: exact file match, exact gate folder glob
+// docs/spindle/gates/<name>/**, or a non-catch-all glob explicitly matching a
+// trunk gate's owns glob.
+func explicitlyTouches(touches []string, file string, trunkGates []gate.Gate) bool {
 	for _, g := range touches {
 		if g == file {
 			return true
@@ -244,8 +245,19 @@ func explicitlyTouches(touches []string, file string) bool {
 				}
 			}
 		}
+		if !isCatchAllGlob(g) && task.Matches(g, file) {
+			for _, tg := range trunkGates {
+				if slices.Contains(tg.Owns, g) {
+					return true
+				}
+			}
+		}
 	}
 	return false
+}
+
+func isCatchAllGlob(g string) bool {
+	return g == "" || g == "*" || g == "**" || strings.HasPrefix(g, "**/") || strings.HasPrefix(g, "*/")
 }
 
 // some names the first few files.

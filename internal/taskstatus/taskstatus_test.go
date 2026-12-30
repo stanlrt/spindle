@@ -15,6 +15,7 @@ import (
 	"github.com/stanlrt/spindle/internal/lifecycle"
 	"github.com/stanlrt/spindle/internal/mergepolicy"
 	"github.com/stanlrt/spindle/internal/task"
+	"github.com/stanlrt/spindle/internal/telemetry"
 	"github.com/stanlrt/spindle/internal/termwidth"
 )
 
@@ -890,5 +891,107 @@ func TestPR5AutoLandApprovalAndNotes(t *testing.T) {
 	}
 	if strings.Contains(det, "waits for your approval") || !strings.Contains(det, "approved by user") {
 		t.Errorf("Detail(approved) inconsistent:\n%s", det)
+	}
+}
+
+func TestPR8OverviewTelemetryAndRisingBlockingChecks(t *testing.T) {
+	// Empty / nil telemetry leaves Overview completely unchanged.
+	base := Input{Now: now, Serving: true, Width: 80}
+	if got := Overview(base); strings.Contains(got, "Telemetry") {
+		t.Fatalf("empty telemetry should not render Telemetry section:\n%s", got)
+	}
+
+	// Build 10 landed slices whose blocking checks rise from 1 to 4 (triggering
+	// both the rising indicator and rising_blocking_checks advisory).
+	var recs []telemetry.Record
+	pass := true
+	cov := 1.0
+	for i := range 10 {
+		bc := 1
+		if i >= 5 {
+			bc = 4
+		}
+		recs = append(recs, telemetry.Record{
+			Schema:            telemetry.SchemaVersion,
+			TaskID:            fmt.Sprintf("task-%02d", i),
+			Attempt:           1,
+			RecordedAt:        now.Add(-time.Duration(10-i) * time.Hour),
+			Profile:           "big",
+			Harness:           "fake",
+			Vendor:            "vendor-a",
+			DiffAdded:         40,
+			DiffDeleted:       10,
+			WallSeconds:       120,
+			ReviewFirstPass:   &pass,
+			ReviewCrossVendor: true,
+			ReviewCoverage:    &cov,
+			ReviewShards:      1,
+			ReviewRounds:      1,
+			GateRuns:          bc,
+			BlockingChecks:    bc,
+			Outcome:           telemetry.OutcomeDone,
+		})
+	}
+	sum := telemetry.Aggregate(recs, nil, telemetry.Options{})
+	in := Input{Now: now, Serving: true, Width: 80, Telemetry: &sum}
+	got := Overview(in)
+	for _, want := range []string{
+		"Telemetry (10 slices, 10 landed",
+		"overall:",
+		"rising 1.0->4.0",
+		"Groups:",
+		"big / fake / vendor-a",
+		"Advisories (informational):",
+		"median blocking checks per landed task rising",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("Overview with telemetry missing %q:\n%s", want, got)
+		}
+	}
+
+	// Narrow 40-col rendering stays within 40 columns.
+	in.Width = 40
+	narrow := Overview(in)
+	for line := range strings.Lines(narrow) {
+		trimmed := strings.TrimRight(line, "\n")
+		if termwidth.Width(trimmed) > 40 {
+			t.Errorf("Overview(40) telemetry line exceeds 40 cols (%d): %q", termwidth.Width(trimmed), trimmed)
+		}
+	}
+}
+
+func TestPR8OverviewPriorityOrderAndLivePriority(t *testing.T) {
+	// M4: Both Task.TrunkRepair and Live.Priority must sort first in the ready
+	// list of Overview ahead of tasks that unblock more dependents, and stay
+	// unheld beside a running sweep.
+	upkeep := task.Folder{
+		Dir:     "docs/spindle/tasks/upkeep-lint-1234567",
+		TOML:    []byte("title = \"Repair broken gate lint\"\ntouches = [\"**\"]\n[[accept]]\nrule = \"r\"\ngate = \"lint\"\ndeliverable = true\n"),
+		HasSpec: true,
+		Spec:    []byte("# Upkeep\n\nTrigger: `trunk-broken:lint`\nPriority: `trunk-repair`\n\n## Goal\nFix.\n"),
+	}
+	g := task.NewGraph([]task.Folder{
+		open("blocker", "Unblocks two"),
+		open("dep-1", "Dep 1", "blocker"),
+		open("dep-2", "Dep 2", "blocker"),
+		open("manual-prio", "Manual priority"),
+		upkeep,
+	}, nil)
+	in := Input{
+		Now:     now,
+		Serving: true,
+		Width:   80,
+		Graph:   g,
+		Live:    task.Live{Priority: []string{"manual-prio"}},
+	}
+	ov := Overview(in)
+	idxManual := strings.Index(ov, "manual-prio")
+	idxUpkeep := strings.Index(ov, "upkeep-lint-1234567")
+	idxBlocker := strings.Index(ov, "blocker")
+	if idxManual < 0 || idxUpkeep < 0 || idxBlocker < 0 {
+		t.Fatalf("missing expected tasks in Overview:\n%s", ov)
+	}
+	if idxUpkeep > idxBlocker || idxManual > idxBlocker {
+		t.Errorf("priority tasks should appear before blocker in Overview:\n%s", ov)
 	}
 }

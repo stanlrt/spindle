@@ -10,6 +10,7 @@ import (
 	"github.com/stanlrt/spindle/internal/lifecycle"
 	"github.com/stanlrt/spindle/internal/mergepolicy"
 	"github.com/stanlrt/spindle/internal/task"
+	"github.com/stanlrt/spindle/internal/telemetry"
 	"github.com/stanlrt/spindle/internal/termwidth"
 )
 
@@ -30,6 +31,7 @@ func Overview(in Input) string {
 	b.lists(p)
 	b.invalid(p)
 	b.rest(p)
+	b.telemetry(p)
 	return p.String()
 }
 
@@ -549,6 +551,17 @@ func (b *board) rest(p *page) {
 	}
 	if n := len(b.SetAside) - mostOthers; n > 0 {
 		p.text(2, fmt.Sprintf("and %d more in the same folder", n))
+	}
+}
+
+func (b *board) telemetry(p *page) {
+	if b.Telemetry == nil || b.Telemetry.TotalRecords == 0 {
+		return
+	}
+	p.gap()
+	text := telemetry.FormatSummary(*b.Telemetry, p.width)
+	for line := range strings.Lines(text) {
+		p.exact(0, strings.TrimRight(line, "\n"))
 	}
 }
 

@@ -192,7 +192,13 @@ func (j *job) apply(c lifecycle.Change) (lifecycle.Result, bool) {
 	if err != nil {
 		j.Log("task " + j.record.Task + ": " + err.Error())
 	}
-	return res, err == nil && res.Dropped == ""
+	ok := err == nil && res.Dropped == ""
+	if ok {
+		tctx, tcancel := context.WithTimeout(context.Background(), 5*time.Second)
+		j.emitTelemetryIfTerminal(tctx, j.trunk, j.view, nil, res.From, res.PrevStep, res.Record)
+		tcancel()
+	}
+	return res, ok
 }
 
 // outside makes one call that leaves the store. Every such call of an effect

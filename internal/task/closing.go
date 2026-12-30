@@ -1,14 +1,24 @@
 package task
 
 import (
+	"bytes"
+	"cmp"
 	"fmt"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/stanlrt/spindle/internal/tomlread"
 )
+
+// PackedClosedPath is the repository path of packed closing lines.
+const PackedClosedPath = "docs/spindle/closed.tsv"
+
+// DefaultPackClosedThreshold is the number of individual closed/<id>.tsv
+// files on trunk that triggers packing into docs/spindle/closed.tsv.
+const DefaultPackClosedThreshold = 200
 
 // Outcome says how a task was closed.
 type Outcome string
@@ -95,8 +105,13 @@ func (f ClosedFile) read() ([]Closing, *Problem) {
 
 var blobPattern = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
 
-// parse reads one line. A non-empty rule says what is wrong with key.
+// parse reads one line of a per-task closing file. A non-empty rule says what
+// is wrong with key.
 func (f ClosedFile) parse(line string) (c Closing, key, rule string) {
+	return parseClosingLine(line, f.ID)
+}
+
+func parseClosingLine(line, expectedID string) (c Closing, key, rule string) {
 	col := strings.Split(line, "\t")
 	if len(col) != 6 {
 		return c, "line", fmt.Sprintf("has %d columns, not 6", len(col))
@@ -108,8 +123,10 @@ func (f ClosedFile) parse(line string) (c Closing, key, rule string) {
 		return c, "outcome", fmt.Sprintf("%q comes from a newer spindle", c.Outcome)
 	case err != nil:
 		return c, "date", fmt.Sprintf("%q is not a date like 2027-01-08", col[0])
-	case c.ID != f.ID:
+	case expectedID != "" && c.ID != expectedID:
 		return c, "id", fmt.Sprintf("%q does not match the file name", c.ID)
+	case expectedID == "" && (c.ID == "" || strings.ContainsFunc(c.ID, unicode.IsSpace)):
+		return c, "id", fmt.Sprintf("%q is not a task id", c.ID)
 	case c.Outcome != Done && c.Outcome != Cancelled:
 		return c, "outcome", fmt.Sprintf("%q is neither %s nor %s", c.Outcome, Done, Cancelled)
 	case !blobPattern.MatchString(c.TaskBlob) && (c.TaskBlob != NoBlob || c.Outcome != Cancelled):
@@ -120,4 +137,126 @@ func (f ClosedFile) parse(line string) (c Closing, key, rule string) {
 		return c, "title", "is missing"
 	}
 	return c, "", ""
+}
+
+// ReadClosed merges older packed lines from docs/spindle/closed.tsv with newer
+// per-task files from docs/spindle/closed/<id>.tsv. For any task id present in
+// both, lines from closed/<id>.tsv always appear after packed lines so the
+// per-task file is newer and decides the outcome.
+//
+// Any parse problems in packed are returned in problems while preserving raw
+// lines for their task id so callers such as NewGraph refuse damaged entries.
+func ReadClosed(packed []byte, files []ClosedFile) ([]ClosedFile, []Problem) {
+	packedByID := map[string][]byte{}
+	badPackedIDs := map[string]bool{}
+	var problems []Problem
+	if len(packed) > 0 {
+		lineNo := 0
+		for raw := range strings.Lines(string(packed)) {
+			lineNo++
+			line := strings.TrimSuffix(raw, "\n")
+			c, key, rule := parseClosingLine(line, "")
+			if rule != "" {
+				p := Problem{File: PackedClosedPath, Line: lineNo, Key: key, Rule: rule, Fix: fixDamage}
+				if slices.Contains(laterOutcomes, c.Outcome) {
+					p.Fix = fixVersion
+				}
+				problems = append(problems, p)
+				if c.ID != "" {
+					badPackedIDs[c.ID] = true
+					packedByID[c.ID] = append(packedByID[c.ID], line+"\n"...)
+				}
+				continue
+			}
+			packedByID[c.ID] = append(packedByID[c.ID], line+"\n"...)
+		}
+	}
+
+	unpackedByID := map[string]ClosedFile{}
+	for _, f := range files {
+		unpackedByID[f.ID] = f
+	}
+
+	idSet := map[string]struct{}{}
+	for id := range packedByID {
+		idSet[id] = struct{}{}
+	}
+	for id := range unpackedByID {
+		idSet[id] = struct{}{}
+	}
+	ids := make([]string, 0, len(idSet))
+	for id := range idSet {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+
+	out := make([]ClosedFile, 0, len(ids))
+	for _, id := range ids {
+		pData, hasPacked := packedByID[id]
+		uf, hasUnpacked := unpackedByID[id]
+		switch {
+		case hasPacked && hasUnpacked:
+			if len(uf.Data) == 0 {
+				// Preserve empty per-task file as damaged instead of hiding it
+				// behind older packed lines.
+				out = append(out, ClosedFile{ID: id})
+				continue
+			}
+			if badPackedIDs[id] {
+				// Do not copy damaged lines from closed.tsv into closed/<id>.tsv
+				// so ClosedFile.Closings() never misattributes a closed.tsv
+				// error to closed/<id>.tsv; the damaged line is already reported
+				// in problems with PackedClosedPath and its exact line number.
+				out = append(out, uf)
+				continue
+			}
+			merged := make([]byte, 0, len(pData)+len(uf.Data))
+			merged = append(merged, pData...)
+			merged = append(merged, uf.Data...)
+			out = append(out, ClosedFile{ID: id, Data: merged})
+		case hasUnpacked:
+			out = append(out, uf)
+		default:
+			out = append(out, ClosedFile{ID: id, Data: pData})
+		}
+	}
+	return out, problems
+}
+
+// PackClosed appends valid per-task closing files deterministically (sorted by
+// task ID) onto existingPacked so newer per-task lines always follow older
+// packed lines. It refuses to append onto a corrupt existingPacked and refuses
+// any invalid per-task closing file.
+func PackClosed(existingPacked []byte, files []ClosedFile) ([]byte, []ClosedFile, error) {
+	if len(existingPacked) > 0 {
+		if _, probs := ReadClosed(existingPacked, nil); len(probs) > 0 {
+			return nil, nil, probs[0]
+		}
+	}
+	if len(files) == 0 {
+		return slices.Clone(existingPacked), nil, nil
+	}
+	sorted := slices.Clone(files)
+	slices.SortFunc(sorted, func(a, b ClosedFile) int { return cmp.Compare(a.ID, b.ID) })
+
+	for _, f := range sorted {
+		if _, err := f.Closings(); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	var buf bytes.Buffer
+	if len(existingPacked) > 0 {
+		buf.Write(existingPacked)
+		if existingPacked[len(existingPacked)-1] != '\n' {
+			buf.WriteByte('\n')
+		}
+	}
+	for _, f := range sorted {
+		buf.Write(f.Data)
+		if len(f.Data) > 0 && f.Data[len(f.Data)-1] != '\n' {
+			buf.WriteByte('\n')
+		}
+	}
+	return buf.Bytes(), sorted, nil
 }

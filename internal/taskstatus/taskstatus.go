@@ -18,6 +18,7 @@ import (
 	"github.com/stanlrt/spindle/internal/lifecycle"
 	"github.com/stanlrt/spindle/internal/mergepolicy"
 	"github.com/stanlrt/spindle/internal/task"
+	"github.com/stanlrt/spindle/internal/telemetry"
 )
 
 // Input is what both texts are made of. Every field may be empty.
@@ -51,6 +52,9 @@ type Input struct {
 	PolicyWarnings []string
 	// AutoLand reports whether a landing backend is active.
 	AutoLand bool
+	// Telemetry holds the rolling behavioral telemetry summary when records
+	// exist. Nil or zero records omits the telemetry section completely.
+	Telemetry *telemetry.Summary
 	// By says who asks. The valid commands depend on it. Empty is the user.
 	By lifecycle.Role
 }
@@ -72,11 +76,12 @@ const (
 
 // item is one task with all that is known about it.
 type item struct {
-	id     string
-	place  place
-	title  string
-	entry  task.Entry
-	inTree bool // it is an open task of the graph
+	id       string
+	place    place
+	title    string
+	entry    task.Entry
+	inTree   bool // it is an open task of the graph
+	priority bool // trunk-repair priority task (goes first)
 	// record is nil for a task that has not started, or is open again.
 	record *lifecycle.Record
 	// closed is the record of a task that is open again. It says nothing about
@@ -100,9 +105,11 @@ func newBoard(in Input) *board {
 		in.Graph = task.NewGraph(nil, nil)
 	}
 	b := &board{Input: in, byID: map[string]*item{}}
-	for _, e := range in.Graph.Views(completeLive(in)) {
+	live := completeLive(in)
+	for _, e := range in.Graph.Views(live) {
 		t, _ := in.Graph.Task(e.ID)
-		b.add(&item{id: e.ID, place: placeOf(e.View), title: t.Title, entry: e, inTree: true})
+		prio := t.TrunkRepair || slices.Contains(live.Priority, e.ID)
+		b.add(&item{id: e.ID, place: placeOf(e.View), title: t.Title, entry: e, inTree: true, priority: prio})
 	}
 	facts := lifecycle.Facts{Now: in.Now, Harnesses: in.Harnesses}
 	for _, r := range in.Records {
@@ -160,7 +167,11 @@ func (b *board) item(id string) *item {
 // completeLive adds the running tasks that the caller left out. A task whose
 // record cannot be read may have a session, so it counts as running.
 func completeLive(in Input) task.Live {
-	live := task.Live{Running: slices.Clone(in.Live.Running), Shared: in.Live.Shared}
+	live := task.Live{
+		Running:  slices.Clone(in.Live.Running),
+		Shared:   in.Live.Shared,
+		Priority: slices.Clone(in.Live.Priority),
+	}
 	add := func(r task.Running) {
 		if !slices.ContainsFunc(live.Running, func(old task.Running) bool { return old.ID == r.ID }) {
 			live.Running = append(live.Running, r)
@@ -229,6 +240,12 @@ func (b *board) in(p place) []*item {
 		}
 	}
 	slices.SortStableFunc(out, func(x, y *item) int {
+		if x.priority != y.priority {
+			if x.priority {
+				return -1
+			}
+			return 1
+		}
 		return cmp.Or(cmp.Compare(y.entry.Unblocks, x.entry.Unblocks), cmp.Compare(x.id, y.id))
 	})
 	return out

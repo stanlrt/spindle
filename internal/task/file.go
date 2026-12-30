@@ -34,6 +34,9 @@ type Task struct {
 	Touches []string
 	Profile string
 	Accept  []Accept
+	// TrunkRepair is true for upkeep tasks that repair trunk. They go first
+	// in Graph.Views and are never held by footprint collisions.
+	TrunkRepair bool
 }
 
 // Accept is one condition of a task. Exactly one of Check, Gate and Question
@@ -70,8 +73,43 @@ func Parse(f Folder) (Task, []Problem) {
 	problems := append(checkID(f), c.Problems...)
 	if f.HasSpec {
 		problems = append(problems, checkSpec(f)...)
+		t.TrunkRepair = isTrunkRepairSpec(t.ID, f.Spec)
 	}
 	return t, problems
+}
+
+func isTrunkRepairSpec(id string, spec []byte) bool {
+	if !strings.HasPrefix(id, "upkeep-") || len(spec) == 0 {
+		return false
+	}
+	var hasTrigger, hasPriority, inFence bool
+	for line := range strings.Lines(string(spec)) {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+			inFence = !inFence
+			continue
+		}
+		if inFence {
+			continue
+		}
+		// Only inspect the metadata header above the first section heading.
+		if strings.HasPrefix(trimmed, "## ") {
+			break
+		}
+		if val, ok := strings.CutPrefix(trimmed, "Trigger:"); ok {
+			val = strings.Trim(strings.TrimSpace(val), "`")
+			if strings.HasPrefix(val, "trunk-broken:") && len(val) > len("trunk-broken:") {
+				hasTrigger = true
+			}
+		}
+		if val, ok := strings.CutPrefix(trimmed, "Priority:"); ok {
+			val = strings.Trim(strings.TrimSpace(val), "`")
+			if val == "trunk-repair" {
+				hasPriority = true
+			}
+		}
+	}
+	return hasTrigger && hasPriority
 }
 
 func checkID(f Folder) []Problem {

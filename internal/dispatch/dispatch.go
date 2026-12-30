@@ -31,6 +31,7 @@ import (
 	"github.com/stanlrt/spindle/internal/lifecycle"
 	"github.com/stanlrt/spindle/internal/session"
 	"github.com/stanlrt/spindle/internal/task"
+	"github.com/stanlrt/spindle/internal/telemetry"
 	"github.com/stanlrt/spindle/internal/trunk"
 )
 
@@ -83,6 +84,15 @@ type Limits struct {
 	Stop      time.Duration // for the old sessions of a worktree to end
 	Setup     time.Duration // for the setup command
 	ServerRun time.Duration // for one try to publish or withdraw a candidate
+	// PackClosedThreshold is how many unpacked closed/<id>.tsv files trigger
+	// packing into docs/spindle/closed.tsv (default 200).
+	PackClosedThreshold int
+	// PruneRecordsEvery is the cadence for 90-day raw-record pruning (default 24h).
+	PruneRecordsEvery time.Duration
+	// RawRecordRetention is how long raw records under records/ are kept (default 90d).
+	RawRecordRetention time.Duration
+	// DailyGateCheck is the cadence for full-gate trunk verification (default 24h).
+	DailyGateCheck time.Duration
 }
 
 // DefaultLimits returns the limits of the spec.
@@ -92,6 +102,10 @@ func DefaultLimits() Limits {
 		Pass:   2 * time.Second, Server: time.Minute, ClosedGap: time.Minute, Poll: 15 * time.Second,
 		Gap: 30 * time.Second, Idle: 2 * time.Minute, Look: time.Minute,
 		Stop: 3 * time.Minute, Setup: 30 * time.Minute, ServerRun: 5 * time.Minute,
+		PackClosedThreshold: task.DefaultPackClosedThreshold,
+		PruneRecordsEvery:   24 * time.Hour,
+		RawRecordRetention:  telemetry.DefaultRawRecordRetention,
+		DailyGateCheck:      24 * time.Hour,
 	}
 }
 
@@ -185,6 +199,9 @@ type Repo struct {
 	gateProofCache  *gateProofCache
 	gateResultCache *gateResultCache
 	taskOnlyCache   *taskOnlyCache
+	gateOutcomes    *gateOutcomeCache
+	metricsMu       *sync.Mutex
+	upkeepMu        *sync.Mutex
 }
 
 // Open finds the repository around a folder. It creates nothing.
@@ -220,6 +237,9 @@ func Open(ctx context.Context, dir string, o Options) (*Repo, error) {
 		gateProofCache:  &gateProofCache{byProofKey: map[string]gate.Proof{}, byCommitGate: map[commitGateKey]gate.Proof{}},
 		gateResultCache: &gateResultCache{byKey: map[string]gate.Result{}},
 		taskOnlyCache:   &taskOnlyCache{byKey: map[taskOnlyLookup]bool{}},
+		gateOutcomes:    newGateOutcomeCache(),
+		metricsMu:       &sync.Mutex{},
+		upkeepMu:        &sync.Mutex{},
 	}, nil
 }
 
@@ -487,6 +507,18 @@ func fillLimits(l Limits) Limits {
 	if l.ServerRun <= 0 {
 		l.ServerRun = d.ServerRun
 	}
+	if l.PackClosedThreshold <= 0 {
+		l.PackClosedThreshold = d.PackClosedThreshold
+	}
+	if l.PruneRecordsEvery <= 0 {
+		l.PruneRecordsEvery = d.PruneRecordsEvery
+	}
+	if l.RawRecordRetention <= 0 {
+		l.RawRecordRetention = d.RawRecordRetention
+	}
+	if l.DailyGateCheck <= 0 {
+		l.DailyGateCheck = d.DailyGateCheck
+	}
 	return l
 }
 
@@ -541,6 +573,18 @@ type server struct {
 	launches map[string]int
 	// faults holds what was logged last about each subject.
 	faults map[string]string
+
+	// PR 8 background maintenance state (closed.tsv packing, 90-day raw-record
+	// pruning, daily full-gate check, and upkeep reconciliation).
+	packBusy                bool
+	packLastCommit          string
+	packRetryAfter          time.Time
+	pruneBusy               bool
+	lastPrune               time.Time
+	upkeepBusy              bool
+	upkeepRetryAfter        time.Time
+	startedAt               time.Time
+	lastDailyCheckCompleted time.Time
 }
 
 // newServer opens the repository for one server. done gives the lock back.
@@ -563,7 +607,7 @@ func (r *Repo) newServer(ctx context.Context) (s *server, done func(), err error
 	s = &server{
 		Repo: r, mail: make(chan func()), looks: newLooks(),
 		runs: map[line]*run{}, ended: map[line]endedRun{}, launches: map[string]int{}, faults: map[string]string{},
-		gateKeys: map[string]string{},
+		gateKeys: map[string]string{}, startedAt: r.Now(),
 	}
 	if r.Publisher == nil && r.Backend == nil {
 		return nil, nil, errors.New("dispatch: Publisher or Backend option is required")

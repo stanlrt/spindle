@@ -242,6 +242,9 @@ func (s *server) followGates(r lifecycle.Record) lifecycle.Record {
 			return r
 		}
 		if r.BlockedBy == lifecycle.EventMainBroken {
+			if r.BlockedCommit != "" && s.onlyTaskFilesChanged(r.BlockedCommit, s.view.Commit) {
+				return r
+			}
 			return s.change(r, lifecycle.Input{Event: lifecycle.EventMainMoved})
 		}
 		if r.BlockedBy == lifecycle.EventGatesFailed || r.BlockedBy == lifecycle.EventFindings {
@@ -590,9 +593,8 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 			candOutcomes := map[string]gate.Outcome{}
 			gErr := j.inCleanCheckout(ctx, candCommit, v.control.Setup, filepath.Join(logsDir, "setup-gates.log"), func(c gate.Checkout) error {
 				for _, g := range extraGates {
-					var resKey string
-					if g.Versions == "" && len(candEntries) > 0 {
-						resKey = g.ResultKey(gate.Facts{Entries: candEntries, Setup: v.control.Setup, Env: os.LookupEnv})
+					resKey := computeGateResultKey(ctx, runner, c, g, candEntries, v.control.Setup, filepath.Join(logsDir, "versions-"+g.Name+".log"))
+					if resKey != "" {
 						if cachedRes, ok := j.lookupGateResult(resKey); ok {
 							gateResults = append(gateResults, gate.GateRunResult{Gate: g, Result: cachedRes})
 							continue
@@ -603,6 +605,7 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 					if rerr != nil {
 						return rerr
 					}
+					j.RecordGateOutcome(g, resKey, res.Outcome, v.Commit)
 					j.saveGateResult(resKey, res)
 					gateResults = append(gateResults, gate.GateRunResult{Gate: g, Result: res, Log: logPath})
 				}
@@ -806,7 +809,7 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 				if g.Versions == "" {
 					key := g.ProofKey(gate.Facts{Entries: v.gateEntries, Setup: v.control.Setup, Env: os.LookupEnv})
 					if p, ok := j.loadCachedGateProof(key); ok {
-						j.saveCachedGateProof(v.Commit, g.Name, p)
+						j.noteBlockingGateProof(v.Commit, g, p)
 						continue
 					}
 				}
@@ -826,7 +829,7 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 						p = pc
 					}
 				}
-				j.saveCachedGateProof(v.Commit, g.Name, p)
+				j.noteBlockingGateProof(v.Commit, g, p)
 			}
 		}
 		needed, _, rerr := j.reviewNeeded(ctx, j.trunk, v, j.record, t, bp, v.Commit, candCommit, allGatesGreen)
@@ -843,7 +846,28 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 			Text:  strings.Join(errorMsgs, "\n"),
 		}}
 	}
+
+	// Capture per-task check metrics (gate runs, blocking checks count, diff stats).
+	gateRunsCount := len(milestoneResults) + len(gateResults)
+	if fullRan {
+		gateRunsCount++
+	}
+	blockingChecksCount := len(milestoneResults)
+	for _, gr := range gateResults {
+		if gr.Gate.Blocks == gate.Yes {
+			blockingChecksCount++
+		}
+	}
+	if fullRan {
+		blockingChecksCount++
+	}
+	diffAdded, diffDeleted, diffFiles := 0, 0, 0
+	if _, stats, serr := j.cachedReviewKey(ctx, j.trunk, v.Commit, candCommit, id); serr == nil {
+		diffAdded, diffDeleted, diffFiles = sumDiffStats(stats)
+	}
+
 	if len(failMsgs) == 0 {
+		j.noteCheckMetrics(id, gateRunsCount, 0, blockingChecksCount, diffAdded, diffDeleted, diffFiles)
 		return gatesPassed(true)
 	}
 
@@ -851,6 +875,7 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 	// Always compare failed trunk-selected gates (and [gates].full) against
 	// trunk so trunk-broken gates are never blamed on the builder even in mixed
 	// failure rounds. Task accept entries are never compared against trunk.
+	var trunkBrokenMap map[string]bool
 	if len(failedTrunkGates) > 0 || fullFailed {
 		fullCmd := ""
 		if hasFullCmd {
@@ -870,7 +895,25 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 				Text:  strings.Join(trunkStatus.couldNotRun, "\n"),
 			}}
 		}
+		trunkBrokenMap = trunkStatus.failedOnTrunk
+		for name := range trunkStatus.failedOnTrunk {
+			j.recordUpkeepTrigger(upkeepTrigger{
+				Kind:   UpkeepTrunkBroken,
+				Gate:   name,
+				Commit: v.Commit,
+				Detail: fmt.Sprintf("blocking gate %q failed on trunk commit %s", name, shortCommit(v.Commit)),
+			})
+		}
+		for _, g := range failedTrunkGates {
+			if !trunkStatus.failedOnTrunk[g.Name] {
+				j.clearUpkeepTrigger(UpkeepTrunkBroken, g.Name, v.Commit)
+			}
+		}
+		if fullFailed && !trunkStatus.failedOnTrunk["full"] {
+			j.clearUpkeepTrigger(UpkeepTrunkBroken, "full", v.Commit)
+		}
 		if trunkStatus.allFailedOnTrunk && failedTaskAccept == 0 {
+			j.noteCheckMetrics(id, gateRunsCount, 0, blockingChecksCount, diffAdded, diffDeleted, diffFiles)
 			if trunkStatus.repairedAny {
 				return gatesPassed(false)
 			}
@@ -895,6 +938,33 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 			failMsgs = filterMsgs(failMsgs, trunkStatus.failedOnTrunk)
 		}
 	}
+
+	// Count local misses: candidate-introduced gate failures (including
+	// blocking accept.gate milestones) that the builder's last green `gate run`
+	// at the accepted commit did not catch.
+	localMisses := 0
+	if j.record.Worktree != "" && j.record.Accepted != "" {
+		if wtGitDir, gerr := (&gitx.Repo{Root: j.record.Worktree}).Git(ctx, "rev-parse", "--path-format=absolute", "--git-dir"); gerr == nil {
+			if gate.LastGreen(filepath.Join(wtGitDir, "spindle")) == j.record.Accepted {
+				for _, mr := range milestoneResults {
+					if mr.Kind == gate.MilestoneGate && mr.Result.Outcome == gate.Failed {
+						if g, ok := gateByName[mr.Gate]; ok && g.Blocks == gate.Yes && !trunkBrokenMap[mr.Gate] {
+							localMisses++
+						}
+					}
+				}
+				for _, g := range failedTrunkGates {
+					if !trunkBrokenMap[g.Name] {
+						localMisses++
+					}
+				}
+				if fullFailed && !trunkBrokenMap["full"] {
+					localMisses++
+				}
+			}
+		}
+	}
+	j.noteCheckMetrics(id, gateRunsCount, localMisses, blockingChecksCount, diffAdded, diffDeleted, diffFiles)
 
 	reportText := formatGateFailureReport(j.record, round, failMsgs)
 	return []lifecycle.Change{lifecycle.Input{
@@ -1100,9 +1170,16 @@ func (j *job) inCleanCheckout(ctx context.Context, commit, setup, setupLog strin
 	defer func() {
 		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 		defer cancel()
-		_ = removeAllDir(dir)
-		_, _ = repo.Git(cleanCtx, "worktree", "remove", "--force", dir)
-		_, _ = repo.Git(cleanCtx, "worktree", "prune")
+		_ = filepath.WalkDir(dir, func(name string, d fs.DirEntry, err error) error {
+			if err == nil && d.IsDir() {
+				_ = os.Chmod(name, 0o700)
+			}
+			return nil
+		})
+		if _, rerr := repo.Git(cleanCtx, "worktree", "remove", "--force", dir); rerr != nil {
+			_ = removeAllDir(dir)
+			_, _ = repo.Git(cleanCtx, "worktree", "remove", "--force", dir)
+		}
 	}()
 	if setup != "" {
 		if err := os.MkdirAll(filepath.Join(dir, ".spindle"), 0o755); err != nil {
@@ -1294,7 +1371,7 @@ func (r *Repo) GateProve(ctx context.Context, name string) (gate.Proof, error) {
 	}
 	proof, err := prover.Prove(ctx, v.gates[idx], v.Commit)
 	if err == nil {
-		r.saveCachedGateProof(v.Commit, v.gates[idx].Name, proof)
+		r.noteBlockingGateProof(v.Commit, v.gates[idx], proof)
 	}
 	return proof, err
 }

@@ -12,8 +12,9 @@ import (
 
 // The places of the control files in a repository.
 const (
-	tasksDir  = "docs/spindle/tasks"
-	closedDir = "docs/spindle/closed"
+	tasksDir   = "docs/spindle/tasks"
+	closedDir  = "docs/spindle/closed"
+	closedFile = task.PackedClosedPath
 	// ControlFile holds the settings of the control plane.
 	ControlFile = "docs/spindle/control.toml"
 )
@@ -22,9 +23,13 @@ const (
 type State struct {
 	// Commit is the commit or tree that was read.
 	Commit string
-	// Folders holds the open tasks and Closed the files of the closed ones.
-	Folders []task.Folder
-	Closed  []task.ClosedFile
+	// Folders holds the open tasks and Closed the merged closing records
+	// (older packed docs/spindle/closed.tsv plus newer docs/spindle/closed/<id>.tsv).
+	Folders        []task.Folder
+	Closed         []task.ClosedFile
+	PackedClosed   []byte
+	UnpackedClosed []task.ClosedFile
+	ClosedProblems []task.Problem
 	// Blobs names the files of each open task as git objects.
 	Blobs map[string]Blobs
 	// Control is the content of control.toml. A missing file is empty, because
@@ -41,7 +46,7 @@ type Blobs struct{ Task, Spec, Checks string }
 func (t *Trunk) Read(ctx context.Context, commit string) (State, error) {
 	// With -t, the list has the folders too. It names the one with the checks as
 	// a single object.
-	files, err := t.lsTree(ctx, commit, []string{"-t"}, tasksDir, closedDir, ControlFile)
+	files, err := t.lsTree(ctx, commit, []string{"-t"}, tasksDir, closedDir, closedFile, ControlFile)
 	if err != nil {
 		return State{}, err
 	}
@@ -83,10 +88,14 @@ func (t *Trunk) Read(ctx context.Context, commit string) (State, error) {
 			want(f, func(b []byte) { s.Control = b })
 			continue
 		}
+		if f.path == closedFile {
+			want(f, func(b []byte) { s.PackedClosed = b })
+			continue
+		}
 		if id, ok := strings.CutSuffix(path.Base(f.path), ".tsv"); ok && path.Dir(f.path) == closedDir {
-			i := len(s.Closed)
-			s.Closed = append(s.Closed, task.ClosedFile{ID: id})
-			want(f, func(b []byte) { s.Closed[i].Data = b })
+			i := len(s.UnpackedClosed)
+			s.UnpackedClosed = append(s.UnpackedClosed, task.ClosedFile{ID: id})
+			want(f, func(b []byte) { s.UnpackedClosed[i].Data = b })
 		}
 	}
 	contents, err := t.contents(ctx, wanted)
@@ -96,6 +105,7 @@ func (t *Trunk) Read(ctx context.Context, commit string) (State, error) {
 	for i, u := range use {
 		u(contents[i])
 	}
+	s.Closed, s.ClosedProblems = task.ReadClosed(s.PackedClosed, s.UnpackedClosed)
 	return s, nil
 }
 

@@ -80,3 +80,110 @@ func TestClosingRefuses(t *testing.T) {
 		})
 	}
 }
+
+func TestReadClosedMergesPackedAndUnpackedPrecedence(t *testing.T) {
+	packedDone := "2027-01-01\texport-csv\tdone\t" + blobA + "\t" + blobB + "\tExport reports as CSV\n"
+	packedOldOnly := "2027-01-02\tlegacy-task\tdone\t" + blobA + "\t" + NoBlob + "\tLegacy task\n"
+	newerCancelled := "2027-01-10\texport-csv\tcancelled\t" + blobA + "\t" + blobB + "\tExport reports as CSV\n"
+	unpackedOnly := "2027-01-11\tfresh-task\tdone\t" + blobA + "\t" + blobB + "\tFresh task\n"
+
+	merged, probs := ReadClosed(
+		[]byte(packedDone+packedOldOnly),
+		[]ClosedFile{
+			{ID: "export-csv", Data: []byte(newerCancelled)},
+			{ID: "fresh-task", Data: []byte(unpackedOnly)},
+		},
+	)
+	if len(probs) != 0 {
+		t.Fatalf("unexpected problems: %v", probs)
+	}
+	if len(merged) != 3 {
+		t.Fatalf("len(merged) = %d, want 3", len(merged))
+	}
+	byID := map[string]ClosedFile{}
+	for _, f := range merged {
+		byID[f.ID] = f
+	}
+
+	// Same ID in both closed.tsv and closed/<id>.tsv: closed/ line MUST appear after packed line and win.
+	lines, err := byID["export-csv"].Closings()
+	if err != nil {
+		t.Fatalf("export-csv Closings: %v", err)
+	}
+	if len(lines) != 2 || lines[0].Outcome != Done || lines[1].Outcome != Cancelled {
+		t.Fatalf("export-csv lines = %+v, want [done, cancelled] (closed/ newer than closed.tsv)", lines)
+	}
+	if lines, err := byID["legacy-task"].Closings(); err != nil || len(lines) != 1 || lines[0].Outcome != Done {
+		t.Fatalf("legacy-task lines = %+v, %v", lines, err)
+	}
+	if lines, err := byID["fresh-task"].Closings(); err != nil || len(lines) != 1 || lines[0].Outcome != Done {
+		t.Fatalf("fresh-task lines = %+v, %v", lines, err)
+	}
+
+	// Damaged packed line reports Problem against docs/spindle/closed.tsv.
+	_, badProbs := ReadClosed([]byte("bad-line\n"), nil)
+	if len(badProbs) != 1 || badProbs[0].File != PackedClosedPath {
+		t.Fatalf("badProbs = %+v, want 1 problem on %s", badProbs, PackedClosedPath)
+	}
+
+	// Empty closed/<id>.tsv must not be hidden behind an older packed line.
+	emptyMerged, _ := ReadClosed([]byte(packedDone), []ClosedFile{{ID: "export-csv", Data: nil}})
+	if _, err := emptyMerged[0].Closings(); err == nil {
+		t.Fatal("empty closed/export-csv.tsv was masked by packed closed.tsv")
+	}
+}
+
+func TestPackClosedDeterministicAndAppendsAfterExisting(t *testing.T) {
+	existing := "2027-01-01\talpha\tdone\t" + blobA + "\t" + blobB + "\tAlpha\n"
+	files := []ClosedFile{
+		{ID: "charlie", Data: []byte("2027-01-03\tcharlie\tdone\t" + blobA + "\t" + NoBlob + "\tCharlie")}, // no trailing newline
+		{ID: "alpha", Data: []byte("2027-01-05\talpha\tcancelled\t" + blobA + "\t" + blobB + "\tAlpha\n")},
+		{ID: "bravo", Data: []byte("2027-01-02\tbravo\tdone\t" + blobA + "\t" + blobB + "\tBravo\n")},
+	}
+	packed, packedFiles, err := PackClosed([]byte(existing), files)
+	if err != nil {
+		t.Fatalf("PackClosed: %v", err)
+	}
+	if len(packedFiles) != 3 || packedFiles[0].ID != "alpha" || packedFiles[1].ID != "bravo" || packedFiles[2].ID != "charlie" {
+		t.Fatalf("packedFiles order = %+v, want [alpha bravo charlie]", packedFiles)
+	}
+	merged, probs := ReadClosed(packed, nil)
+	if len(probs) != 0 {
+		t.Fatalf("ReadClosed after PackClosed problems: %v", probs)
+	}
+	byID := map[string]ClosedFile{}
+	for _, f := range merged {
+		byID[f.ID] = f
+	}
+	// alpha's newer packed line must follow its older packed line.
+	alphaLines, err := byID["alpha"].Closings()
+	if err != nil || len(alphaLines) != 2 || alphaLines[0].Outcome != Done || alphaLines[1].Outcome != Cancelled {
+		t.Fatalf("alpha lines after PackClosed = %+v, %v; want [done, cancelled]", alphaLines, err)
+	}
+	// Invalid file is refused.
+	if _, _, err := PackClosed(nil, []ClosedFile{{ID: "bad", Data: []byte("not-a-closing-line\n")}}); err == nil {
+		t.Fatal("PackClosed accepted invalid closing file")
+	}
+	// Corrupt existing closed.tsv is refused (I3).
+	if _, _, err := PackClosed([]byte("corrupt-line\n"), files[:1]); err == nil {
+		t.Fatal("PackClosed appended onto corrupt existing closed.tsv")
+	}
+}
+
+func TestReadClosedErrorAttributionWithPerTaskFile(t *testing.T) {
+	// M8: A damaged line in closed.tsv for an ID that also has a valid
+	// closed/<id>.tsv must be attributed to docs/spindle/closed.tsv (in
+	// problems), NOT injected into closed/<id>.tsv.
+	badPacked := "bad-date\texport-csv\tdone\t" + blobA + "\t" + blobB + "\tExport\n"
+	goodPerTask := "2027-01-10\texport-csv\tdone\t" + blobA + "\t" + blobB + "\tExport\n"
+	merged, probs := ReadClosed([]byte(badPacked), []ClosedFile{{ID: "export-csv", Data: []byte(goodPerTask)}})
+	if len(probs) != 1 || probs[0].File != PackedClosedPath || probs[0].Line != 1 {
+		t.Fatalf("probs = %+v, want 1 problem at %s:1", probs, PackedClosedPath)
+	}
+	if len(merged) != 1 {
+		t.Fatalf("len(merged) = %d, want 1", len(merged))
+	}
+	if lines, err := merged[0].Closings(); err != nil || len(lines) != 1 {
+		t.Fatalf("per-task ClosedFile misattributed closed.tsv error: lines=%+v err=%v", lines, err)
+	}
+}

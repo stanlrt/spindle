@@ -11,6 +11,7 @@ import (
 	"github.com/stanlrt/spindle/internal/mergepolicy"
 	"github.com/stanlrt/spindle/internal/task"
 	"github.com/stanlrt/spindle/internal/taskstatus"
+	"github.com/stanlrt/spindle/internal/telemetry"
 	"github.com/stanlrt/spindle/internal/trunk"
 )
 
@@ -139,6 +140,9 @@ func (r *Repo) readBoard(ctx context.Context) (b Board, err error) {
 	if v.controlErr != nil {
 		b.Faults = append(b.Faults, v.controlErr.Error())
 	}
+	for _, p := range v.ClosedProblems {
+		b.Faults = append(b.Faults, p.Error())
+	}
 	if b.Serving, err = r.Serving(); err != nil {
 		return b, err
 	}
@@ -188,6 +192,9 @@ func (r *Repo) readBoard(ctx context.Context) (b Board, err error) {
 	}
 	if _, err := r.attemptHere(); !errors.Is(err, ErrNoTask) {
 		b.By = lifecycle.Builder
+	}
+	if sum, terr := telemetry.SummarizeStore(telemetry.Open(r.dir), telemetry.Options{}); terr == nil && sum.TotalRecords > 0 {
+		b.Telemetry = &sum
 	}
 	return b, nil
 }

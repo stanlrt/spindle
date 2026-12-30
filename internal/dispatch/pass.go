@@ -113,6 +113,11 @@ func (s *server) readTrunk(ctx context.Context) error {
 		} else {
 			s.fault("gates on trunk", nil)
 		}
+		if len(s.view.ClosedProblems) > 0 {
+			s.fault("closed.tsv", fmt.Errorf("%s", s.view.ClosedProblems[0].Error()))
+		} else {
+			s.fault("closed.tsv", nil)
+		}
 	}
 	return nil
 }
@@ -121,10 +126,14 @@ func (s *server) readTrunk(ctx context.Context) error {
 // due. It waits for no look and no run.
 func (s *server) pass() {
 	records := s.note()
+	s.recoverPendingTelemetry(records)
 	s.lookAtServer(records)
 	s.lookAtSessions(records)
 	s.startSessions()
 	s.startEffects()
+	s.reconcilePackClosed()
+	s.reconcilePruneRecords()
+	s.reconcileUpkeep(records)
 }
 
 // note does the part of a pass that starts nothing. Phases run across all
@@ -247,6 +256,9 @@ func (s *server) apply(id string, c lifecycle.Change) (lifecycle.Result, bool) {
 	s.fault(subject, err)
 	if err != nil {
 		return lifecycle.Result{Record: r}, false
+	}
+	if res.Dropped == "" {
+		s.emitTelemetryIfTerminal(s.ctx, s.trunk, s.view, s.prevGraph, res.From, res.PrevStep, res.Record)
 	}
 	return res, res.Dropped == ""
 }

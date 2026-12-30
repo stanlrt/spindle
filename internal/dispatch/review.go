@@ -475,6 +475,7 @@ func (j *job) review(ctx context.Context) []lifecycle.Change {
 
 	// Save raw review record under records/<id>/<attempt>/.
 	_ = j.saveReviewRecord(state)
+	j.noteReviewMetrics(id, state.Passed)
 
 	if state.Passed {
 		return []lifecycle.Change{lifecycle.Input{

@@ -186,6 +186,9 @@ func (s *server) startTask() bool {
 		if _, ok := s.apply(e.ID, lifecycle.Input{
 			Event: lifecycle.EventDispatch, Ready: true, MaxTasks: s.view.control.MaxTasks, Harness: name, Blobs: s.view.blobs(e.ID),
 		}); ok {
+			if _, p, perr := s.plan(s.view, e.ID); perr == nil {
+				s.noteTaskStart(e.ID, p, s.Now())
+			}
 			s.apply(e.ID, lifecycle.Input{Event: lifecycle.EventLaunch, Harness: name, MaxTasks: s.view.control.MaxTasks})
 			return true
 		}

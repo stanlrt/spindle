@@ -27,6 +27,9 @@ type Live struct {
 	Running []Running
 	// Shared holds the globs whose files never cause a collision.
 	Shared []string
+	// Priority lists task IDs that repair trunk and therefore sort first and
+	// are never held by footprint collisions (in addition to Task.TrunkRepair).
+	Priority []string
 }
 
 // Running is a task in progress.
@@ -72,9 +75,25 @@ func (g *Graph) Views(live Live) []Entry {
 	for i, n := range g.nodes {
 		entries[i] = n.entry(running[n.ID])
 	}
-	slices.SortStableFunc(entries, func(a, b Entry) int { return cmp.Compare(b.Unblocks, a.Unblocks) })
+	slices.SortStableFunc(entries, func(a, b Entry) int {
+		pa, pb := g.isPriority(a.ID, live), g.isPriority(b.ID, live)
+		if pa != pb {
+			if pa {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(b.Unblocks, a.Unblocks)
+	})
 	g.hold(entries, live)
 	return entries
+}
+
+func (g *Graph) isPriority(id string, live Live) bool {
+	if i, ok := g.index[id]; ok && g.nodes[i].TrunkRepair {
+		return true
+	}
+	return slices.Contains(live.Priority, id)
 }
 
 // entry gives the view of a task as far as it does not depend on collisions.
@@ -104,6 +123,11 @@ func (g *Graph) hold(entries []Entry, live Live) {
 	for i := range entries {
 		e := &entries[i]
 		if e.View != Ready {
+			continue
+		}
+		if g.isPriority(e.ID, live) {
+			// Trunk-repair upkeep tasks go first and are never held by
+			// footprint collisions or reservations.
 			continue
 		}
 		own := g.touches(e.ID, live.Shared)
