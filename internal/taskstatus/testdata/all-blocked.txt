@@ -1,0 +1,33 @@
+7 open: 6 waiting on you, 1 waiting for others; 1 problem holds back starts
+
+waiting on you:
+  no new task starts
+    > docs/spindle/control.toml:3: max_tasks: is not a number; write it like max_tasks = 2
+  b-format: Choose the format (unblocks 1 task)
+    > the agent asks: Which format?
+    spindle task reply b-format "<text>"
+  a-setup: Set up the project
+    > the setup command failed: exit code 1 npm error missing package
+    spindle task reply a-setup
+  c-publish: Publish the site
+    > the candidate could not be published or taken back: no access; close
+    > https://github.com/example/app/pull/7 by hand
+    spindle task reply c-publish
+  d-start: Start in an old branch
+    > found the branch spindle/d-start, but no record of the work there; a reply starts a new
+    > session in it
+    spindle task reply d-start
+  e-model: Try another model
+    cannot start; spindle tries again by itself once this is fixed:
+    > the profile names the unknown model "big-2"; change it in docs/spindle/control.toml
+  f-lost: Read an old record
+    its record cannot be read:
+    > its schema is 9, and this spindle knows only 1
+    finish it with the spindle that wrote it, or start over:
+    spindle task reply f-lost "<text>" --fresh
+
+waiting for other tasks:
+  g-next  needs b-format
+
+old records that could not be read; delete them when you need nothing from them:
+  /work/app/.git/spindle/tasks/f-lost.json.broken

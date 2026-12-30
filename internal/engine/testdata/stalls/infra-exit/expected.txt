@@ -1,0 +1,5 @@
+STEP human/job-task-1/code-check
+kind: human
+reason: 2 infrastructure exits of task-1/code-check; latest job log: <root>/.spindle/runs/20261213-000000-stall/jobs/<job>.log
+done: spindle done human/job-task-1/code-check answered --file <answer.md>
+statuses: answered

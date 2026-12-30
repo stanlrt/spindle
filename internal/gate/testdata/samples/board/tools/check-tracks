@@ -1,0 +1,5 @@
+#!/bin/sh
+# Fails if a track of the drawing is narrower than 0.5 mm.
+od -An -v -tu1 -j6 "$1" | awk '
+	{ for (i = 1; i <= NF; i++) { n++; if ($i < 5) { print "track " n " is " $i / 10 " mm wide"; bad = 1 } } }
+	END { exit bad || !n }'

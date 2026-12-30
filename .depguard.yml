@@ -1,0 +1,100 @@
+# Import rules, read by the imports check of scripts/report.sh.
+# Each list states a rule that a document or a package comment already gives;
+# the comment above the list names it. Add no rule here that is not written
+# down somewhere else first. An import that no list names is not judged here;
+# the edges check of the report shows it when it is new.
+#
+# Limits: every rule sees direct imports only. The report applies the rules to
+# product code for linux, darwin, windows and freebsd, and to test files for
+# the system it runs on.
+#
+# Left out: docs/plans/2026-12-13-engine-core.md also says that jobs imports
+# neither config nor state, but internal/jobs/disk.go imports config today and
+# internal/jobs/exclusive.go imports state. The same document
+# says that plan does not import config; config imports plan, so the compiler
+# refuses that import already.
+
+# docs/spindle/2026-12-13-fix-run-traps/plan.md, Task 8.5: "engine never
+# imports harness". The compiler refuses the registry itself, which imports
+# engine, but not the adapters below it.
+engine:
+  files: ["**/internal/engine/*.go", "!$test"]
+  listMode: lax
+  deny:
+    github.com/stanlrt/spindle/internal/harness: the engine knows no harness
+
+# docs/plans/2026-12-13-engine-core.md, Task 1: "imports only `model`".
+workspace:
+  files: ["**/internal/workspace/*.go", "!$test"]
+  listMode: lax
+  allow: ["github.com/stanlrt/spindle/internal/model$"]
+  deny:
+    github.com/stanlrt/spindle/: workspace imports only model
+
+# docs/plans/2026-12-13-engine-core.md: "imports nothing internal", said of
+# both packages.
+glob-flock:
+  files: ["**/internal/glob/*.go", "**/internal/flock/*.go", "!$test"]
+  listMode: lax
+  deny:
+    github.com/stanlrt/spindle/: glob and flock import nothing internal
+
+# docs/plans/2026-12-13-engine-core.md: "metrics stays free of plan and config
+# imports".
+metrics:
+  files: ["**/internal/metrics/*.go", "!$test"]
+  listMode: lax
+  deny:
+    github.com/stanlrt/spindle/internal/config: metrics does not read config
+    github.com/stanlrt/spindle/internal/plan: metrics does not read plans
+
+# Comment of Install in internal/harness/harness.go: "It loads no config: the
+# kill guard must not depend on a config file that may be broken." Also
+# docs/plans/2026-12-14-seams.md: "no config import in internal/harness".
+# The rule guards the direct import only. The package imports engine, which
+# imports config, so only a behaviour test can prove the whole sentence.
+harness-registry:
+  files: ["**/internal/harness/*.go"]
+  listMode: lax
+  deny:
+    github.com/stanlrt/spindle/internal/config: the harness registry does not read config
+
+# Package comments of internal/chart and internal/graph: "It does no I/O".
+# Which packages count as I/O is a reading of that sentence; no document names
+# gitx or flock. graph imports config, jobs and state today, and the list
+# allows them.
+no-io:
+  files: ["**/internal/chart/*.go", "**/internal/graph/*.go", "!$test"]
+  listMode: lax
+  deny:
+    os$: this package does no I/O
+    os/: this package does no I/O
+    net$: this package does no I/O
+    net/: this package does no I/O
+    syscall: this package does no I/O
+    golang.org/x/sys: this package does no I/O
+    github.com/stanlrt/spindle/internal/gitx: this package does no I/O
+    github.com/stanlrt/spindle/internal/flock: this package does no I/O
+
+# Package comment of internal/testutil: "Only tests import it".
+testutil:
+  files: ["$all", "!$test", "!**/internal/testutil/*.go"]
+  listMode: lax
+  deny:
+    github.com/stanlrt/spindle/internal/testutil: only tests import testutil
+
+# Package comment of internal/fuzz: "Only tests import it".
+fuzz:
+  files: ["$all", "!$test"]
+  listMode: lax
+  deny:
+    github.com/stanlrt/spindle/internal/fuzz$: only tests import fuzz
+
+# Package comments of internal/session/fake and internal/session/sessiontest:
+# "Only tests import it". The test of the fake uses both.
+session-tests:
+  files: ["$all", "!$test"]
+  listMode: lax
+  deny:
+    github.com/stanlrt/spindle/internal/session/fake: only tests import the fake harness
+    github.com/stanlrt/spindle/internal/session/sessiontest: only tests import sessiontest

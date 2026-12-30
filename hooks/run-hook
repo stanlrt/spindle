@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# Hook entry point for the spindle plugin.
+# Modes: session-start | stop | check-ask | check-shell | pre-tool-use | post-tool-use | user-prompt-submit | agent-stop. Fails open
+# unless a step is ready, the run idles with no wait armed, or a task-worktree
+# builder ends its turn without a claim (stop), the blocking question tool is
+# used while work is ready (check-ask), a raw flock is run while a run is
+# active (check-shell), or a stopping subagent's report is missing or invalid
+# (agent-stop).
+set -u
+
+# CDPATH= keeps cd silent; an unresolved script dir fails open.
+here="$(CDPATH= cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)" || exit 0
+root="$(dirname "$here")"
+spindle="$root/bin/spindle"
+mode="${1:-}"
+
+# session-start, stop, check-shell, pre-tool-use, post-tool-use,
+# user-prompt-submit and agent-stop pass the payload on to spindle; every other
+# mode reads and discards it.
+case "$mode" in
+  session-start|stop|check-shell|pre-tool-use|post-tool-use|user-prompt-submit|agent-stop) ;;
+  *) cat >/dev/null ;;
+esac
+
+case "$mode" in
+  stop)
+    out="$("$spindle" check </dev/null 2>&1)"
+    rc=$?
+    if [ "$rc" -eq 2 ]; then
+      cat >/dev/null
+      # The idle exit (R14) carries its own instruction: arm spindle wait.
+      # Its text is idleLine in internal/engine/command.go.
+      case "$out" in
+        *"no spindle wait is armed"*) ;;
+        *) echo "spindle: steps are ready. Run spindle next and act on every step before you end the turn." >&2 ;;
+      esac
+      printf '%s\n' "$out" >&2
+      exit 2
+    fi
+    if [ "$rc" -eq 127 ]; then
+      cat >/dev/null
+      exit 0
+    fi
+    "$spindle" hook stop
+    rc=$?
+    if [ "$rc" -eq 2 ]; then
+      exit 2
+    fi
+    exit 0
+    ;;
+  check-ask)
+    "$spindle" check-ask
+    rc=$?
+    if [ "$rc" -eq 2 ]; then
+      exit 2
+    fi
+    exit 0
+    ;;
+  check-shell)
+    "$spindle" check-shell
+    rc=$?
+    if [ "$rc" -eq 2 ]; then
+      exit 2
+    fi
+    exit 0
+    ;;
+  pre-tool-use)
+    "$spindle" hook pre-tool-use
+    rc=$?
+    if [ "$rc" -eq 2 ]; then
+      exit 2
+    fi
+    exit 0
+    ;;
+  post-tool-use)
+    out="$("$spindle" hook post-tool-use 2>/dev/null)"
+    rc=$?
+    if [ "$rc" -eq 0 ] && [ -n "$out" ]; then
+      printf '%s\n' "$out"
+    elif [ "$rc" -ne 0 ]; then
+      cat >/dev/null
+    fi
+    exit 0
+    ;;
+  user-prompt-submit)
+    "$spindle" hook user-prompt-submit >/dev/null 2>&1
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+      cat >/dev/null
+    fi
+    exit 0
+    ;;
+  agent-stop)
+    "$spindle" check --agent-stop
+    rc=$?
+    if [ "$rc" -eq 2 ]; then
+      exit 2
+    fi
+    exit 0
+    ;;
+  session-start)
+    hook_out="$("$spindle" hook session-start 2>/dev/null)"
+    hook_rc=$?
+    if [ "$hook_rc" -eq 3 ]; then
+      if [ -n "$hook_out" ]; then
+        printf '%s\n' "$hook_out"
+      fi
+      exit 0
+    fi
+    awk '
+      NR == 1 && /^---$/ { infm = 1; next }
+      infm && /^---$/ { infm = 0; next }
+      infm { next }
+      { print }
+    ' "$root/skills/using-spindle/SKILL.md"
+    if [ "$hook_rc" -eq 0 ] && [ -n "$hook_out" ]; then
+      printf '\n%s\n' "$hook_out"
+    fi
+    if [ "$hook_rc" -eq 127 ]; then
+      cat >/dev/null
+      echo "spindle binary not found: run install.sh."
+    else
+      status="$("$spindle" status --brief </dev/null 2>/dev/null)"
+      rc=$?
+      if [ "$rc" -eq 127 ]; then
+        echo "spindle binary not found: run install.sh."
+      elif [ -n "$status" ]; then
+        printf '\nCurrent spindle run:\n%s\n' "$status"
+      fi
+    fi
+    exit 0
+    ;;
+  *)
+    echo "usage: run-hook <session-start|stop|check-ask|check-shell|pre-tool-use|post-tool-use|user-prompt-submit|agent-stop>" >&2
+    exit 0
+    ;;
+esac

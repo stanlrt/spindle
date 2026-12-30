@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Enrich hook for Spindle's ux plugin."""
+
+import json
+import sys
+import unicodedata
+
+
+def sanitize_capability(caps, key):
+    if not isinstance(caps, dict):
+        return ""
+    raw = caps.get(key)
+    if not isinstance(raw, str):
+        return ""
+    cleaned = "".join(
+        " "
+        if (unicodedata.category(ch).startswith("C") or ch in ("\u2028", "\u2029", "`"))
+        else ch
+        for ch in raw
+    )
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > 120:
+        cleaned = cleaned[:120].rstrip()
+    return cleaned
+
+
+def main():
+    req = json.load(sys.stdin)
+    browser_tool = sanitize_capability(req.get("capabilities"), "browser")
+    browser_ref = f"`{browser_tool}`" if browser_tool else "the configured browser capability tool"
+
+    resp = {
+        "spec_sections": [
+            {
+                "heading": "UX Design Principles (Gestalt, Affordances, States & Accessibility)",
+                "body": (
+                    "Design interfaces around measurable perceptual and interaction principles:\n"
+                    "- **Gestalt principles:** apply proximity, similarity, common region, figure-ground separation, "
+                    "continuity, and closure so related controls and data scan effortlessly without visual clutter.\n"
+                    "- **Affordances & signifiers:** make interactive elements unmistakably actionable, distinguish "
+                    "primary from secondary/destructive actions, and provide immediate feedback on every interaction.\n"
+                    "- **Visual hierarchy & cognitive load:** prioritize the primary task, use progressive disclosure "
+                    "for advanced or infrequent controls, and keep copy concise and action-oriented.\n"
+                    "- **Accessibility:** guarantee full keyboard traversal, visible focus indicators, logical focus "
+                    "management, semantic landmarks/labels/ARIA, and sufficient color contrast.\n"
+                    "- **Explicit UI states & responsive layout:** design and specify empty, loading, error "
+                    "(with recovery preserving user input), populated, and optimistic/pending states across narrow "
+                    "mobile and wide desktop viewports."
+                ),
+            },
+            {
+                "heading": "Structured Userflows",
+                "body": (
+                    "Document every user-facing journey impacted by the change using the structured Userflow format "
+                    "(`id`, `actor`, `entry_point`, `preconditions`, `steps` with `intent`/`action`/`system_response`/"
+                    "`expected_state`, `error_and_recovery_branches`, and a `negative_control` counterexample proving "
+                    "the verification detects a broken flow). Walk every declared flow live in "
+                    f"{browser_ref} during review (folded into one shared browser session with frontend DOM/layout checks)."
+                ),
+            },
+        ],
+        "review_questions": [
+            {
+                "question": (
+                    "Were all declared structured userflows (happy path plus error and recovery branches) "
+                    f"walked and tested live in {browser_ref}, with a negative control confirming the flow check "
+                    "detects a broken journey?"
+                ),
+                "inputs": ["**/*.tsx", "**/*.jsx", "**/*.html", "**/*.vue", "**/*.svelte"],
+                "source": "ux",
+                "capabilities": ["browser"],
+            },
+            {
+                "question": (
+                    f"Does the live interface in {browser_ref} uphold Gestalt grouping and visual hierarchy, "
+                    "clear affordances and signifiers, bounded cognitive load, and accessibility "
+                    "(keyboard-accessible controls, visible focus indicators, semantic labels/ARIA, and contrast)?"
+                ),
+                "inputs": ["**/*.tsx", "**/*.jsx", "**/*.html", "**/*.vue", "**/*.svelte"],
+                "source": "ux",
+                "capabilities": ["browser"],
+            },
+            {
+                "question": (
+                    "Are empty data, loading latency, recoverable error, and populated states handled cleanly "
+                    "without horizontal overflow or clipped controls across narrow and wide viewports "
+                    f"when inspected live in {browser_ref}?"
+                ),
+                "inputs": ["**/*.css", "**/*.scss", "**/*.tsx", "**/*.jsx", "**/*.html", "**/*.vue", "**/*.svelte"],
+                "source": "ux",
+                "capabilities": ["browser"],
+            },
+        ],
+        "skills": [
+            {
+                "name": "ux-review",
+                "path": "skills/ux-review.md",
+                "description": "Evaluate Gestalt principles, affordances, states, accessibility, and responsive layout",
+            },
+            {
+                "name": "userflow-spec",
+                "path": "skills/userflow-spec.md",
+                "description": "Author structured userflows with recovery branches and negative controls, and walk them in review",
+            },
+        ],
+    }
+    sys.stdout.write(json.dumps(resp) + "\n")
+
+
+if __name__ == "__main__":
+    main()

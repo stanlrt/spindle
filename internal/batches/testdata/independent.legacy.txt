@@ -1,0 +1,9 @@
+BATCH PLAN — 3 task(s), 1 batch(es), 1 parallel batch(es)
+source: independent.deps.txt
+
+batch 1 (parallel): 1.1, 1.2, 2.1
+    1.1 -> files: a.go
+    1.2 -> files: b.go
+    2.1 -> files: c.go
+
+Each batch above is mutually independent AND file-disjoint: dispatch its tasks concurrently in the background, review each against only its own files, then commit each. Run batches in order.

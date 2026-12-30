@@ -1,0 +1,6 @@
+STEP gate/icons
+kind: command
+run: spindle run --step gate/icons -- sh -c 'true'
+workers: 4
+done: automatic: the engine records the result when the job ends
+statuses: pass fail

@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Fast-tier DAG task proposal hook for Spindle's ci-design plugin."""
+
+import json
+import os
+import sys
+
+
+def build_fast_tier_task(full_seconds, threshold_seconds, include_go_template=True):
+    spec = (
+        "# Add fast edited and affected gate tiers\n\n"
+        f"Measured full gate runtime is {full_seconds:.1f}s, which exceeds the "
+        f"{threshold_seconds:.1f}s fast-feedback threshold, and neither the `edited` "
+        "nor the `affected` gate tier is configured under `[gates]` in `docs/spindle/control.toml`.\n\n"
+        "## Scope\n\n"
+        "- Configure `[gates]` `edited` and `affected` tier commands in `docs/spindle/control.toml`.\n"
+        "- Keep `spindle gate run --tier full` as the uncached landing authority.\n"
+        "- Introduce any new repository gate as `blocks = \"proposed\"` with a plant so a human "
+        "explicitly approves blocking checks.\n\n"
+        "## Decisions\n\n"
+        "- Fast tiers accelerate inner-loop edits and pre-review without weakening landing checks.\n"
+    )
+
+    vet_gate_toml = (
+        'rule = "Go packages pass go vet without diagnostics"\n'
+        'source = "ci-design fast-tier proposal"\n'
+        'owner = "maintainer"\n'
+        'cmd = "go vet ./..."\n'
+        'inputs = ["**/*.go", "go.mod"]\n'
+        'versions = "go version"\n'
+        'budget = "60s"\n'
+        'when = "edit"\n'
+        'blocks = "proposed"\n'
+    )
+
+    plant_script = (
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "mkdir -p spindle_plant_vet\n"
+        "cat > spindle_plant_vet/plant.go <<'EOF'\n"
+        "package spindleplantvet\n"
+        "import \"fmt\"\n"
+        "func Broken() { fmt.Printf(\"%d\", \"not-an-int\") }\n"
+        "EOF\n"
+    )
+
+    gate_templates = []
+    if include_go_template:
+        gate_templates.append({
+            "name": "go-vet",
+            "gate_toml": vet_gate_toml,
+            "plants": [
+                {
+                    "name": "broken-printf",
+                    "files": [
+                        {
+                            "path": "run",
+                            "data": plant_script,
+                            "exec": True,
+                        }
+                    ],
+                }
+            ],
+        })
+
+    return {
+        "id": "add-fast-gate-tiers",
+        "title": "Add fast edited and affected gate tiers",
+        "touches": ["docs/spindle/control.toml", "scripts/**"],
+        "spec": spec,
+        "accept": [
+            {
+                "rule": "spindle gate run --tier edited and --tier affected run scoped checks",
+                "check": "$SPINDLE_CHECKS/fast-tiers.sh",
+                "budget": "60s",
+                "deliverable": True,
+            },
+            {
+                "rule": "Full verification remains the landing authority and new gates enter as proposed",
+                "question": "Where does docs/spindle/control.toml keep full verification authoritative, and are any new gates marked blocks = proposed pending human approval?",
+            },
+        ],
+        "gate_templates": gate_templates,
+    }
+
+
+def main():
+    req = json.load(sys.stdin)
+    full_seconds = float(req.get("full_duration_seconds") or 0)
+    threshold_seconds = float(req.get("threshold_seconds") or 0)
+    if threshold_seconds <= 0:
+        threshold_seconds = 60.0
+    has_edited = bool(req.get("has_edited_tier"))
+    has_affected = bool(req.get("has_affected_tier"))
+
+    if has_edited or has_affected:
+        sys.stdout.write(json.dumps({
+            "reason": "fast gate tier already configured",
+        }) + "\n")
+        return
+
+    if full_seconds <= threshold_seconds:
+        sys.stdout.write(json.dumps({
+            "reason": f"full gate runtime ({full_seconds:.1f}s) is within threshold ({threshold_seconds:.1f}s)",
+        }) + "\n")
+        return
+
+    repo_root = req.get("repo_root", "")
+    include_go_template = not repo_root or (
+        os.path.isfile(os.path.join(repo_root, "go.mod"))
+        or os.path.isfile(os.path.join(repo_root, "go.work"))
+    )
+    sys.stdout.write(json.dumps({
+        "proposed_task": build_fast_tier_task(full_seconds, threshold_seconds, include_go_template=include_go_template),
+        "reason": f"full gate runtime ({full_seconds:.1f}s) exceeds threshold ({threshold_seconds:.1f}s) with no fast tier configured",
+    }) + "\n")
+
+
+if __name__ == "__main__":
+    main()

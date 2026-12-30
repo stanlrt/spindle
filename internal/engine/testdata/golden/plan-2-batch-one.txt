@@ -1,0 +1,27 @@
+STEP task-1/implement
+kind: agent
+role: implementer
+model: haiku
+advisor: false
+resume: -
+template: implementer
+brief: <root>/.spindle/runs/20261213-000100-demo/briefs/task-1__implement.md
+report: <root>/.spindle/runs/20261213-000100-demo/reports/task-1__implement.md
+workers: 4
+deadline: 2026-12-13T00:36:00Z
+done: spindle done task-1/implement --agent-id <id> --input-tokens <n> --output-tokens <n>
+statuses: done done-with-concerns blocked-context blocked-reasoning blocked-design needs-context
+
+STEP task-3/implement
+kind: agent
+role: implementer
+model: haiku
+advisor: false
+resume: -
+template: implementer
+brief: <root>/.spindle/runs/20261213-000100-demo/briefs/task-3__implement.md
+report: <root>/.spindle/runs/20261213-000100-demo/reports/task-3__implement.md
+workers: 4
+deadline: 2026-12-13T00:36:00Z
+done: spindle done task-3/implement --agent-id <id> --input-tokens <n> --output-tokens <n>
+statuses: done done-with-concerns blocked-context blocked-reasoning blocked-design needs-context

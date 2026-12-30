@@ -1,0 +1,13 @@
+STEP final/fix-1
+kind: agent
+role: fixer
+model: haiku
+advisor: false
+resume: -
+template: fixer
+brief: <root>/.spindle/runs/20261213-000100-demo/briefs/final__fix-1.md
+report: <root>/.spindle/runs/20261213-000100-demo/reports/final__fix-1.md
+workers: 4
+deadline: 2026-12-13T00:53:00Z
+done: spindle done final/fix-1 --agent-id <id> --input-tokens <n> --output-tokens <n>
+statuses: done done-with-concerns blocked-context blocked-reasoning blocked-design needs-context

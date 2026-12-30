@@ -1,0 +1,36 @@
+task,role,model,tokens_cumulative,tool_uses,duration_s_sum,runs,outcome
+plan,plan_reviewer,opus,304329,53,4203,3,applied 3C/11I/13M + 2 amendment rounds
+1,implementer,haiku,138126,48,431,3,failed 2 reviews -> escalated
+1,fixer,sonnet,53421,3,26,1,passed
+1,task_reviewer,opus,134857,17,230,3,
+2,implementer,haiku,144112,17,311,2,passed after 1 fix round
+2,task_reviewer,opus,104391,11,142,2,
+3,implementer,haiku,67337,8,85,1,passed first review
+3,task_reviewer,opus,61928,7,49,1,
+4,implementer,haiku,145298,21,343,2,passed after 1 fix round
+4,task_reviewer,opus,117778,11,167,2,
+5,implementer,haiku,77350,10,79,2,passed after 1 fix round
+5,task_reviewer,opus,85293,12,95,2,
+6,implementer,haiku,102828,22,285,1,passed first review
+6,task_reviewer,opus,81772,14,81,1,
+7,implementer,haiku,134549,22,279,1,passed first review
+7,task_reviewer,opus,96928,11,115,1,
+8,implementer,haiku,152859,19,287,1,passed first review
+8,task_reviewer,opus,101328,14,103,1,
+9,implementer,haiku,101746,19,111,1,passed first review
+9,task_reviewer,opus,81430,9,101,1,
+10,implementer,haiku,133198,25,327,2,failed 2 reviews -> escalated
+10,fixer,sonnet,68572,8,72,1,failed review (breaker age)
+10,fixer,sonnet,68143,7,51,1,passed (kernel locks redesign)
+10,task_reviewer,opus,137659,4,315,4,
+11,implementer,haiku,201778,8,548,2,failed 2 reviews -> escalating
+11,task_reviewer,opus,141706,8,281,2,
+12,implementer,haiku,64321,11,80,1,passed first review
+12,task_reviewer,opus,58789,7,36,1,
+15,implementer,haiku,113750,15,182,2,failed 2 reviews -> escalated
+15,fixer,sonnet,60893,5,34,1,passed
+15,task_reviewer,opus,107779,13,117,3,
+16,implementer,haiku,97779,18,266,2,passed first review (rulings tweak)
+16,task_reviewer,opus,80962,10,86,1,
+17,implementer,haiku,100953,34,302,2,passed after 1 fix round
+17,task_reviewer,opus,92101,10,123,2,

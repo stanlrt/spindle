@@ -1,0 +1,24 @@
+export-csv: Export a report as CSV
+
+state:        waits for you
+reason:       > the agent asks: Which separator should the
+              > file use, a comma or a semicolon?
+needs:        report-model (done)
+needed by:    export-pdf, mail-report
+session:      claude-code 5e55-export-csv
+open it:      claude --resume 5e55-export-csv
+worktree:     /work/app.spindle/export-csv
+branch:       spindle/export-csv
+not yet told: > Keep the old names of the columns
+
+last events:
+  2h 0m ago   the agent asked: Which separator should the...
+  3h 0m ago   you replied: Keep the old names of the columns
+  3h 58m ago  the session began to work
+  4h 0m ago   a session may start
+  4h 0m ago   chosen to start
+
+commands:
+  spindle status export-csv
+  spindle task reply export-csv ["<text>"] [--fresh]
+  spindle task add <dir>

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Makes the board 255 mm long.
+printf '\377' | dd of=board/drawing.bin bs=1 seek=4 conv=notrunc

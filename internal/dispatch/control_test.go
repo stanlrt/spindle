@@ -1,0 +1,281 @@
+package dispatch
+
+import (
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stanlrt/spindle/internal/mergepolicy"
+	"github.com/stanlrt/spindle/internal/nudge"
+)
+
+func TestParseControl(t *testing.T) {
+	defaultPolicy, _ := mergepolicy.Read(nil)
+	standard := Control{
+		MaxTasks: 2, Shared: []string{"go.sum"}, Profile: "big",
+		Profiles: map[string]Profile{"big": {Name: "big", Executor: "big", Harness: "claude-code", Permission: "auto", Lease: time.Hour, ResolveConflicts: true, NudgeTokens: nudge.DefaultNudgeTokens}},
+		Policy:   defaultPolicy,
+		Review:   DefaultReviewConfig(),
+		Plugins:  DefaultPluginsConfig(),
+	}
+	if got, err := parseControl(nil); err != nil || !reflect.DeepEqual(got, standard) {
+		t.Errorf("without a file: %+v, %v", got, err)
+	}
+	// The file of the spec holds the defaults.
+	got, err := parseControl([]byte(`
+max_tasks = 2
+shared    = ["go.sum"]
+setup     = ""
+worktrees = ""
+profile   = "big"
+
+[profiles.big]
+executor   = "big"
+harness    = "claude-code"
+model      = ""
+permission = "auto"
+lease      = "60m"
+`))
+	if err != nil || !reflect.DeepEqual(got, standard) {
+		t.Errorf("the file of the spec: %+v, %v", got, err)
+	}
+	got, err = parseControl([]byte("shared = []\nprofile = \"x\"\n[profiles.x]\nmodel = \"m\"\nlease = \"5m\"\n"))
+	want := Control{
+		MaxTasks: 2, Shared: []string{}, Profile: "x",
+		Profiles: map[string]Profile{"x": {Name: "x", Executor: "big", Harness: "claude-code", Model: "m", Permission: "auto", Lease: 5 * time.Minute, ResolveConflicts: true, NudgeTokens: nudge.DefaultNudgeTokens}},
+		Policy:   defaultPolicy,
+		Review:   DefaultReviewConfig(),
+		Plugins:  DefaultPluginsConfig(),
+	}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("another profile: %+v, %v", got, err)
+	}
+	// PR 5 settings: merge, types, [review], [review.fast_path], profile vendor/reviewer/merge/resolve_conflicts.
+	pr5, err := parseControl([]byte(`
+merge = "by-type"
+
+[types.payments]
+paths = ["internal/billing/**"]
+merge = "ask"
+dual_vendor = true
+
+[review]
+cross_vendor = "require"
+shard_lines = 1500
+
+[review.fast_path]
+enabled = true
+max_lines = 25
+require_test = false
+
+[profiles.big]
+harness = "claude-code"
+vendor = "vendor-a"
+reviewer = "other"
+merge = "by-type"
+resolve_conflicts = false
+
+[profiles.other]
+harness = "codex"
+vendor = "vendor-b"
+`))
+	if err != nil {
+		t.Fatalf("pr5 control failed: %v", err)
+	}
+	if pr5.Review.CrossVendor != CrossVendorRequire || pr5.Review.ShardLines != 1500 ||
+		!pr5.Review.FastPath.Enabled || pr5.Review.FastPath.MaxLines != 25 || pr5.Review.FastPath.RequireTest {
+		t.Errorf("pr5 review = %+v", pr5.Review)
+	}
+	if p := pr5.Profiles["big"]; p.EffectiveVendor() != "vendor-a" || p.Reviewer != "other" || p.Merge != mergepolicy.ByType || p.ResolveConflicts || p.NudgeTokens != nudge.DefaultNudgeTokens {
+		t.Errorf("pr5 profile big = %+v", p)
+	}
+	if p := pr5.Profiles["other"]; p.Permission != "workspace-write" {
+		t.Errorf("codex default permission = %q, want workspace-write", p.Permission)
+	}
+	// Harness-specific permission defaults and explicit overrides.
+	permCfg, err := parseControl([]byte(`
+[profiles.big]
+harness = "claude-code"
+
+[profiles.c]
+harness = "codex"
+
+[profiles.c-danger]
+harness = "codex"
+permission = "danger-full-access"
+
+[profiles.a]
+harness = "agy"
+
+[profiles.a-mode]
+harness = "agy"
+permission = "accept-edits"
+`))
+	if err != nil {
+		t.Fatalf("harness permission defaults failed: %v", err)
+	}
+	if got := permCfg.Profiles["big"].Permission; got != "auto" {
+		t.Errorf("claude-code default permission = %q, want auto", got)
+	}
+	if got := permCfg.Profiles["c"].Permission; got != "workspace-write" {
+		t.Errorf("codex default permission = %q, want workspace-write", got)
+	}
+	if got := permCfg.Profiles["c-danger"].Permission; got != "danger-full-access" {
+		t.Errorf("codex explicit permission = %q, want danger-full-access", got)
+	}
+	if got := permCfg.Profiles["a"].Permission; got != "dangerously-skip-permissions" {
+		t.Errorf("agy default permission = %q, want dangerously-skip-permissions", got)
+	}
+	if got := permCfg.Profiles["a-mode"].Permission; got != "accept-edits" {
+		t.Errorf("agy explicit permission = %q, want accept-edits", got)
+	}
+	// PR 10: per-profile nudge_tokens defaults and overrides.
+	nudgeCfg, err := parseControl([]byte(`
+[profiles.big]
+harness = "claude-code"
+nudge_tokens = 15000
+
+[profiles.quiet]
+harness = "claude-code"
+nudge_tokens = 0
+
+[profiles.small]
+executor = "small"
+harness = "claude-code"
+
+[profiles.small-opt-in]
+executor = "small"
+harness = "claude-code"
+nudge_tokens = 5000
+`))
+	if err != nil {
+		t.Fatalf("nudge_tokens control failed: %v", err)
+	}
+	if got := nudgeCfg.Profiles["big"].NudgeTokens; got != 15000 {
+		t.Errorf("big.NudgeTokens = %d, want 15000", got)
+	}
+	if got := nudgeCfg.Profiles["quiet"].NudgeTokens; got != 0 {
+		t.Errorf("quiet.NudgeTokens = %d, want 0", got)
+	}
+	if got := nudgeCfg.Profiles["small"].NudgeTokens; got != 0 {
+		t.Errorf("small.NudgeTokens = %d, want 0", got)
+	}
+	if got := nudgeCfg.Profiles["small-opt-in"].NudgeTokens; got != 5000 {
+		t.Errorf("small-opt-in.NudgeTokens = %d, want 5000", got)
+	}
+	// PR 12: optional [plugins] configuration.
+	plugCfg, err := parseControl([]byte(`
+[plugins]
+dirs = ["plugins", "../shared-plugins"]
+timeout = "15s"
+fast_tier_threshold = "90s"
+`))
+	if err != nil {
+		t.Fatalf("plugins control failed: %v", err)
+	}
+	if !reflect.DeepEqual(plugCfg.Plugins.Dirs, []string{"plugins", "../shared-plugins"}) {
+		t.Errorf("plugins.dirs = %v, want [plugins ../shared-plugins]", plugCfg.Plugins.Dirs)
+	}
+	if plugCfg.Plugins.Timeout != 15*time.Second {
+		t.Errorf("plugins.timeout = %v, want 15s", plugCfg.Plugins.Timeout)
+	}
+	if plugCfg.Plugins.FastTierThreshold != 90*time.Second {
+		t.Errorf("plugins.fast_tier_threshold = %v, want 90s", plugCfg.Plugins.FastTierThreshold)
+	}
+	// Optional [capabilities] bindings.
+	capCfg, err := parseControl([]byte(`
+[capabilities]
+browser = "chrome-devtools-axi"
+mobile-sim = "simctl"
+`))
+	if err != nil {
+		t.Fatalf("capabilities control failed: %v", err)
+	}
+	wantCaps := map[string]string{
+		"browser":    "chrome-devtools-axi",
+		"mobile-sim": "simctl",
+	}
+	if !reflect.DeepEqual(capCfg.Capabilities, wantCaps) {
+		t.Errorf("capabilities = %v, want %v", capCfg.Capabilities, wantCaps)
+	}
+	for text, want := range map[string]string{
+		"max_tasks = 0":                                                  "max_tasks: 0 lets no task start; write 1 or more",
+		"max_task = 1":                                                   "max_task: is not a known key; remove it, or update spindle",
+		"nudge_tokens = 100":                                             "nudge_tokens: is not a known key; remove it, or update spindle",
+		"[profiles.big]\nnudge_tokens = -1":                              "profiles.big.nudge_tokens: -1 cannot be negative",
+		"Merge = \"ask\"":                                                `Merge: is not a known key; write "merge" in lower case`,
+		"[review]\ncross_vendor = \"bad\"":                               `review.cross_vendor: "bad" is not a known word`,
+		"[review]\nshard_lines = -1":                                     "review.shard_lines: -1 cannot be negative",
+		"[review.fast_path]\nmax_lines = 0":                              "review.fast_path.max_lines: 0 must be above zero",
+		"[plugins]\ndirs = [\"\"]":                                       "plugins.dirs: cannot contain an empty path",
+		"[plugins]\ndirs = [\" plugins \"]":                              `plugins.dirs: " plugins " starts or ends with whitespace`,
+		"[plugins]\ndirs = [\"bad\\tdir\"]":                              "plugins.dirs: ",
+		"[plugins]\ndirs = [\"a\\\\b\"]":                                 `plugins.dirs: "a\\b" holds a backslash`,
+		"[plugins]\ntimeout = \"0s\"":                                    `plugins.timeout: "0s" is not a time above zero`,
+		"[plugins]\ntimeout = \"-5s\"":                                   `plugins.timeout: "-5s" is not a time above zero`,
+		"[plugins]\ntimeout = \"soon\"":                                  `plugins.timeout: "soon" is not a time above zero`,
+		"[plugins]\nfast_tier_threshold = \"0s\"":                        `plugins.fast_tier_threshold: "0s" is not a time above zero`,
+		"[plugins]\nfast_tier_threshold = \"bad\"":                       `plugins.fast_tier_threshold: "bad" is not a time above zero`,
+		"[plugins]\nunknown = true":                                      "plugins.unknown: is not a known key",
+		"[capabilities]\nBrowser = \"tool\"":                             `capabilities.Browser: "Browser" is not kebab-case`,
+		"[capabilities]\nbad_cap = \"tool\"":                             `capabilities.bad_cap: "bad_cap" is not kebab-case`,
+		"[capabilities]\nbrowser = \"\"":                                 "capabilities.browser: cannot be empty",
+		"[capabilities]\nbrowser = \"   \"":                              "capabilities.browser: cannot be empty",
+		"[capabilities]\nbrowser = \" tool \"":                           `capabilities.browser: " tool " starts or ends with whitespace`,
+		"[capabilities]\nbrowser = \"a\\nb\"":                            "capabilities.browser: ",
+		"[capabilities]\nbrowser = \"a\\u0085b\"":                        "has a control character",
+		"[capabilities]\nbrowser = \"a\\u009bb\"":                        "has a control character",
+		"[capabilities]\nbrowser = \"tool`id`\"":                         "holds a backtick",
+		"[capabilities]\nbrowser = \"" + strings.Repeat("x", 121) + "\"": "at most 120 are allowed",
+		"[capabilities]\nbrowser = 42":                                   "syntax: ",
+		"[profiles.big]\nreviewer = \"no\"":                              `profiles.big.reviewer: there is no profile "no"`,
+		"[profiles.big]\nmerge = \"bad\"":                                `profiles.big.merge: "bad" is not a known word`,
+		"[profiles.big]\nspeed = 1":                                      "profiles.big.speed: is not a known key",
+		"max_tasks = ":                                                   "syntax: ",
+		"max_tasks = \"2\"":                                              "syntax: ",
+		"shared = [\"a[\"]":                                              `shared: the glob "a[" is malformed`,
+		"profile = \"x\"":                                                `profile: there is no profile "x"`,
+		"[profiles.big]\nlease = \"soon\"":                               `profiles.big.lease: "soon" is not a time above zero`,
+		"[profiles.big]\nlease = \"-1m\"":                                `"-1m" is not a time above zero`,
+		"profile = \"\"":                                                 `profile: cannot be empty`,
+		"[profiles.\"\"]\nmodel = \"x\"":                                 `profiles: a profile name cannot be empty`,
+		"[profiles.big]\npermission = \"\"":                              `profiles.big.permission: cannot be empty`,
+		"[profiles.big]\nexecutor = \"\"":                                `profiles.big.executor: cannot be empty`,
+		"[profiles.big]\nharness = \"\"":                                 `profiles.big.harness: cannot be empty`,
+		"worktrees = \"/tmp/wt\"":                                        `worktrees: "/tmp/wt" must be relative to the main checkout`,
+		"worktrees = \"../bad\\tdir\"":                                   `has a control character`,
+	} {
+		if _, err := parseControl([]byte(text)); err == nil || !strings.Contains(err.Error(), "docs/spindle/control.toml: "+want) && !strings.Contains(err.Error(), want) {
+			t.Errorf("%q gives %v, want %q", text, err, want)
+		}
+	}
+}
+
+func TestWorktreesValidation(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	r := w.open()
+	for _, tc := range []struct {
+		wt, want string
+	}{
+		{".", "lies inside the main checkout"},
+		{".wt", "lies inside the main checkout"},
+		{"sub/wt", "lies inside the main checkout"},
+		{"..", "is a parent of the main checkout"},
+		{".git/spindle", "lies inside the main checkout"},
+		{"../custom.spindle", ""},
+	} {
+		data := []byte("worktrees = \"" + tc.wt + "\"\n" + control)
+		_, err := r.readControl(data)
+		if tc.want == "" {
+			if err != nil {
+				t.Errorf("worktrees=%q: unexpected error %v", tc.wt, err)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("worktrees=%q: got %v, want %q", tc.wt, err, tc.want)
+		}
+	}
+}

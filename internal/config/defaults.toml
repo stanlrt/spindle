@@ -1,0 +1,108 @@
+# Built-in defaults: the first config layer. Every other layer overrides these.
+harness = "claude-code"
+
+[roles]
+implementer       = { tier = "fast", escalate_to = ["advisor", "mid", "strong"] }
+fixer             = { tier = "fast", escalate_to = ["advisor", "mid", "strong"] }
+plan_reviewer     = "strong"
+task_reviewer     = "strong"
+final_reviewer    = "strong"
+refactor_reviewer = "strong"
+ui_text           = "fast"
+ui_vision         = "strong"
+plan_consultant   = "strong"
+
+# agent_type "claude": the general-purpose type refuses to write .md reports.
+[harnesses.claude-code]
+agent_type = "claude"
+
+[harnesses.claude-code.tiers]
+fast   = "haiku"
+mid    = "sonnet"
+strong = "opus"
+
+[harnesses.claude-code.capabilities]
+nested_search = true
+
+# Unvalidated until the Codex adapter PR.
+[harnesses.codex.tiers]
+fast   = { model = "gpt-6.1-terra", effort = "high" }
+mid    = { model = "gpt-6.2-sol", effort = "high" }
+strong = { model = "gpt-6.2-sol", effort = "max" }
+
+# Unvalidated until the agy adapter PR. mid is unmapped: it uses pro.
+[harnesses.agy.tiers]
+fast   = "flash"
+strong = "pro"
+
+[harnesses.agy.capabilities]
+nested_search = true
+
+[thresholds]
+max_files = 3
+max_modules = 1
+max_brief_lines = 150
+max_diff_lines = 300
+max_depth = 3
+max_children = 7
+max_leaves = 40
+max_fix_rounds = 5
+# fix_wave_ceiling is the ceiling on final fix waves while every wave
+# converges; a stalled wave escalates earlier (S17.11).
+fix_wave_ceiling = 5
+max_context_rounds = 2
+
+[machine]
+contain = "auto"
+# min_free_disk_mb is the free-disk floor in MiB: `spindle run` refuses to
+# start a job when the file system of its working directory has less free
+# space. User config only; it must be positive.
+# min_free_disk_mb = 2048
+
+[[processes.shared]]
+helper = "chrome_crashpad_handler"
+users = ["chrome", "headless_shell", "chromium"]
+
+[deadlines]
+agent_minutes = 30
+job_minutes = 20
+queue_minutes = 30
+idle_minutes = 10
+
+# [escalation.start] maps a risk tag to the rung a writer starts at. It is empty
+# by default: a tag with no entry starts one rung above the base.
+
+[modules]
+markers = ["go.mod", "package.json", "Cargo.toml", "pyproject.toml", "pom.xml", "build.gradle", "build.gradle.kts", "*.csproj", "mix.exs", "Gemfile"]
+
+[classes]
+docs = ["docs/**", "**/*.md"]
+ui = []
+backend = []
+schema = []
+infra = []
+tests = []
+
+[gates]
+
+[review]
+context_cap = 400
+instruction_files = ["AGENTS.md", "CLAUDE.md"]
+plan = "always"
+
+[commit]
+trailers = []
+subject = "{type}: {title}"
+types = ["feat", "fix", "refactor", "perf", "docs", "test", "chore"]
+
+[branch]
+name = "{type}/{slug}"
+protected = []
+
+[commands]
+
+[prices]
+
+[artifacts]
+mode = "commit"
+dir = "docs/spindle"

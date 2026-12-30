@@ -1,0 +1,16 @@
+## escalation
+
+- 2026-12-13T10:01:00Z 1: tier 1 to 2
+- 2026-12-13T10:04:00Z 2: tier 2 to 3
+
+## minor
+
+- 2026-12-13T10:02:00Z 2: rename helper
+
+## commit
+
+- 2026-12-13T10:00:00Z 1: abc1234 feat: parser
+
+## note
+
+- 2026-12-13T10:03:00Z final/review: approved

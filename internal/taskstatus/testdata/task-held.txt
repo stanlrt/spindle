@@ -1,0 +1,10 @@
+json-schema: Describe the import format
+
+state:        held back
+reason:       > collides with import-json: "src/import-json/schema/**" and "src/import-json/**"
+held by:      import-json
+
+commands:
+  spindle status json-schema
+  spindle task add <dir>
+  spindle task cancel json-schema

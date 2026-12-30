@@ -1,0 +1,11 @@
+--- FAIL: TestCheckShellBoundRun (0.05s)
+    --- FAIL: TestCheckShellBoundRun/flock_from_another_checkout_is_denied (0.02s)
+        bind_shell_test.go:80: code 2 msg "spindle: a run is active, so raw flock is refused: a forked child keeps the lock after its parent stops. Use: spindle run --exclusive <name> -- <cmd>\n"
+--- FAIL: TestCheckShellCommand (0.13s)
+    --- FAIL: TestCheckShellCommand/active_run_refuses_flock (0.01s)
+        command_test.go:91: code 2 msg "spindle: a run is active, so raw flock is refused: a forked child keeps the lock after its parent stops. Use: spindle run --exclusive <name> -- <cmd>\n"
+--- FAIL: TestDispatchFactNeverDenies (0.02s)
+    command_test.go:240: shell call: code 2 msg "spindle: a run is active, so raw flock is refused: a forked child keeps the lock after its parent stops. Use: spindle run --exclusive <name> -- <cmd>\n"
+FAIL
+FAIL	github.com/stanlrt/spindle/internal/shellcheck	0.345s
+FAIL

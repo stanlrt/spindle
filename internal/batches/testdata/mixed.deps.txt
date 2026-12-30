@@ -1,0 +1,18 @@
+task: 1.1
+files: a.go b.go
+
+task: 1.2
+files: c.go
+
+task: 2.1
+files: a.go
+
+task: 2.2
+files: d.go
+
+task: 2.3
+files: e.go
+needs: 1.1 consumes=pkg.A
+
+task: 2.4
+files: c.go

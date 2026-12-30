@@ -1,0 +1,33 @@
+7 open: 2 waiting on you, 3 in progress, 1 ready, 1 waiting
+for others; 2 problems hold back starts
+spindle serve is not running, so nothing starts or moves on.
+Start it:
+  spindle serve
+
+waiting on you:
+  claude-code is stopped (25m ago): 2 tasks failed on it in
+  a row, so it starts no sessions
+    Fix the cause, then let a task try again. The first one
+    that works ends the stop.
+    search (unblocks 1 task):
+      > the session ended without a claim, for the second
+      > time
+      spindle task reply search
+    login-page:
+      > no session came up: the login has expired
+      spindle task reply login-page
+  codex cannot start sessions; spindle tries again by itself
+  once this is fixed
+    > codex is not installed; run: npm install -g codex
+
+in progress:
+  codex-job    waits, because codex cannot start sessions...
+  import-json  working for 40m, last progress under a min...
+  tags         waits, because claude-code is stopped · Ta...
+
+ready, but spindle serve is not running; claude-code starts
+no sessions; codex starts no sessions:
+  dark-mode  Offer a dark theme
+
+waiting for other tasks:
+  audit-log  needs search

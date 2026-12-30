@@ -1,0 +1,12 @@
+STEP plan-review
+kind: agent
+role: plan_reviewer
+model: opus
+advisor: false
+resume: -
+template: plan-reviewer
+brief: <root>/.spindle/runs/20261213-000000-stall/briefs/plan-review__a2.md
+report: <root>/.spindle/runs/20261213-000000-stall/reports/plan-review__a2.md
+deadline: 2026-12-13T12:30:00Z
+done: spindle done plan-review --agent-id <id> --input-tokens <n> --output-tokens <n>
+statuses: pass fixed needs-human

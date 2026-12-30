@@ -1,0 +1,28 @@
+id = "storage-choice"
+question = "Where should run artifacts be stored?"
+context = "Artifacts grow about 2 GB per week. The disk has 40 GB free. Both choices keep the run history."
+
+[[option]]
+label = "Local disk"
+summary = "Keep artifacts on this machine. Nothing leaves the host."
+pros = ["Fast reads", "No network needed"]
+cons = ["Lost if the disk fails"]
+recommended = true
+why = "The data is rebuilt from source, so loss is cheap."
+
+[option.consequences]
+user_experience = "Artifacts open at once."
+security = "Data stays on this host."
+performance = "Reads run at disk speed."
+maintenance = "No extra service to run."
+reversibility = "Easy to move later."
+
+[[option]]
+label = "Object storage"
+summary = "Send artifacts to a bucket. Each run uploads its files."
+pros = ["Survives disk loss"]
+cons = ["Adds a monthly bill", "Needs credentials"]
+
+[option.consequences]
+security = "Credentials must be rotated."
+cost = "About 5 USD a month."

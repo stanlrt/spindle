@@ -1,0 +1,8 @@
+task: 1.1
+files: a.go
+
+task: 1.2
+files: b.go
+
+task: 2.1
+files: c.go

@@ -1,0 +1,12 @@
+STEP task-1/review
+kind: agent
+role: task_reviewer
+model: opus
+advisor: false
+resume: -
+template: task-reviewer
+brief: <root>/.spindle/runs/20261213-000100-demo/briefs/task-1__review.md
+report: <root>/.spindle/runs/20261213-000100-demo/reports/task-1__review.md
+deadline: 2026-12-13T00:37:00Z
+done: spindle done task-1/review --agent-id <id> --input-tokens <n> --output-tokens <n>
+statuses: pass pass-minor fail

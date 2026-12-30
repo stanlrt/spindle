@@ -1,0 +1,12 @@
+tags: Tag a report
+spindle serve is not running, so nothing starts or moves on. Start it:
+  spindle serve
+
+state:        waits, because claude-code is stopped
+reason:       > claude-code was stopped after failures of 2 tasks
+
+commands:
+  spindle status tags
+  spindle task reply tags "<text>" [[--fresh] --now]
+  spindle task add [--now] <dir>
+  spindle task cancel tags

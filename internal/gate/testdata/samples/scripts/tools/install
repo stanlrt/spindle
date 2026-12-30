@@ -1,0 +1,3 @@
+#!/bin/sh
+# Puts what the tests need into deps/, which git ignores.
+mkdir -p deps && cp tools/expect.sh deps/

@@ -1,0 +1,8 @@
+mobile-app: Show reports on a phone
+
+state:        has no spec, so it cannot start; write spec.md in its folder
+
+commands:
+  spindle status mobile-app
+  spindle task add <dir>
+  spindle task cancel mobile-app

@@ -1,0 +1,33 @@
+{
+  "id": "jmxnuc4f9",
+  "run": "run-20261214-221036-heavy-commands-20b8d2e2bbb7",
+  "step": "task-2.2/implement",
+  "owner": "383103:11827701",
+  "argv": [
+    "sh",
+    "-c",
+    "GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test -count=1 ./internal/plan/"
+  ],
+  "signature": "sh -c GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test -count=1 ./internal/plan/",
+  "dir": "/home/devs/work/spindle-bench-arm-c",
+  "tree": "83bb83e65724c41accdf9679553bfa8f8afe48fb",
+  "supervisor_pid": 1447771,
+  "pid": 1447858,
+  "pgid": 1447858,
+  "supervisor_start": "11980872",
+  "child_start": "11980879",
+  "started": "2026-12-14T22:25:03.336053077Z",
+  "queued_at": "2026-12-14T22:25:03.343287704Z",
+  "child_started": "2026-12-14T22:25:03.411808101Z",
+  "budget": 1200000000000,
+  "deadline": "2026-12-14T22:45:03.411808101Z",
+  "ended": "2026-12-14T22:25:05.045754332Z",
+  "exit_code": 0,
+  "peak_rss_kb": 89520,
+  "cpu_seconds": 0.823308,
+  "stopped": false,
+  "log": "/home/devs/work/spindle-bench-arm-c/.spindle/runs/20261214-221036-heavy-commands/jobs/jmxnuc4f9.log",
+  "memory_max_kb": 626732,
+  "scope_mode": "auto",
+  "scope": "spindle-92ff1161-jmxnuc4f9"
+}

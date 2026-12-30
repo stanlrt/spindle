@@ -1,0 +1,5 @@
+ok  	github.com/stanlrt/spindle/internal/model	0.003s
+ok  	github.com/stanlrt/spindle/internal/config	0.112s
+ok  	github.com/stanlrt/spindle/internal/plan	0.014s
+ok  	github.com/stanlrt/spindle/internal/jobs	46.060s
+ok  	github.com/stanlrt/spindle/internal/graph	0.074s

@@ -1,0 +1,576 @@
+package dispatch
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/stanlrt/spindle/internal/gitx"
+	"github.com/stanlrt/spindle/internal/lifecycle"
+	"github.com/stanlrt/spindle/internal/task"
+	"github.com/stanlrt/spindle/internal/trunk"
+)
+
+// The functions in this file run for the user, in any folder of the repository
+// but a task worktree. Each one works whether or not Serve runs.
+
+// forUser refuses a command in the worktree of a task or from a builder/reviewer
+// session even if it changed directory outside its worktree, because a builder
+// could weaken its own spec or approve its own gates.
+func (r *Repo) forUser(ctx context.Context, c lifecycle.Command) error {
+	taskID, inTask, err := r.builderCaller(ctx, os.Getenv)
+	if err != nil {
+		return err
+	}
+	if !inTask {
+		return nil
+	}
+	rec, err := r.store.Record(taskID)
+	if errors.As(err, new(*lifecycle.UnreadableError)) || taskID == "" {
+		rec, err = lifecycle.Record{Task: taskID, State: lifecycle.Starting}, nil
+	}
+	if err != nil {
+		return err
+	}
+	return lifecycle.Check(rec, lifecycle.Request{Command: c, By: lifecycle.Builder}, lifecycle.Situation{})
+}
+
+// forUserNamed refuses a gate-level user command when run inside a task
+// worktree or by a builder/reviewer session, naming the exact command in the
+// refusal text and listing valid builder commands.
+func (r *Repo) forUserNamed(ctx context.Context, getenv func(string) string, cmdName, extraWhy string) error {
+	taskID, inTask, err := r.builderCaller(ctx, getenv)
+	if err != nil {
+		return err
+	}
+	if !inTask {
+		return nil
+	}
+	rec, err := r.store.Record(taskID)
+	if errors.As(err, new(*lifecycle.UnreadableError)) || taskID == "" {
+		rec, err = lifecycle.Record{Task: taskID, State: lifecycle.Starting}, nil
+	}
+	if err != nil {
+		return err
+	}
+	why := cmdName + " is for the user only"
+	if extraWhy != "" {
+		why += "; " + extraWhy
+	}
+	return &lifecycle.Refusal{
+		Task:  rec.Task,
+		State: rec.State,
+		Why:   why,
+		Valid: lifecycle.ValidCommands(rec, lifecycle.Builder, lifecycle.Situation{}),
+	}
+}
+
+// builderCaller detects whether the current process is inside a task worktree
+// OR belongs to an active builder/reviewer harness session (even after cd-ing
+// into the main checkout).
+func (r *Repo) builderCaller(ctx context.Context, getenv func(string) string) (taskID string, isBuilder bool, err error) {
+	if id, inTask, err := r.taskWorktreeHere(ctx); err != nil || inTask {
+		return id, inTask, err
+	}
+	if getenv == nil {
+		return "", false, nil
+	}
+	if getenv("SPINDLE_ROLE") == roleReviewer {
+		return "", true, nil
+	}
+	sids := r.callerSessionIDs(getenv)
+	if len(sids) == 0 {
+		return "", false, nil
+	}
+	records, _ := r.store.Records()
+	for _, rec := range records {
+		if !rec.Running() {
+			continue
+		}
+		if rec.Session.ID != "" && slices.Contains(sids, rec.Session.ID) {
+			return rec.Task, true, nil
+		}
+		if rec.Worktree != "" {
+			if a, ok, aerr := readFile[attempt](rec.Worktree, attemptFile); aerr == nil && ok && a.Session != "" && slices.Contains(sids, a.Session) {
+				return rec.Task, true, nil
+			}
+		}
+	}
+	// Also check active detached reviewer worktrees (.review-*) across both the
+	// default worktree directory and any custom worktree parent dirs from active
+	// records so a reviewer that cd'd out cannot run user-only commands.
+	wtDirs := []string{r.main + ".spindle"}
+	for _, rec := range records {
+		if rec.Worktree != "" {
+			if parent := filepath.Dir(rec.Worktree); !slices.Contains(wtDirs, parent) {
+				wtDirs = append(wtDirs, parent)
+			}
+		}
+	}
+	for _, wtBase := range wtDirs {
+		if !exists(wtBase) {
+			continue
+		}
+		if entries, err := os.ReadDir(wtBase); err == nil {
+			for _, ent := range entries {
+				if !ent.IsDir() || !strings.HasPrefix(ent.Name(), ".review-") {
+					continue
+				}
+				if a, ok, aerr := readFile[attempt](filepath.Join(wtBase, ent.Name()), attemptFile); aerr == nil && ok && a.Session != "" && slices.Contains(sids, a.Session) {
+					return a.Task, true, nil
+				}
+			}
+		}
+	}
+	return "", false, nil
+}
+
+// callerSessionIDs extracts any harness session ID present in getenv, using
+// registered harness adapters plus well-known harness session variables when
+// running from a CLI command without adapters registered.
+func (r *Repo) callerSessionIDs(getenv func(string) string) []string {
+	var ids []string
+	add := func(id string) {
+		if id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	for _, h := range r.Harnesses {
+		add(h.SessionID(getenv))
+	}
+	for _, envName := range []string{"CLAUDE_CODE_SESSION_ID", "SPINDLE_SESSION_ID", "CODEX_SESSION_ID"} {
+		add(getenv(envName))
+	}
+	return ids
+}
+
+func (r *Repo) taskWorktreeHere(ctx context.Context) (taskID string, inTask bool, err error) {
+	a, err := r.attemptHere()
+	if err == nil {
+		return a.Task, true, nil
+	}
+	isDamaged := damaged(err)
+	if !errors.Is(err, ErrNoTask) && !isDamaged {
+		return "", false, err
+	}
+	if samePath(r.here, r.main) {
+		return "", false, nil
+	}
+	if records, recErr := r.store.Records(); recErr == nil || len(records) > 0 {
+		for _, rec := range records {
+			if rec.Worktree != "" && samePath(rec.Worktree, r.here) {
+				return rec.Task, true, nil
+			}
+		}
+	}
+	if branch, gitErr := (&gitx.Repo{Root: r.here}).Git(ctx, "symbolic-ref", "--quiet", "--short", "HEAD"); gitErr == nil {
+		if id, ok := strings.CutPrefix(branch, trunk.BuilderBranch("")); ok && id != "" {
+			return id, true, nil
+		}
+	}
+	if isDamaged {
+		return filepath.Base(r.here), true, nil
+	}
+	return "", false, nil
+}
+
+// Reply is `task reply`.
+func (r *Repo) Reply(ctx context.Context, id string, reply lifecycle.Reply) (lifecycle.Result, error) {
+	if err := r.forUser(ctx, lifecycle.CommandReply); err != nil {
+		return lifecycle.Result{}, err
+	}
+	if !r.hasStoreData() {
+		if _, err := r.openTrunk(ctx); err != nil {
+			return lifecycle.Result{}, err
+		}
+	}
+	return r.store.Apply(id, reply)
+}
+
+// Approve is `task approve <id>[/<name>]`: binds human approval to the task's
+// current candidate review key (or to the named human condition's content key)
+// under state.lock, whether or not Serve runs.
+func (r *Repo) Approve(ctx context.Context, rawID string) (lifecycle.Result, error) {
+	if err := r.forUser(ctx, lifecycle.CommandApprove); err != nil {
+		return lifecycle.Result{}, err
+	}
+	id, condName, isCond := task.SplitID(rawID)
+	if isCond && (strings.TrimSpace(id) == "" || strings.TrimSpace(condName) == "" || strings.Contains(condName, "/")) {
+		return lifecycle.Result{}, &lifecycle.Refusal{
+			Task: id, State: lifecycle.Planned,
+			Why:   fmt.Sprintf("%q is not a valid task or condition id (<id>/<name>)", rawID),
+			Valid: []string{"spindle status"},
+		}
+	}
+	if !r.hasStoreData() {
+		if _, err := r.openTrunk(ctx); err != nil {
+			return lifecycle.Result{}, err
+		}
+	}
+	rec, err := r.store.Record(id)
+	if err != nil {
+		return lifecycle.Result{}, err
+	}
+	by := "user"
+	if sids := r.callerSessionIDs(os.Getenv); len(sids) > 0 {
+		by = "session:" + sids[0]
+	}
+	if isCond {
+		if err := lifecycle.Check(rec, lifecycle.Request{Command: lifecycle.CommandApprove, Condition: condName}, lifecycle.Situation{}); err != nil {
+			return lifecycle.Result{}, err
+		}
+		t, err := r.openTrunk(ctx)
+		if err != nil {
+			return lifecycle.Result{}, err
+		}
+		v, err := r.readView(ctx, t, nil)
+		if err != nil {
+			return lifecycle.Result{}, err
+		}
+		tk, open := v.graph.Task(id)
+		if !open {
+			return lifecycle.Result{}, &lifecycle.Refusal{
+				Task: id, State: rec.State,
+				Why:   fmt.Sprintf("task %q is not open on trunk", id),
+				Valid: lifecycle.ValidCommands(rec, lifecycle.User, lifecycle.Situation{}),
+			}
+		}
+		cond, ok := tk.HumanCondition(condName)
+		if !ok {
+			return lifecycle.Result{}, &lifecycle.Refusal{
+				Task: id, State: rec.State,
+				Why:   fmt.Sprintf("task %q has no human condition %q", id, condName),
+				Valid: lifecycle.ValidCommands(rec, lifecycle.User, lifecycle.Situation{}),
+			}
+		}
+		key, err := r.partContentKey(ctx, t, v, rec, tk, cond, nil)
+		if err != nil {
+			return lifecycle.Result{}, &lifecycle.Refusal{
+				Task: id, State: rec.State,
+				Why:   err.Error(),
+				Valid: lifecycle.ValidCommands(rec, lifecycle.User, lifecycle.Situation{}),
+			}
+		}
+		return r.store.Apply(id, lifecycle.Approve{Condition: condName, ReviewKey: key, By: by})
+	}
+	reviewKey := ""
+	if rec.Candidate != nil {
+		reviewKey = rec.Candidate.ReviewKey
+		if reviewKey == "" && rec.Candidate.Commit != "" && rec.Candidate.Base != "" {
+			if t, terr := r.openTrunk(ctx); terr == nil {
+				if rk, _, rerr := t.ReviewKey(ctx, rec.Candidate.Base, rec.Candidate.Commit, id); rerr == nil {
+					reviewKey = rk
+				}
+			}
+		}
+	}
+	return r.store.Apply(id, lifecycle.Approve{ReviewKey: reviewKey, By: by})
+}
+
+var errAlreadyClosed = errors.New("already closed on trunk")
+
+// CancelOutcome says what `task cancel` did.
+type CancelOutcome int
+
+const (
+	// CancelledOnTrunk means an open task was closed as cancelled on trunk
+	// (or was already closed as cancelled on trunk before Serve saw it).
+	CancelledOnTrunk CancelOutcome = iota
+	// AlreadyDoneOnTrunk means the task was already closed as done on trunk
+	// before Serve saw it.
+	AlreadyDoneOnTrunk
+	// CleanupQueued means a closed task's cleanup was queued again for Serve.
+	CleanupQueued
+	// RecordDropped means a closed task had only late undelivered messages
+	// left, and its record was removed with nothing left for Serve to do.
+	RecordDropped
+)
+
+// Cancel is `task cancel`. An open task gets a closing line on trunk, which
+// Serve follows. For a closed one it repeats the cleanup, or drops a correction
+// that came too late.
+func (r *Repo) Cancel(ctx context.Context, id string) (CancelOutcome, error) {
+	if err := r.forUser(ctx, lifecycle.CommandCancel); err != nil {
+		return 0, err
+	}
+	rec, err := r.store.Record(id)
+	wasUnreadable := false
+	if errors.As(err, new(*lifecycle.UnreadableError)) {
+		wasUnreadable = true
+		// The cancelling needs nothing of it; Serve will set it aside and clean up.
+		rec, err = lifecycle.Record{Task: id, State: lifecycle.Planned}, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if rec.State.Final() {
+		res, err := r.store.Apply(id, lifecycle.Cancel{})
+		if res.Remove {
+			return RecordDropped, err
+		}
+		return CleanupQueued, err
+	}
+	t, err := r.openTrunk(ctx)
+	if err != nil {
+		return 0, err
+	}
+	var alreadyOutcome task.Outcome
+	_, err = t.Commit(ctx, func(s trunk.State) (trunk.Change, error) {
+		if err := lifecycle.Check(rec, lifecycle.Request{Command: lifecycle.CommandCancel}, lifecycle.Situation{NeededBy: neededBy(s, id)}); err != nil {
+			return trunk.Change{}, err
+		}
+		c, err := s.Close(id, task.Cancelled, r.Now())
+		if errors.Is(err, trunk.ErrNotOpen) {
+			if outcome := closedOutcome(s, id); outcome != "" {
+				if rec.Running() || wasUnreadable {
+					alreadyOutcome = outcome
+					return trunk.Change{}, errAlreadyClosed
+				}
+				final := lifecycle.Done
+				if outcome == task.Cancelled {
+					final = lifecycle.Cancelled
+				}
+				return trunk.Change{}, lifecycle.Check(lifecycle.Record{Task: id, State: final}, lifecycle.Request{Command: lifecycle.CommandCancel}, lifecycle.Situation{})
+			}
+			// Folder vanished without a closing line while the task was running.
+			if rec.Running() || wasUnreadable {
+				c, err = s.CloseMissing(id, r.Now())
+			}
+		}
+		c.Message = "chore(spindle): cancel " + id
+		return c, err
+	})
+	if errors.Is(err, errAlreadyClosed) {
+		if alreadyOutcome == task.Done {
+			return AlreadyDoneOnTrunk, nil
+		}
+		return CancelledOnTrunk, nil
+	}
+	return CancelledOnTrunk, err
+}
+
+func closedOutcome(s trunk.State, id string) task.Outcome {
+	for _, f := range s.Closed {
+		if f.ID == id {
+			if lines, err := f.Closings(); err == nil && len(lines) > 0 {
+				if out := task.LastTaskOutcome(lines, id); out == task.Done || out == task.Cancelled {
+					return out
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// neededBy lists the open tasks that need the task (or one of its conditions).
+func neededBy(s trunk.State, id string) []string {
+	var out []string
+	for _, f := range s.Folders {
+		if t, _ := task.Parse(f); slices.ContainsFunc(t.Needs, func(n string) bool {
+			taskID, _, _ := task.SplitID(n)
+			return taskID == id
+		}) {
+			out = append(out, t.ID)
+		}
+	}
+	return out
+}
+
+// AddRequest is `task add`.
+type AddRequest struct {
+	// Dirs are task folders outside docs/spindle/tasks/.
+	Dirs []string
+	// Check only validates.
+	Check bool
+	// Now does not wait for the next claim of an agent that works on the task.
+	Now bool
+	// SkipCheckVerify skips running milestone checks on trunk (for tests that
+	// use placeholder checks).
+	SkipCheckVerify bool
+}
+
+// Added tells what became of an AddRequest.
+type Added struct {
+	// Commit has the tasks. It is empty after a check.
+	Commit string
+	// Collisions holds the other tasks that each one collides with.
+	Collisions map[string][]task.Collision
+}
+
+// InvalidError is a task that trunk does not take.
+type InvalidError struct{ Problems []task.Problem }
+
+func (e *InvalidError) Error() string {
+	var lines []string
+	for _, p := range e.Problems {
+		lines = append(lines, p.Error())
+	}
+	return strings.Join(lines, "\n")
+}
+
+// Add validates task folders against trunk and puts them there, in one commit.
+// A folder replaces the files of an open task. The error is an *InvalidError, a
+// *lifecycle.Refusal, or one of trunk.Commit.
+func (r *Repo) Add(ctx context.Context, q AddRequest) (Added, error) {
+	if err := r.forUser(ctx, lifecycle.CommandAdd); err != nil {
+		return Added{}, err
+	}
+	drafts, err := readDrafts(q.Dirs)
+	if err != nil {
+		return Added{}, &DraftError{err}
+	}
+	t, err := r.openTrunk(ctx)
+	if err != nil {
+		return Added{}, err
+	}
+	var ids []string
+	for _, d := range drafts {
+		ids = append(ids, d.ID)
+	}
+	change := trunk.Add("docs(spindle): add "+plural(ids), drafts...)
+	var after *view
+	check := func(s trunk.State) error {
+		state, err := t.Preview(ctx, s, change)
+		if err != nil {
+			return err
+		}
+		after = r.newView(state)
+		after.Commit = s.Commit // to join the branches with
+		if err := r.checkDrafts(r.newView(s), after, ids, q.Now); err != nil {
+			return err
+		}
+		if !q.SkipCheckVerify {
+			return r.verifyDraftMilestones(ctx, t, s, after, drafts)
+		}
+		return nil
+	}
+
+	var added Added
+	if q.Check {
+		// Without the server, the local copy of trunk must do.
+		if err := t.Fetch(ctx); err != nil && !errors.Is(err, trunk.ErrNoAnswer) {
+			return Added{}, err
+		}
+		v, err := r.readView(ctx, t, nil)
+		if err != nil {
+			return Added{}, err
+		}
+		if err := check(v.State); err != nil {
+			return Added{}, err
+		}
+	} else {
+		added.Commit, err = t.Commit(ctx, func(s trunk.State) (trunk.Change, error) {
+			if err := check(s); err != nil {
+				return trunk.Change{}, err
+			}
+			// The wish comes first. Without the files on trunk it does nothing.
+			for _, id := range ids {
+				if err := r.wish(id, after.blobs(id), q.Now); err != nil {
+					return trunk.Change{}, err
+				}
+			}
+			return change, nil
+		})
+		if err != nil {
+			return Added{}, err
+		}
+	}
+	added.Collisions, err = r.collisions(ctx, t, after, ids)
+	return added, err
+}
+
+func (r *Repo) wish(id string, b lifecycle.Blobs, now bool) error {
+	rec, err := r.store.Record(id)
+	if err != nil || !now || !rec.Running() || rec.Told == b {
+		return err
+	}
+	_, err = r.store.Apply(id, lifecycle.Wish{Blobs: b})
+	return err
+}
+
+func readDrafts(dirs []string) ([]trunk.Draft, error) {
+	var drafts []trunk.Draft
+	for _, dir := range dirs {
+		full, err := filepath.Abs(dir)
+		if err != nil {
+			return nil, err
+		}
+		if strings.HasSuffix(filepath.ToSlash(filepath.Dir(full))+"/", "/"+tasksDir) {
+			return nil, fmt.Errorf("%s lies where git puts the tasks of trunk, and the next git pull would fail; move it to .spindle/drafts/%s", dir, filepath.Base(full))
+		}
+		d, err := trunk.ReadDraft(full)
+		if err != nil {
+			return nil, err
+		}
+		if slices.ContainsFunc(drafts, func(o trunk.Draft) bool { return o.ID == d.ID }) {
+			return nil, fmt.Errorf("two of the folders are called %s; rename one", d.ID)
+		}
+		drafts = append(drafts, d)
+	}
+	if len(drafts) == 0 {
+		return nil, errors.New("no task folder is named")
+	}
+	return drafts, nil
+}
+
+// checkDrafts refuses what must not get to trunk.
+func (r *Repo) checkDrafts(before, after *view, ids []string, now bool) error {
+	invalid := &InvalidError{}
+	for _, id := range ids {
+		invalid.Problems = append(invalid.Problems, after.graph.Problems(id)...)
+		t, _ := after.graph.Task(id)
+		if _, err := after.control.profile(t.Profile); err != nil && after.control.Profiles != nil {
+			invalid.Problems = append(invalid.Problems, task.Problem{
+				File: tasksDir + id + "/task.toml", Key: "profile", Rule: fmt.Sprintf("%q is not in %s", t.Profile, controlFile),
+				Fix: "add it there, or name another one",
+			})
+		}
+	}
+	// A draft can also spoil a task that needs it.
+	for _, f := range after.Folders {
+		if id := f.ID(); !slices.Contains(ids, id) && len(before.graph.Problems(id)) == 0 {
+			invalid.Problems = append(invalid.Problems, after.graph.Problems(id)...)
+		}
+	}
+	if len(invalid.Problems) > 0 {
+		return invalid
+	}
+	for _, id := range ids {
+		if !before.open(id) || before.Blobs[id] == after.Blobs[id] {
+			continue
+		}
+		rec, err := r.store.Record(id)
+		if err != nil {
+			return err
+		}
+		if err := lifecycle.Check(rec, lifecycle.Request{Command: lifecycle.CommandAdd, Now: now}, lifecycle.Situation{}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// collisions joins trunk with the branches of the tasks in progress, and asks
+// the graph. It borrows the eyes of a server that never runs.
+func (r *Repo) collisions(ctx context.Context, t *trunk.Trunk, v *view, ids []string) (map[string][]task.Collision, error) {
+	tips, err := t.Tips(ctx)
+	if err != nil {
+		return nil, err
+	}
+	v.builders = tips.Builders
+	s := &server{Repo: r, ctx: ctx, trunk: t, view: v, merges: map[string]trunk.Merge{}, faults: map[string]string{}}
+	records := s.records()
+	s.readMerges(records)
+	live := s.live(records)
+	out := map[string][]task.Collision{}
+	for _, id := range ids {
+		if found := v.graph.Collisions(id, live); len(found) > 0 {
+			out[id] = found
+		}
+	}
+	return out, nil
+}

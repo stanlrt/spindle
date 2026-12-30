@@ -1,0 +1,39 @@
+12 open: 3 waiting on you, 2 in progress, 1 ready, 1 held
+back, 2 waiting for others, 2 without a spec, 1 invalid
+
+waiting on you:
+  export-csv: Export a report as CSV (unblocks 2 tasks)
+    > the agent asks: Which separator should the file use, a
+    > comma or a semicolon?
+    spindle task reply export-csv "<text>"
+  login-page: New login page (unblocks 1 task)
+    > the session waits for you: allow the command npm
+    > install
+    claude attach 5e55-login-page
+  dark-mode: Offer a dark theme
+    is finished; merge its pull request:
+    https://github.com/example/app/pull/41
+
+in progress:
+  audit-log    waits for a free slot · Keep a log of ever...
+  import-json  working for 2h 10m, last progress 4m ago ·...
+
+ready, each starts when a slot is free:
+  search  Search in all reports
+
+held back:
+  json-schema  may change the same files as import-json
+
+waiting for other tasks:
+  export-pdf   needs export-csv
+  mail-report  needs export-csv, export-pdf
+
+without a spec, could start next if they had one:
+  mobile-app  Show reports on a phone
+
+invalid files:
+  > docs/spindle/tasks/old-cleanup/task.toml: needs:
+  > "no-such-task" is no open or closed task; add that task
+  > first, or remove the need
+
+also: 1 task without a spec, after other tasks

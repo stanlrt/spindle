@@ -1,0 +1,28 @@
+7 open: 2 waiting on you, 1 in progress, 3 ready, 1 invalid
+
+waiting on you:
+  a-very-long-name-a-very-long-name-a-very-long-name-a-very-lo: A title that does not end A title...
+    > the agent asks:
+    > yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy...
+    the whole text: spindle status a-very-long-name-a-very-long-name-a-very-long-name-a-very-lo
+    spindle task reply a-very-long-name-a-very-long-name-a-very-long-name-a-very-lo "<text>"
+  wide: 日本語のとても長い題名日本語のとても長い題名日本語のとても長い題名日本語のとても長い題名...
+    > 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語
+    > 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語 日本語...
+    the whole text: spindle status wide
+    spindle task reply wide "<text>"
+
+in progress:
+  one-word  working for 1h 0m, last progress 1m ago · xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...
+
+ready, each starts when a slot is free:
+  emoji   👩‍💻 🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀...
+  marks   ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé...
+  turned  a title that turns the text around
+
+invalid files:
+  > docs/spindle/tasks/Bad Name: id: "Bad Name" is not kebab-case with at most five words; rename
+  > the folder, for example "export-csv"
+  > docs/spindle/tasks/a-very-long-name-a-very-long-name-a-very-long-name-a-very-lo: id:
+  > "a-very-long-name-a-very-long-name-a-very-long-name-a-very-lo" is not kebab-case with at most
+  > five words; rename the folder, for example "export-csv"

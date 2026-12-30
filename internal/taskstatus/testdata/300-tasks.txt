@@ -1,0 +1,90 @@
+300 open: 12 waiting on you, 14 in progress, 34 ready, 20 held back, 100 waiting for others, 100
+without a spec, 20 invalid
+
+waiting on you:
+  task-010: Build part 10 (unblocks 5 tasks)
+    > the agent asks: why is this so and not otherwise? why is this so and not otherwise? why is
+    > this so and not otherwise? why is this so and not otherwise? why is this so and not otherwi...
+    the whole text: spindle status task-010
+    spindle task reply task-010 "<text>"
+  task-011: Build part 11 (unblocks 5 tasks)
+    > the agent asks: why is this so and not otherwise? why is this so and not otherwise? why is
+    > this so and not otherwise? why is this so and not otherwise? why is this so and not otherwi...
+    the whole text: spindle status task-011
+    spindle task reply task-011 "<text>"
+  task-000: Build part 0 (unblocks 3 tasks)
+    > the agent asks: why is this so and not otherwise? why is this so and not otherwise? why is
+    > this so and not otherwise? why is this so and not otherwise? why is this so and not otherwi...
+    the whole text: spindle status task-000
+    spindle task reply task-000 "<text>"
+  task-001: Build part 1 (unblocks 3 tasks)
+    > the agent asks: why is this so and not otherwise? why is this so and not otherwise? why is
+    > this so and not otherwise? why is this so and not otherwise? why is this so and not otherwi...
+    the whole text: spindle status task-001
+    spindle task reply task-001 "<text>"
+  task-002: Build part 2 (unblocks 3 tasks)
+    > the agent asks: why is this so and not otherwise? why is this so and not otherwise? why is
+    > this so and not otherwise? why is this so and not otherwise? why is this so and not otherwi...
+    the whole text: spindle status task-002
+    spindle task reply task-002 "<text>"
+  task-003: Build part 3 (unblocks 3 tasks)
+    > the agent asks: why is this so and not otherwise? why is this so and not otherwise? why is
+    > this so and not otherwise? why is this so and not otherwise? why is this so and not otherwi...
+    the whole text: spindle status task-003
+    spindle task reply task-003 "<text>"
+  and 6 more: task-004, task-005, task-006, task-007, task-008, task-009
+
+in progress:
+  task-012  working for 12h 0m, last progress 1m ago · Build part 12
+  task-013  working for 13h 0m, last progress 1m ago · Build part 13
+  task-014  working for 14h 0m, last progress 1m ago · Build part 14
+  task-015  working for 15h 0m, last progress 1m ago · Build part 15
+  task-016  working for 16h 0m, last progress 1m ago · Build part 16
+  task-017  working for 17h 0m, last progress 1m ago · Build part 17
+  task-018  working for 18h 0m, last progress 1m ago · Build part 18
+  task-019  working for 19h 0m, last progress 1m ago · Build part 19
+  and 6 more: task-020, task-021, task-022, task-023, task-024, task-025
+
+ready, each starts when a slot is free:
+  task-030  Build part 30
+  task-026  Build part 26
+  task-027  Build part 27
+  task-028  Build part 28
+  task-029  Build part 29
+  and 29 more: task-031, task-032, task-033, task-034, task-035, task-036, task-037, task-038, ...
+
+held back:
+  task-280  may change the same files as task-020
+  task-281  may change the same files as task-020
+  task-282  may change the same files as task-020
+  task-283  may change the same files as task-020
+  task-284  may change the same files as task-020
+  and 15 more: task-285, task-286, task-287, task-288, task-289, task-290, task-291, task-292, ...
+
+waiting for other tasks:
+  task-060  needs task-000, task-010
+  task-061  needs task-001, task-011
+  task-062  needs task-002, task-012
+  task-063  needs task-003, task-013
+  task-064  needs task-004, task-014
+  and 95 more: task-065, task-066, task-067, task-068, task-069, task-070, task-071, task-072, ...
+
+without a spec, could start next if they had one:
+  task-160  Build part 160
+  task-161  Build part 161
+  task-162  Build part 162
+  task-163  Build part 163
+  task-164  Build part 164
+  and 55 more: task-165, task-166, task-167, task-168, task-169, task-170, task-171, task-172, ...
+
+invalid files:
+  > docs/spindle/tasks/task-260/task.toml: needs: "gone" is no open or closed task; add that task
+  > first, or remove the need
+  > docs/spindle/tasks/task-261/task.toml: needs: "gone" is no open or closed task; add that task
+  > first, or remove the need
+  > docs/spindle/tasks/task-262/task.toml: needs: "gone" is no open or closed task; add that task
+  > first, or remove the need
+  and 7 more: task-263, task-264, task-265, task-266, task-267, task-268, task-269
+  10 tasks cannot start because of these
+
+also: 40 tasks without a spec, after other tasks

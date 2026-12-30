@@ -1,0 +1,527 @@
+package dispatch
+
+import (
+	"cmp"
+	"fmt"
+	"maps"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/BurntSushi/toml"
+
+	"github.com/stanlrt/spindle/internal/gate"
+	"github.com/stanlrt/spindle/internal/glob"
+	"github.com/stanlrt/spindle/internal/mergepolicy"
+	"github.com/stanlrt/spindle/internal/nudge"
+	"github.com/stanlrt/spindle/internal/plugin"
+)
+
+// controlFile names the settings of the control plane on trunk.
+const controlFile = "docs/spindle/control.toml"
+
+// CrossVendorMode configures whether the end reviewer must come from a
+// different vendor than the builder.
+type CrossVendorMode string
+
+const (
+	CrossVendorPrefer  CrossVendorMode = "prefer"
+	CrossVendorRequire CrossVendorMode = "require"
+	CrossVendorOff     CrossVendorMode = "off"
+)
+
+// FastPathConfig controls the optional zero-LLM-review fast path for tiny,
+// low-risk, tested changes. Off by default.
+type FastPathConfig struct {
+	Enabled     bool
+	MaxLines    int  // default 35
+	RequireTest bool // default true
+}
+
+// ReviewConfig holds repository-level end-review settings from [review].
+type ReviewConfig struct {
+	CrossVendor CrossVendorMode // default "prefer"
+	ShardLines  int             // default 3000; 0 disables sharding
+	DualVendor  bool            // default false
+	FastPath    FastPathConfig
+}
+
+// DefaultReviewConfig returns the safe defaults for [review].
+func DefaultReviewConfig() ReviewConfig {
+	return ReviewConfig{
+		CrossVendor: CrossVendorPrefer,
+		ShardLines:  3000,
+		FastPath: FastPathConfig{
+			Enabled:     false,
+			MaxLines:    35,
+			RequireTest: true,
+		},
+	}
+}
+
+// PluginsConfig holds optional plugin discovery and execution settings from
+// [plugins]. Empty Dirs keeps zero plugin overhead for repositories that do
+// not configure plugins.
+type PluginsConfig struct {
+	Dirs              []string
+	Timeout           time.Duration
+	FastTierThreshold time.Duration
+}
+
+// DefaultPluginsConfig returns the zero-overhead defaults for [plugins].
+func DefaultPluginsConfig() PluginsConfig {
+	return PluginsConfig{
+		Timeout:           plugin.DefaultTimeout,
+		FastTierThreshold: plugin.DefaultFastTierThreshold,
+	}
+}
+
+// Control is the content of control.toml.
+type Control struct {
+	// MaxTasks is the number of tasks that may work at once.
+	MaxTasks int
+	// Shared holds globs of files that never hold a task back.
+	Shared []string
+	// Setup is the command that prepares a new worktree. Empty: none.
+	Setup string
+	// Worktrees is the folder of the task worktrees, relative to the main
+	// checkout. Empty: <name of the checkout>.spindle beside it.
+	Worktrees string
+	// Profile is the one of a task that names none.
+	Profile  string
+	Profiles map[string]Profile
+	// Gates holds optional repo-configured tier commands from [gates].
+	Gates gate.TierCommands
+	// Policy is the merge policy by type of change from merge and [types.*].
+	Policy mergepolicy.Policy
+	// Review holds [review] and [review.fast_path] settings.
+	Review ReviewConfig
+	// Plugins holds optional [plugins] settings.
+	Plugins PluginsConfig
+	// Capabilities holds optional repository-level capability bindings from
+	// [capabilities], mapping kebab-case capability names to tool/command names.
+	Capabilities map[string]string
+}
+
+// Profile holds the choices that depend on the strength of a model.
+type Profile struct {
+	Name             string
+	Executor         string
+	Harness          string
+	Model            string // empty: the harness's default
+	Permission       string
+	Lease            time.Duration
+	Vendor           string           // optional; inferred from Harness when empty
+	Reviewer         string           // optional profile name for end review
+	Merge            mergepolicy.Mode // optional override: "", "auto", "ask", "by-type"
+	ResolveConflicts bool             // default true
+	NudgeTokens      int              // per-user-message orchestrator read-token threshold; 0 disables
+}
+
+// EffectiveVendor returns the normalized vendor identifier for cross-vendor
+// comparison. Uses Profile.Vendor when explicitly configured; otherwise infers
+// the vendor family from the harness name without hardcoding any model names.
+func (p Profile) EffectiveVendor() string {
+	if v := strings.TrimSpace(p.Vendor); v != "" {
+		return strings.ToLower(v)
+	}
+	switch strings.ToLower(strings.TrimSpace(p.Harness)) {
+	case "claude-code":
+		return "anthropic"
+	case "codex":
+		return "openai"
+	case "agy":
+		return "google"
+	case "copilot":
+		return "github"
+	case "fake":
+		return "fake"
+	default:
+		return strings.ToLower(strings.TrimSpace(p.Harness))
+	}
+}
+
+const (
+	defaultProfile           = "big"
+	maxCapabilityValueLength = 120
+)
+
+// controlTOML is the file. A nil value is missing and gets its default.
+type controlTOML struct {
+	MaxTasks  *int     `toml:"max_tasks"`
+	Shared    []string `toml:"shared"`
+	Setup     string   `toml:"setup"`
+	Worktrees string   `toml:"worktrees"`
+	Profile   *string  `toml:"profile"`
+	Merge     any      `toml:"merge"`
+	Types     any      `toml:"types"`
+	Profiles  map[string]struct {
+		Executor         *string `toml:"executor"`
+		Harness          *string `toml:"harness"`
+		Model            string  `toml:"model"`
+		Permission       *string `toml:"permission"`
+		Lease            *string `toml:"lease"`
+		Vendor           string  `toml:"vendor"`
+		Reviewer         string  `toml:"reviewer"`
+		Merge            string  `toml:"merge"`
+		ResolveConflicts *bool   `toml:"resolve_conflicts"`
+		NudgeTokens      *int    `toml:"nudge_tokens"`
+	} `toml:"profiles"`
+	Gates struct {
+		Edited   string `toml:"edited"`
+		Affected string `toml:"affected"`
+		Full     string `toml:"full"`
+	} `toml:"gates"`
+	Review struct {
+		CrossVendor *string `toml:"cross_vendor"`
+		ShardLines  *int    `toml:"shard_lines"`
+		DualVendor  bool    `toml:"dual_vendor"`
+		FastPath    struct {
+			Enabled     bool  `toml:"enabled"`
+			MaxLines    *int  `toml:"max_lines"`
+			RequireTest *bool `toml:"require_test"`
+		} `toml:"fast_path"`
+	} `toml:"review"`
+	Plugins struct {
+		Dirs              []string `toml:"dirs"`
+		Timeout           *string  `toml:"timeout"`
+		FastTierThreshold *string  `toml:"fast_tier_threshold"`
+	} `toml:"plugins"`
+	Capabilities map[string]string `toml:"capabilities"`
+}
+
+// parseControl reads the file. An empty one gives the defaults.
+func parseControl(data []byte) (Control, error) {
+	bad := func(key, rule, fix string) (Control, error) {
+		return Control{}, fmt.Errorf("%s: %s: %s; %s", controlFile, key, rule, fix)
+	}
+	var raw map[string]any
+	if len(data) > 0 {
+		if _, err := toml.Decode(string(data), &raw); err != nil {
+			return bad("syntax", strings.TrimPrefix(err.Error(), "toml: "), "write valid TOML")
+		}
+	}
+	policy, policyProblems := mergepolicy.Read(raw)
+	if len(policyProblems) > 0 {
+		var msgs []string
+		for _, p := range policyProblems {
+			msgs = append(msgs, p.Error())
+		}
+		return Control{}, fmt.Errorf("%s", strings.Join(msgs, "\n"))
+	}
+
+	f := controlTOML{Shared: []string{"go.sum"}}
+	md, err := toml.Decode(string(data), &f)
+	if err != nil {
+		return bad("syntax", strings.TrimPrefix(err.Error(), "toml: "), "write valid TOML")
+	}
+	for _, unknown := range md.Undecoded() {
+		if len(unknown) > 0 && unknown[0] == "types" {
+			continue // validated strictly by mergepolicy.Read above
+		}
+		return bad(unknown.String(), "is not a known key", "remove it, or update spindle")
+	}
+
+	revCfg := DefaultReviewConfig()
+	if f.Review.CrossVendor != nil {
+		mode := CrossVendorMode(*f.Review.CrossVendor)
+		switch mode {
+		case CrossVendorPrefer, CrossVendorRequire, CrossVendorOff:
+			revCfg.CrossVendor = mode
+		default:
+			return bad("review.cross_vendor", fmt.Sprintf("%q is not a known word", *f.Review.CrossVendor), `write one of "prefer", "require", "off"`)
+		}
+	}
+	if f.Review.ShardLines != nil {
+		if *f.Review.ShardLines < 0 {
+			return bad("review.shard_lines", fmt.Sprintf("%d cannot be negative", *f.Review.ShardLines), "write 0 to disable sharding or a positive line limit")
+		}
+		revCfg.ShardLines = *f.Review.ShardLines
+	}
+	revCfg.DualVendor = f.Review.DualVendor
+	revCfg.FastPath.Enabled = f.Review.FastPath.Enabled
+	if f.Review.FastPath.MaxLines != nil {
+		if *f.Review.FastPath.MaxLines <= 0 {
+			return bad("review.fast_path.max_lines", fmt.Sprintf("%d must be above zero", *f.Review.FastPath.MaxLines), "write a positive line limit such as 35")
+		}
+		revCfg.FastPath.MaxLines = *f.Review.FastPath.MaxLines
+	}
+	if f.Review.FastPath.RequireTest != nil {
+		revCfg.FastPath.RequireTest = *f.Review.FastPath.RequireTest
+	}
+
+	plugCfg := DefaultPluginsConfig()
+	if f.Plugins.Dirs != nil {
+		plugCfg.Dirs = make([]string, len(f.Plugins.Dirs))
+		for i, d := range f.Plugins.Dirs {
+			if hasControlChar(d) || strings.ContainsRune(d, '\u2028') || strings.ContainsRune(d, '\u2029') {
+				return bad("plugins.dirs", fmt.Sprintf("%q has a control character", d), "write a plain directory path")
+			}
+			if strings.TrimSpace(d) == "" {
+				return bad("plugins.dirs", "cannot contain an empty path", "remove the empty entry or name a plugin directory")
+			}
+			if strings.TrimSpace(d) != d {
+				return bad("plugins.dirs", fmt.Sprintf("%q starts or ends with whitespace", d), fmt.Sprintf("write %q", strings.TrimSpace(d)))
+			}
+			if strings.Contains(d, `\`) {
+				return bad("plugins.dirs", fmt.Sprintf("%q holds a backslash", d), `use "/" as the path separator`)
+			}
+			plugCfg.Dirs[i] = d
+		}
+	}
+	if f.Plugins.Timeout != nil {
+		rawTimeout := *f.Plugins.Timeout
+		if hasControlChar(rawTimeout) {
+			return bad("plugins.timeout", fmt.Sprintf("%q has a control character", rawTimeout), `write a positive duration like "30s"`)
+		}
+		d, err := time.ParseDuration(rawTimeout)
+		if err != nil || d <= 0 {
+			return bad("plugins.timeout", fmt.Sprintf("%q is not a time above zero", rawTimeout), `write it like "30s"`)
+		}
+		plugCfg.Timeout = d
+	}
+	if f.Plugins.FastTierThreshold != nil {
+		rawThresh := *f.Plugins.FastTierThreshold
+		if hasControlChar(rawThresh) {
+			return bad("plugins.fast_tier_threshold", fmt.Sprintf("%q has a control character", rawThresh), `write a positive duration like "60s"`)
+		}
+		d, err := time.ParseDuration(rawThresh)
+		if err != nil || d <= 0 {
+			return bad("plugins.fast_tier_threshold", fmt.Sprintf("%q is not a time above zero", rawThresh), `write it like "60s"`)
+		}
+		plugCfg.FastTierThreshold = d
+	}
+
+	var caps map[string]string
+	if len(f.Capabilities) > 0 {
+		caps = make(map[string]string, len(f.Capabilities))
+		for _, k := range slices.Sorted(maps.Keys(f.Capabilities)) {
+			if !plugin.ValidCapabilityName(k) {
+				return bad("capabilities."+k, fmt.Sprintf("%q is not kebab-case with at most 60 characters", k), `use lowercase letters, digits, and hyphens, for example "browser"`)
+			}
+			val := f.Capabilities[k]
+			if hasControlChar(val) || strings.ContainsRune(val, '\u2028') || strings.ContainsRune(val, '\u2029') {
+				return bad("capabilities."+k, fmt.Sprintf("%q has a control character", val), "write a single-line tool name or command")
+			}
+			trimmed := strings.TrimSpace(val)
+			if trimmed == "" {
+				return bad("capabilities."+k, "cannot be empty", "name the tool or command providing this capability, or remove the key")
+			}
+			if trimmed != val {
+				return bad("capabilities."+k, fmt.Sprintf("%q starts or ends with whitespace", val), fmt.Sprintf("write %q", trimmed))
+			}
+			if strings.ContainsRune(val, '`') {
+				return bad("capabilities."+k, fmt.Sprintf("%q holds a backtick", val), "write a plain tool name or command without backticks")
+			}
+			if len(val) > maxCapabilityValueLength {
+				return bad("capabilities."+k, fmt.Sprintf("has %d characters, but at most %d are allowed", len(val), maxCapabilityValueLength), "write a shorter tool name or command")
+			}
+			caps[k] = val
+		}
+	}
+
+	c := Control{
+		MaxTasks:  orDefault(f.MaxTasks, 2),
+		Shared:    f.Shared,
+		Setup:     strings.TrimSpace(f.Setup),
+		Worktrees: f.Worktrees,
+		Profile:   orDefault(f.Profile, defaultProfile),
+		Gates: gate.TierCommands{
+			Edited:   strings.TrimSpace(f.Gates.Edited),
+			Affected: strings.TrimSpace(f.Gates.Affected),
+			Full:     strings.TrimSpace(f.Gates.Full),
+		},
+		Policy:       policy,
+		Review:       revCfg,
+		Plugins:      plugCfg,
+		Capabilities: caps,
+	}
+	for name, cmd := range map[string]string{"gates.edited": f.Gates.Edited, "gates.affected": f.Gates.Affected, "gates.full": f.Gates.Full} {
+		if hasControlChar(cmd) {
+			return bad(name, fmt.Sprintf("%q has a control character", cmd), "write a plain shell command")
+		}
+	}
+	if c.MaxTasks < 1 {
+		return bad("max_tasks", fmt.Sprintf("%d lets no task start", c.MaxTasks), "write 1 or more")
+	}
+	if hasControlChar(c.Worktrees) {
+		return bad("worktrees", fmt.Sprintf("%q has a control character", c.Worktrees), "write a plain relative path")
+	}
+	if c.Worktrees != "" && (filepath.IsAbs(c.Worktrees) || strings.HasPrefix(c.Worktrees, "/") || strings.HasPrefix(c.Worktrees, `\`)) {
+		return bad("worktrees", fmt.Sprintf("%q must be relative to the main checkout", c.Worktrees), `write a relative path like "../repo.spindle"`)
+	}
+	if c.Profile == "" {
+		return bad("profile", "cannot be empty", "name a profile")
+	}
+	for _, g := range c.Shared {
+		if g == "" || !glob.Valid(g) {
+			return bad("shared", fmt.Sprintf("the glob %q is malformed", g), "correct it, or remove it")
+		}
+	}
+	c.Profiles = map[string]Profile{}
+	for _, name := range slices.Sorted(maps.Keys(f.Profiles)) {
+		if name == "" {
+			return bad("profiles", "a profile name cannot be empty", "give the profile a name")
+		}
+		p := f.Profiles[name]
+		execName := orDefault(p.Executor, "big")
+		if execName == "" {
+			return bad("profiles."+name+".executor", "cannot be empty", "name an executor")
+		}
+		harnessName := orDefault(p.Harness, "claude-code")
+		if harnessName == "" {
+			return bad("profiles."+name+".harness", "cannot be empty", "name a harness")
+		}
+		perm := orDefault(p.Permission, defaultPermissionForHarness(harnessName))
+		if perm == "" {
+			return bad("profiles."+name+".permission", "cannot be empty", `write a permission mode such as "auto"`)
+		}
+		lease, err := time.ParseDuration(orDefault(p.Lease, "60m"))
+		if err != nil || lease <= 0 {
+			return bad("profiles."+name+".lease", fmt.Sprintf("%q is not a time above zero", *p.Lease), `write it like "60m"`)
+		}
+		if hasControlChar(p.Vendor) {
+			return bad("profiles."+name+".vendor", fmt.Sprintf("%q has a control character", p.Vendor), "write a plain vendor name")
+		}
+		var mergeMode mergepolicy.Mode
+		if p.Merge != "" {
+			switch mergepolicy.Mode(p.Merge) {
+			case mergepolicy.Auto, mergepolicy.Ask, mergepolicy.ByType:
+				mergeMode = mergepolicy.Mode(p.Merge)
+			default:
+				return bad("profiles."+name+".merge", fmt.Sprintf("%q is not a known word", p.Merge), `write one of "by-type", "auto", "ask"`)
+			}
+		} else if execName == "small" {
+			mergeMode = mergepolicy.Ask
+		}
+		defaultResolve := execName != "small"
+		defaultNudge := nudge.DefaultNudgeTokens
+		if execName == "small" {
+			defaultNudge = 0
+		}
+		nudgeTokens := defaultNudge
+		if p.NudgeTokens != nil {
+			if *p.NudgeTokens < 0 {
+				return bad("profiles."+name+".nudge_tokens", fmt.Sprintf("%d cannot be negative", *p.NudgeTokens), "write 0 to disable nudges or a positive token limit")
+			}
+			nudgeTokens = *p.NudgeTokens
+		}
+		c.Profiles[name] = Profile{
+			Name: name, Executor: execName, Harness: harnessName,
+			Model: p.Model, Permission: perm, Lease: lease,
+			Vendor: strings.TrimSpace(p.Vendor), Reviewer: strings.TrimSpace(p.Reviewer),
+			Merge: mergeMode, ResolveConflicts: orDefault(p.ResolveConflicts, defaultResolve),
+			NudgeTokens: nudgeTokens,
+		}
+	}
+	if _, ok := c.Profiles[c.Profile]; !ok {
+		if c.Profile != defaultProfile {
+			return bad("profile", fmt.Sprintf("there is no profile %q", c.Profile), "add [profiles."+c.Profile+"], or name another one")
+		}
+		c.Profiles[defaultProfile] = Profile{
+			Name: defaultProfile, Executor: "big", Harness: "claude-code",
+			Permission: "auto", Lease: time.Hour, ResolveConflicts: true,
+			NudgeTokens: nudge.DefaultNudgeTokens,
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(c.Profiles)) {
+		p := c.Profiles[name]
+		if p.Reviewer != "" {
+			if _, ok := c.Profiles[p.Reviewer]; !ok {
+				return bad("profiles."+name+".reviewer", fmt.Sprintf("there is no profile %q", p.Reviewer), "add [profiles."+p.Reviewer+"], or name an existing profile")
+			}
+		}
+	}
+	return c, nil
+}
+
+func defaultPermissionForHarness(harness string) string {
+	switch harness {
+	case "codex":
+		return "workspace-write"
+	case "agy":
+		return "dangerously-skip-permissions"
+	default:
+		return "auto"
+	}
+}
+
+func orDefault[T any](v *T, other T) T {
+	if v == nil {
+		return other
+	}
+	return *v
+}
+
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// readControl parses control.toml, checks worktrees placement against the
+// repository, and refuses adapters that this binary cannot run. When
+// parseControl itself succeeds, the parsed Control is returned alongside any
+// placement or adapter error so callers like `task add` can still validate
+// profile names.
+func (r *Repo) readControl(data []byte) (Control, error) {
+	c, err := parseControl(data)
+	if err != nil {
+		return Control{}, err
+	}
+	if r.MaxTasks > 0 {
+		c.MaxTasks = r.MaxTasks
+	}
+	if err := r.checkWorktrees(c); err != nil {
+		return c, err
+	}
+	for _, name := range slices.Sorted(maps.Keys(c.Profiles)) {
+		p := c.Profiles[name]
+		if r.Harnesses[p.Harness] == nil {
+			return c, unsupported(name, "harness", p.Harness, slices.Sorted(maps.Keys(r.Harnesses)))
+		}
+		if r.Executors[p.Executor] == nil {
+			return c, unsupported(name, "executor", p.Executor, slices.Sorted(maps.Keys(r.Executors)))
+		}
+	}
+	return c, nil
+}
+
+// checkWorktrees ensures task worktrees sit outside the main checkout, are not
+// an ancestor of it (which could collide with the checkout name), and do not
+// overlap the spindle store.
+func (r *Repo) checkWorktrees(c Control) error {
+	folder := realPath(r.worktreeDir(c))
+	mainDir := realPath(r.main)
+	storeDir := realPath(r.dir)
+	switch {
+	case pathWithin(folder, mainDir):
+		return fmt.Errorf("%s: worktrees: %q lies inside the main checkout; put task worktrees in a folder beside it", controlFile, c.Worktrees)
+	case pathWithin(mainDir, folder):
+		return fmt.Errorf("%s: worktrees: %q is a parent of the main checkout, so a task could collide with it; use a dedicated folder beside the checkout", controlFile, c.Worktrees)
+	case pathWithin(folder, storeDir) || pathWithin(storeDir, folder):
+		return fmt.Errorf("%s: worktrees: %q overlaps the spindle store; choose another folder", controlFile, c.Worktrees)
+	}
+	return nil
+}
+
+func unsupported(profile, kind, value string, known []string) error {
+	return fmt.Errorf("%s: profiles.%s.%s: this version of spindle does not support %q; it supports %s",
+		controlFile, profile, kind, value, cmp.Or(plural(known), "none yet"))
+}
+
+// profile returns the profile of a task.
+func (c Control) profile(name string) (Profile, error) {
+	name = cmp.Or(name, c.Profile)
+	p, ok := c.Profiles[name]
+	if !ok {
+		return p, fmt.Errorf("%s has no profile %q; add it there, or name one of %s in the task",
+			controlFile, name, plural(slices.Sorted(maps.Keys(c.Profiles))))
+	}
+	return p, nil
+}

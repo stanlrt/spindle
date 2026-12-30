@@ -1,0 +1,18 @@
+#!/bin/sh
+# Calls every function test_* of the files tests/*_test.sh in a shell of its
+# own, and fails if one of them fails or if there is none.
+cd "$(dirname "$0")/.." || exit 1
+count=0 failed=0
+for file in tests/*_test.sh; do
+	for name in $(sed -n 's/^\(test_[a-z_]*\)().*/\1/p' "$file"); do
+		count=$((count + 1))
+		if (. "./$file" && "$name"); then
+			echo "ok $count $name"
+		else
+			echo "not ok $count $name"
+			failed=1
+		fi
+	done
+done
+echo "1..$count"
+[ "$count" -gt 0 ] && [ "$failed" = 0 ]

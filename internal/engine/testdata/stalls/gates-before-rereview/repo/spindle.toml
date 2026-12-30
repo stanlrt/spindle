@@ -1,0 +1,2 @@
+[gates]
+always = [{ name = "lint", cmd = "true" }]

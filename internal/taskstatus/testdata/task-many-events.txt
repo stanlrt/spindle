@@ -1,0 +1,22 @@
+task-012: Build part 12
+
+state:        working for 12h 0m, last progress 1m ago
+needed by:    task-062, task-072; 5 tasks with those behind them
+session:      claude-code 5e55-task-012
+worktree:     /work/app.spindle/task-012
+branch:       spindle/task-012
+
+last events:
+  2h 0m ago   the agent asked: Which separator should the file use, a comma or a semicolon?
+  3h 0m ago   you replied: Keep the old names of the columns
+  3h 58m ago  the session began to work
+  4h 0m ago   a session may start
+  4h 0m ago   chosen to start
+  2h 0m ago   the agent asked: Which separator should the file use, a comma or a semicolon?
+  3h 0m ago   you replied: Keep the old names of the columns
+  3h 58m ago  the session began to work
+
+commands:
+  spindle status task-012
+  spindle task reply task-012 "<text>" [[--fresh] --now]
+  spindle task add [--now] <dir>

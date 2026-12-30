@@ -1,0 +1,15 @@
+## Instruction files (binding)
+
+These files govern the files in scope. Their rules are binding constraints.
+Cite a rule as path:line.
+
+- AGENTS.md
+- CLAUDE.md
+- sub2/CLAUDE.md
+
+### AGENTS.md
+     1  LINK_RULE: root.
+
+### CLAUDE.md — identical to AGENTS.md
+
+### sub2/CLAUDE.md — symlink to ../../missing

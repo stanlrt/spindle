@@ -1,0 +1,67 @@
+name: report
+
+# Report-only checks: findings go to the log and to the run's summary page,
+# and never fail the pull request. scripts/report.sh ends with 0 on findings.
+# continue-on-error and the step time limits cover the rest: a step that
+# breaks is marked, while the job stays green. What blocks is in ci.yml.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          fetch-depth: 0 # the merge base
+      - uses: actions/setup-go@v5
+        continue-on-error: true
+        with:
+          go-version-file: go.mod
+      # The output files are outside the checkout: the report counts a file in
+      # it as a change.
+      - name: Report
+        continue-on-error: true
+        timeout-minutes: 20
+        env:
+          BASE_REF: origin/${{ github.base_ref }}
+        run: |
+          set -o pipefail
+          bash scripts/report.sh --base "$BASE_REF" | tee "$RUNNER_TEMP/report.txt"
+      - name: Prove the checks, when they changed
+        continue-on-error: true
+        timeout-minutes: 20
+        env:
+          BASE_REF: origin/${{ github.base_ref }}
+        run: |
+          set -o pipefail
+          if git diff --quiet "$BASE_REF"...HEAD -- scripts/report.sh tests/report_test.sh .depguard.yml .github/workflows/report.yml; then
+            echo "The checks did not change." | tee "$RUNNER_TEMP/proofs.txt"
+          else
+            bash tests/report_test.sh | tee "$RUNNER_TEMP/proofs.txt"
+          fi
+      # A step of its own, so that a report that was stopped is still shown.
+      # Only the last line of each file proves that it is whole.
+      - name: Summary
+        if: always()
+        continue-on-error: true
+        run: |
+          last() { tail -n 1 "$RUNNER_TEMP/$1" 2>/dev/null || true; }
+          {
+            echo '```'
+            cat "$RUNNER_TEMP/report.txt" 2>/dev/null || true
+            echo '```'
+            echo
+            [ "$(last report.txt)" = "Report finished." ] ||
+              echo "**The report was CUT OFF.** Checks that are not listed above did not run."
+            echo
+            case $(last proofs.txt) in
+              "The checks did not change." | "report_test: all proofs hold") echo "Proofs of the checks: $(last proofs.txt)" ;;
+              "report_test: FAILED") echo "**Proofs of the checks: FAILED**" ;;
+              *) echo "**Proofs of the checks DID NOT FINISH.** Last line: $(last proofs.txt)" ;;
+            esac
+          } >> "$GITHUB_STEP_SUMMARY"

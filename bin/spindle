@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Plugin shim: runs the real spindle binary found outside this plugin.
+# It downloads nothing.
+set -u
+set -f
+
+if ! command -v realpath >/dev/null 2>&1; then
+  # macOS before 13 has no realpath. This resolves directory symlinks only.
+  realpath() {
+    (cd -P -- "$(dirname -- "$1")" && printf '%s/%s\n' "$(pwd -P)" "$(basename -- "$1")")
+  }
+fi
+
+self="$(realpath "${BASH_SOURCE[0]}" 2>/dev/null)" || self=""
+
+# is_shim_copy: true when the candidate is this shim, by realpath or by bytes.
+# Byte equality stops two shim copies on PATH from exec-ing each other.
+is_shim_copy() {
+  local cand="$1" r
+  if r="$(realpath "$cand" 2>/dev/null)" && [ -n "$self" ] && [ "$r" = "$self" ]; then
+    return 0
+  fi
+  cmp -s -- "$cand" "${BASH_SOURCE[0]}"
+}
+
+find_real() {
+  local IFS=: entry cand
+  for entry in $PATH; do
+    [ -n "$entry" ] || continue
+    cand="$entry/spindle"
+    [ -f "$cand" ] && [ -x "$cand" ] || continue
+    is_shim_copy "$cand" && continue
+    printf '%s\n' "$cand"
+    return 0
+  done
+  for cand in "$HOME/.local/bin/spindle" "$HOME/go/bin/spindle"; do
+    if [ -f "$cand" ] && [ -x "$cand" ]; then
+      is_shim_copy "$cand" && continue
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+real="$(find_real)" || {
+  echo "spindle: binary not found; run install.sh from a spindle checkout, or go install github.com/stanlrt/spindle/cmd/spindle@latest" >&2
+  exit 127
+}
+exec "$real" "$@"

@@ -1,0 +1,18 @@
+BATCH PLAN — 6 task(s), 3 batch(es), 2 parallel batch(es)
+source: mixed.deps.txt
+
+batch 1 (parallel): 1.1, 1.2, 2.2
+    1.1 -> files: a.go b.go
+    1.2 -> files: c.go
+    2.2 -> files: d.go
+batch 2 (parallel): 2.1, 2.4
+    2.1 -> files: a.go
+    2.4 -> files: c.go
+batch 3 (single): 2.3
+    2.3 -> files: e.go
+
+file-collision splits (same layer, overlapping files):
+  2.1 and 1.1 both write a.go — split into separate batches
+  2.4 and 1.2 both write c.go — split into separate batches
+
+Each batch above is mutually independent AND file-disjoint: dispatch its tasks concurrently in the background, review each against only its own files, then commit each. Run batches in order.

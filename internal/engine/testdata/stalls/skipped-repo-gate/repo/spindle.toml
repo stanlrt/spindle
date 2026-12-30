@@ -1,0 +1,5 @@
+[classes]
+ui = ["src/ui/**"]
+
+[gates]
+ui = [{ name = "icons", cmd = "true" }]

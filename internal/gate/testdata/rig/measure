@@ -1,0 +1,13 @@
+#!/bin/sh
+# Plays the test rig: measure REPOSITORY COMMIT. It is offline as long as the
+# file "offline" lies beside it, and each call that finds it so removes the
+# file. It sees the commit and never the checkout.
+here=$(dirname "$0")
+if rm "$here/offline" 2>/dev/null; then
+	echo "the rig is offline"
+	exit 75
+fi
+git -C "$1" cat-file -e "$2:board/drawing.bin" || exit 75
+length=$(git -C "$1" show "$2:board/drawing.bin" | od -An -v -tu1 -j4 -N1)
+echo "the board is $length mm long"
+[ "$length" -gt 0 ] && [ "$length" -le 100 ]

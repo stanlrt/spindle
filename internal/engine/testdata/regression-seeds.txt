@@ -1,0 +1,71 @@
+# Seeds of TestEngineProperty that failed, most of them in a nightly run between
+# 2026-12-14 and 2026-12-27. TestEngineRegressionSeeds replays each one in
+# every pull request; with -short, the first seed of each heading. An engine
+# seed takes one to five seconds, so this list holds the seeds of the last
+# failing night and at least one of each other cause;
+# regression-seeds-nightly.txt holds the rest.
+#
+# A heading names what its seeds failed with and what they guard:
+#   engine: each seed fails again when the engine fix is reverted;
+#   test rule: the harness or the oracle was wrong, and the seeds pass with the
+#     engine from before the fixes too;
+#   known: a line of known-failing.txt excuses the seeds, and they guard how
+#     far it reaches.
+
+# engine: a replan archived the running plan review, and the new review took
+# the report of the interrupted agent.
+140413 140167 140235 140741 140880 140930
+
+# test rule: the same, but the harness still held the interrupted review and
+# called the new one a double dispatch.
+140142 140874
+
+# test rule: a final review whose findings a stop answer accepted was reported
+# as no current pass.
+110822 141005 20217
+
+# engine: a narrowed file was handed to a leaf that had committed already.
+140100 140121 140290 141129 141165 40118
+
+# test rule: a file that no leaf can commit after two plan edits had no
+# drop-orphan label.
+10398
+
+# test rule: the plan that gave a file to a leaf was adopted between two passes,
+# and an edit dropped that leaf before the harness saw it own the file.
+160980
+
+# known: an edit gave a file to a leaf that had not started, and a later edit
+# took it away again. No leaf declares it any more (handed-orphan).
+100727 31129 40773
+
+# known: an undeclared file that another leaf owns; the replan kept the plan.
+10436 21186 21446
+
+# known: an open leaf wrote a file undeclared, another leaf was blamed for it,
+# and the plan dropped that leaf. Seed 900159 is from a local run.
+900159
+
+# engine: a write during a task review was committed, and no review had seen it.
+160328
+
+# engine: the replan a consultant asked for kept the plan, and was issued again.
+120921
+
+# engine: finish was ready while a step of a dropped task ran.
+30325 81079 100260 111031 120287
+
+# nothing any more: finish was ready while a step of a dropped task ran, but the
+# fixes after it changed this episode, which passes without the finish fix.
+80681
+
+# engine: finish was ready while a plan review was open.
+81264
+
+# test rule: finish merged was refused for open minor findings.
+10393
+
+# engine: a fix stopped by a chase after editing made the failed check stale,
+# so the check ran again without re-emitting the fix and an undeclared write
+# never reached promotion.
+180093

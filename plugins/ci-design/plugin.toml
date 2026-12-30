@@ -1,0 +1,26 @@
+name = "ci-design"
+version = "0.2.0"
+api_version = 1
+description = "Contract-first CI & fast-tier design, metric validity, Go affected-target adapter, gate templates, and CI snippets"
+matches = [
+  "go.mod",
+  "go.sum",
+  "**/go.mod",
+  "**/go.sum",
+  "go.work",
+  "go.work.sum",
+  "**/*.go",
+  ".github/workflows/**",
+  "package.json",
+  "**/package.json",
+  "turbo.json",
+  "Cargo.toml",
+  "**/Cargo.toml",
+  "Makefile",
+  "scripts/**",
+]
+
+[commands]
+enrich = "bin/enrich"
+affected = "bin/affected"
+propose_fast_tiers = "bin/propose-fast-tiers"

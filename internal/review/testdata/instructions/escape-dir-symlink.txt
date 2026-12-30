@@ -1,0 +1,8 @@
+## Instruction files (binding)
+
+These files govern the files in scope. Their rules are binding constraints.
+Cite a rule as path:line.
+
+- sub/CLAUDE.md
+
+### sub/CLAUDE.md — symlink outside the repository (not read)

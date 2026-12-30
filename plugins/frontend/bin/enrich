@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Enrich hook for Spindle's frontend plugin."""
+
+import json
+import sys
+import unicodedata
+
+
+def sanitize_capability(caps, key):
+    if not isinstance(caps, dict):
+        return ""
+    raw = caps.get(key)
+    if not isinstance(raw, str):
+        return ""
+    cleaned = "".join(
+        " "
+        if (unicodedata.category(ch).startswith("C") or ch in ("\u2028", "\u2029", "`"))
+        else ch
+        for ch in raw
+    )
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > 120:
+        cleaned = cleaned[:120].rstrip()
+    return cleaned
+
+
+def main():
+    req = json.load(sys.stdin)
+    browser_tool = sanitize_capability(req.get("capabilities"), "browser")
+    browser_ref = f"`{browser_tool}`" if browser_tool else "the configured browser capability tool"
+
+    resp = {
+        "spec_sections": [
+            {
+                "heading": "Real-Browser Verification Contract",
+                "body": (
+                    f"Verify rendered UI changes in a real browser using {browser_ref} "
+                    "(for example, `chrome-devtools-axi`, browser DevTools, or Playwright) across both "
+                    "desktop and narrow mobile viewports. Unit tests and simulated DOM environments "
+                    "(such as jsdom) validate logic only and MUST NEVER be cited as proof that the UI "
+                    "was verified in the real app. When UX checks also apply, fold DOM, layout, console, "
+                    "network, and screenshot checks into the same shared browser session as userflow walkthroughs."
+                ),
+            },
+            {
+                "heading": "Frontend Build, Style & Lifecycle Contract",
+                "body": (
+                    "Enforce compile-time style, asset, and bundle checks in landing gates so broken "
+                    "imports, unknown mixins/tokens, missing icons/assets, and bundle regressions fail "
+                    "before merge rather than at runtime. During implementation and review, read unchanged "
+                    "enclosing components, hooks, reactive effects, subscriptions, and keyed remount "
+                    "boundaries instead of judging diff hunks in isolation."
+                ),
+            },
+        ],
+        "review_questions": [
+            {
+                "question": (
+                    f"Was the rendered UI verified in a real browser via {browser_ref} (in one shared session "
+                    "with UX userflow checks) confirming expected DOM, computed layout without horizontal "
+                    "overflow or clipping on desktop and narrow widths, zero unexpected console errors or "
+                    "failed network requests, and screenshot alignment with any approved designs?"
+                ),
+                "inputs": ["**/*.tsx", "**/*.jsx", "**/*.css", "**/*.scss", "**/*.html", "**/*.vue", "**/*.svelte"],
+                "source": "frontend",
+                "capabilities": ["browser"],
+            },
+            {
+                "question": (
+                    "Do compile-time style, asset, and bundle build gates cover all changed stylesheets, "
+                    "templates, and imports so broken imports, unknown mixins/tokens, missing assets/icons, "
+                    "and bundle regressions fail cleanly?"
+                ),
+                "inputs": ["**/*.tsx", "**/*.jsx", "**/*.css", "**/*.scss", "**/*.html", "**/*.vue", "**/*.svelte"],
+                "source": "frontend",
+            },
+            {
+                "question": (
+                    "Were unchanged enclosing components, hooks, reactive effects, subscriptions, and keyed "
+                    "remount boundaries reviewed around edited state/logic to prevent stale closures, "
+                    "leaked listeners, unintended state resets, or render loops?"
+                ),
+                "inputs": ["**/*.tsx", "**/*.jsx", "**/*.vue", "**/*.svelte"],
+                "source": "frontend",
+            },
+        ],
+        "skills": [
+            {
+                "name": "frontend-browser-verify",
+                "path": "skills/frontend-browser-verify.md",
+                "description": "Verify rendered DOM, layout, console, network, and screenshots in a real browser",
+            },
+            {
+                "name": "frontend-review",
+                "path": "skills/frontend-review.md",
+                "description": "Review compile-time style/bundle gates and enclosing lifecycle/reactivity invariants",
+            },
+        ],
+    }
+    sys.stdout.write(json.dumps(resp) + "\n")
+
+
+if __name__ == "__main__":
+    main()

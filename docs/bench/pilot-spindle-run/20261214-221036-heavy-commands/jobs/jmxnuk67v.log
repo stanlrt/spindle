@@ -1,0 +1,5 @@
+ok  	github.com/stanlrt/spindle/internal/plan	0.016s
+ok  	github.com/stanlrt/spindle/internal/graph	0.073s
+ok  	github.com/stanlrt/spindle/internal/fuzz	5.682s
+ok  	github.com/stanlrt/spindle/internal/fuzz/oracle	0.007s
+ok  	github.com/stanlrt/spindle/internal/engine	6.744s
