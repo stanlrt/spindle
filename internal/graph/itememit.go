@@ -3,6 +3,7 @@ package graph
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/plan"
@@ -386,24 +387,50 @@ func (c *runCtx) nextWriterMove(id model.TaskID, t *plan.Task) writerMove {
 
 // failedResult returns the inputs of a fix round when the leaf's current
 // result after its latest writer failed, read as the check rows read it: the failed
-// code check's log, else the failed review's report.
+// code check's log, else the failed review's report. A failed result that went
+// stale only after a fix or consultant step for it started and was archived
+// (stopped by a chase or dropped by a plan edit) still counts, so the lost
+// step runs again and any edits it made reach the promote check.
 func (c *runCtx) failedResult(id model.TaskID, wr *state.StepRecord) ([]string, bool) {
 	pre := TaskStepPrefix(id)
 	cc := c.rec(pre + "code-check")
-	if cc == nil || !c.current(cc.ID) || superseded(cc, wr) {
+	if cc == nil || !c.isDone(cc.ID) || superseded(cc, wr) {
 		return nil, false
 	}
 	if cc.Status == model.StatusFail {
-		return c.logInputs(cc), true
+		if c.current(cc.ID) || c.fixLostAfter(id, cc.Ended) {
+			return c.logInputs(cc), true
+		}
+		return nil, false
 	}
 	if cc.Status != model.StatusPass {
 		return nil, false
 	}
 	rv := c.rec(pre + "review")
-	if rv == nil || !c.current(rv.ID) || superseded(rv, wr) || rv.Status != model.StatusFail {
+	if rv == nil || !c.isDone(rv.ID) || superseded(rv, wr) || rv.Status != model.StatusFail {
 		return nil, false
 	}
-	return []string{rv.Report}, true
+	if (c.current(cc.ID) && c.current(rv.ID)) || c.fixLostAfter(id, rv.Ended) {
+		return []string{rv.Report}, true
+	}
+	return nil, false
+}
+
+// fixLostAfter reports a fix or consultant step of leaf id that was archived
+// while running after since (stopped by a chase or dropped by a plan edit)
+// and has no live record now.
+func (c *runCtx) fixLostAfter(id model.TaskID, since time.Time) bool {
+	pre := TaskStepPrefix(id)
+	for k, r := range c.in.Run.Steps {
+		if r == nil || !state.Archived(k) || r.State != state.StepStale || !r.Ended.After(since) {
+			continue
+		}
+		step := state.Unarchived(k)
+		if (strings.HasPrefix(step, pre+"fix-") || step == pre+"consultant") && c.rec(step) == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // fixMove is the next fix round, or a cap hit when the fixer ladder or the

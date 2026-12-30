@@ -386,6 +386,131 @@ func TestWriterActivityStepLost(t *testing.T) {
 	}
 }
 
+// TestWriterActivityLostFixReemitsDespiteStaleCheck: a fix or consultant step
+// archived while running (stopped by a chase or dropped by a plan edit) is
+// emitted again even when its own partial edits made the failed check or review
+// stale. A stale failure with no lost fix after it still re-checks.
+func TestWriterActivityLostFixReemitsDespiteStaleCheck(t *testing.T) {
+	staleFix := func(id string, ended int) *state.StepRecord {
+		r := running(id, model.StepKindAgent)
+		r.ID, r.State, r.Ended = id+"@r1", state.StepStale, at(ended)
+		return r
+	}
+	cases := []struct {
+		name      string
+		phase     ItemPhase
+		mutate    func(*Input)
+		wantReady string
+		wantInput string
+	}{
+		{
+			name:  "code check fail stale after lost fix re-emits fix",
+			phase: PhaseFixing,
+			mutate: func(in *Input) {
+				setItem(in, "1", state.ItemState{Rounds: 1, Phase: string(PhaseFixing)})
+				cc := rec("task-1/code-check", model.StatusFail, 6)
+				cc.JobID = "j1"
+				put(in, rec("task-1/implement", model.StatusDone, 5), cc,
+					staleFix("task-1/fix-1", 8), rec(ChaseStep("task-1/fix-1"), model.StatusStopped, 8))
+				in.Jobs = append(in.Jobs, jobAt("j1", "task-1/code-check"))
+				in.Stale["task-1/code-check"] = true
+			},
+			wantReady: "task-1/fix-1",
+			wantInput: "/jobs/j1.log",
+		},
+		{
+			name:  "review fail stale after lost fix re-emits fix",
+			phase: PhaseFixing,
+			mutate: func(in *Input) {
+				setItem(in, "1", state.ItemState{Rounds: 1, FailedAtTier: 1, Phase: string(PhaseFixing)})
+				rv := rec("task-1/review", model.StatusFail, 7)
+				rv.Report = "/reports/task-1__review.md"
+				put(in, rec("task-1/implement", model.StatusDone, 5), rec("task-1/code-check", model.StatusPass, 6),
+					rv, staleFix("task-1/fix-1", 9))
+				in.Stale["task-1/code-check"] = true
+				in.Stale["task-1/review"] = true
+			},
+			wantReady: "task-1/fix-1",
+			wantInput: "/reports/task-1__review.md",
+		},
+		{
+			name:  "stale code check fail with no lost fix re-checks",
+			phase: PhaseFixing,
+			mutate: func(in *Input) {
+				setItem(in, "1", state.ItemState{Rounds: 1, Phase: string(PhaseFixing)})
+				put(in, rec("task-1/implement", model.StatusDone, 5), rec("task-1/code-check", model.StatusFail, 6))
+				in.Stale["task-1/code-check"] = true
+			},
+			wantReady: "task-1/code-check",
+		},
+		{
+			name:  "archived fix older than stale code check fail re-checks",
+			phase: PhaseFixing,
+			mutate: func(in *Input) {
+				setItem(in, "1", state.ItemState{Rounds: 1, Phase: string(PhaseFixing)})
+				put(in, staleFix("task-1/fix-1", 4), rec("task-1/implement", model.StatusDone, 5),
+					rec("task-1/code-check", model.StatusFail, 6))
+				in.Stale["task-1/code-check"] = true
+			},
+			wantReady: "task-1/code-check",
+		},
+		{
+			name:  "stale code check pass with current review fail and no lost fix re-checks",
+			phase: PhaseFixing,
+			mutate: func(in *Input) {
+				setItem(in, "1", state.ItemState{Rounds: 1, FailedAtTier: 1, Phase: string(PhaseFixing)})
+				put(in, rec("task-1/implement", model.StatusDone, 5), rec("task-1/code-check", model.StatusPass, 6),
+					rec("task-1/review", model.StatusFail, 7))
+				in.Stale["task-1/code-check"] = true
+			},
+			wantReady: "task-1/code-check",
+		},
+		{
+			name:  "archived stale fix with live record of same step does not count as lost",
+			phase: PhaseFixing,
+			mutate: func(in *Input) {
+				setItem(in, "1", state.ItemState{Rounds: 2, Phase: string(PhaseFixing)})
+				put(in, rec("task-1/implement", model.StatusDone, 5), rec("task-1/fix-1", model.StatusDone, 7),
+					rec("task-1/code-check", model.StatusFail, 8), staleFix("task-1/fix-1", 9))
+				in.Stale["task-1/code-check"] = true
+			},
+			wantReady: "task-1/code-check",
+		},
+		{
+			name:  "cap-hit consultant lost after stale code check fail re-emits consultant",
+			phase: PhaseConsulting,
+			mutate: func(in *Input) {
+				setItem(in, "1", state.ItemState{Rounds: 6, Phase: string(PhaseConsulting)})
+				cc := rec("task-1/code-check", model.StatusFail, 6)
+				cc.JobID = "j1"
+				put(in, rec("task-1/implement", model.StatusDone, 5), cc,
+					staleFix("task-1/consultant", 8), rec(ChaseStep("task-1/consultant"), model.StatusStopped, 8))
+				in.Jobs = append(in.Jobs, jobAt("j1", "task-1/code-check"))
+				in.Stale["task-1/code-check"] = true
+			},
+			wantReady: "task-1/consultant",
+			wantInput: "/jobs/j1.log",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := baseInput()
+			tc.mutate(&in)
+			c := writerCtx(in, stateMainExecuting)
+			c.schedule()
+			if got := rawIDs(c.ready); !slices.Equal(got, []string{tc.wantReady}) {
+				t.Fatalf("ready = %v, want [%s] (waiting %v)", got, tc.wantReady, c.waiting)
+			}
+			if tc.wantInput != "" && !slices.Equal(c.ready[0].Inputs, []string{tc.wantInput}) {
+				t.Errorf("inputs = %v, want [%s]", c.ready[0].Inputs, tc.wantInput)
+			}
+			if got := storedPhase(in, "1"); got != tc.phase {
+				t.Errorf("phase = %q, want %q", got, tc.phase)
+			}
+		})
+	}
+}
+
 // TestDispatchOrderHeldDispatchStaysGated: a leaf whose dispatch moved it to
 // implementing while a question held its step has no work yet, so a later
 // pass still gates it: once another leaf took the shared file, it waits.

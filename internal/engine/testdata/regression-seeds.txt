@@ -64,3 +64,8 @@
 
 # test rule: finish merged was refused for open minor findings.
 10393
+
+# engine: a fix stopped by a chase after editing made the failed check stale,
+# so the check ran again without re-emitting the fix and an undeclared write
+# never reached promotion.
+180093

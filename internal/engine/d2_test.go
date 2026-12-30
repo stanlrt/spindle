@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stanlrt/spindle/internal/fuzz"
 	"github.com/stanlrt/spindle/internal/fuzz/oracle"
@@ -277,6 +278,46 @@ func TestFixUndeclaredWritePromotes(t *testing.T) {
 		_, rs := b.e.rs()
 		if r := rs.Items["1.1"].Replan; r != "" {
 			t.Errorf("a blocked fix promoted: replan reason %q", r)
+		}
+	})
+	// A fix that wrote an undeclared file while blocked and was then stopped
+	// by a chase made the failed code check stale; the fix must still be
+	// emitted again so its finished result promotes the undeclared file.
+	t.Run("blocked then stopped by chase", func(t *testing.T) {
+		b := fixWrites(t, model.StatusBlockedContext)
+		// Emit the retry of task-1.1/fix-1, then advance past its deadline.
+		d, err := b.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := oracle.ReadyIDs(d); !slices.Equal(got, []string{"task-1.1/fix-1"}) {
+			t.Fatalf("after blocked-context: ready = %v, want [task-1.1/fix-1]", got)
+		}
+		b.Advance(31 * time.Minute)
+		chase := readyStep(t, b, "chase/task-1.1/fix-1")
+		if err := b.Finish(chase, fuzz.Outcome{Status: model.StatusStopped, Writes: []string{"b.txt"}}); err != nil {
+			t.Fatal(err)
+		}
+		// Next pass must re-emit task-1.1/fix-1, not skip to code-check.
+		d, err = b.Next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := oracle.ReadyIDs(d); !slices.Equal(got, []string{"task-1.1/fix-1"}) {
+			t.Fatalf("after stopped chase: ready = %v, want [task-1.1/fix-1]", got)
+		}
+		if err := b.Finish(d.Ready[0].Step, fuzz.Outcome{Status: model.StatusDone, Writes: []string{"b.txt"}}); err != nil {
+			t.Fatal(err)
+		}
+		_, rs := b.e.rs()
+		if r := rs.Items["1.1"].Replan; !strings.Contains(r, "c.txt") {
+			t.Fatalf("re-emitted fix did not promote c.txt: replan reason %q", r)
+		}
+		dr := fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign)
+		faults{fuzz.FeatUndeclared: {"c.txt"}, fuzz.FeatUndeclaredFix: {"c.txt"}}.note(dr)
+		r := fuzz.Run(b, dr, enginePasses)
+		if r.End != fuzz.EndDone || len(r.Violations) > 0 {
+			t.Errorf("end %s, violations %v", r.End, r.Violations)
 		}
 	})
 }
