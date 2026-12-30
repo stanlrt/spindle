@@ -44,14 +44,8 @@ func (r *Repo) Snapshot(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	data, err := os.ReadFile(filepath.Clean(realIdx))
-	switch {
-	case err == nil:
-		if err := os.WriteFile(tmpIdx, data, 0o600); err != nil {
-			return "", fmt.Errorf("gitx: seed temp index: %w", err)
-		}
-	case !errors.Is(err, fs.ErrNotExist):
-		return "", fmt.Errorf("gitx: read index: %w", err)
+	if err := seedIndex(filepath.Clean(realIdx), tmpIdx); err != nil {
+		return "", err
 	}
 
 	env := []string{"GIT_INDEX_FILE=" + tmpIdx}
@@ -63,6 +57,37 @@ func (r *Repo) Snapshot(ctx context.Context) (string, error) {
 		return "", err
 	}
 	return strings.TrimSpace(string(sha)), nil
+}
+
+// seedIndex copies realIdx to tmpIdx and preserves its modification time.
+// Keeping the real index's mtime preserves git's racy-git check: entries
+// modified in the same second/tick as the real index still compare racily
+// clean against tmpIdx instead of being trusted against a newer copy time.
+func seedIndex(realIdx, tmpIdx string) error {
+	src, err := os.Open(realIdx)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("gitx: read index: %w", err)
+	}
+	defer src.Close()
+	info, err := src.Stat()
+	if err != nil {
+		return fmt.Errorf("gitx: stat index: %w", err)
+	}
+	data, err := io.ReadAll(src)
+	if err != nil {
+		return fmt.Errorf("gitx: read index: %w", err)
+	}
+	if err := os.WriteFile(tmpIdx, data, 0o600); err != nil {
+		return fmt.Errorf("gitx: seed temp index: %w", err)
+	}
+	mtime := info.ModTime()
+	if err := os.Chtimes(tmpIdx, mtime, mtime); err != nil {
+		return fmt.Errorf("gitx: preserve temp index mtime: %w", err)
+	}
+	return nil
 }
 
 // SnapshotCommand is `spindle snapshot`: it prints the tree SHA of the

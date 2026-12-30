@@ -82,8 +82,16 @@ func TestJobsHoldNoInheritedDescriptor(t *testing.T) {
 	}
 	dir := filepath.Join(scratch, "jobs")
 	t.Cleanup(func() {
-		if j, err := jobs.Get(dir, id); err == nil && jobs.Alive(j) {
-			jobs.Stop(dir, id)
+		j, err := jobs.Get(dir, id)
+		if err != nil {
+			return
+		}
+		if jobs.Alive(j) {
+			_ = jobs.Stop(dir, id)
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for j.SupervisorPID > 0 && jobs.PIDAlive(j.SupervisorPID, j.SupervisorStart) && time.Now().Before(deadline) {
+			time.Sleep(20 * time.Millisecond)
 		}
 	})
 	deadline := time.Now().Add(10 * time.Second)

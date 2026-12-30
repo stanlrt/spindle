@@ -199,7 +199,7 @@ func cleanupJob(t *testing.T, jobsDir, id string) {
 		t.Errorf("cleanupJob on in-process job %s would kill the test binary; use checkGroupGone", id)
 		return
 	}
-	if job.Ended == nil && job.PGID > 0 {
+	if Alive(job) {
 		if err := Stop(jobsDir, id); err != nil {
 			t.Errorf("cleanup: stop %s: %v", id, err)
 		}
@@ -404,6 +404,42 @@ func TestStopEndsChildTree(t *testing.T) {
 	}
 	if s := State(got, time.Now()); s != "stopped" {
 		t.Errorf("State = %q, want stopped", s)
+	}
+}
+
+// TestStopWaitsForSupervisorExit pins that Stop waits for the supervisor to
+// finish writing the record and exit before returning, so removing jobsDir
+// right after Stop never races with the supervisor.
+func TestStopWaitsForSupervisorExit(t *testing.T) {
+	jobsDir := filepath.Join(t.TempDir(), "jobs")
+	job, err := Start(jobsDir, "run-x", "step", []string{"sleep", "30"}, jobsDir, "tree-sha", time.Minute)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := Get(jobsDir, job.ID); err == nil {
+			cleanupJob(t, jobsDir, job.ID)
+		}
+	})
+	waitFor(t, "child to start", func() bool {
+		j, err := Get(jobsDir, job.ID)
+		return err == nil && j.PID > 0
+	})
+	if err := Stop(jobsDir, job.ID); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	got, err := Get(jobsDir, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if supervisorAlive(got) {
+		t.Errorf("supervisor pid %d still alive after Stop returned", got.SupervisorPID)
+	}
+	if !got.Stopped || got.Ended == nil {
+		t.Errorf("record not settled after Stop: stopped=%v ended=%v", got.Stopped, got.Ended)
+	}
+	if err := os.RemoveAll(jobsDir); err != nil {
+		t.Errorf("RemoveAll(%s) right after Stop: %v", jobsDir, err)
 	}
 }
 

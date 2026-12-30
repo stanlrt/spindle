@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -279,16 +280,25 @@ func TestCheckAskAnswersWithinBound(t *testing.T) {
 		t.Fatal(err)
 	}
 	saved := checkAskPass
-	t.Cleanup(func() { checkAskPass = saved })
 	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
+	done := make(chan struct{})
 	// A check that ignores its context: the answer still comes in time.
 	checkAskPass = func(ctx context.Context, root string, o Options) (graph.Decision, error) {
+		defer close(done)
 		<-release
 		return graph.Decision{}, nil
 	}
+	var timedOut bool
+	t.Cleanup(func() {
+		close(release)
+		if timedOut {
+			<-done
+		}
+		checkAskPass = saved
+	})
 	start := time.Now()
 	_, err := CheckAsk(context.Background(), e.root, e.opts())
+	timedOut = errors.Is(err, errCheckAskTimeout)
 	if el := time.Since(start); el > 500*time.Millisecond {
 		t.Errorf("CheckAsk took %s", el)
 	}

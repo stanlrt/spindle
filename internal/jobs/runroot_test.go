@@ -37,13 +37,14 @@ func registerRunRoot(t *testing.T, f func(cwd string) (string, bool, error)) {
 	t.Cleanup(func() { RegisterRunRoot(nil) })
 }
 
-// awaitEnd waits until job id in dir is no longer alive.
+// awaitEnd waits until job id in dir has recorded an exit and its supervisor
+// has exited.
 func awaitEnd(t *testing.T, dir, id string) Job {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		j, err := Get(dir, id)
-		if err == nil && j.ExitCode != nil {
+		if err == nil && j.ExitCode != nil && !supervisorAlive(j) {
 			return j
 		}
 		if time.Now().After(deadline) {
@@ -87,6 +88,7 @@ func TestRunRootSendsJobsAndStepToFoundRoot(t *testing.T) {
 	if err != nil || len(js) != 1 {
 		t.Fatalf("jobs in bound root = %v, %v; want one", js, err)
 	}
+	t.Cleanup(func() { cleanupJob(t, dirs[0], js[0].ID) })
 	awaitEnd(t, dirs[0], js[0].ID)
 	hereDirs, err := JobDirs(here)
 	if err != nil {
@@ -131,6 +133,7 @@ func TestRunRootStartsOutsideJobInRoot(t *testing.T) {
 	if err != nil || len(js) != 1 {
 		t.Fatalf("jobs in bound root = %v, %v; want one", js, err)
 	}
+	t.Cleanup(func() { cleanupJob(t, dirs[0], js[0].ID) })
 	awaitEnd(t, dirs[0], js[0].ID)
 	got, err := os.ReadFile(filepath.Join(bound, "where.txt"))
 	if err != nil {
@@ -272,6 +275,7 @@ func TestRunRootAcceptsSweepError(t *testing.T) {
 	if err != nil || len(js) != 1 {
 		t.Fatalf("jobs in found root = %v, %v; want one", js, err)
 	}
+	t.Cleanup(func() { cleanupJob(t, dirs[0], js[0].ID) })
 	awaitEnd(t, dirs[0], js[0].ID)
 	hereDirs, err := JobDirs(here)
 	if err != nil {

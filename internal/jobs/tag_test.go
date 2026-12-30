@@ -247,6 +247,7 @@ func TestStartTagsSupervisorAndChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "supervisor env file", func() bool { b, _ := os.ReadFile(out); return bytes.Contains(b, []byte("SPINDLE_JOB=")) })
+	waitFor(t, "supervisor to exit", func() bool { return !supervisorAlive(*job) })
 	b, _ := os.ReadFile(out)
 	for _, want := range []string{"SPINDLE_RUN=run-x", "SPINDLE_STEP=stepA", "SPINDLE_JOB=" + job.ID} {
 		if !bytes.Contains(b, []byte(want+"\n")) {

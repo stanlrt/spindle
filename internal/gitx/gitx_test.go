@@ -293,6 +293,46 @@ func TestSnapshotCleanEqualsHeadTree(t *testing.T) {
 	}
 }
 
+// A same-size overwrite within the same second/tick as the real index must
+// still be detected when Snapshot runs later: seeding the temp index must
+// preserve the real index's mtime so git's racy-git check still triggers.
+func TestSnapshotDetectsSameSecondSameSizeEdit(t *testing.T) {
+	r := newRepo(t)
+	ctx := context.Background()
+	testutil.RunGit(t, r.Root, "config", "core.trustctime", "false")
+	past := time.Now().Add(-5 * time.Second).Truncate(time.Second)
+	path := filepath.Join(r.Root, "a.txt")
+	writeFile(t, path, "one\n")
+	if err := os.Chtimes(path, past, past); err != nil {
+		t.Fatal(err)
+	}
+	testutil.RunGit(t, r.Root, "add", "a.txt")
+	testutil.RunGit(t, r.Root, "commit", "-q", "-m", "one")
+	before := testutil.RunGit(t, r.Root, "rev-parse", "HEAD^{tree}")
+
+	indexPath := filepath.Join(r.Root, ".git", "index")
+	if err := os.Chtimes(indexPath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	// Same byte length and same mtime as the real index entry: only racy-git
+	// (entry mtime >= index mtime) forces git to hash the working file.
+	writeFile(t, path, "two\n")
+	if err := os.Chtimes(path, past, past); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := r.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap == before {
+		t.Fatalf("Snapshot returned stale tree %q after same-second same-size edit", snap)
+	}
+	if body := testutil.RunGit(t, r.Root, "show", snap+":a.txt"); body != "two" {
+		t.Errorf("snapshot a.txt = %q, want %q", body, "two")
+	}
+}
+
 func TestSnapshotUntrackedAndDeleted(t *testing.T) {
 	r := newRepo(t)
 	ctx := context.Background()

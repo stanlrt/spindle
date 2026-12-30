@@ -648,8 +648,10 @@ func State(job Job, now time.Time) string {
 }
 
 // Stop ends a job through its recorded PGID (after SIGTERM, five seconds,
-// then SIGKILL). A job that has not started its child is marked stopped, so
-// its supervisor never starts the child. A job that has ended is left alone.
+// then SIGKILL) and waits (up to stopGraceLimit) for its supervisor to exit
+// so the record is settled and nothing still writes to jobsDir. A job that has
+// not started its child is marked stopped, so its supervisor never starts the
+// child. A job that has ended is left alone.
 func Stop(jobsDir, id string) error {
 	if _, err := Get(jobsDir, id); err != nil {
 		return err
@@ -665,6 +667,7 @@ func Stop(jobsDir, id string) error {
 	}
 	if rec.Ended != nil {
 		unlock()
+		waitSupervisorGone(rec, stopGraceLimit)
 		return nil
 	}
 	if rec.PID == 0 {
@@ -692,7 +695,11 @@ func Stop(jobsDir, id string) error {
 		}
 		// The child is gone, so its cgroup cannot be read; the user manager
 		// still knows the scope's own cgroup, and escapees may live in it.
-		return errors.Join(killJobProcs(jobsDir, rec), killScopePath(jobsDir, rec, scopePathViaSystemd(rec.Scope)))
+		if err := errors.Join(killJobProcs(jobsDir, rec), killScopePath(jobsDir, rec, scopePathViaSystemd(rec.Scope))); err != nil {
+			return err
+		}
+		waitSupervisorGone(rec, stopGraceLimit)
+		return finishStop(jobsDir, id)
 	}
 	// The scope's cgroup is read while the child still exists; once the
 	// scope is checked to be the job's own unit it is killed last, after the
@@ -702,6 +709,10 @@ func Stop(jobsDir, id string) error {
 	if err := errors.Join(termErr, killJobProcs(jobsDir, rec), killScopePath(jobsDir, rec, scopePath)); err != nil {
 		return fmt.Errorf("jobs: stop %s: %w", id, err)
 	}
+	if err := update(jobsDir, id, func(j *Job) { j.Stopped = true }); err != nil {
+		return err
+	}
+	waitSupervisorGone(rec, stopGraceLimit)
 	return finishStop(jobsDir, id)
 }
 
@@ -730,7 +741,7 @@ func stopBeforeChild(jobsDir, id string, rec Job) error {
 		if err := terminateSupervisor(rec); err != nil {
 			return fmt.Errorf("jobs: stop %s: %w", id, err)
 		}
-		if !waitPIDGone(rec.SupervisorPID, stopGraceLimit) {
+		if !waitSupervisorGone(rec, stopGraceLimit) {
 			return fmt.Errorf("jobs: stop %s: supervisor %d did not exit", id, rec.SupervisorPID)
 		}
 	}
@@ -740,15 +751,47 @@ func stopBeforeChild(jobsDir, id string, rec Job) error {
 // finishStop marks the job stopped and, when no supervisor is left to do it,
 // records the end itself.
 func finishStop(jobsDir, id string) error {
-	return update(jobsDir, id, func(j *Job) {
+	unlock, err := lockJob(jobsDir, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	j, err := readRecord(jobsDir, id)
+	if err != nil {
+		return err
+	}
+	changed := false
+	if !j.Stopped {
 		j.Stopped = true
-		if j.Ended == nil && !supervisorAlive(*j) {
-			now := time.Now()
-			code := stoppedExitCode
-			j.Ended = &now
-			j.ExitCode = &code
+		changed = true
+	}
+	if j.Ended == nil && !supervisorAlive(j) {
+		now := time.Now()
+		code := stoppedExitCode
+		j.Ended = &now
+		j.ExitCode = &code
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return writeRecord(jobsDir, j)
+}
+
+// waitSupervisorGone polls until job's recorded supervisor stops running (or
+// its PID is reused) or limit passes.
+func waitSupervisorGone(job Job, limit time.Duration) bool {
+	if job.SupervisorPID <= 0 || job.SupervisorPID == os.Getpid() {
+		return true
+	}
+	deadline := time.Now().Add(limit)
+	for supervisorAlive(job) {
+		if time.Now().After(deadline) {
+			return false
 		}
-	})
+		time.Sleep(lockPoll)
+	}
+	return true
 }
 
 // waitPIDGone polls until pid stops running or limit passes.

@@ -311,13 +311,14 @@ func CheckAsk(ctx context.Context, repoRoot string, o Options) ([]string, error)
 	unwind := min(checkAskUnwind, checkAskBudget/4)
 	cctx, cancel := context.WithDeadline(ctx, start.Add(checkAskBudget-unwind))
 	defer cancel()
+	pass := checkAskPass
 	type result struct {
 		d   graph.Decision
 		err error
 	}
 	ch := make(chan result, 1)
 	go func() {
-		d, err := checkAskPass(cctx, repoRoot, o)
+		d, err := pass(cctx, repoRoot, o)
 		ch <- result{d, err}
 	}()
 	select {
