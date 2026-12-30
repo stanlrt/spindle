@@ -11,11 +11,12 @@ type EffectKind string
 // The effects. Launch, Stop and Cleanup work on the worktree and its sessions,
 // Publish and Withdraw on the candidate.
 const (
-	Launch   EffectKind = "launch"   // create what is missing, stop the old session, start or resume
-	Stop     EffectKind = "stop"     // end the session
-	Publish  EffectKind = "publish"  // build the candidate and show it to people
-	Withdraw EffectKind = "withdraw" // make sure that nobody can merge it any more
-	Cleanup  EffectKind = "clean up" // withdraw, end the sessions, remove worktree and branches
+	Launch     EffectKind = "launch"   // create what is missing, stop the old session, start or resume
+	Stop       EffectKind = "stop"     // end the session
+	CheckGates EffectKind = "check"    // build the candidate and run gates and milestone checks
+	Publish    EffectKind = "publish"  // build the candidate and show it to people
+	Withdraw   EffectKind = "withdraw" // make sure that nobody can merge it any more
+	Cleanup    EffectKind = "clean up" // withdraw, end the sessions, remove worktree and branches
 )
 
 // Effect is asked for by a step and stays in the record until it is confirmed.
@@ -83,7 +84,7 @@ func (s *step) askSession() {
 	if r.Launched && r.Proven {
 		r.Resume = r.Session
 	}
-	if s.in.Fresh {
+	if s.in.Fresh || s.redesign() {
 		r.Resume = Session{}
 	}
 	if r.Launched || r.effect(Launch) >= 0 {
@@ -93,13 +94,16 @@ func (s *step) askSession() {
 	r.Refusal = Refused{}
 }
 
-// withdraw takes the candidate back. It is published only after the record
-// names it, so without one there is nothing to withdraw. A withdrawal that is
-// already asked for goes on. The longer waits between its tries belong to the
-// next candidate that waited for it, and that one is given up here.
+// withdraw takes the candidate back. Only a candidate that was published
+// (Ref != "") or had a Publish effect asked for (which may have pushed before
+// recording Ref) needs a remote Withdraw; an unpublished candidate built during
+// Checking is simply cleared. A withdrawal that is already asked for goes on.
+// The longer waits between its tries belong to the next candidate that waited
+// for it, and that one is given up here.
 func (s *step) withdraw() {
 	r := s.r
-	r.drop(Publish)
+	hadPublish := r.effect(Publish) >= 0
+	r.drop(Publish, CheckGates)
 	soon := s.f.Now.Add(s.f.Limits.Retry)
 	if i := r.effect(Withdraw); i >= 0 && r.Effects[i].NotBefore.After(soon) {
 		r.Effects[i].NotBefore = soon
@@ -107,7 +111,7 @@ func (s *step) withdraw() {
 	if r.Candidate == nil {
 		return
 	}
-	if r.effect(Withdraw) < 0 {
+	if (r.Candidate.Ref != "" || hadPublish) && r.effect(Withdraw) < 0 {
 		s.ask(Effect{Kind: Withdraw, Ref: r.Candidate.Ref})
 	}
 	r.Candidate = nil

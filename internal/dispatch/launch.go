@@ -257,7 +257,7 @@ func words(messages []lifecycle.Message) []string {
 			text = "The user says: " + text
 		case lifecycle.ClaimRefused:
 			text = "Your claim to be finished was refused: " + text
-		case lifecycle.SpecChanged, lifecycle.Nudge, lifecycle.MergeTrunk, lifecycle.GoOn:
+		case lifecycle.SpecChanged, lifecycle.Nudge, lifecycle.MergeTrunk, lifecycle.GateReport, lifecycle.GoOn:
 		}
 		if m.Repeated {
 			text += "\n(You may have got this message before.)"

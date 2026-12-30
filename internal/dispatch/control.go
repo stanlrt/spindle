@@ -11,6 +11,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"github.com/stanlrt/spindle/internal/gate"
 	"github.com/stanlrt/spindle/internal/glob"
 )
 
@@ -31,6 +32,8 @@ type Control struct {
 	// Profile is the one of a task that names none.
 	Profile  string
 	Profiles map[string]Profile
+	// Gates holds optional repo-configured tier commands from [gates].
+	Gates gate.TierCommands
 }
 
 // Profile holds the choices that depend on the strength of a model.
@@ -59,6 +62,11 @@ type controlTOML struct {
 		Permission *string `toml:"permission"`
 		Lease      *string `toml:"lease"`
 	} `toml:"profiles"`
+	Gates struct {
+		Edited   string `toml:"edited"`
+		Affected string `toml:"affected"`
+		Full     string `toml:"full"`
+	} `toml:"gates"`
 }
 
 // parseControl reads the file. An empty one gives the defaults.
@@ -74,7 +82,23 @@ func parseControl(data []byte) (Control, error) {
 	if unknown := md.Undecoded(); len(unknown) > 0 {
 		return bad(unknown[0].String(), "is not a known key", "remove it, or update spindle")
 	}
-	c := Control{MaxTasks: orDefault(f.MaxTasks, 2), Shared: f.Shared, Setup: strings.TrimSpace(f.Setup), Worktrees: f.Worktrees, Profile: orDefault(f.Profile, defaultProfile)}
+	c := Control{
+		MaxTasks:  orDefault(f.MaxTasks, 2),
+		Shared:    f.Shared,
+		Setup:     strings.TrimSpace(f.Setup),
+		Worktrees: f.Worktrees,
+		Profile:   orDefault(f.Profile, defaultProfile),
+		Gates: gate.TierCommands{
+			Edited:   strings.TrimSpace(f.Gates.Edited),
+			Affected: strings.TrimSpace(f.Gates.Affected),
+			Full:     strings.TrimSpace(f.Gates.Full),
+		},
+	}
+	for name, cmd := range map[string]string{"gates.edited": f.Gates.Edited, "gates.affected": f.Gates.Affected, "gates.full": f.Gates.Full} {
+		if hasControlChar(cmd) {
+			return bad(name, fmt.Sprintf("%q has a control character", cmd), "write a plain shell command")
+		}
+	}
 	if c.MaxTasks < 1 {
 		return bad("max_tasks", fmt.Sprintf("%d lets no task start", c.MaxTasks), "write 1 or more")
 	}

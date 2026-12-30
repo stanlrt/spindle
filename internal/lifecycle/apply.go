@@ -3,8 +3,10 @@ package lifecycle
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
+	"github.com/stanlrt/spindle/internal/rounds"
 	"github.com/stanlrt/spindle/internal/task"
 )
 
@@ -122,6 +124,11 @@ type Input struct {
 	// Fresh and Now belong to reply.
 	Fresh bool `json:"fresh,omitempty"`
 	Now   bool `json:"now,omitempty"`
+	// Round belongs to gates_failed: the verdicts of the rules judged in this round.
+	Round rounds.Round `json:"round,omitempty"`
+	// ChangedRules belongs to main_moved and spec_changed when checking whether a
+	// swing block is resolved.
+	ChangedRules []rounds.Rule `json:"changed_rules,omitempty"`
 }
 
 func (in Input) apply(s *step) error {
@@ -221,12 +228,36 @@ var reports = map[Event]func(*step) error{
 		}
 		return nil
 	},
-	EventConflict: func(s *step) error { return ofCandidate(s, Publish) },
+	EventConflict: func(s *step) error { return ofCandidate(s, Publish, CheckGates) },
 	EventPublishFail: func(s *step) error {
 		if s.in.NoAnswer && s.in.Run == 0 {
 			return drop("only a run can miss an answer")
 		}
 		return ofCandidate(s, Publish, Withdraw)
+	},
+	EventGatesPassed: ofRun(CheckGates),
+	EventGatesFailed: func(s *step) error {
+		if err := ofRun(CheckGates)(s); err != nil {
+			return err
+		}
+		if !slices.ContainsFunc(s.in.Round, func(r rounds.Result) bool { return r.Verdict == rounds.Failed }) {
+			return drop("gates_failed requires at least one failed rule in Round")
+		}
+		return nil
+	},
+	EventGateError:  ofRun(CheckGates),
+	EventMainBroken: ofRun(CheckGates),
+	EventMainMoved: func(s *step) error {
+		if s.in.Run != 0 {
+			return ofRun(CheckGates)(s)
+		}
+		return nil
+	},
+	EventGatesChanged: func(s *step) error {
+		if s.in.Commit != "" {
+			return ofCandidate(s)
+		}
+		return nil
 	},
 }
 

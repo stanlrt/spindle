@@ -79,14 +79,18 @@ func TestLife(t *testing.T) {
 	r = prove(t, r, f)
 	wantState(t, r, Building)
 	r = steps(t, r, f, finish()).Record
-	wantState(t, r, MergeReady)
+	wantState(t, r, Checking)
 	if r.Slot || r.Accepted != "c2" {
 		t.Errorf("slot %v, accepted %q", r.Slot, r.Accepted)
 	}
-	r = steps(t, r, f, Begin{Stop}, Begin{Publish}).Record
+	r = steps(t, r, f, Begin{Stop}, Begin{CheckGates}).Record
 	stop, _ := r.Effect(Stop)
+	chk, _ := r.Effect(CheckGates)
+	r = steps(t, r, f, Finished{Stop, stop.Run}, Input{Event: EventGatesPassed, Run: chk.Run}).Record
+	wantState(t, r, MergeReady)
+	r = steps(t, r, f, Begin{Publish}).Record
 	publish, _ := r.Effect(Publish)
-	r = steps(t, r, f, Finished{Stop, stop.Run}, Built{publish.Run, "m1", "b1"}, Published{publish.Run, "pr/1"}).Record
+	r = steps(t, r, f, Built{publish.Run, "m1", "b1"}, Published{publish.Run, "pr/1"}).Record
 	if w := r.Waiting(f); w.For != ForPerson || w.Text != "merge pr/1" {
 		t.Errorf("waits for %+v", w)
 	}
@@ -367,7 +371,7 @@ func TestStartWithoutReport(t *testing.T) {
 		}
 		wantDropped(t, r, late, Started{1, Session{"h", "s2"}}, "outdated")
 		wantState(t, steps(t, r, late, Input{Event: EventSessionSeen}).Record, Building)
-		wantState(t, steps(t, r, late, finish()).Record, MergeReady)
+		wantState(t, steps(t, r, late, finish()).Record, Checking)
 	})
 	t.Run("the proof comes after the wait", func(t *testing.T) {
 		if ev := r.Timeout(late.Now, 1); ev != EventLaunchFailed {
@@ -386,7 +390,7 @@ func TestStartWithoutReport(t *testing.T) {
 			if _, launches := r.Effect(Launch); r.Session != (Session{"h", "s1"}) || launches != (name == "launches again") {
 				t.Errorf("%s: the session is %+v, the effects are %+v", name, r.Session, r.Effects)
 			}
-			wantState(t, steps(t, r, late, finish()).Record, MergeReady)
+			wantState(t, steps(t, r, late, finish()).Record, Checking)
 		}
 	})
 	// No run can report the session any more, so the proof counts at once.
@@ -401,7 +405,7 @@ func TestStartWithoutReport(t *testing.T) {
 			if !r.Proven || r.Session != (Session{"h", "s1"}) {
 				t.Errorf("%s: the proof does not count: %+v", name, r)
 			}
-			wantState(t, steps(t, r, soon, finish()).Record, MergeReady)
+			wantState(t, steps(t, r, soon, finish()).Record, Checking)
 		}
 	})
 	// serve dies in the middle of a start and comes back after the limit.
@@ -551,7 +555,7 @@ func TestClaims(t *testing.T) {
 	})
 	t.Run("counts until the next attempt is written", func(t *testing.T) {
 		r := steps(t, building(), f, seen(EventSessionLost), Input{Event: EventLaunch, MaxTasks: 1, Harness: "h"}, Begin{Launch}).Record
-		wantState(t, steps(t, r, f, finish()).Record, MergeReady)
+		wantState(t, steps(t, r, f, finish()).Record, Checking)
 		r = steps(t, r, f, Launched{Run: r.Runs, Nonce: "n2", Lease: time.Hour}).Record
 		wantDropped(t, r, f, finish(), "another session")
 	})
@@ -559,7 +563,7 @@ func TestClaims(t *testing.T) {
 		r := steps(t, building(), f, seen(EventLeaseExpired), Input{Event: EventLaunch, MaxTasks: 1, Harness: "h"}, Begin{Launch}).Record
 		r = steps(t, r, f, Input{Event: EventWorktreeBusy, Run: r.Runs, Text: "s1"}).Record
 		wantState(t, r, Blocked)
-		wantState(t, steps(t, r, f, finish()).Record, MergeReady)
+		wantState(t, steps(t, r, f, finish()).Record, Checking)
 	})
 	t.Run("a second commit and claim", func(t *testing.T) {
 		second := finish()
@@ -574,11 +578,11 @@ func TestClaims(t *testing.T) {
 		r := steps(t, building(), f, block()).Record
 		second := finish()
 		second.Claim.ID = "k2"
-		wantState(t, steps(t, r, f, second).Record, MergeReady)
+		wantState(t, steps(t, r, f, second).Record, Checking)
 	})
 	t.Run("resets the counts and drops only nudges", func(t *testing.T) {
 		r := building()
-		r.Counts = Counts{1, 2, 1, 1, 1, 1}
+		r.Counts = Counts{Launches: 1, Nudges: 2, Losses: 1, Leases: 1, Publishes: 1, GateErrors: 1, Interrupted: 1}
 		r.Notes = []Message{{Kind: Nudge}, {Kind: MergeTrunk}, {Kind: ClaimRefused}}
 		r = steps(t, r, f, block()).Record
 		if r.Counts != (Counts{}) || texts(r.Notes) != "merge trunk:" {
@@ -595,7 +599,8 @@ func TestEmptyReply(t *testing.T) {
 		reply Reply
 		want  State
 	}{
-		"publishing failed":       {blockedIn(MergeReady, EventPublishFail), Reply{}, MergeReady},
+		"publishing failed":       {blockedIn(MergeReady, EventPublishFail), Reply{}, Checking},
+		"checking failed":         {blockedIn(Checking, EventGateError), Reply{}, Checking},
 		"with a text":             {blockedIn(MergeReady, EventPublishFail), Reply{Text: "x"}, Starting},
 		"with --fresh":            {blockedIn(MergeReady, EventPublishFail), Reply{Fresh: true}, Starting},
 		"a correction is owed":    {owing(blockedIn(MergeReady, EventPublishFail)), Reply{}, Starting},
@@ -628,7 +633,7 @@ func TestCorrections(t *testing.T) {
 		}
 		again := finish() // the same commit
 		again.Claim = Claim{ID: "k2", Nonce: "n2", Session: "s1", Commit: "c2"}
-		wantState(t, steps(t, r, f, again).Record, MergeReady)
+		wantState(t, steps(t, r, f, again).Record, Checking)
 	})
 	t.Run("not delivered by a session that started before it", func(t *testing.T) {
 		r := steps(t, launched(), f, reply("use tabs")).Record
@@ -823,7 +828,7 @@ func TestPublishTries(t *testing.T) {
 		waits += next.Sub(f.Now)
 		f.Now = next
 	}
-	if r = must(t, r, f, Reply{}).Record; r.State != MergeReady || r.Counts.Publishes != 0 {
+	if r = must(t, r, f, Reply{}).Record; r.State != Checking || r.Counts.Publishes != 0 {
 		t.Errorf("after a reply: %s, %+v", r.State, r.Counts)
 	}
 }
@@ -834,7 +839,9 @@ func TestWithdrawal(t *testing.T) {
 	f := facts()
 	second := finish()
 	second.Claim.ID = "k2"
-	r := steps(t, published(), f, second).Record
+	r := steps(t, published(), f, second, Begin{CheckGates}).Record
+	chk, _ := r.Effect(CheckGates)
+	r = steps(t, r, f, Input{Event: EventGatesPassed, Run: chk.Run}).Record
 	wantDropped(t, r, f, Begin{Publish}, "not withdrawn")
 	r = steps(t, r, f, Begin{Withdraw}).Record
 	wantDropped(t, r, f, TryAgain{Withdraw, r.Runs, "x"}, "next candidate waits")
@@ -864,7 +871,9 @@ func TestWithdrawal(t *testing.T) {
 		t.Error("the withdrawal is still asked for")
 	}
 	// Nothing is withdrawn before it can have been published.
-	early := steps(t, published(), f, second).Record
+	early := steps(t, published(), f, second, Begin{CheckGates}).Record
+	chk2, _ := early.Effect(CheckGates)
+	early = steps(t, early, f, Input{Event: EventGatesPassed, Run: chk2.Run}).Record
 	early.Effects = []Effect{{Kind: Publish, Run: 9}}
 	if early = steps(t, early, f, Reply{Text: "x"}).Record; early.effect(Withdraw) >= 0 {
 		t.Error("a candidate without a commit is withdrawn")
@@ -879,7 +888,9 @@ func TestWithdrawalIsSoonTriedAgain(t *testing.T) {
 		in.Claim.ID = id
 		return in
 	}
-	r := steps(t, published(), f, claimed("k2", finish())).Record
+	r := steps(t, published(), f, claimed("k2", finish()), Begin{CheckGates}).Record
+	chk, _ := r.Effect(CheckGates)
+	r = steps(t, r, f, Input{Event: EventGatesPassed, Run: chk.Run}).Record
 	for range 7 {
 		r = steps(t, r, f, Begin{Withdraw}).Record
 		r = steps(t, r, f, Input{Event: EventPublishFail, Run: r.Runs, NoAnswer: true}).Record

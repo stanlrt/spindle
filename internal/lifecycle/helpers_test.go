@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stanlrt/spindle/internal/rounds"
 	"github.com/stanlrt/spindle/internal/task"
 )
 
@@ -71,6 +72,13 @@ func building() Record {
 	return r
 }
 
+func checking() Record {
+	r := building()
+	r.State, r.Slot, r.Accepted, r.LastClaim = Checking, false, "c1", "k0"
+	r.Effects, r.Runs = []Effect{{Kind: CheckGates, Run: 2}}, 2
+	return r
+}
+
 func published() Record {
 	r := building()
 	r.State, r.Slot, r.Accepted, r.LastClaim = MergeReady, false, "c1", "k0"
@@ -87,12 +95,28 @@ func publishing() Record {
 
 func blockedIn(s State, by Event) Record {
 	r := building()
-	if s == MergeReady {
+	switch s {
+	case MergeReady:
 		r = published()
 		r.Candidate = nil
+	case Checking:
+		r = checking()
+		r.Effects = nil
+	case Planned, Starting, Building, Blocked, Done, Cancelled:
 	}
 	r.State, r.Slot, r.BlockedIn, r.BlockedBy, r.Reason = Blocked, false, s, by, "why"
 	return r
+}
+
+func gateRound(failed, passed string) rounds.Round {
+	var rd rounds.Round
+	if failed != "" {
+		rd = append(rd, rounds.Result{Rule: rounds.Rule{Kind: rounds.Gate, Name: failed}, Verdict: rounds.Failed})
+	}
+	if passed != "" {
+		rd = append(rd, rounds.Result{Rule: rounds.Rule{Kind: rounds.Gate, Name: passed}, Verdict: rounds.Passed})
+	}
+	return rd
 }
 
 func owing(r Record) Record {

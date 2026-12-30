@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/stanlrt/spindle/internal/rounds"
 )
 
 // step is the context of the chart for one change. r is a copy, so nothing
@@ -25,11 +27,11 @@ type step struct {
 // row that stays in its state does not run them.
 var (
 	entry = map[State][]action{
-		Starting:   do(giveUpCandidate),
-		MergeReady: do(giveSlotBack),
-		Blocked:    do(noteState, giveSlotBack, giveUpCandidate, giveUpLaunch),
-		Done:       do(giveSlotBack, cleanUp),
-		Cancelled:  do(giveSlotBack, cleanUp),
+		Starting:  do(giveUpCandidate),
+		Checking:  do(giveSlotBack),
+		Blocked:   do(noteState, giveSlotBack, giveUpCandidate, giveUpLaunch),
+		Done:      do(giveSlotBack, cleanUp),
+		Cancelled: do(giveSlotBack, cleanUp),
 	}
 	exit = map[State][]action{
 		Blocked: do(clearReason),
@@ -42,7 +44,7 @@ var (
 	giveUpCandidate = act("withdraw the candidate", (*step).withdraw)
 	giveUpLaunch    = act("give up the launch", func(s *step) { s.r.drop(Launch) })
 	noteState       = act("note the state", func(s *step) { s.r.BlockedIn = s.from })
-	clearReason     = act("clear the reason", func(s *step) { s.r.Reason, s.r.BlockedBy, s.r.BlockedIn = "", "", "" })
+	clearReason     = act("clear the reason", func(s *step) { s.r.Reason, s.r.BlockedBy, s.r.BlockedIn, s.r.BlockedCommit = "", "", "", "" })
 
 	noteSpec = act("note the files that the agent gets", func(s *step) {
 		s.r.Told, s.r.Harness, s.r.Refusal = s.in.Blobs, s.in.Harness, Refused{}
@@ -70,6 +72,7 @@ var (
 	countFailure = act("count it", func(s *step) { *s.failures()++ })
 	resetCounts  = act("reset the counts", func(s *step) {
 		s.r.Counts = Counts{}
+		s.r.Rounds = nil
 		s.f.Harnesses = s.f.Harnesses.tried(s.r.Task)
 	})
 	keepText = act("keep the text to send", func(s *step) {
@@ -109,8 +112,34 @@ var (
 	askToMerge = act("ask to merge trunk", func(s *step) {
 		s.r.Notes = append(s.r.Notes, Message{Kind: MergeTrunk, Text: s.in.Text, At: s.f.Now})
 	})
-	newCandidate = act("new candidate", func(s *step) {
+	runChecks = act("check gates and milestones", func(s *step) {
 		s.withdraw()
+		s.ask(Effect{Kind: CheckGates})
+	})
+	recordRound = act("record the round", func(s *step) {
+		s.r.Rounds = append(s.r.Rounds, slices.Clone(s.in.Round))
+	})
+	sendGateReport = act("send the gate report", func(s *step) {
+		s.r.Notes = append(s.r.Notes, Message{Kind: GateReport, Text: s.in.Text, At: s.f.Now})
+	})
+	keepDecisionReason = act("keep the decision reason", func(s *step) {
+		d := rounds.Decide(s.r.Rounds)
+		reason := d.Text(s.r.Task)
+		if reason == "" {
+			reason = reasons[EventGatesFailed]
+		}
+		if text := strings.TrimSpace(s.in.Text); text != "" {
+			reason += "\n" + text
+		}
+		s.r.Reason, s.r.BlockedBy, s.r.BlockedCommit = reason, s.in.Event, s.in.Commit
+	})
+	clearSwingRounds = act("clear the rounds of a swing", func(s *step) {
+		if rounds.Cleared(s.r.Rounds, false, s.in.ChangedRules) {
+			s.r.Rounds = nil
+		}
+	})
+	publishCandidate = act("publish the verified candidate", func(s *step) {
+		s.r.drop(CheckGates)
 		s.ask(Effect{Kind: Publish})
 	})
 	renewWaits = act("renew the lease and the wait for a proof", func(s *step) {
@@ -134,7 +163,7 @@ var (
 			e.Ref = s.r.Candidate.Ref
 		}
 		s.r.Candidate = nil
-		s.r.drop(Publish, Withdraw)
+		s.r.drop(Publish, CheckGates, Withdraw)
 		s.ask(e)
 		s.f.Harnesses = s.f.Harnesses.closed(s.r.Task)
 	})
@@ -149,6 +178,25 @@ func (s *step) now() bool {
 	return s.in.Now
 }
 
+// gateDecision returns the rounds decision that would follow if s.in.Round were
+// appended to s.r.Rounds. Called by guards before actions run.
+func (s *step) gateDecision() rounds.Decision {
+	return rounds.Decide(append(slices.Clone(s.r.Rounds), s.in.Round))
+}
+
+// redesign reports whether the just-recorded gate failure requires a fresh
+// session for a redesign.
+func (s *step) redesign() bool {
+	return s.in.Event == EventGatesFailed && rounds.Decide(s.r.Rounds).Next == rounds.Redesign
+}
+
+// mainUnblocks reports whether trunk moving ends a broken-main or resolved
+// swing block.
+func (s *step) mainUnblocks() bool {
+	return s.r.BlockedBy == EventMainBroken ||
+		(s.r.BlockedBy == EventGatesFailed && rounds.Cleared(s.r.Rounds, false, s.in.ChangedRules))
+}
+
 // failures returns the count for the event.
 func (s *step) failures() *int {
 	c := &s.r.Counts
@@ -157,6 +205,7 @@ func (s *step) failures() *int {
 		EventSessionLost:  &c.Losses,
 		EventLeaseExpired: &c.Leases,
 		EventPublishFail:  &c.Publishes,
+		EventGateError:    &c.GateErrors,
 	}[s.in.Event]
 }
 
@@ -178,6 +227,9 @@ var reasons = map[Event]string{
 	EventSessionLost:  "the session ended without a claim, for the second time",
 	EventPublishFail:  "the candidate could not be published or taken back",
 	EventFolderGone:   "the task folder is gone from trunk without a closing line",
+	EventGatesFailed:  "gates or checks failed",
+	EventGateError:    "a gate or check could not run, for the second time",
+	EventMainBroken:   "the main branch fails the same gates",
 }
 
 func (s *step) keepReason() {
@@ -203,7 +255,7 @@ func (s *step) keepReason() {
 			reason += fmt.Sprintf("; close %s by hand", e.Ref)
 		}
 	}
-	s.r.Reason, s.r.BlockedBy = reason, ev
+	s.r.Reason, s.r.BlockedBy, s.r.BlockedCommit = reason, ev, s.in.Commit
 	if slices.Contains(harnessFailures, ev) && !s.in.Interrupted || ev == EventNeedsInput && s.in.NoPrompt {
 		s.f.Harnesses = s.f.Harnesses.blocked(s.r.Harness, Failure{Task: s.r.Task, Reason: reason, At: s.f.Now}, s.f.Limits.HarnessFailures)
 	}

@@ -73,12 +73,12 @@ var usages = []usage{
 		}
 		return needsText(r, q)
 	}},
-	{CommandReply, User, at(MergeReady), `<id> "<text>" [--fresh]`, nil, needsText},
+	{CommandReply, User, at(Checking, MergeReady), `<id> "<text>" [--fresh]`, nil, needsText},
 	{CommandReply, User, at(Blocked), `<id> ["<text>"] [--fresh]`, nil, nil},
 
 	{CommandAdd, User, at(Planned, Blocked), "<dir>", nil, nil},
 	{CommandAdd, User, at(Starting, Building), "[--now] <dir>", nil, nil},
-	{CommandAdd, User, at(MergeReady), "--now <dir>", nil, func(_ Record, q Request) string {
+	{CommandAdd, User, at(Checking, MergeReady), "--now <dir>", nil, func(_ Record, q Request) string {
 		if !q.Now {
 			return "the change discards the finished candidate, so it needs --now"
 		}

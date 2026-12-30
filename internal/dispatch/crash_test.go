@@ -261,7 +261,7 @@ func TestServeIsKilledAroundEachEffect(t *testing.T) {
 			points = append(points, p)
 		}
 	})
-	for _, e := range []lifecycle.EffectKind{lifecycle.Launch, lifecycle.Stop, lifecycle.Publish, lifecycle.Withdraw, lifecycle.Cleanup} {
+	for _, e := range []lifecycle.EffectKind{lifecycle.Launch, lifecycle.Stop, lifecycle.CheckGates, lifecycle.Publish, lifecycle.Withdraw, lifecycle.Cleanup} {
 		if !slices.ContainsFunc(points, func(p string) bool { return strings.Contains(p, " "+string(e)+": ") }) {
 			t.Errorf("the story has no effect %q", e)
 		}

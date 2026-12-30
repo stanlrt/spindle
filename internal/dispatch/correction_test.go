@@ -18,7 +18,7 @@ import (
 // change replaces the spec of a task on trunk.
 func (w *world) change(p plan, now bool) error {
 	w.t.Helper()
-	_, err := w.open().Add(context.Background(), AddRequest{Dirs: []string{p.write(w.t)}, Now: now})
+	_, err := w.open().Add(context.Background(), AddRequest{Dirs: []string{p.write(w.t)}, Now: now, SkipCheckVerify: true})
 	return err
 }
 
@@ -75,7 +75,7 @@ func TestChangedChecksAreAMessage(t *testing.T) {
 	w.reaches("a", lifecycle.Building)
 	dir := p.write(t)
 	write(t, filepath.Join(dir, "checks", "run.sh"), "true\n")
-	if _, err := w.open().Add(context.Background(), AddRequest{Dirs: []string{dir}}); err != nil {
+	if _, err := w.open().Add(context.Background(), AddRequest{Dirs: []string{dir}, SkipCheckVerify: true}); err != nil {
 		t.Fatal(err)
 	}
 	w.when("a", "keeps the change", func(r lifecycle.Record) bool { return len(r.Undelivered()) == 1 })

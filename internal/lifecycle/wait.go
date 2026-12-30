@@ -43,12 +43,18 @@ func (r Record) Waiting(f Facts) Wait {
 	case Building:
 		return Wait{For: ForSession, Text: "a session works", Until: r.Lease.Ends,
 			Ends: []Event{EventFinish, EventBlock, EventRejected, EventNeedsInput, EventIdle, EventSessionLost, EventLeaseExpired}}
+	case Checking:
+		return Wait{For: ForSpindle, Text: "gates and checks are running",
+			Ends: []Event{EventGatesPassed, EventGatesFailed, EventGateError, EventMainBroken, EventConflict}}
 	case MergeReady:
 		if e, ok := r.candidateEffect(); ok {
 			return Wait{For: ForSpindle, Text: "the effect " + string(e.Kind) + " is under way" + e.lastTry(), Until: e.NotBefore, Ends: []Event{EventPublishFail}}
 		}
 		return Wait{For: ForPerson, Text: "merge " + r.candidateRef(), Ends: []Event{EventClosed, EventReply}}
 	case Blocked:
+		if r.BlockedBy == EventMainBroken {
+			return Wait{For: ForTrunk, Text: r.Reason, Ends: []Event{EventMainMoved, EventReply}}
+		}
 		return Wait{For: ForPerson, Text: r.Reason, Ends: []Event{EventReply}}
 	case Done, Cancelled:
 		e, cleaning := r.Effect(Cleanup)

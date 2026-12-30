@@ -16,6 +16,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/stanlrt/spindle/internal/rounds"
 )
 
 // schema is the number of the record format. New states and fields keep it, or
@@ -30,13 +32,14 @@ const (
 	Planned    State = "planned"     // waits in the graph, has no run record
 	Starting   State = "starting"    // waits for a slot, the harness or the hook proof
 	Building   State = "building"    // a session works
+	Checking   State = "checking"    // the candidate is built, its gates and checks run
 	MergeReady State = "merge_ready" // the candidate waits for a person
 	Blocked    State = "blocked"     // has a reason, and waits for a person or trunk
 	Done       State = "done"        // read from trunk
 	Cancelled  State = "cancelled"   // read from trunk
 )
 
-var states = []State{Planned, Starting, Building, MergeReady, Blocked, Done, Cancelled}
+var states = []State{Planned, Starting, Building, Checking, MergeReady, Blocked, Done, Cancelled}
 
 // Final reports whether nothing leaves the state.
 func (s State) Final() bool { return s == Done || s == Cancelled }
@@ -50,10 +53,13 @@ type Record struct {
 	Step int `json:"step,omitempty"`
 
 	// Reason says why the task is blocked, in words for a person. BlockedBy is
-	// the event that blocked it, BlockedIn the state in which it came.
-	Reason    string `json:"reason,omitempty"`
-	BlockedBy Event  `json:"blocked_by,omitempty"`
-	BlockedIn State  `json:"blocked_in,omitempty"`
+	// the event that blocked it, BlockedIn the state in which it came, and
+	// BlockedCommit the trunk commit at which it was blocked (for main_broken
+	// and swing auto-unblock across restarts).
+	Reason        string `json:"reason,omitempty"`
+	BlockedBy     Event  `json:"blocked_by,omitempty"`
+	BlockedIn     State  `json:"blocked_in,omitempty"`
+	BlockedCommit string `json:"blocked_commit,omitempty"`
 
 	// Slot tells whether the task counts against max_tasks.
 	Slot bool `json:"slot,omitempty"`
@@ -99,10 +105,11 @@ type Record struct {
 
 	// Accepted is the commit of the last accepted finish claim, LastClaim the
 	// id of the last claim that was dealt with.
-	Accepted  string     `json:"accepted,omitempty"`
-	LastClaim string     `json:"last_claim,omitempty"`
-	Candidate *Candidate `json:"candidate,omitempty"`
-	Counts    Counts     `json:"counts,omitzero"`
+	Accepted  string         `json:"accepted,omitempty"`
+	LastClaim string         `json:"last_claim,omitempty"`
+	Candidate *Candidate     `json:"candidate,omitempty"`
+	Counts    Counts         `json:"counts,omitzero"`
+	Rounds    []rounds.Round `json:"rounds,omitempty"`
 
 	// Corrections holds every correction since the task started, because a
 	// fresh session gets them all. Notes holds the other undelivered messages.
@@ -162,11 +169,12 @@ type Candidate struct {
 // Counts are kept per task. Any reply resets them, and so does an accepted
 // claim.
 type Counts struct {
-	Launches  int `json:"launches,omitempty"` // failed ones
-	Nudges    int `json:"nudges,omitempty"`   // rejected claims included
-	Losses    int `json:"losses,omitempty"`
-	Leases    int `json:"leases,omitempty"`
-	Publishes int `json:"publishes,omitempty"` // tries without an answer
+	Launches   int `json:"launches,omitempty"` // failed ones
+	Nudges     int `json:"nudges,omitempty"`   // rejected claims included
+	Losses     int `json:"losses,omitempty"`
+	Leases     int `json:"leases,omitempty"`
+	Publishes  int `json:"publishes,omitempty"`   // tries without an answer
+	GateErrors int `json:"gate_errors,omitempty"` // gates or checks that could not run
 	// Interrupted counts the runs of launches in a row that left no report. A
 	// hook proof resets it too.
 	Interrupted int `json:"interrupted,omitempty"`
@@ -182,6 +190,7 @@ const (
 	Nudge        MessageKind = "nudge"
 	ClaimRefused MessageKind = "claim refused"
 	MergeTrunk   MessageKind = "merge trunk"
+	GateReport   MessageKind = "gate report"
 	GoOn         MessageKind = "go on" // never recorded, see Messages
 )
 
@@ -247,6 +256,13 @@ func (r Record) clone() Record {
 	r.Corrections = slices.Clone(r.Corrections)
 	r.Notes = slices.Clone(r.Notes)
 	r.Effects = slices.Clone(r.Effects)
+	if len(r.Rounds) > 0 {
+		rs := make([]rounds.Round, len(r.Rounds))
+		for i, rd := range r.Rounds {
+			rs[i] = slices.Clone(rd)
+		}
+		r.Rounds = rs
+	}
 	if r.Candidate != nil {
 		c := *r.Candidate
 		r.Candidate = &c

@@ -10,7 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/stanlrt/spindle/internal/gate"
 	"github.com/stanlrt/spindle/internal/lifecycle"
+	"github.com/stanlrt/spindle/internal/rounds"
 	"github.com/stanlrt/spindle/internal/session"
 	"github.com/stanlrt/spindle/internal/task"
 	"github.com/stanlrt/spindle/internal/trunk"
@@ -29,6 +31,13 @@ type view struct {
 	controlErr error
 	// builders holds the ends of the builder branches.
 	builders map[string]string
+	// gates holds the valid gates read from trunk, gateProblems any parse
+	// problems on trunk gates, and gateKey fingerprints all blocking gates.
+	gates        []gate.Gate
+	gateFolders  []gate.Folder
+	gateProblems []gate.Problem
+	gateEntries  []trunk.Entry
+	gateKey      string
 }
 
 // readView reads trunk. old may be nil.
@@ -48,6 +57,19 @@ func (r *Repo) readView(ctx context.Context, t *trunk.Trunk, old *view) (*view, 
 	}
 	v := r.newView(state)
 	v.builders = tips.Builders
+	gates, folders, gateProblems, gerr := gate.LoadFromTrunk(ctx, t, tips.Trunk)
+	if gerr != nil {
+		return nil, fmt.Errorf("load gates from trunk: %w", gerr)
+	}
+	v.gates, v.gateFolders, v.gateProblems = gates, folders, gateProblems
+	if hasBlockingGate(gates) {
+		entries, eerr := t.Entries(ctx, tips.Trunk)
+		if eerr != nil {
+			return nil, fmt.Errorf("list trunk entries for gates: %w", eerr)
+		}
+		v.gateEntries = entries
+	}
+	v.gateKey = blockingGatesKey(gates, v.gateEntries)
 	if v.controlErr != nil && old != nil {
 		v.control = old.control
 	}
@@ -79,12 +101,25 @@ func (s *server) readTrunk(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if s.view != nil && v.Commit != s.view.Commit {
+		s.trunkMoved = true
+		s.prevGates = s.view.gates
+		s.prevGraph = s.view.graph
+	}
 	if s.view == nil || v.Commit != s.view.Commit {
 		s.merges = map[string]trunk.Merge{}
+	}
+	if s.gateKeys != nil && v.Commit != "" {
+		s.gateKeys[v.Commit] = v.gateKey
 	}
 	s.view = v
 	if s.ctx != nil {
 		s.fault(controlFile, s.view.controlErr)
+		if len(s.view.gateProblems) > 0 {
+			s.fault("gates on trunk", fmt.Errorf("%s", s.view.gateProblems[0].Error()))
+		} else {
+			s.fault("gates on trunk", nil)
+		}
 	}
 	return nil
 }
@@ -123,9 +158,11 @@ func (s *server) note() []lifecycle.Record {
 	records = s.phase(records, s.adopt, s.noteProof, s.noteClaim)
 	records = s.phase(records, s.noteSession, s.noteTime)
 	if trunkErr == nil {
-		s.phase(records, s.followCandidate)
+		records = s.phase(records, s.followCandidate)
+		s.phase(records, s.followGates)
 		clear(s.looks.rejected)
 	}
+	s.trunkMoved, s.prevGates, s.prevGraph = false, nil, nil
 	clear(s.looks.seen)
 	return s.records()
 }
@@ -469,7 +506,11 @@ func (s *server) followSpec(r lifecycle.Record) lifecycle.Record {
 	if !r.Running() || !s.view.open(r.Task) || now == r.Told {
 		return r
 	}
-	return s.change(r, lifecycle.Input{Event: lifecycle.EventSpecChanged, Blobs: now, Text: changedFiles(r, now)})
+	var changedRules []rounds.Rule
+	if r.State == lifecycle.Blocked && r.BlockedBy == lifecycle.EventGatesFailed {
+		changedRules = s.changedSpecRules(r, now)
+	}
+	return s.change(r, lifecycle.Input{Event: lifecycle.EventSpecChanged, Blobs: now, Text: changedFiles(r, now), ChangedRules: changedRules})
 }
 
 // changedFiles tells the agent what is new in its task.

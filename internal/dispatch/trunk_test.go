@@ -649,7 +649,7 @@ func TestAdd(t *testing.T) {
 	a := plan{id: "a", touches: "src/**"}
 	w.add(a)
 
-	got, err := add(AddRequest{Check: true, Dirs: []string{plan{id: "b", touches: "src/x"}.write(t)}})
+	got, err := add(AddRequest{Check: true, Dirs: []string{plan{id: "b", touches: "src/x"}.write(t)}, SkipCheckVerify: true})
 	if err != nil || got.Commit != "" || !slices.EqualFunc(got.Collisions["b"], []string{"a"}, func(c task.Collision, id string) bool { return c.ID == id }) {
 		t.Errorf("the check gives %+v, %v", got, err)
 	}
@@ -683,7 +683,7 @@ func TestCommandsOfTheUserInATaskWorktree(t *testing.T) {
 	w.reaches("a", lifecycle.Building)
 	r, ctx := w.openIn(w.worktree("a")), context.Background()
 	_, replied := r.Reply(ctx, "a", lifecycle.Reply{Text: "x"})
-	_, added := r.Add(ctx, AddRequest{Dirs: []string{plan{id: "b"}.write(t)}})
+	_, added := r.Add(ctx, AddRequest{Dirs: []string{plan{id: "b"}.write(t)}, SkipCheckVerify: true})
 	_, cancelled := r.Cancel(ctx, "a")
 	for name, err := range map[string]error{"reply": replied, "add": added, "cancel": cancelled} {
 		var refusal *lifecycle.Refusal

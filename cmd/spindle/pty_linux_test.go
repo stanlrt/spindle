@@ -67,7 +67,7 @@ func TestStatusNarrowTerminalWidth(t *testing.T) {
 	dir := s.draft("narrow-task")
 	put(t, s.dir+"/"+dir+"/task.toml",
 		"title = \"A very long task title that easily exceeds forty-four columns when displayed\"\n"+
-			"touches = [\"narrow.txt\"]\n\n[[accept]]\nrule = \"it works\"\ncheck = \"true\"\ndeliverable = true\n")
+			"touches = [\"narrow.txt\"]\n\n[[accept]]\nrule = \"it works\"\ncheck = \"test -f narrow.txt\"\ndeliverable = true\n")
 	s.spindle("task", "add", dir)
 
 	for _, args := range [][]string{{"status"}, {"status", "narrow-task"}} {

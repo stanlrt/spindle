@@ -335,7 +335,7 @@ type Built struct {
 }
 
 func (c Built) apply(s *step) error {
-	if !s.r.current(Publish, c.Run) {
+	if !s.r.current(Publish, c.Run) && !s.r.current(CheckGates, c.Run) {
 		return drop("run %d is outdated", c.Run)
 	}
 	s.r.Candidate = &Candidate{Commit: c.Commit, Base: c.Base, Attempt: s.r.Attempt}
@@ -370,7 +370,7 @@ type Finished struct {
 
 func (c Finished) apply(s *step) error {
 	switch {
-	case c.Kind == Publish || c.Kind == Cleanup:
+	case c.Kind == Publish || c.Kind == Cleanup || c.Kind == CheckGates:
 		return drop("the effect %q ends with a report of its own", c.Kind)
 	case !s.r.current(c.Kind, c.Run):
 		return drop("run %d of the effect %q is outdated", c.Run, c.Kind)

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stanlrt/spindle/internal/rounds"
 	"github.com/stanlrt/spindle/internal/task"
 )
 
@@ -50,7 +51,7 @@ func blocked(by Event, reason string) edit {
 	}
 }
 
-func unblocked(r *Record) { r.Reason, r.BlockedBy, r.BlockedIn = "", "", "" }
+func unblocked(r *Record) { r.Reason, r.BlockedBy, r.BlockedIn, r.BlockedCommit = "", "", "", "" }
 
 // stopped is a record that waits for the next session, resumed one that goes on
 // with the present session then.
@@ -64,6 +65,10 @@ func withdrawn(r *Record) {
 }
 
 func uncounted(r *Record) { r.Counts = Counts{} }
+func clearedRounds(r *Record) {
+	r.Counts = Counts{}
+	r.Rounds = nil
+}
 
 func noted(kind MessageKind, text string) edit {
 	return func(r *Record) { r.Notes = append(slices.Clone(r.Notes), Message{Kind: kind, Text: text, At: t0}) }
@@ -88,7 +93,19 @@ func rowCases() map[string]rowCase {
 	changed := Input{Event: EventSpecChanged, Blobs: newBlobs, Text: "spec.md changed"}
 	conflict := Input{Event: EventConflict, Commit: "m1", Text: "a.go"}
 
-	counted := func(r *Record) { r.Counts = Counts{Launches: 1, Nudges: 1, Losses: 1, Leases: 1, Publishes: 1} }
+	counted := func(r *Record) {
+		r.Counts = Counts{Launches: 1, Nudges: 1, Losses: 1, Leases: 1, Publishes: 1, GateErrors: 1}
+	}
+	withRounds := func(r *Record) { r.Rounds = []rounds.Round{gateRound("lint", "")} }
+	swingRounds := []rounds.Round{gateRound("a", ""), gateRound("b", "a")}
+	swingFail := gateRound("a", "b")
+	swingBlocked := func(r *Record) {
+		r.Rounds = append(slices.Clone(swingRounds), swingFail)
+		r.BlockedIn, r.BlockedBy = Checking, EventGatesFailed
+	}
+	thirdRounds := []rounds.Round{gateRound("lint", ""), gateRound("lint", "")}
+	swingDecision := rounds.Decide(append(slices.Clone(swingRounds), swingFail)).Text("a")
+	thirdDecision := rounds.Decide(append(slices.Clone(thirdRounds), gateRound("lint", ""))).Text("a")
 	proven := func(r *Record) { r.Proven = true }
 	wishes := func(r *Record) { r.Wish = newBlobs }
 	nudged := func(r *Record) { r.Counts.Nudges = 2 }
@@ -141,38 +158,81 @@ func rowCases() map[string]rowCase {
 		"building/session_lost/else": {with(building(), counted), seen(EventSessionLost), Blocked, asks(Stop),
 			edits(blocked(EventSessionLost, lost), effects(Effect{Kind: Stop}))},
 
-		"starting/reply/now":  {with(launched(), counted), Reply{Text: "x", Now: true}, Starting, asks(Stop), edits(stopped, reply, uncounted)},
-		"starting/reply/else": {with(launched(), counted), Reply{Text: "x"}, Starting, nil, edits(reply, uncounted)},
-		"building/reply/now":  {with(building(), counted), Reply{Text: "x", Now: true}, Starting, asks(Stop), edits(resumed, reply, uncounted)},
-		"building/reply/else": {with(building(), counted), Reply{Text: "x"}, Building, nil, edits(reply, uncounted)},
-		"merge_ready/reply": {with(published(), counted), Reply{Text: "x"}, Starting, asks(Stop, Withdraw),
-			edits(resumed, reply, uncounted, withdrawn)},
-		"blocked/reply/empty": {with(blockedIn(MergeReady, EventPublishFail), counted), Reply{}, MergeReady, asks(Publish),
-			edits(unblocked, uncounted, effects(Effect{Kind: Publish}))},
-		"blocked/reply/else": {with(blockedIn(Building, EventNeedsInput), counted), Reply{Text: "x", Fresh: true}, Starting, asks(Stop),
-			edits(unblocked, stopped, reply, uncounted)},
+		"starting/reply/now":  {with(launched(), edits(counted, withRounds)), Reply{Text: "x", Now: true}, Starting, asks(Stop), edits(stopped, reply, clearedRounds)},
+		"starting/reply/else": {with(launched(), edits(counted, withRounds)), Reply{Text: "x"}, Starting, nil, edits(reply, clearedRounds)},
+		"building/reply/now":  {with(building(), edits(counted, withRounds)), Reply{Text: "x", Now: true}, Starting, asks(Stop), edits(resumed, reply, clearedRounds)},
+		"building/reply/else": {with(building(), edits(counted, withRounds)), Reply{Text: "x"}, Building, nil, edits(reply, clearedRounds)},
+		"checking/reply": {with(checking(), edits(counted, withRounds)), Reply{Text: "x"}, Starting, asks(Stop),
+			edits(resumed, reply, clearedRounds)},
+		"merge_ready/reply": {with(published(), edits(counted, withRounds)), Reply{Text: "x"}, Starting, asks(Stop, Withdraw),
+			edits(resumed, reply, clearedRounds, withdrawn)},
+		"blocked/reply/empty": {with(blockedIn(MergeReady, EventPublishFail), edits(counted, withRounds)), Reply{}, Checking, asks(CheckGates),
+			edits(unblocked, clearedRounds, effects(Effect{Kind: CheckGates}))},
+		"blocked/reply/else": {with(blockedIn(Building, EventNeedsInput), edits(counted, withRounds)), Reply{Text: "x", Fresh: true}, Starting, asks(Stop),
+			edits(unblocked, stopped, reply, clearedRounds)},
 		"starting/spec_changed/now": {with(launched(), wishes), changed, Starting, asks(Stop),
 			edits(stopped, told, func(r *Record) { r.Wish = Blobs{} })},
 		"starting/spec_changed/else": {launched(), changed, Starting, nil, told},
 		"building/spec_changed/now": {with(building(), wishes), changed, Starting, asks(Stop),
 			edits(resumed, told, func(r *Record) { r.Wish = Blobs{} })},
 		"building/spec_changed/else": {building(), changed, Building, nil, told},
-		"blocked/spec_changed":       {blockedIn(Building, EventIdle), changed, Blocked, nil, told},
-		"merge_ready/spec_changed":   {published(), changed, Starting, asks(Stop, Withdraw), edits(resumed, told, withdrawn)},
+		"blocked/spec_changed/swing": {with(blockedIn(Checking, EventGatesFailed), swingBlocked),
+			Input{Event: EventSpecChanged, Blobs: newBlobs, Text: "spec.md changed", ChangedRules: []rounds.Rule{{Kind: rounds.Gate, Name: "a"}}},
+			Starting, asks(Stop), edits(unblocked, resumed, told, func(r *Record) { r.Rounds = nil })},
+		"blocked/spec_changed/else": {blockedIn(Building, EventIdle), changed, Blocked, nil, told},
+		"checking/spec_changed":     {checking(), changed, Starting, asks(Stop), edits(resumed, told)},
+		"merge_ready/spec_changed":  {published(), changed, Starting, asks(Stop, Withdraw), edits(resumed, told, withdrawn)},
 
 		"blocked/input_given/starting": {blockedIn(Starting, EventNeedsInput), seen(EventInputGiven), Starting, nil, edits(unblocked, awake)},
 		"blocked/input_given/else":     {blockedIn(Building, EventNeedsInput), seen(EventInputGiven), Building, nil, edits(unblocked, awake)},
 
-		"merge_ready/conflict": {published(), conflict, Starting, asks(Stop, Withdraw), edits(resumed, noted(MergeTrunk, "a.go"), withdrawn)},
+		"checking/gates_passed": {with(checking(), func(r *Record) { r.Candidate = &Candidate{Commit: "m1", Base: "b1", Attempt: 1} }),
+			Input{Event: EventGatesPassed, Run: 2}, MergeReady, asks(Publish), effects(Effect{Kind: Publish})},
+		"checking/main_broken": {with(checking(), func(r *Record) { r.Candidate = &Candidate{Commit: "m1", Base: "b1", Attempt: 1} }),
+			Input{Event: EventMainBroken, Run: 2, Commit: "b1", Text: "lint fails"}, Blocked, nil,
+			edits(blocked(EventMainBroken, "the main branch fails the same gates: lint fails"), func(r *Record) { r.Candidate = nil; r.BlockedCommit = "b1" })},
+		"checking/gates_failed/swing": {with(checking(), func(r *Record) { r.Rounds = swingRounds }),
+			Input{Event: EventGatesFailed, Run: 2, Commit: "b1", Round: swingFail}, Blocked, nil,
+			edits(blocked(EventGatesFailed, swingDecision), func(r *Record) {
+				r.Rounds = append(slices.Clone(swingRounds), swingFail)
+				r.BlockedCommit = "b1"
+			})},
+		"checking/gates_failed/retry": {with(checking(), func(r *Record) { r.Candidate = &Candidate{Commit: "m1", Base: "b1", Attempt: 1} }),
+			Input{Event: EventGatesFailed, Run: 2, Round: gateRound("lint", ""), Text: "lint failed"}, Starting, asks(Stop),
+			edits(resumed, noted(GateReport, "lint failed"), func(r *Record) { r.Candidate = nil; r.Rounds = []rounds.Round{gateRound("lint", "")} })},
+		"checking/gates_failed/else": {with(checking(), func(r *Record) { r.Rounds = thirdRounds }),
+			Input{Event: EventGatesFailed, Run: 2, Commit: "b1", Round: gateRound("lint", "")}, Blocked, nil,
+			edits(blocked(EventGatesFailed, thirdDecision), func(r *Record) {
+				r.Rounds = append(slices.Clone(thirdRounds), gateRound("lint", ""))
+				r.BlockedCommit = "b1"
+			})},
+		"checking/gate_error/first": {checking(), Input{Event: EventGateError, Run: 2, Text: "timeout"}, Checking, asks(CheckGates),
+			edits(effects(Effect{Kind: CheckGates}), func(r *Record) { r.Counts.GateErrors = 1 })},
+		"checking/gate_error/else": {with(checking(), counted), Input{Event: EventGateError, Run: 2, Text: "timeout"}, Blocked, nil,
+			blocked(EventGateError, "a gate or check could not run, for the second time: timeout")},
+		"checking/main_moved": {checking(), Input{Event: EventMainMoved}, Checking, asks(CheckGates), effects(Effect{Kind: CheckGates})},
+
+		"checking/conflict": {checking(), Input{Event: EventConflict, Run: 2, Text: "a.go"}, Starting, asks(Stop),
+			edits(resumed, noted(MergeTrunk, "a.go"))},
+		"merge_ready/conflict":      {published(), conflict, Starting, asks(Stop, Withdraw), edits(resumed, noted(MergeTrunk, "a.go"), withdrawn)},
+		"merge_ready/gates_changed": {published(), Input{Event: EventGatesChanged}, Checking, asks(Withdraw, CheckGates), edits(effects(), withdrawn, func(r *Record) { r.Effects = append(r.Effects, Effect{Kind: CheckGates}) })},
 		"merge_ready/publish_failed/again": {with(publishing(), counted), Input{Event: EventPublishFail, Run: 2, NoAnswer: true}, MergeReady, nil,
 			edits(effects(Effect{Kind: Publish, NotBefore: t0.Add(2 * time.Minute)}), func(r *Record) { r.Counts.Publishes = 2 })},
 		"merge_ready/publish_failed/else": {withdrawing, Input{Event: EventPublishFail, Run: 2, Text: "forbidden"}, Blocked, nil,
 			edits(blocked(EventPublishFail, "the candidate could not be published or taken back: forbidden; close pr/1 by hand"),
 				effects(Effect{Kind: Withdraw, Ref: "pr/1", NotBefore: t0.Add(time.Minute), Reason: "forbidden"}))},
+
+		"blocked/main_moved/check": {with(blockedIn(Checking, EventGatesFailed), swingBlocked),
+			Input{Event: EventMainMoved, ChangedRules: []rounds.Rule{{Kind: rounds.Gate, Name: "a"}}},
+			Checking, asks(CheckGates), edits(unblocked, effects(Effect{Kind: CheckGates}), func(r *Record) { r.Rounds = nil })},
+		"blocked/main_moved/correction": {owing(with(blockedIn(Checking, EventGatesFailed), swingBlocked)),
+			Input{Event: EventMainMoved, ChangedRules: []rounds.Rule{{Kind: rounds.Gate, Name: "a"}}},
+			Starting, asks(Stop), edits(unblocked, resumed, func(r *Record) { r.Rounds = nil })},
 	}
 	for s, r := range map[State]Record{
 		Starting:   with(launching(), func(r *Record) { r.Attempt = 1 }),
 		Building:   building(),
+		Checking:   checking(),
 		MergeReady: published(),
 	} {
 		want := edits(blocked(EventFolderGone, "the task folder is gone from trunk without a closing line: restore or cancel"), effects(Effect{Kind: Stop}))
@@ -188,6 +248,7 @@ func rowCases() map[string]rowCase {
 	for s, r := range map[State]Record{
 		Starting:   with(launched(), func(r *Record) { r.Proven, r.Refusal = true, Refused{"no profile", t0} }),
 		Building:   building(),
+		Checking:   checking(),
 		MergeReady: published(),
 		Blocked:    blockedIn(Building, EventNeedsInput),
 	} {
@@ -204,9 +265,9 @@ func rowCases() map[string]rowCase {
 		stop := append(asks(Stop), withdraw...)
 		commit := func(r *Record) { r.Accepted = claim.Commit }
 		cases[string(s)+"/finish_claimed/correction"] = rowCase{owing(r), finish(), Starting, stop, edits(left, accepted, commit, resumed, givenUp)}
-		cases[string(s)+"/finish_claimed/else"] = rowCase{r, finish(), MergeReady, append(slices.Clone(stop), Publish),
+		cases[string(s)+"/finish_claimed/else"] = rowCase{r, finish(), Checking, append(slices.Clone(stop), CheckGates),
 			edits(left, accepted, commit, effects(Effect{Kind: Stop}), givenUp, func(r *Record) {
-				r.Slot, r.Effects = false, append(r.Effects, Effect{Kind: Publish})
+				r.Slot, r.Effects = false, append(r.Effects, Effect{Kind: CheckGates})
 			})}
 		cases[string(s)+"/block_claimed/correction"] = rowCase{owing(r), block(), Starting, stop, edits(left, accepted, resumed, givenUp)}
 		cases[string(s)+"/block_claimed/else"] = rowCase{r, block(), Blocked, withdraw,
@@ -217,7 +278,7 @@ func rowCases() map[string]rowCase {
 			blocked(EventRejected, "the claim to be finished fails a check, also after the nudges: the worktree is dirty"), givenUp)}
 	}
 	for s, r := range map[State]Record{
-		Planned: newRecord("a"), Starting: launching(), Building: building(), MergeReady: published(),
+		Planned: newRecord("a"), Starting: launching(), Building: building(), Checking: checking(), MergeReady: published(),
 		Blocked: with(blockedIn(Building, EventNeedsInput), func(r *Record) { r.Effects = withdrawing.Effects[:1] }),
 	} {
 		cleaned := func(ref string) edit {
@@ -247,6 +308,7 @@ func noRow() map[string]rowCase {
 	cases := map[string]rowCase{
 		"planned/dispatch":      {from: newRecord("a"), change: Input{Event: EventDispatch, MaxTasks: 2, Harness: "h"}},
 		"starting/session_seen": {from: launched(), change: seen(EventSessionSeen)},
+		"blocked/main_moved":    {from: blockedIn(Building, EventNeedsInput), change: Input{Event: EventMainMoved}},
 	}
 	for s, r := range recordInEachState() {
 		if !s.Final() {
@@ -411,7 +473,7 @@ func recordInEachState() map[State]Record {
 	closed := building()
 	closed.Slot, closed.Effects = false, []Effect{{Kind: Cleanup}}
 	return map[State]Record{
-		Planned: newRecord("a"), Starting: launched(), Building: building(), MergeReady: published(),
+		Planned: newRecord("a"), Starting: launched(), Building: building(), Checking: checking(), MergeReady: published(),
 		Blocked:   blockedIn(Building, EventNeedsInput),
 		Done:      with(closed, func(r *Record) { r.State = Done }),
 		Cancelled: with(closed, func(r *Record) { r.State = Cancelled }),

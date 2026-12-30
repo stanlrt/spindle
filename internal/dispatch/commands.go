@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -17,11 +18,11 @@ import (
 // The functions in this file run for the user, in any folder of the repository
 // but a task worktree. Each one works whether or not Serve runs.
 
-// forUser refuses a command in the worktree of a task, because a builder could
-// weaken its own spec. It catches task worktrees also before attempt.json
-// exists or if attempt.json is damaged.
+// forUser refuses a command in the worktree of a task or from a builder/reviewer
+// session even if it changed directory outside its worktree, because a builder
+// could weaken its own spec or approve its own gates.
 func (r *Repo) forUser(ctx context.Context, c lifecycle.Command) error {
-	taskID, inTask, err := r.taskWorktreeHere(ctx)
+	taskID, inTask, err := r.builderCaller(ctx, os.Getenv)
 	if err != nil {
 		return err
 	}
@@ -36,6 +37,86 @@ func (r *Repo) forUser(ctx context.Context, c lifecycle.Command) error {
 		return err
 	}
 	return lifecycle.Check(rec, lifecycle.Request{Command: c, By: lifecycle.Builder}, lifecycle.Situation{})
+}
+
+// forUserNamed refuses a gate-level user command when run inside a task
+// worktree or by a builder/reviewer session, naming the exact command in the
+// refusal text and listing valid builder commands.
+func (r *Repo) forUserNamed(ctx context.Context, getenv func(string) string, cmdName, extraWhy string) error {
+	taskID, inTask, err := r.builderCaller(ctx, getenv)
+	if err != nil {
+		return err
+	}
+	if !inTask {
+		return nil
+	}
+	rec, err := r.store.Record(taskID)
+	if errors.As(err, new(*lifecycle.UnreadableError)) || taskID == "" {
+		rec, err = lifecycle.Record{Task: taskID, State: lifecycle.Starting}, nil
+	}
+	if err != nil {
+		return err
+	}
+	why := cmdName + " is for the user only"
+	if extraWhy != "" {
+		why += "; " + extraWhy
+	}
+	return &lifecycle.Refusal{
+		Task:  rec.Task,
+		State: rec.State,
+		Why:   why,
+		Valid: lifecycle.ValidCommands(rec, lifecycle.Builder, lifecycle.Situation{}),
+	}
+}
+
+// builderCaller detects whether the current process is inside a task worktree
+// OR belongs to an active builder/reviewer harness session (even after cd-ing
+// into the main checkout).
+func (r *Repo) builderCaller(ctx context.Context, getenv func(string) string) (taskID string, isBuilder bool, err error) {
+	if id, inTask, err := r.taskWorktreeHere(ctx); err != nil || inTask {
+		return id, inTask, err
+	}
+	if getenv == nil {
+		return "", false, nil
+	}
+	sids := r.callerSessionIDs(getenv)
+	if len(sids) == 0 {
+		return "", false, nil
+	}
+	records, _ := r.store.Records()
+	for _, rec := range records {
+		if !rec.Running() {
+			continue
+		}
+		if rec.Session.ID != "" && slices.Contains(sids, rec.Session.ID) {
+			return rec.Task, true, nil
+		}
+		if rec.Worktree != "" {
+			if a, ok, aerr := readFile[attempt](rec.Worktree, attemptFile); aerr == nil && ok && a.Session != "" && slices.Contains(sids, a.Session) {
+				return rec.Task, true, nil
+			}
+		}
+	}
+	return "", false, nil
+}
+
+// callerSessionIDs extracts any harness session ID present in getenv, using
+// registered harness adapters plus well-known harness session variables when
+// running from a CLI command without adapters registered.
+func (r *Repo) callerSessionIDs(getenv func(string) string) []string {
+	var ids []string
+	add := func(id string) {
+		if id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	for _, h := range r.Harnesses {
+		add(h.SessionID(getenv))
+	}
+	for _, envName := range []string{"CLAUDE_CODE_SESSION_ID", "SPINDLE_SESSION_ID", "CODEX_SESSION_ID"} {
+		add(getenv(envName))
+	}
+	return ids
 }
 
 func (r *Repo) taskWorktreeHere(ctx context.Context) (taskID string, inTask bool, err error) {
@@ -193,6 +274,9 @@ type AddRequest struct {
 	Check bool
 	// Now does not wait for the next claim of an agent that works on the task.
 	Now bool
+	// SkipCheckVerify skips running milestone checks on trunk (for tests that
+	// use placeholder checks).
+	SkipCheckVerify bool
 }
 
 // Added tells what became of an AddRequest.
@@ -242,7 +326,13 @@ func (r *Repo) Add(ctx context.Context, q AddRequest) (Added, error) {
 		}
 		after = r.newView(state)
 		after.Commit = s.Commit // to join the branches with
-		return r.checkDrafts(r.newView(s), after, ids, q.Now)
+		if err := r.checkDrafts(r.newView(s), after, ids, q.Now); err != nil {
+			return err
+		}
+		if !q.SkipCheckVerify {
+			return r.verifyDraftMilestones(ctx, t, s, after, drafts)
+		}
+		return nil
 	}
 
 	var added Added

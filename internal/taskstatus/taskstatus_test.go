@@ -784,3 +784,20 @@ func TestWrap(t *testing.T) {
 		}
 	}
 }
+
+func TestDetailShowsBrokenMainReason(t *testing.T) {
+	rec := blocked("a", lifecycle.EventMainBroken, "the main branch fails the same gates: lint fails on trunk")
+	in := Input{
+		Now:     now,
+		Serving: true,
+		Graph:   task.NewGraph([]task.Folder{open("a", "Task A")}, nil),
+		Records: []lifecycle.Record{rec},
+	}
+	got, ok := Detail(in, "a", nil)
+	if !ok {
+		t.Fatal("Detail returned false")
+	}
+	if !strings.Contains(got, "waits for the main branch") || !strings.Contains(got, "lint fails on trunk") {
+		t.Errorf("Detail missing broken-main reason:\n%s", got)
+	}
+}

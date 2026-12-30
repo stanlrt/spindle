@@ -362,7 +362,7 @@ func TestPassOrderingSpecBeforeClaim(t *testing.T) {
 			t.Fatal(err)
 		}
 		write(t, tomlPath, string(orig)+"\n[[accept]]\nrule = \"new rule\"\ncheck = \"true\"\n")
-		if _, err := w.open().Add(context.Background(), AddRequest{Dirs: []string{dir}}); err != nil {
+		if _, err := w.open().Add(context.Background(), AddRequest{Dirs: []string{dir}, SkipCheckVerify: true}); err != nil {
 			t.Fatal(err)
 		}
 		w.git("fetch", "-q")

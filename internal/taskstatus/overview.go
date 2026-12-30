@@ -412,6 +412,8 @@ func (b *board) underWay(it *item) string {
 	switch {
 	case r.State.Final():
 		return "closed, the cleanup is under way"
+	case r.State == lifecycle.Checking:
+		return "checking gates and milestones"
 	case r.State == lifecycle.MergeReady:
 		out = "finished, its pull request comes next"
 		if _, ok := r.Effect(lifecycle.Withdraw); ok {

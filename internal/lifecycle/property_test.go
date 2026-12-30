@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stanlrt/spindle/internal/rounds"
 	"github.com/stanlrt/spindle/internal/task"
 )
 
@@ -27,6 +28,7 @@ const (
 // active states alike. A task never gets to merge_ready with an undelivered
 // correction, nor with nudges in its counts.
 var neverFired = []string{
+	"checking/finish_claimed/correction", "checking/block_claimed/correction", "checking/claim_rejected/else",
 	"merge_ready/finish_claimed/correction", "merge_ready/block_claimed/correction", "merge_ready/claim_rejected/else",
 }
 
@@ -244,6 +246,9 @@ func (w *world) check(t *simTask, before Record) {
 	if r.effect(Launch) >= 0 && !r.Slot {
 		w.fail("%s launches without a slot", t.id)
 	}
+	if r.effect(CheckGates) >= 0 && r.State != Checking {
+		w.fail("%s checks in %s", t.id, r.State)
+	}
 	if r.effect(Publish) >= 0 && r.State != MergeReady {
 		w.fail("%s publishes in %s", t.id, r.State)
 	}
@@ -267,7 +272,7 @@ func (w *world) check(t *simTask, before Record) {
 	if !slices.Equal(owed, t.owed) {
 		w.fail("%s owes %q in its record, but no session was told %q", t.id, owed, t.owed)
 	}
-	if r.State == MergeReady && len(owed) > 0 {
+	if (r.State == Checking || r.State == MergeReady) && len(owed) > 0 {
 		w.fail("%s builds a candidate without the correction %q", t.id, owed)
 	}
 	w.checkWait(t, f)
@@ -291,8 +296,11 @@ func (w *world) checkWait(t *simTask, f Facts) {
 	}
 	switch {
 	case r.State == Blocked:
-		try(Reply{}, Starting, MergeReady)
+		try(Reply{}, Starting, Checking)
 		try(Reply{Text: "x"}, Starting)
+		if r.BlockedBy == EventMainBroken {
+			try(Input{Event: EventMainMoved}, Checking, Starting)
+		}
 	case r.State == MergeReady && wait.For == ForPerson:
 		try(closing(task.Done), Done)
 		try(Reply{Text: "x"}, Starting)
@@ -325,6 +333,10 @@ func (w *world) checkWait(t *simTask, f Facts) {
 // person acts at any time, sensible or not.
 func (w *world) person(t *simTask) {
 	if t.gone {
+		return
+	}
+	if t.r.State == Blocked && t.r.BlockedBy == EventGatesFailed && t.closed == "" && w.IntN(2) == 0 {
+		t.blobs = Blobs{Task: "t1", Spec: w.name("s")}
 		return
 	}
 	switch w.IntN(8) {
@@ -374,6 +386,8 @@ func (w *world) obey(t *simTask) {
 	switch {
 	case wait.For == ForHarness && w.harnesses["h"].failure(t.id) >= 0:
 		w.reply(t, Reply{Text: w.name("text")})
+	case wait.For == ForTrunk:
+		w.apply(t, Input{Event: EventMainMoved})
 	case wait.For != ForPerson:
 	case t.r.State == Blocked:
 		w.reply(t, Reply{})
@@ -391,7 +405,7 @@ func (w *world) trunk(t *simTask) {
 		return
 	}
 	r := t.r
-	switch n := w.IntN(8); {
+	switch n := w.IntN(10); {
 	case n < 3 && t.pr != "" && t.closed == "":
 		t.closed, t.pr = task.Done, ""
 	case n == 3 && r.Candidate != nil && r.Candidate.Commit == t.pr:
@@ -408,6 +422,15 @@ func (w *world) trunk(t *simTask) {
 		w.apply(t, Reopened{})
 	case n == 7 && r.Running() && r.State != Blocked && t.closed == "":
 		w.apply(t, Input{Event: EventFolderGone, Text: "put it back or cancel"})
+	case n == 8 && r.State == MergeReady:
+		w.apply(t, Input{Event: EventGatesChanged})
+		t.pr = ""
+	case n == 9 && (r.State == Checking || r.State == Blocked):
+		var changedRules []rounds.Rule
+		if r.State == Blocked && r.BlockedBy == EventGatesFailed && w.IntN(2) == 0 {
+			changedRules = []rounds.Rule{{Kind: rounds.Gate, Name: "ga"}, {Kind: rounds.Gate, Name: "gb"}}
+		}
+		w.apply(t, Input{Event: EventMainMoved, ChangedRules: changedRules})
 	}
 }
 
@@ -491,7 +514,11 @@ func (w *world) serve(t *simTask) {
 	}
 	if t.r.Running() && t.blobs != t.r.Told {
 		t.owed = append(t.owed, "changed to "+t.blobs.Spec)
-		w.apply(t, Input{Event: EventSpecChanged, Blobs: t.blobs, Text: "changed to " + t.blobs.Spec})
+		var changedRules []rounds.Rule
+		if t.r.State == Blocked && t.r.BlockedBy == EventGatesFailed {
+			changedRules = []rounds.Rule{{Kind: rounds.Gate, Name: "ga"}, {Kind: rounds.Gate, Name: "gb"}}
+		}
+		w.apply(t, Input{Event: EventSpecChanged, Blobs: t.blobs, Text: "changed to " + t.blobs.Spec, ChangedRules: changedRules})
 	}
 	if !w.trouble(3) {
 		w.start(t)
@@ -583,6 +610,45 @@ func (w *world) effect(t *simTask, e Effect) {
 			}
 			t.session = nil
 			w.apply(t, Finished{Stop, run})
+		}
+	case CheckGates:
+		run, ok := begin()
+		if !ok {
+			return
+		}
+		switch {
+		case w.calm:
+			w.apply(t, Input{Event: EventGatesPassed, Run: run})
+		case t.habit == 12 || t.habit == 13:
+			// Habitually hit repeated failure or swing patterns.
+			var rd rounds.Round
+			if t.habit == 12 {
+				rd = gateRound("gc", "")
+			} else if len(t.r.Rounds)%2 == 0 {
+				rd = gateRound("ga", "gb")
+			} else {
+				rd = gateRound("gb", "ga")
+			}
+			w.apply(t, Input{Event: EventGatesFailed, Run: run, Round: rd, Text: "failed"})
+		case w.trouble(8):
+			w.apply(t, Input{Event: EventGateError, Run: run, Text: "timeout"})
+		case w.trouble(8):
+			w.apply(t, Input{Event: EventMainBroken, Run: run, Text: "broken main"})
+		case w.trouble(8):
+			w.apply(t, Input{Event: EventConflict, Run: run, Text: "a.go"})
+		case w.IntN(3) == 0:
+			var rd rounds.Round
+			switch w.IntN(3) {
+			case 0:
+				rd = gateRound("ga", "gb")
+			case 1:
+				rd = gateRound("gb", "ga")
+			default:
+				rd = gateRound("gc", "")
+			}
+			w.apply(t, Input{Event: EventGatesFailed, Run: run, Round: rd, Text: "failed"})
+		default:
+			w.apply(t, Input{Event: EventGatesPassed, Run: run})
 		}
 	case Publish:
 		run, ok := begin()

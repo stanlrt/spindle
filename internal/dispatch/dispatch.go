@@ -16,15 +16,18 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/stanlrt/spindle/internal/executor"
 	"github.com/stanlrt/spindle/internal/flock"
+	"github.com/stanlrt/spindle/internal/gate"
 	"github.com/stanlrt/spindle/internal/gitx"
 	"github.com/stanlrt/spindle/internal/land"
 	"github.com/stanlrt/spindle/internal/lifecycle"
 	"github.com/stanlrt/spindle/internal/session"
+	"github.com/stanlrt/spindle/internal/task"
 	"github.com/stanlrt/spindle/internal/trunk"
 )
 
@@ -35,8 +38,11 @@ type Options struct {
 	Executors map[string]func(Profile) executor.Executor
 	// Publisher makes the one that shows candidates to people.
 	Publisher func(context.Context, *trunk.Trunk) (land.Publisher, error)
-	Limits    Limits
-	Now       func() time.Time
+	// GateRunner runs gates and milestone checks. Nil uses gate.Shell{} when
+	// trunk has gates or a task has checks/.
+	GateRunner gate.Runner
+	Limits     Limits
+	Now        func() time.Time
 	// MaxTasks replaces max_tasks of control.toml. 0: it counts.
 	MaxTasks int
 	// Log takes what goes wrong while Serve goes on.
@@ -192,6 +198,14 @@ type server struct {
 	view   *view
 	merges map[string]trunk.Merge // with the trunk of view, by commit
 
+	// trunkMoved, prevGates, prevGraph record the previous trunk state across
+	// one pass when trunk moved, so followGates and followSpec can detect
+	// changed gates/checks.
+	trunkMoved bool
+	prevGates  []gate.Gate
+	prevGraph  *task.Graph
+	gateKeys   map[string]string // cached blockingGatesKey by commit
+
 	looks looks
 	runs  map[line]*run
 	// ended holds the last run of each line that left no report.
@@ -222,6 +236,7 @@ func (r *Repo) newServer(ctx context.Context) (s *server, done func(), err error
 	s = &server{
 		Repo: r, mail: make(chan func()), looks: newLooks(),
 		runs: map[line]*run{}, ended: map[line]endedRun{}, launches: map[string]int{}, faults: map[string]string{},
+		gateKeys: map[string]string{},
 	}
 	if r.Publisher == nil {
 		return nil, nil, errors.New("dispatch: Publisher option is required")
@@ -313,6 +328,17 @@ func (r *Repo) Once(ctx context.Context) error {
 		(<-s.mail)()
 	}
 	if s.ctx.Err() == nil {
+		// If a CheckGates effect completed and transitioned a task to
+		// MergeReady with Publish due, run that Publish within the same --once.
+		for _, rec := range s.records() {
+			if e, ok := rec.Effect(lifecycle.Publish); ok && slices.Contains(rec.Due(s.Now()), e) {
+				s.startEffects()
+				for s.pending > 0 {
+					(<-s.mail)()
+				}
+				break
+			}
+		}
 		s.note() // what the effects left to read
 	}
 	return ctx.Err()

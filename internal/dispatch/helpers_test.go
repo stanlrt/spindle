@@ -413,7 +413,7 @@ func (p plan) write(t *testing.T) string {
 // add puts tasks on trunk.
 func (w *world) add(plans ...plan) {
 	w.t.Helper()
-	var q AddRequest
+	q := AddRequest{SkipCheckVerify: true}
 	for _, p := range plans {
 		q.Dirs = append(q.Dirs, p.write(w.t))
 	}

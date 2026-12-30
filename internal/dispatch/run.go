@@ -23,7 +23,7 @@ func linesOf(id string, k lifecycle.EffectKind) []line {
 	switch k {
 	case lifecycle.Launch, lifecycle.Stop:
 		return []line{{id, false}}
-	case lifecycle.Publish, lifecycle.Withdraw:
+	case lifecycle.CheckGates, lifecycle.Publish, lifecycle.Withdraw:
 		return []line{{id, true}}
 	case lifecycle.Cleanup:
 	}
@@ -131,6 +131,8 @@ func (j *job) do(ctx context.Context) (reported, published, retrySoon bool) {
 		report = j.launch(ctx)
 	case lifecycle.Stop:
 		report = j.stop(ctx)
+	case lifecycle.CheckGates:
+		report = j.check(ctx)
 	case lifecycle.Publish:
 		report = j.publish(ctx)
 	case lifecycle.Withdraw:

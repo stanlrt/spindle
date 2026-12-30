@@ -89,7 +89,7 @@ func (b *board) stateOf(it *item) (state, reason string) {
 		}
 		return "waits for you", it.wait.Text
 	case running:
-		if it.record != nil && it.wait.For == lifecycle.ForHarness || it.record != nil && b.refusedByHarness(it) {
+		if it.record != nil && (it.wait.For == lifecycle.ForHarness || it.wait.For == lifecycle.ForTrunk || b.refusedByHarness(it)) {
 			return b.doing(it), it.wait.Text
 		}
 		return b.doing(it), ""
@@ -293,6 +293,18 @@ func eventWords(e lifecycle.Event) string {
 		return "the task folder is gone from the main branch"
 	case lifecycle.EventClosed:
 		return "closed on the main branch"
+	case lifecycle.EventGatesPassed:
+		return "all gates and checks passed"
+	case lifecycle.EventGatesFailed:
+		return "a gate or check failed"
+	case lifecycle.EventGateError:
+		return "a gate or check could not run"
+	case lifecycle.EventMainBroken:
+		return "the main branch fails the same gates"
+	case lifecycle.EventMainMoved:
+		return "the main branch moved"
+	case lifecycle.EventGatesChanged:
+		return "the blocking gates changed on the main branch"
 	}
 	return string(e)
 }

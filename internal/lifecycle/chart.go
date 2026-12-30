@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/stanlrt/spindle/internal/chart"
+	"github.com/stanlrt/spindle/internal/rounds"
 	"github.com/stanlrt/spindle/internal/task"
 )
 
@@ -34,12 +35,19 @@ const (
 	EventPublishFail  Event = "publish_failed"     // the candidate could not be shown or taken back
 	EventFolderGone   Event = "folder_gone"        // the task folder vanished from trunk without a closing line
 	EventClosed       Event = "closed_on_main"     // trunk has a closing line for the task
+	EventGatesPassed  Event = "gates_passed"       // every required gate and milestone check passed
+	EventGatesFailed  Event = "gates_failed"       // one or more required gates or milestone checks failed
+	EventGateError    Event = "gate_error"         // a gate or check timed out or could not run
+	EventMainBroken   Event = "main_broken"        // every failing gate fails on trunk too, and none was repaired
+	EventMainMoved    Event = "main_moved"         // trunk moved to a new commit
+	EventGatesChanged Event = "gates_changed"      // a blocking gate applying to the candidate changed on trunk
 )
 
 var events = []Event{
 	EventDispatch, EventBranchFound, EventLaunch, EventSessionSeen, EventWorktreeBusy, EventSetupFailed,
 	EventLaunchFailed, EventNeedsInput, EventFinish, EventBlock, EventRejected, EventIdle, EventLeaseExpired,
 	EventSessionLost, EventReply, EventSpecChanged, EventInputGiven, EventConflict, EventPublishFail, EventFolderGone, EventClosed,
+	EventGatesPassed, EventGatesFailed, EventGateError, EventMainBroken, EventMainMoved, EventGatesChanged,
 }
 
 type (
@@ -78,8 +86,8 @@ func when(name string, fn func(*step) bool) guard {
 func act(name string, fn func(*step)) action { return action{Name: name, Fn: fn} }
 
 var (
-	active  = at(Starting, Building, MergeReady, Blocked)
-	notOver = at(Planned, Starting, Building, MergeReady, Blocked)
+	active  = at(Starting, Building, Checking, MergeReady, Blocked)
+	notOver = at(Planned, Starting, Building, Checking, MergeReady, Blocked)
 	always  guard
 )
 
@@ -98,12 +106,27 @@ var (
 	owesCorrection    = when("a correction is undelivered", func(s *step) bool { return len(s.r.Undelivered()) > 0 })
 	underNudgeLimit   = when("under 2 nudges", func(s *step) bool { return s.r.Counts.Nudges < s.f.Limits.Nudges })
 	nowAndLaunched    = when("--now, launched", func(s *step) bool { return s.now() && s.r.Launched })
-	candidateIsEnough = when("no text, no --fresh, no undelivered correction; blocked in merge_ready, and not by a claim", func(s *step) bool {
+	candidateIsEnough = when("no text, no --fresh, no undelivered correction; blocked in checking or merge_ready, and not by a claim", func(s *step) bool {
 		return blank(s.in.Text) && !s.in.Fresh && len(s.r.Undelivered()) == 0 &&
-			s.r.BlockedIn == MergeReady && s.r.BlockedBy != EventBlock && s.r.BlockedBy != EventRejected
+			(s.r.BlockedIn == Checking || s.r.BlockedIn == MergeReady) && s.r.BlockedBy != EventBlock && s.r.BlockedBy != EventRejected
 	})
 	blockedInStarting = when("blocked in starting", func(s *step) bool { return s.r.BlockedIn == Starting })
-	mayTryAgain       = when("no answer from the server, under 8 tries", func(s *step) bool {
+	isSwing           = when("a swing between rules", func(s *step) bool { return s.gateDecision().Next == rounds.BlockedBySwing })
+	mayRetryGates     = when("no rule at its third failure, under 8 rounds", func(s *step) bool {
+		n := s.gateDecision().Next
+		return n == rounds.Retry || n == rounds.Redesign
+	})
+	firstGateError    = when("first gate error", func(s *step) bool { return s.r.Counts.GateErrors == 0 })
+	mainUnblocksCheck = when("broken main or resolved swing, no undelivered correction", func(s *step) bool {
+		return s.mainUnblocks() && len(s.r.Undelivered()) == 0
+	})
+	mainUnblocksStart = when("broken main or resolved swing, a correction is undelivered", func(s *step) bool {
+		return s.mainUnblocks() && len(s.r.Undelivered()) > 0
+	})
+	specClearsSwing = when("blocked by a swing, one of its checks or questions changed", func(s *step) bool {
+		return s.r.BlockedBy == EventGatesFailed && rounds.Cleared(s.r.Rounds, false, s.in.ChangedRules)
+	})
+	mayTryAgain = when("no answer from the server, under 8 tries", func(s *step) bool {
 		return s.in.NoAnswer && s.r.Counts.Publishes+1 < s.f.Limits.PublishTries
 	})
 	closedDone      = when("closed as done", func(s *step) bool { return s.in.Outcome == task.Done })
@@ -125,7 +148,7 @@ var table = []row{
 	{"", at(Starting, Building), on(EventNeedsInput), always, Blocked, do(keepReason)},
 
 	{"correction", active, on(EventFinish, EventBlock), owesCorrection, Starting, do(acceptClaim, askForSession)},
-	{"else", active, on(EventFinish), always, MergeReady, do(acceptClaim, stopSession, newCandidate)},
+	{"else", active, on(EventFinish), always, Checking, do(acceptClaim, stopSession, runChecks)},
 	{"else", active, on(EventBlock), always, Blocked, do(acceptClaim, keepReason)},
 	{"nudge", active, on(EventRejected), underNudgeLimit, Starting, do(consumeClaim, sendNudge, askForSession)},
 	{"else", active, on(EventRejected), always, Blocked, do(consumeClaim, keepReason)},
@@ -137,22 +160,36 @@ var table = []row{
 	{"now", at(Starting, Building), on(EventReply), nowAndLaunched, Starting, do(resetCounts, keepText, askForSession)},
 	{"now", at(Starting, Building), on(EventSpecChanged), nowAndLaunched, Starting, do(keepChange, askForSession)},
 	{"else", at(Starting, Building), on(EventReply), always, same, do(resetCounts, keepText)},
-	{"", at(MergeReady), on(EventReply), always, Starting, do(resetCounts, keepText, askForSession)},
-	{"empty", at(Blocked), on(EventReply), candidateIsEnough, MergeReady, do(resetCounts, newCandidate)},
+	{"", at(Checking, MergeReady), on(EventReply), always, Starting, do(resetCounts, keepText, askForSession)},
+	{"empty", at(Blocked), on(EventReply), candidateIsEnough, Checking, do(resetCounts, runChecks)},
 	{"else", at(Blocked), on(EventReply), always, Starting, do(resetCounts, keepText, askForSession)},
 
 	{"starting", at(Blocked), on(EventInputGiven), blockedInStarting, Starting, do(takeSlot, renewWaits)},
 	{"else", at(Blocked), on(EventInputGiven), always, Building, do(takeSlot, renewWaits)},
 
-	{"", at(MergeReady), on(EventConflict), always, Starting, do(askToMerge, askForSession)},
+	{"", at(Checking), on(EventGatesPassed), always, MergeReady, do(publishCandidate)},
+	{"", at(Checking), on(EventMainBroken), always, Blocked, do(keepReason)},
+	{"swing", at(Checking), on(EventGatesFailed), isSwing, Blocked, do(recordRound, keepDecisionReason)},
+	{"retry", at(Checking), on(EventGatesFailed), mayRetryGates, Starting, do(recordRound, sendGateReport, askForSession)},
+	{"else", at(Checking), on(EventGatesFailed), always, Blocked, do(recordRound, keepDecisionReason)},
+	{"first", at(Checking), on(EventGateError), firstGateError, Checking, do(countFailure, runChecks)},
+	{"else", at(Checking), on(EventGateError), always, Blocked, do(keepReason)},
+	{"", at(Checking), on(EventMainMoved), always, Checking, do(runChecks)},
+
+	{"", at(Checking, MergeReady), on(EventConflict), always, Starting, do(askToMerge, askForSession)},
+	{"", at(MergeReady), on(EventGatesChanged), always, Checking, do(runChecks)},
 	{"again", at(MergeReady), on(EventPublishFail), mayTryAgain, same, do(countFailure, waitForServer)},
 	{"else", at(MergeReady), on(EventPublishFail), always, Blocked, do(keepReason, retryWithdrawal)},
 
-	{"else", at(Starting, Building), on(EventSpecChanged), always, same, do(keepChange)},
-	{"", at(Blocked), on(EventSpecChanged), always, same, do(keepChange)},
-	{"", at(MergeReady), on(EventSpecChanged), always, Starting, do(keepChange, askForSession)},
+	{"check", at(Blocked), on(EventMainMoved), mainUnblocksCheck, Checking, do(clearSwingRounds, runChecks)},
+	{"correction", at(Blocked), on(EventMainMoved), mainUnblocksStart, Starting, do(clearSwingRounds, askForSession)},
 
-	{"", at(Starting, Building, MergeReady), on(EventFolderGone), always, Blocked, do(keepReason, stopSession)},
+	{"else", at(Starting, Building), on(EventSpecChanged), always, same, do(keepChange)},
+	{"swing", at(Blocked), on(EventSpecChanged), specClearsSwing, Starting, do(clearSwingRounds, keepChange, askForSession)},
+	{"else", at(Blocked), on(EventSpecChanged), always, same, do(keepChange)},
+	{"", at(Checking, MergeReady), on(EventSpecChanged), always, Starting, do(keepChange, askForSession)},
+
+	{"", at(Starting, Building, Checking, MergeReady), on(EventFolderGone), always, Blocked, do(keepReason, stopSession)},
 
 	{"done", notOver, on(EventClosed), closedDone, Done, nil},
 	{"cancelled", notOver, on(EventClosed), closedCancelled, Cancelled, nil},
@@ -182,6 +219,12 @@ var ignored = map[State]map[Event]string{
 		EventPublishFail:  "the task has no candidate",
 		EventFolderGone:   "a planned task without a folder is not on trunk",
 		EventClosed:       "the closing line has an outcome that this version does not know",
+		EventGatesPassed:  "no gates run for a planned task",
+		EventGatesFailed:  "no gates run for a planned task",
+		EventGateError:    "no gates run for a planned task",
+		EventMainBroken:   "no gates run for a planned task",
+		EventMainMoved:    "the task has no candidate yet",
+		EventGatesChanged: "the task has no candidate yet",
 	},
 	Starting: {
 		EventDispatch:     "the task was dispatched",
@@ -194,6 +237,12 @@ var ignored = map[State]map[Event]string{
 		EventConflict:     "the candidate was given up when the task went back to work",
 		EventPublishFail:  "a withdrawal that fails is tried again until it succeeds, and no next candidate waits for it",
 		EventClosed:       "the closing line has an outcome that this version does not know",
+		EventGatesPassed:  "the gates were stopped when the task went back to work",
+		EventGatesFailed:  "the gates were stopped when the task went back to work",
+		EventGateError:    "the gates were stopped when the task went back to work",
+		EventMainBroken:   "the gates were stopped when the task went back to work",
+		EventMainMoved:    "the next session or candidate will read the new trunk",
+		EventGatesChanged: "the task has no candidate yet",
 	},
 	Building: {
 		EventDispatch:     "the task was dispatched",
@@ -206,6 +255,29 @@ var ignored = map[State]map[Event]string{
 		EventInputGiven:   "the session already works",
 		EventConflict:     "the candidate was given up when the task went back to work",
 		EventPublishFail:  "a withdrawal that fails is tried again until it succeeds, and no next candidate waits for it",
+		EventClosed:       "the closing line has an outcome that this version does not know",
+		EventGatesPassed:  "the gates run only after the session finishes",
+		EventGatesFailed:  "the gates run only after the session finishes",
+		EventGateError:    "the gates run only after the session finishes",
+		EventMainBroken:   "the gates run only after the session finishes",
+		EventMainMoved:    "the builder works on its branch; candidates meet trunk later",
+		EventGatesChanged: "gates are checked after the session finishes",
+	},
+	Checking: {
+		EventDispatch:     "the task was dispatched",
+		EventBranchFound:  "the record knows the branch",
+		EventLaunch:       "the work is finished, so no session was asked for",
+		EventSessionSeen:  "the work is finished; a new claim of the session counts by itself",
+		EventWorktreeBusy: "no launch runs that could find a busy worktree",
+		EventSetupFailed:  "no setup command runs",
+		EventLaunchFailed: "no session was asked for",
+		EventNeedsInput:   "the session is being stopped, because its claim was accepted",
+		EventIdle:         "the session made its claim",
+		EventLeaseExpired: "the session made its claim, so its lease is over",
+		EventSessionLost:  "the session is being stopped, because its claim was accepted",
+		EventInputGiven:   "the session is being stopped, because its claim was accepted",
+		EventPublishFail:  "a withdrawal that fails is tried again until it succeeds, and no next candidate waits for it",
+		EventGatesChanged: "trunk moved or the current check run already reads the new gates",
 		EventClosed:       "the closing line has an outcome that this version does not know",
 	},
 	MergeReady: {
@@ -222,6 +294,11 @@ var ignored = map[State]map[Event]string{
 		EventSessionLost:  "the session is being stopped, because its claim was accepted",
 		EventInputGiven:   "the session is being stopped, because its claim was accepted",
 		EventClosed:       "the closing line has an outcome that this version does not know",
+		EventGatesPassed:  "the gates already passed",
+		EventGatesFailed:  "the gates already passed",
+		EventGateError:    "the gates already passed",
+		EventMainBroken:   "the gates already passed",
+		EventMainMoved:    "a candidate stays valid unless it conflicts or a blocking gate changed",
 	},
 	Blocked: {
 		EventDispatch:     "the task was dispatched, or a branch was found instead",
@@ -239,6 +316,12 @@ var ignored = map[State]map[Event]string{
 		EventPublishFail:  "a withdrawal that fails is tried again until it succeeds, and no next candidate waits for it",
 		EventFolderGone:   "the task is already blocked",
 		EventClosed:       "the closing line has an outcome that this version does not know",
+		EventGatesPassed:  "the task is blocked and runs no gates",
+		EventGatesFailed:  "the task is blocked and runs no gates",
+		EventGateError:    "the task is blocked and runs no gates",
+		EventMainBroken:   "the task is already blocked",
+		EventMainMoved:    "the task waits for a person, not for trunk or a clashing gate change",
+		EventGatesChanged: "the task has no candidate waiting to merge",
 	},
 	Done:      over,
 	Cancelled: over,
@@ -266,6 +349,12 @@ var over = map[Event]string{
 	EventPublishFail:  "the cleanup withdraws the candidate and reports what it cannot do",
 	EventFolderGone:   "the task is closed",
 	EventClosed:       "the task is closed",
+	EventGatesPassed:  "the task is closed",
+	EventGatesFailed:  "the task is closed",
+	EventGateError:    "the task is closed",
+	EventMainBroken:   "the task is closed",
+	EventMainMoved:    "the task is closed",
+	EventGatesChanged: "the task is closed",
 }
 
 // refused holds the events of persons that a state does not take. The person

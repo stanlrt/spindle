@@ -189,8 +189,8 @@ func (s *site) draft(id string, needs ...string) string {
 	}
 	dir := filepath.Join(".spindle", "drafts", id)
 	put(s.t, filepath.Join(s.dir, dir, "task.toml"), fmt.Sprintf(
-		"title = \"Title of %s\"\nneeds = [%s]\ntouches = [\"%s.txt\"]\n\n[[accept]]\nrule = \"it works\"\ncheck = \"true\"\ndeliverable = true\n",
-		id, strings.Join(needs, ", "), id))
+		"title = \"Title of %s\"\nneeds = [%s]\ntouches = [\"%s.txt\"]\n\n[[accept]]\nrule = \"it works\"\ncheck = \"test -f %s.txt\"\ndeliverable = true\n",
+		id, strings.Join(needs, ", "), id, id))
 	put(s.t, filepath.Join(s.dir, dir, "spec.md"), "# Spec of "+id+"\n")
 	return dir
 }
@@ -818,10 +818,10 @@ func TestAddCollisionsNowUpdateHookExitAndBlankReply(t *testing.T) {
 	s := newSite(t)
 	dirA := s.draft("alpha")
 	put(t, filepath.Join(s.dir, dirA, "task.toml"),
-		"title = \"Alpha\"\ntouches = [\"shared.txt\"]\n\n[[accept]]\nrule = \"it works\"\ncheck = \"true\"\ndeliverable = true\n")
+		"title = \"Alpha\"\ntouches = [\"shared.txt\"]\n\n[[accept]]\nrule = \"it works\"\ncheck = \"test -f shared.txt\"\ndeliverable = true\n")
 	dirB := s.draft("beta")
 	put(t, filepath.Join(s.dir, dirB, "task.toml"),
-		"title = \"Beta\"\ntouches = [\"shared.txt\"]\n\n[[accept]]\nrule = \"it works\"\ncheck = \"true\"\ndeliverable = true\n")
+		"title = \"Beta\"\ntouches = [\"shared.txt\"]\n\n[[accept]]\nrule = \"it works\"\ncheck = \"test -f shared.txt\"\ndeliverable = true\n")
 
 	s.builds("alpha", fake.Await(".spindle/go"))
 	s.spindle("task", "add", dirA)

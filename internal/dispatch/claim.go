@@ -14,6 +14,7 @@ import (
 
 	"github.com/stanlrt/spindle/internal/atomicfile"
 	"github.com/stanlrt/spindle/internal/executor"
+	"github.com/stanlrt/spindle/internal/gate"
 	"github.com/stanlrt/spindle/internal/lifecycle"
 	"github.com/stanlrt/spindle/internal/task"
 	"github.com/stanlrt/spindle/internal/trunk"
@@ -68,6 +69,9 @@ func (r *Repo) checkFinish(ctx context.Context, t *trunk.Trunk, v *view, rec lif
 		}
 	}
 	if why, err := r.checkTasks(ctx, t, v, m); why != "" || err != nil {
+		return why, err
+	}
+	if why, err := r.checkBranchGates(ctx, t, v, m); why != "" || err != nil {
 		return why, err
 	}
 	if problems := v.graph.Problems(rec.Task); len(problems) > 0 {
@@ -147,6 +151,38 @@ func (r *Repo) checkTasks(ctx context.Context, t *trunk.Trunk, v *view, m trunk.
 		}
 	}
 	return "", nil
+}
+
+// checkBranchGates refuses a builder branch that modifies protected files
+// (control.toml, parity.toml, existing trunk gates and their owns, CI
+// workflows, hook settings) or activates blocks = "yes" / weakens trunk gates.
+func (r *Repo) checkBranchGates(ctx context.Context, t *trunk.Trunk, v *view, m trunk.Merge) (string, error) {
+	if protected := gate.CheckProtected(m.Changed, v.gates); len(protected) > 0 {
+		var names []string
+		for _, p := range protected {
+			names = append(names, p.String())
+		}
+		return fmt.Sprintf("the branch modifies protected files that builders cannot change: %s; restore them from %s", strings.Join(names, ", "), trunkName(t)), nil
+	}
+	touched := slices.ContainsFunc(m.Changed, func(f string) bool {
+		return f == gate.Dir || strings.HasPrefix(f, gate.Dir+"/")
+	})
+	if !touched {
+		return "", nil
+	}
+	branchGates, _, parseProblems, err := gate.LoadFromTrunk(ctx, t, m.Tree)
+	if err != nil {
+		return "", err
+	}
+	problems := append(parseProblems, gate.CheckBranchGates(v.gates, branchGates)...)
+	if len(problems) == 0 {
+		return "", nil
+	}
+	var lines []string
+	for _, p := range problems {
+		lines = append(lines, p.Error())
+	}
+	return strings.Join(lines, "\n"), nil
 }
 
 // some names the first few files.
