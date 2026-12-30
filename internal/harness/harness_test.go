@@ -9,7 +9,7 @@ import (
 
 	"github.com/stanlrt/spindle/internal/engine"
 	"github.com/stanlrt/spindle/internal/harness/claudecode"
-	"github.com/stanlrt/spindle/internal/jobs"
+	"github.com/stanlrt/spindle/internal/runbind"
 	"github.com/stanlrt/spindle/internal/shellcheck"
 )
 
@@ -38,13 +38,13 @@ func TestInstallRegistersDecoders(t *testing.T) {
 	}
 }
 
-func TestInstallRegistersWithJobs(t *testing.T) {
+func TestInstallRegistersWithRunbind(t *testing.T) {
 	Install()
 	Install()
-	got := jobs.OwnerEnv()
+	got := runbind.OwnerEnv()
 	for _, n := range OwnerEnv() {
 		if !slices.Contains(got, n) {
-			t.Errorf("jobs.OwnerEnv() = %v, missing %q", got, n)
+			t.Errorf("runbind.OwnerEnv() = %v, missing %q", got, n)
 		}
 	}
 }

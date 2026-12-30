@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/jobs"
 )
 
@@ -166,7 +165,7 @@ func TestFloor(t *testing.T) {
 	})
 	t.Run("min_free_mb replaces", func(t *testing.T) {
 		mb := 2048
-		l := LimitsFor(Sample{MemTotalKB: total}, config.Machine{MinFreeMB: &mb})
+		l := LimitsFor(Sample{MemTotalKB: total}, Machine{MinFreeMB: &mb})
 		if l.Floor != 2048*1024 {
 			t.Fatalf("floor = %d", l.Floor)
 		}
@@ -514,16 +513,6 @@ func TestWaitCostsErrorFallsBackToUnknown(t *testing.T) {
 	log, _ := os.ReadFile(j.Log)
 	if !strings.Contains(string(log), "costs") {
 		t.Fatalf("log = %q", log)
-	}
-}
-
-func TestInstallSetsHooks(t *testing.T) {
-	oa, oe := jobs.Admit, jobs.OnExit
-	t.Cleanup(func() { jobs.Admit, jobs.OnExit = oa, oe })
-	jobs.Admit, jobs.OnExit = nil, nil
-	Install()
-	if jobs.Admit == nil || jobs.OnExit == nil {
-		t.Fatal("hooks not set")
 	}
 }
 

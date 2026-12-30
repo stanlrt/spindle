@@ -15,7 +15,25 @@ import (
 )
 
 func workersFor(s admit.Sample, cfg *config.Config) int {
-	return admit.Workers(s, admit.LimitsFor(s, cfg.Machine))
+	return admit.Workers(s, admit.LimitsFor(s, admitMachine(cfg)))
+}
+
+// admitMachine maps the [machine] config to the admission type.
+func admitMachine(cfg *config.Config) admit.Machine {
+	m := cfg.Machine
+	return admit.Machine{MinFreeMB: m.MinFreeMB, MaxCPUPressure: m.MaxCPUPressure, Contain: m.Contain}
+}
+
+// AdmitOptions returns what the admission of jobs needs from the config, so
+// it applies the limits that the workers line of the engine uses.
+func AdmitOptions() admit.Options {
+	return admit.Options{Machine: func(root string) (admit.Machine, error) {
+		cfg, _, err := config.Load(root)
+		if err != nil {
+			return admit.Machine{}, err
+		}
+		return admitMachine(cfg), nil
+	}}
 }
 
 // costOf sums the priced metrics entries of the run.

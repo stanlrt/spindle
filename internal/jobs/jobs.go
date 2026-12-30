@@ -41,31 +41,11 @@ const (
 	stopGraceLimit = 5 * time.Second
 )
 
-// SupervisorCommand builds the detached supervisor process for job id. The
-// default re-executes this binary with the hidden __supervise command.
-// Production code never reassigns it.
-var SupervisorCommand func(jobsDir, id string) (*exec.Cmd, error) = defaultSupervisorCommand
-
-// Admit, when non-nil, gates a job's child. The supervisor marks the job
-// queued, calls Admit with the supervisor's context (cancelled by SIGINT or
-// SIGTERM), and starts the child only after Admit returns nil. An error ends
-// the job with exit code 125, except that a job marked Stopped, or an error
-// after the context ended, ends as stopped with exit code 143. Queue time does
-// not count toward the deadline. Nil by default.
-var Admit func(ctx context.Context, j *Job) error
-
-// OnExit, when non-nil, is called by the supervisor after the job's exit,
-// usage and ExitCode are recorded, and only when the child ran (PID > 0): a
-// job that was denied, stopped while queued, or failed to start has no cost to
-// record. A panic in it is recovered, and a call that
-// runs longer than hookWait is abandoned, so it never blocks recording.
-var OnExit func(j *Job)
-
 // startHook, when non-nil, is called by Start while it holds the job lock,
 // after the supervisor started and before its pid is recorded. Tests only.
 var startHook func(jobsDir, id string)
 
-// hookWait bounds how long the supervisor waits for OnExit or OnIdle.
+// hookWait bounds how long the supervisor waits for Options.OnExit or OnIdle.
 // Tests lower it.
 var hookWait = 2 * time.Second
 
@@ -143,11 +123,11 @@ type Job struct {
 // deadline is the job's budget. Start itself accepts zero, which means no
 // deadline, but `spindle run` rejects a non-positive deadline. run is the run
 // token (see RunToken); the job's environment carries it, the step, the job id
-// and the owner (see Owner). The record's
+// and the owner (see Options.Owner). The record's
 // Deadline stays zero until the child starts; the supervisor then sets it to
 // start + budget, so queue time does not use the budget up.
-func Start(jobsDir, run, step string, argv []string, dir, tree string, deadline time.Duration) (*Job, error) {
-	return StartExclusive(jobsDir, run, step, argv, dir, tree, deadline, nil)
+func (o *Options) Start(jobsDir, run, step string, argv []string, dir, tree string, deadline time.Duration) (*Job, error) {
+	return o.StartExclusive(jobsDir, run, step, argv, dir, tree, deadline, nil)
 }
 
 // StartExclusive is Start with exclusive names: the supervisor takes each
@@ -155,7 +135,7 @@ func Start(jobsDir, run, step string, argv []string, dir, tree string, deadline 
 // keeps it until it returns. A name the parent job holds (SPINDLE_EXCLUSIVE,
 // with the parent alive in jobsDir) is not locked again, so a nested job
 // never waits on its own parent.
-func StartExclusive(jobsDir, run, step string, argv []string, dir, tree string, deadline time.Duration, names []string) (*Job, error) {
+func (o *Options) StartExclusive(jobsDir, run, step string, argv []string, dir, tree string, deadline time.Duration, names []string) (*Job, error) {
 	if len(argv) == 0 {
 		return nil, errors.New("jobs: start needs a command")
 	}
@@ -167,7 +147,7 @@ func StartExclusive(jobsDir, run, step string, argv []string, dir, tree string, 
 	if err := os.MkdirAll(jobsDir, 0o755); err != nil {
 		return nil, fmt.Errorf("jobs: create %s: %w", jobsDir, err)
 	}
-	owner := ownerString(Owner())
+	owner := ownerString(o.Owner())
 	parent := aliveParent(jobsDir)
 	names = slices.Compact(slices.Sorted(slices.Values(names)))
 	lock, inherited := splitInherited(names, os.Getenv(envExclusive), parent != "")
@@ -199,7 +179,11 @@ func StartExclusive(jobsDir, run, step string, argv []string, dir, tree string, 
 	}
 	id := job.ID
 
-	cmd, err := SupervisorCommand(jobsDir, id)
+	supervisor := o.SupervisorCommand
+	if supervisor == nil {
+		supervisor = defaultSupervisorCommand
+	}
+	cmd, err := supervisor(jobsDir, id)
 	if err != nil {
 		os.Remove(recordPath(jobsDir, id))
 		return nil, fmt.Errorf("jobs: supervisor command: %w", err)
@@ -258,16 +242,16 @@ func StartExclusive(jobsDir, run, step string, argv []string, dir, tree string, 
 // returns the exit code to report. ctx ends the wait for admission: when it is
 // cancelled (the binary cancels it on SIGINT or SIGTERM), a queued job ends as
 // stopped.
-func Supervise(ctx context.Context, jobsDir, id string) int {
-	code, err := supervise(ctx, jobsDir, id)
+func (o *Options) Supervise(ctx context.Context, jobsDir, id string) int {
+	code, err := o.supervise(ctx, jobsDir, id)
 	if err != nil {
 		msg := fmt.Sprintf("spindle: supervise %s: %v", id, err)
 		fmt.Fprintln(os.Stderr, msg)
 		appendLog(filepath.Join(jobsDir, id+logExt), msg)
 	}
-	if OnExit != nil {
+	if o.OnExit != nil {
 		if job, err := Get(jobsDir, id); err == nil && job.Ended != nil && job.PID > 0 {
-			callHook("OnExit", OnExit, job)
+			callHook("OnExit", o.OnExit, job)
 		}
 	}
 	return code
@@ -309,7 +293,7 @@ func appendLog(path, line string) {
 	fmt.Fprintln(f, line)
 }
 
-func supervise(ctx context.Context, jobsDir, id string) (int, error) {
+func (o *Options) supervise(ctx context.Context, jobsDir, id string) (int, error) {
 	job, err := Get(jobsDir, id)
 	if err != nil {
 		return 1, err
@@ -321,7 +305,7 @@ func supervise(ctx context.Context, jobsDir, id string) (int, error) {
 	defer log.Close()
 
 	if len(job.Exclusive) > 0 {
-		release, code, done, err := takeExclusive(ctx, jobsDir, job, log)
+		release, code, done, err := o.takeExclusive(ctx, jobsDir, job, log)
 		defer release()
 		if done {
 			return code, err
@@ -330,7 +314,7 @@ func supervise(ctx context.Context, jobsDir, id string) (int, error) {
 
 	var memKB int64
 	var mode string
-	if Admit != nil {
+	if o.Admit != nil {
 		now := time.Now()
 		// An exclusive wait already set QueuedAt; keep it so the queue cap
 		// counts the whole wait.
@@ -345,7 +329,7 @@ func supervise(ctx context.Context, jobsDir, id string) (int, error) {
 		if err != nil {
 			return 1, err
 		}
-		if err := Admit(ctx, &snapshot); err != nil {
+		if err := o.Admit(ctx, &snapshot); err != nil {
 			// A stopped job, or a cancelled supervisor, takes the stopped path
 			// below: startChild sees Stopped and records 143, never 125.
 			stopped, serr := markStoppedIfCancelled(ctx, jobsDir, id)
@@ -389,7 +373,7 @@ func supervise(ctx context.Context, jobsDir, id string) (int, error) {
 		stats = newScopeStats(cmd.Process.Pid, unit)
 	}
 	stopSampler := startSupervisorSampler(os.Getpid(), id, stats)
-	stopIdle := startIdleWatch(jobsDir, id, os.Getpid(), job.Log)
+	stopIdle := o.startIdleWatch(jobsDir, id, os.Getpid(), job.Log)
 	stopReaper := func() {}
 	if supervisorAdopts {
 		stopReaper = startReaper(cmd.Process.Pid)

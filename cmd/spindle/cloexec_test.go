@@ -24,7 +24,7 @@ const asSpindleEnv = "SPINDLE_TEST_AS_SPINDLE"
 func TestMain(m *testing.M) {
 	if os.Getenv(asSpindleEnv) == "1" {
 		// Acting as spindle: keep the inherited descriptors, main must handle them.
-		jobs.Admit = nil // host admission state is shared; not under test here
+		jobOptions.Admit = nil // host admission state is shared; not under test here
 		main()
 		return
 	}

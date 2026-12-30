@@ -28,7 +28,6 @@ var oldEngine = []string{"internal/config", "internal/engine", "internal/graph",
 // list only shrinks, except for internal/executor/small.
 var mayReach = []string{
 	"cmd/spindle",
-	"internal/admit",
 	"internal/batches",
 	"internal/bench",
 	"internal/config",
@@ -40,7 +39,6 @@ var mayReach = []string{
 	"internal/harness",
 	"internal/harness/claudecode",
 	"internal/install",
-	"internal/jobs",
 	"internal/metrics",
 	"internal/plan",
 	"internal/runbind",

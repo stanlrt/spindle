@@ -7,7 +7,7 @@ import (
 
 	"github.com/stanlrt/spindle/internal/engine"
 	"github.com/stanlrt/spindle/internal/harness/claudecode"
-	"github.com/stanlrt/spindle/internal/jobs"
+	"github.com/stanlrt/spindle/internal/runbind"
 	"github.com/stanlrt/spindle/internal/shellcheck"
 )
 
@@ -20,17 +20,17 @@ func OwnerEnv() []string {
 	return slices.Compact(out)
 }
 
-// Install registers OwnerEnv with the job layer (jobs.RegisterOwnerEnv), the
+// Install registers OwnerEnv with the run bindings (runbind.RegisterOwnerEnv), the
 // Claude Code shell call decoder with the shell check
 // (shellcheck.RegisterCallDecoder), the Claude Code agent-stop decoder under
 // its harness name with the engine (engine.RegisterStopDecoder), the Claude
 // Code agent-call decoder with the shell check
 // (shellcheck.RegisterAgentDecoder) and the Claude Code dispatch feature with
 // the engine (engine.RegisterDispatchHarness). cmd/spindle calls it at init.
-// It loads no config: the kill guard must not depend on a config file that
-// may be broken.
+// It loads no config: the owner of a run must not depend on a config file
+// that may be broken.
 func Install() {
-	jobs.RegisterOwnerEnv(OwnerEnv()...)
+	runbind.RegisterOwnerEnv(OwnerEnv()...)
 	shellcheck.RegisterCallDecoder(claudecode.ShellCall)
 	engine.RegisterStopDecoder(claudecode.Name, claudecode.AgentStop)
 	shellcheck.RegisterAgentDecoder(claudecode.Name, claudecode.AgentCall)

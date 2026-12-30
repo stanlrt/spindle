@@ -179,7 +179,6 @@ func (p *pass) load() error {
 		return err
 	}
 	p.rs, p.cfg = rs, cfg
-	jobs.SetSharedHelpers(sharedOf(cfg))
 	p.loadPlan()
 	return nil
 }
@@ -755,6 +754,11 @@ func (p *pass) metric(rec *state.StepRecord) {
 	}
 }
 
+// sweepOptions gives the sweep the configured shared helpers.
+func sweepOptions(cfg *config.Config) *jobs.Options {
+	return &jobs.Options{SharedHelpers: sharedOf(cfg)}
+}
+
 // sharedOf maps the configured shared helpers to the jobs type.
 func sharedOf(cfg *config.Config) []jobs.SharedHelper {
 	out := make([]jobs.SharedHelper, len(cfg.Processes.Shared))
@@ -806,7 +810,7 @@ func (p *pass) sweep() {
 			steps[id] = jobs.StepEnd{Ended: r.Ended}
 		}
 	}
-	killed, err := jobs.SweepTagged(p.store.JobsDir(), jobs.RunToken(p.root, p.rs.ID), steps, p.rs.Finished != nil, sparesOf(p.cfg))
+	killed, err := sweepOptions(p.cfg).SweepTagged(p.store.JobsDir(), jobs.RunToken(p.root, p.rs.ID), steps, p.rs.Finished != nil, sparesOf(p.cfg))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "spindle: sweep: %v\n", err)
 		return
@@ -1296,7 +1300,6 @@ func Start(ctx context.Context, repoRoot, planPath string, quick bool, label str
 	if err != nil {
 		return nil, err
 	}
-	jobs.SetSharedHelpers(sharedOf(cfg))
 	if o.Warn != nil {
 		for _, w := range cfg.Warnings {
 			fmt.Fprintf(o.Warn, "spindle: warning: %s\n", w)
@@ -1477,7 +1480,7 @@ func Start(ctx context.Context, repoRoot, planPath string, quick bool, label str
 	}
 	if scratch, err := workspaceScratch(root); err == nil {
 		spare := sparesOf(cfg)
-		if _, err := jobs.SweepTagged(filepath.Join(scratch, "jobs"), jobs.RunToken(root, ""), nil, false, spare); err != nil {
+		if _, err := sweepOptions(cfg).SweepTagged(filepath.Join(scratch, "jobs"), jobs.RunToken(root, ""), nil, false, spare); err != nil {
 			fmt.Fprintf(os.Stderr, "spindle: sweep scratch jobs: %v\n", err)
 		}
 	}

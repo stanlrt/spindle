@@ -149,7 +149,7 @@ func AgentStopMain(ctx context.Context, stdin io.Reader, stderr io.Writer) int {
 	if err != nil {
 		return 0
 	}
-	jobIDs, pids, err := stepLiveWork(store, root, rs.ID, cfg, step)
+	jobIDs, pids, err := stepLiveWork(&jobs.Options{}, store, root, rs.ID, cfg, step)
 	if err != nil {
 		return 0
 	}
@@ -269,8 +269,9 @@ func stepAliveJobs(jobsDir, step string) ([]string, error) {
 }
 
 // stepLiveWork lists the alive jobs of step and its tagged processes that
-// no spare rule covers.
-func stepLiveWork(store *state.Store, root, runID string, cfg *config.Config, step string) (jobIDs []string, pids []int, err error) {
+// no spare rule covers. The shared helpers come from o: the agent-stop guard
+// passes none, so it reports them.
+func stepLiveWork(o *jobs.Options, store *state.Store, root, runID string, cfg *config.Config, step string) (jobIDs []string, pids []int, err error) {
 	jobIDs, err = stepAliveJobs(store.JobsDir(), step)
 	if err != nil {
 		return nil, nil, err
@@ -279,7 +280,7 @@ func stepLiveWork(store *state.Store, root, runID string, cfg *config.Config, st
 	if err != nil {
 		return nil, nil, err
 	}
-	for _, p := range jobs.Unspared(procs, sparesOf(cfg)) {
+	for _, p := range o.Unspared(procs, sparesOf(cfg)) {
 		pids = append(pids, p.PID)
 	}
 	return jobIDs, pids, nil

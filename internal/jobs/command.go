@@ -14,7 +14,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"text/tabwriter"
 	"time"
 
@@ -28,61 +27,61 @@ import (
 const superviseName = "__supervise"
 
 // RunCommand is `spindle run [--step ID] [--deadline 20m] [--exclusive NAME]... -- CMD...`.
-func RunCommand() cli.Command {
+func (o *Options) RunCommand() cli.Command {
 	return cli.Command{
 		Name:    "run",
 		Summary: "run a command as a tracked background job",
-		Run:     runMain,
+		Run:     o.runMain,
 	}
 }
 
 // SuperviseCommand is the hidden `__supervise <jobs-dir> <id>` command that
 // `spindle run` uses to start a job's supervisor.
-func SuperviseCommand() cli.Command {
+func (o *Options) SuperviseCommand() cli.Command {
 	return cli.Command{
 		Name:   superviseName,
 		Hidden: true,
-		Run:    superviseMain,
+		Run:    o.superviseMain,
 	}
 }
 
 // JobsCommand is `spindle jobs [--json]`.
-func JobsCommand() cli.Command {
+func (o *Options) JobsCommand() cli.Command {
 	return cli.Command{
 		Name:    "jobs",
 		Summary: "list jobs with their state",
-		Run:     jobsMain,
+		Run:     o.jobsMain,
 	}
 }
 
 // StopCommand is `spindle stop <job-id>`.
-func StopCommand() cli.Command {
+func (o *Options) StopCommand() cli.Command {
 	return cli.Command{
 		Name:    "stop",
 		Summary: "stop a running job by its recorded process group",
-		Run:     stopMain,
+		Run:     o.stopMain,
 	}
 }
 
 // LogsCommand is `spindle logs <job-id> [--tail N]`.
-func LogsCommand() cli.Command {
+func (o *Options) LogsCommand() cli.Command {
 	return cli.Command{
 		Name:    "logs",
 		Summary: "print a job's output",
-		Run:     logsMain,
+		Run:     o.logsMain,
 	}
 }
 
-func superviseMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+func (o *Options) superviseMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	MarkCloseOnExec()
 	if len(args) != 2 {
 		fmt.Fprintf(stderr, "usage: spindle %s <jobs-dir> <id>\n", superviseName)
 		return 2
 	}
-	return Supervise(ctx, args[0], args[1])
+	return o.Supervise(ctx, args[0], args[1])
 }
 
-func runMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+func (o *Options) runMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("run", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	step := flags.String("step", "", "step ID the job belongs to")
@@ -117,13 +116,13 @@ func runMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 	}
-	repo, wd, err := openHere()
+	repo, wd, err := o.openHere()
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle run: %v\n", err)
 		return 1
 	}
 	if *step != "" {
-		if err := checkStep(ctx, repo.Root, *step); err != nil {
+		if err := o.checkStep(ctx, repo.Root, *step); err != nil {
 			fmt.Fprintf(stderr, "spindle run: %v\n", err)
 			return 2
 		}
@@ -163,26 +162,26 @@ func runMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "job %s already running for %s; spindle wait %s\n", dup.ID, *step, dup.ID)
 			return 0
 		}
-		if !checkDiskBeforeStart(wd, stderr) {
+		if !o.checkDiskBeforeStart(wd, stderr) {
 			unlock()
 			return 1
 		}
-		job, err := StartExclusive(dirs[0], run, *step, argv, wd, tree, *deadline, exclusive)
+		job, err := o.StartExclusive(dirs[0], run, *step, argv, wd, tree, *deadline, exclusive)
 		unlock()
 		return reportStart(stdout, stderr, dirs[0], job, err)
 	}
-	if !checkDiskBeforeStart(wd, stderr) {
+	if !o.checkDiskBeforeStart(wd, stderr) {
 		return 1
 	}
-	job, err := StartExclusive(dirs[0], run, *step, argv, wd, tree, *deadline, exclusive)
+	job, err := o.StartExclusive(dirs[0], run, *step, argv, wd, tree, *deadline, exclusive)
 	return reportStart(stdout, stderr, dirs[0], job, err)
 }
 
 // checkDiskBeforeStart runs the disk check for a job that starts in wd. It
 // prints a refusal and returns false when the job must not start; a check
 // that could not run prints a warning and returns true.
-func checkDiskBeforeStart(wd string, stderr io.Writer) bool {
-	refuse, warn := diskGate(wd)
+func (o *Options) checkDiskBeforeStart(wd string, stderr io.Writer) bool {
+	refuse, warn := o.diskGate(wd)
 	if refuse != "" {
 		fmt.Fprintf(stderr, "spindle run: %s\n", refuse)
 		return false
@@ -254,7 +253,7 @@ func exclusiveText(j Job) string {
 	return "excl=" + strings.Join(names, ",")
 }
 
-func jobsMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+func (o *Options) jobsMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("jobs", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	asJSON := flags.Bool("json", false, "print the jobs as JSON")
@@ -268,7 +267,7 @@ func jobsMain(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintln(stderr, "usage: spindle jobs [--json]")
 		return 2
 	}
-	repo, _, err := openHere()
+	repo, _, err := o.openHere()
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle jobs: %v\n", err)
 		return 1
@@ -339,7 +338,7 @@ func jobsMain(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	return 0
 }
 
-func stopMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+func (o *Options) stopMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	flags := newFlagSet("stop", stderr)
 	step := flags.String("step", "", "stop every job and tagged process of this step")
 	pos, err := parseArgs(flags, args)
@@ -347,7 +346,7 @@ func stopMain(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintln(stderr, "usage: spindle stop <job-id> | spindle stop --step <step-id>")
 		return 2
 	}
-	repo, _, err := openHere()
+	repo, _, err := o.openHere()
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle stop: %v\n", err)
 		return 1
@@ -410,7 +409,7 @@ func stopStep(run string, dirs []string, step string, stdout, stderr io.Writer) 
 	return 0
 }
 
-func logsMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+func (o *Options) logsMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	flags := newFlagSet("logs", stderr)
 	tail := flags.Int("tail", 0, "print only the last N lines (0 for all)")
 	pos, err := parseArgs(flags, args)
@@ -419,7 +418,7 @@ func logsMain(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return 2
 	}
 	id := pos[0]
-	repo, _, err := openHere()
+	repo, _, err := o.openHere()
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle logs: %v\n", err)
 		return 1
@@ -481,39 +480,20 @@ func parseArgs(fs *flag.FlagSet, args []string) ([]string, error) {
 	}
 }
 
-var (
-	runRootMu sync.Mutex
-	runRoot   func(cwd string) (string, bool, error)
-)
-
-// RegisterRunRoot stores f as the process-wide finder of the bound run's
-// root, replacing any earlier one. f gets the working directory and returns
-// the root of the run bound to it; ok is false when none is bound. A nil f
-// removes the finder. The jobs commands use the found root, so a run line
-// typed in another checkout reaches the run's worktree.
-func RegisterRunRoot(f func(cwd string) (string, bool, error)) {
-	runRootMu.Lock()
-	defer runRootMu.Unlock()
-	runRoot = f
-}
-
-// openHere opens the repository of the bound run, if the registered finder
+// openHere opens the repository of the bound run, if RunRoot
 // finds one, else the git repository that contains the working directory.
 // The returned directory is where a job starts: the working directory when it
 // lies inside the repository, else the bound run's root. A found run counts
 // even when the finder also returns an error (a failed sweep), as in
 // engine.cwdRoot. A finder error with no run, or a found root that does not
 // open, falls back to the working directory.
-func openHere() (*gitx.Repo, string, error) {
+func (o *Options) openHere() (*gitx.Repo, string, error) {
 	wd, err := os.Getwd()
 	if err != nil {
 		return nil, "", err
 	}
-	runRootMu.Lock()
-	find := runRoot
-	runRootMu.Unlock()
-	if find != nil {
-		if root, ok, _ := find(wd); ok {
+	if o.RunRoot != nil {
+		if root, ok, _ := o.RunRoot(wd); ok {
 			if repo, err := gitx.Open(root); err == nil {
 				if !within(repo.Root, wd) {
 					wd = repo.Root

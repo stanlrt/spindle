@@ -17,7 +17,6 @@ import (
 	"github.com/stanlrt/spindle/internal/cli"
 	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/gitx"
-	"github.com/stanlrt/spindle/internal/jobs"
 	"github.com/stanlrt/spindle/internal/metrics"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/plan"
@@ -38,8 +37,6 @@ func workspacePath(root string) (string, error) {
 	}
 	return filepath.Join(filepath.Dir(hist), "artifacts"), nil
 }
-
-func init() { jobs.RegisterRunRoot(runbind.Find) }
 
 // cwdRoot returns the worktree root of the run the working directory drives:
 // the run runbind.Find finds (the cwd repo's own unfinished run, else the

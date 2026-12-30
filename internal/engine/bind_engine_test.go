@@ -99,7 +99,7 @@ func TestBindEngineCheckFromOtherCheckout(t *testing.T) {
 	}
 	// Without the owner the second checkout has no run. The bind dir stays
 	// the bindEnv one: the binding there belongs to the fake owner bindEnv
-	// set. With SPINDLE_OWNER cleared, jobs.Owner() resolves to the session
+	// set. With SPINDLE_OWNER cleared, jobs.Options.Owner resolves to the session
 	// owner or to none, and neither has a binding in this dir, so check
 	// finds no run and exits 0 whatever the host's session owner is.
 	t.Setenv("SPINDLE_OWNER", "")

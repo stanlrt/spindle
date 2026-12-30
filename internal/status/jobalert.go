@@ -68,17 +68,9 @@ func PatchJobAlert(root, run, step string, a *Alert) error {
 	return writeFile(root, *s)
 }
 
-// InstallJobAlerts sets jobs.IdleAfter and jobs.OnIdle, so a supervisor
-// reports an idle job in status.json between passes. The job record stays
-// the source of truth: the next pass derives the same alert from Job.Idle.
-func InstallJobAlerts() {
-	jobs.IdleAfter = idleAfter
-	jobs.OnIdle = onIdle
-}
-
-// idleAfter is the quiet time after which job j counts as idle. Any error
+// IdleAfter is the quiet time after which job j counts as idle. Any error
 // gives 0: the job is not watched.
-func idleAfter(j *jobs.Job) time.Duration {
+func IdleAfter(j *jobs.Job) time.Duration {
 	repo, err := gitx.Open(j.Dir)
 	if err != nil {
 		return 0
@@ -90,9 +82,11 @@ func idleAfter(j *jobs.Job) time.Duration {
 	return time.Duration(cfg.Deadlines.IdleMinutes) * time.Minute
 }
 
-// onIdle patches the run's alert for job j: an idle alert while j.Idle is
-// set, a clear when it is nil. Jobs outside a run raise nothing.
-func onIdle(j *jobs.Job) {
+// OnIdle patches the run's alert for job j: an idle alert while j.Idle is
+// set, a clear when it is nil. Jobs outside a run raise nothing. With it a
+// supervisor reports an idle job in status.json between passes. The job record
+// stays the source of truth: the next pass derives the same alert from Job.Idle.
+func OnIdle(j *jobs.Job) {
 	root, runID, ok := state.RunOfJobsDir(filepath.Dir(j.Log))
 	if !ok {
 		return

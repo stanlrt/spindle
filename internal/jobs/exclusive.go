@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/stanlrt/spindle/internal/atomicfile"
 	"github.com/stanlrt/spindle/internal/flock"
-	"github.com/stanlrt/spindle/internal/state"
 	"github.com/stanlrt/spindle/internal/workspace"
 )
 
@@ -161,7 +161,7 @@ func writeHolder(path string, n holderNote) error {
 	if err != nil {
 		return fmt.Errorf("jobs: encode holder note: %w", err)
 	}
-	if err := state.WriteFileAtomicMode(filepath.Dir(path), filepath.Base(path), append(b, '\n'), 0o600); err != nil {
+	if err := atomicfile.Write(filepath.Dir(path), filepath.Base(path), append(b, '\n'), 0o600); err != nil {
 		return fmt.Errorf("jobs: write holder note: %w", err)
 	}
 	return nil
@@ -184,7 +184,7 @@ func busyReason(arg, notePath string) string {
 // it is always valid and the caller defers it, so the locks last until the
 // supervisor returns (the kernel drops them if it dies first). done is true
 // when the job ended here: code and err are what supervise returns.
-func takeExclusive(ctx context.Context, jobsDir string, job Job, log *os.File) (release func(), code int, done bool, err error) {
+func (o *Options) takeExclusive(ctx context.Context, jobsDir string, job Job, log *os.File) (release func(), code int, done bool, err error) {
 	type target struct{ arg, lock string }
 	var targets []target
 	var notes []string
@@ -219,8 +219,8 @@ func takeExclusive(ctx context.Context, jobsDir string, job Job, log *os.File) (
 	}
 	slices.SortFunc(targets, func(a, b target) int { return strings.Compare(a.lock, b.lock) })
 
-	after := idleAfterOf(&job)
-	w := &idleWatch{jobsDir: jobsDir, id: job.ID, hook: OnIdle}
+	after := o.idleAfterOf(&job)
+	w := &idleWatch{jobsDir: jobsDir, id: job.ID, hook: o.OnIdle}
 	for _, t := range targets {
 		note, err := holderPath(t.arg, t.lock)
 		if err != nil {

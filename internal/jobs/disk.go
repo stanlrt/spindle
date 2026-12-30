@@ -3,8 +3,6 @@ package jobs
 import (
 	"errors"
 	"fmt"
-
-	"github.com/stanlrt/spindle/internal/config"
 )
 
 // ErrDiskUnsupported is returned by FreeDisk where this OS has no free-space
@@ -12,6 +10,10 @@ import (
 var ErrDiskUnsupported = errors.New("disk check unsupported")
 
 const mib = 1 << 20
+
+// DefaultMinFreeDiskMB is the free-disk floor in MiB when the user file does
+// not set machine.min_free_disk_mb.
+const DefaultMinFreeDiskMB = 2048
 
 // floorDefault is the floor source of a floor that no user config file sets.
 const floorDefault = "default"
@@ -26,13 +28,16 @@ func (e floorError) Unwrap() error { return e.err }
 
 // DiskFloor returns the free-disk floor in MiB and its source: the user
 // config file that sets machine.min_free_disk_mb, or floorDefault.
-func DiskFloor() (mb int, source string, err error) {
-	mb, set, path, err := config.UserMinFreeDiskMB()
+func (o *Options) DiskFloor() (mb int, source string, err error) {
+	if o.UserMinFreeDiskMB == nil {
+		return DefaultMinFreeDiskMB, floorDefault, nil
+	}
+	mb, set, path, err := o.UserMinFreeDiskMB()
 	if err != nil {
 		return 0, "", err
 	}
 	if !set {
-		return config.DefaultMinFreeDiskMB, floorDefault, nil
+		return DefaultMinFreeDiskMB, floorDefault, nil
 	}
 	return mb, path, nil
 }
@@ -75,8 +80,8 @@ func floorSourceText(source string) string {
 // Errors: a floorError for a config error from DiskFloor, or the FreeDisk
 // error (ErrDiskUnsupported or the statfs error); with a FreeDisk error the
 // floor fields are still set.
-func CheckDisk(dir string) (Disk, error) {
-	floor, source, err := DiskFloor()
+func (o *Options) CheckDisk(dir string) (Disk, error) {
+	floor, source, err := o.DiskFloor()
 	if err != nil {
 		return Disk{}, floorError{err}
 	}
@@ -94,8 +99,8 @@ func CheckDisk(dir string) (Disk, error) {
 // warning when the check could not run (statfs failed); the job still
 // starts. A config error refuses too. Where the OS has no check, both are
 // empty.
-func diskGate(dir string) (refuse, warn string) {
-	d, err := CheckDisk(dir)
+func (o *Options) diskGate(dir string) (refuse, warn string) {
+	d, err := o.CheckDisk(dir)
 	var fe floorError
 	switch {
 	case errors.As(err, &fe):

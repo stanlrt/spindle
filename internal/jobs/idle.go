@@ -17,20 +17,6 @@ type IdleState struct {
 	WaitsOn string    `json:"waits_on"`
 }
 
-// IdleAfter, when non-nil, gives the quiet time after which the supervisor
-// marks job j idle. It is called once, when the child has started; nil, a
-// non-positive result or a panic means the job is not watched. Nil by
-// default.
-var IdleAfter func(j *Job) time.Duration
-
-// OnIdle, when non-nil, is called with a copy of the job record after its
-// Idle field is set or cleared: on every sample while Idle is set, and once
-// when it is cleared (Idle nil). A panic in it is recovered. At most one
-// call per job runs at a time: a sample skips its call while the last one
-// still runs, and the clear call waits for it (up to hookWait, then runs
-// after it), so a "set" call never ends after the clear. Nil by default.
-var OnIdle func(j *Job)
-
 // idleSampleEvery is how often the idle watch samples the job's processes.
 var idleSampleEvery = 30 * time.Second
 
@@ -46,16 +32,16 @@ type idleKey struct {
 // at logPath, and records Idle in the record of job id when they stay quiet
 // for IdleAfter. It only reads and records: it never signals a process. stop
 // ends and joins the watch and clears an Idle the record still carries.
-func startIdleWatch(jobsDir, id string, self int, logPath string) (stop func()) {
+func (o *Options) startIdleWatch(jobsDir, id string, self int, logPath string) (stop func()) {
 	job, err := Get(jobsDir, id)
 	if err != nil {
 		return func() {}
 	}
-	after := idleAfterOf(&job)
+	after := o.idleAfterOf(&job)
 	if after <= 0 {
 		return func() {}
 	}
-	w := &idleWatch{jobsDir: jobsDir, id: id, hook: OnIdle}
+	w := &idleWatch{jobsDir: jobsDir, id: id, hook: o.OnIdle}
 	every := idleSampleEvery
 	quit := make(chan struct{})
 	done := make(chan struct{})
@@ -207,8 +193,8 @@ func (w *idleWatch) clear() {
 }
 
 // idleAfterOf calls IdleAfter, recovering a panic as 0 (no watch).
-func idleAfterOf(job *Job) (d time.Duration) {
-	if IdleAfter == nil {
+func (o *Options) idleAfterOf(job *Job) (d time.Duration) {
+	if o.IdleAfter == nil {
 		return 0
 	}
 	defer func() {
@@ -217,7 +203,7 @@ func idleAfterOf(job *Job) (d time.Duration) {
 			d = 0
 		}
 	}()
-	return IdleAfter(job)
+	return o.IdleAfter(job)
 }
 
 // fileSize returns the size of path, or -1 when it cannot be read.

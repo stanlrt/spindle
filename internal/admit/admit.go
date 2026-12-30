@@ -21,7 +21,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/flock"
 	"github.com/stanlrt/spindle/internal/gitx"
 	"github.com/stanlrt/spindle/internal/jobs"
@@ -89,6 +88,21 @@ type Running struct {
 	CoresNeeded float64   `json:"cores_needed"`
 	Unknown     bool      `json:"unknown"`
 	Admitted    time.Time `json:"admitted"`
+}
+
+// Machine holds the configured limits of the host. A nil or empty field means
+// that no config sets it.
+type Machine struct {
+	MinFreeMB      *int     // memory that must stay free, in MB
+	MaxCPUPressure *float64 // CPU pressure at or above which nothing starts, in percent
+	Contain        string   // jobs scope mode: auto, on or off
+}
+
+// Options is what admission needs from its caller.
+type Options struct {
+	// Machine returns the limits configured for the repository at root. On an
+	// error, or when it is nil, the defaults apply.
+	Machine func(root string) (Machine, error)
 }
 
 // Limits are the thresholds Decide applies.
@@ -216,7 +230,7 @@ func leadingNumber(s string) (float64, bool) {
 
 // LimitsFor builds the admission Limits for a host sample from the [machine]
 // overrides in m. Task 14 uses it so the printed workers match admission.
-func LimitsFor(s Sample, m config.Machine) Limits {
+func LimitsFor(s Sample, m Machine) Limits {
 	return limitsFrom(s, m.MinFreeMB, m.MaxCPUPressure, "/")
 }
 
@@ -582,15 +596,15 @@ func memoryCapKB(s Sample, c *Cost, l Limits) int64 {
 // scopeMode maps [machine] contain to the jobs scope mode: "on" and "off"
 // pass through, anything else is "auto".
 func scopeMode(contain string) string {
-	if contain == config.ContainOn || contain == config.ContainOff {
+	if contain == "on" || contain == "off" {
 		return contain
 	}
-	return config.ContainAuto
+	return "auto"
 }
 
 // insideAliveJob reports whether j was started inside the process tree of an
 // alive, running spindle job of the same run (Job.Parent, "<job id>@<run
-// token>", recorded by jobs.Start for a verified ancestor only; the environment is
+// token>", recorded by jobs.Options.Start for a verified ancestor only; the environment is
 // never consulted, since it can be stale or forged).
 // Such a job runs in its parent's reservation: queueing it behind its own
 // parent would deadlock.
@@ -603,25 +617,23 @@ func insideAliveJob(j *jobs.Job) bool {
 	return err == nil && jobs.Alive(rec) && rec.PID != 0 && rec.Run == run
 }
 
-// Install sets the jobs admission and exit hooks.
-func Install() {
-	jobs.Admit = admitJob
-	jobs.OnExit = onExit
-}
-
-func admitJob(ctx context.Context, j *jobs.Job) error {
+// Admit waits until the machine has headroom for job j and sets the scope mode
+// and the memory cap of j. It is made for jobs.Options.Admit.
+func (o Options) Admit(ctx context.Context, j *jobs.Job) error {
 	histDir, err := workspace.HistoryPath(j.Dir)
 	if err != nil {
 		logLine(j, "history: %v; treating the cost as unknown", err)
 		histDir = ""
 	}
-	var machine config.Machine
+	var machine Machine
 	if repo, err := gitx.Open(j.Dir); err != nil {
 		logLine(j, "config: %v; using defaults", err)
-	} else if cfg, _, err := config.Load(repo.Root); err != nil {
-		logLine(j, "config: %v; using defaults", err)
-	} else {
-		machine = cfg.Machine
+	} else if o.Machine != nil {
+		if m, err := o.Machine(repo.Root); err != nil {
+			logLine(j, "config: %v; using defaults", err)
+		} else {
+			machine = m
+		}
 	}
 	s, _ := hostFn()
 	l := LimitsFor(s, machine)
@@ -647,7 +659,9 @@ func admitJob(ctx context.Context, j *jobs.Job) error {
 	return nil
 }
 
-func onExit(j *jobs.Job) {
+// OnExit records the cost of job j and frees its reservation. It is made for
+// jobs.Options.OnExit.
+func OnExit(j *jobs.Job) {
 	if dir, err := workspace.HistoryDir(j.Dir); err != nil {
 		logLine(j, "history: %v", err)
 	} else if err := Record(dir, j); err != nil {

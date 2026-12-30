@@ -6,7 +6,6 @@ import (
 	"io"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -125,32 +124,12 @@ func printEnded(jobs []Job, w io.Writer) int {
 	return code
 }
 
-// StepGuard checks a step id before `spindle run --step` starts a job. A
-// non-nil error refuses the job.
-type StepGuard func(ctx context.Context, root, step string) error
-
-var (
-	stepGuardMu sync.Mutex
-	stepGuard   StepGuard
-)
-
-// RegisterStepGuard stores g as the process-wide step guard, replacing any
-// earlier one. A nil g removes the check.
-func RegisterStepGuard(g StepGuard) {
-	stepGuardMu.Lock()
-	defer stepGuardMu.Unlock()
-	stepGuard = g
-}
-
-// checkStep runs the registered step guard, if any.
-func checkStep(ctx context.Context, root, step string) error {
-	stepGuardMu.Lock()
-	g := stepGuard
-	stepGuardMu.Unlock()
-	if g == nil {
+// checkStep runs the step guard, if any.
+func (o *Options) checkStep(ctx context.Context, root, step string) error {
+	if o.StepGuard == nil {
 		return nil
 	}
-	return g(ctx, root, step)
+	return o.StepGuard(ctx, root, step)
 }
 
 // liveDuplicate returns the alive job in dir with the same step, argv and

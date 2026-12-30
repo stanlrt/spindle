@@ -11,6 +11,7 @@ import (
 	"os"
 
 	"github.com/stanlrt/spindle/internal/cli"
+	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/gitx"
 	"github.com/stanlrt/spindle/internal/jobs"
 	"github.com/stanlrt/spindle/internal/state"
@@ -84,7 +85,7 @@ func Run(e Env, w io.Writer, checks ...Check) int {
 // the floor `spindle run` checks, with the floor's source. It warns below the
 // floor, on a config error and on a failed statfs.
 func diskFinding(dir string) Finding {
-	d, err := jobs.CheckDisk(dir)
+	d, err := (&jobs.Options{UserMinFreeDiskMB: config.UserMinFreeDiskMB}).CheckDisk(dir)
 	switch {
 	case errors.Is(err, jobs.ErrDiskUnsupported):
 		return Finding{Text: "disk check unsupported"}

@@ -591,7 +591,7 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 	if err != nil {
 		return err
 	}
-	liveJobs, livePIDs, err := stepLiveWork(p.store, p.root, p.rs.ID, p.cfg, stepID)
+	liveJobs, livePIDs, err := stepLiveWork(sweepOptions(p.cfg), p.store, p.root, p.rs.ID, p.cfg, stepID)
 	if err != nil {
 		return err
 	}
@@ -1169,7 +1169,7 @@ func (p *pass) finishRun(outcome string, all []jobs.Job) error {
 			p.note(j.Step, "", "stopped job %s at run end", j.ID)
 		}
 	}
-	_, err := jobs.SweepTagged(p.store.JobsDir(), jobs.RunToken(p.root, p.rs.ID), nil, true, nil)
+	_, err := sweepOptions(p.cfg).SweepTagged(p.store.JobsDir(), jobs.RunToken(p.root, p.rs.ID), nil, true, nil)
 	return err
 }
 

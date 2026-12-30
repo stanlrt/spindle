@@ -48,13 +48,14 @@ func TestMain(m *testing.M) {
 		n := len(os.Args)
 		os.Unsetenv("SPINDLE_TEST_SUPERVISE")
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		var o jobs.Options
 		if os.Getenv("SPINDLE_TEST_ADMIT") == "block" {
-			jobs.Admit = func(ctx context.Context, j *jobs.Job) error {
+			o.Admit = func(ctx context.Context, j *jobs.Job) error {
 				<-ctx.Done()
 				return ctx.Err()
 			}
 		}
-		code := jobs.Supervise(ctx, os.Args[n-2], os.Args[n-1])
+		code := o.Supervise(ctx, os.Args[n-2], os.Args[n-1])
 		stop()
 		os.Exit(code)
 	}
@@ -79,7 +80,7 @@ func TestMain(m *testing.M) {
 	} {
 		os.Setenv(k, v)
 	}
-	jobs.SupervisorCommand = func(jobsDir, id string) (*exec.Cmd, error) {
+	jobOptions.SupervisorCommand = func(jobsDir, id string) (*exec.Cmd, error) {
 		cmd := exec.Command(os.Args[0], "-test.run=^$", "--", jobsDir, id)
 		cmd.Env = append(os.Environ(), "SPINDLE_TEST_SUPERVISE=1")
 		return cmd, nil
@@ -111,9 +112,12 @@ func trackProc(pid int, start, what string) {
 	tracked.procs = append(tracked.procs, [3]string{strconv.Itoa(pid), start, what})
 }
 
+// jobOptions starts the tests' jobs; TestMain sets its supervisor command.
+var jobOptions jobs.Options
+
 // startTracked starts a job and records it for the survivor check.
 func startTracked(jobsDir, run, step string, argv []string, dir, tree string, d time.Duration) (*jobs.Job, error) {
-	j, err := jobs.Start(jobsDir, run, step, argv, dir, tree, d)
+	j, err := jobOptions.Start(jobsDir, run, step, argv, dir, tree, d)
 	if err == nil {
 		tracked.Lock()
 		tracked.jobs = append(tracked.jobs, [2]string{jobsDir, j.ID})
@@ -1668,7 +1672,7 @@ func (e *env) leaky(step string, alive bool) jobs.Job {
 	if !alive {
 		waitFor(e.t, "job end", func() bool {
 			got, err := jobs.Get(st.JobsDir(), j.ID)
-			return err == nil && got.Ended != nil
+			return err == nil && got.Ended != nil && !jobs.PIDAlive(got.SupervisorPID, got.SupervisorStart)
 		})
 	}
 	got, _ := jobs.Get(st.JobsDir(), j.ID)
@@ -1901,6 +1905,71 @@ func TestSpareLeftoverDoesNotBlockDoneAndFinishKillsIt(t *testing.T) {
 	e.finishState()
 	e.mustDone("finish", model.StatusMerged, DoneOpts{})
 	waitFor(t, "sleeper killed", func() bool { return !e.sleeperAlive("task-1/implement") })
+}
+
+func userShared(t *testing.T, helper string, users ...string) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	if err := os.MkdirAll(filepath.Join(dir, "spindle"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	quoted := make([]string, len(users))
+	for i, u := range users {
+		quoted[i] = strconv.Quote(u)
+	}
+	cfg := fmt.Sprintf("[[processes.shared]]\nhelper = %q\nusers = [%s]\n", helper, strings.Join(quoted, ", "))
+	if err := os.WriteFile(filepath.Join(dir, "spindle", "config.toml"), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSharedHelperSparedByDoneAndSweep(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("process tags need /proc")
+	}
+	sleepBin, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip(err)
+	}
+	real, err := filepath.EvalSymlinks(sleepBin)
+	if err != nil {
+		real = sleepBin
+	}
+	base := filepath.Base(real)
+	userShared(t, base, base)
+
+	e := newEnv(t)
+	e.realClock(time.Hour)
+	e.startPlan(three("")...)
+	d := e.next()
+	s1 := e.step(d, "task-1/implement")
+	s2 := e.step(d, "task-2/implement")
+	e.leaky("task-1/implement", false)
+	e.leaky("task-2/implement", false)
+
+	// done spares the configured shared helper under task-1/implement.
+	e.reportFor(s1, writerDone)
+	e.mustDone("task-1/implement", "", DoneOpts{})
+	if !e.sleeperAlive("task-1/implement") {
+		t.Fatal("shared helper died during done")
+	}
+
+	// pass.sweep spares task-1/implement's helper while unfinished
+	// task-2/implement still runs a user process.
+	e.next()
+	if !e.sleeperAlive("task-1/implement") {
+		t.Fatal("sweep killed shared helper while another unfinished step still used it")
+	}
+
+	// Once task-2/implement also finishes, no unfinished step uses the
+	// helper and the next sweep kills both leftovers.
+	e.reportFor(s2, writerDone)
+	e.mustDone("task-2/implement", "", DoneOpts{})
+	e.next()
+	waitFor(t, "shared helpers killed", func() bool {
+		return !e.sleeperAlive("task-1/implement") && !e.sleeperAlive("task-2/implement")
+	})
 }
 
 // ---- scheduling, drift and the commands ----

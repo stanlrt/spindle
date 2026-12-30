@@ -16,6 +16,7 @@ import (
 	"github.com/stanlrt/spindle/internal/flock"
 	"github.com/stanlrt/spindle/internal/graph"
 	"github.com/stanlrt/spindle/internal/jobs"
+	"github.com/stanlrt/spindle/internal/runbind"
 	"github.com/stanlrt/spindle/internal/state"
 )
 
@@ -36,8 +37,10 @@ var wakeArmed = func() {}
 // read error.
 var wakeView = runView
 
-func init() {
-	jobs.RegisterStepGuard(stepGuard)
+// JobOptions returns what the engine gives the jobs commands: the run that
+// the working directory drives, and the step check of `spindle run --step`.
+func JobOptions() jobs.Options {
+	return jobs.Options{RunRoot: runbind.Find, StepGuard: stepGuard}
 }
 
 // WaitCommand is `spindle wait [<job>...] [--timeout <duration>]`.

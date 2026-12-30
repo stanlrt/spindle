@@ -91,16 +91,13 @@ func TestOnIdleWritesGraphReason(t *testing.T) {
 	j := jobs.Job{ID: "j1", Step: "gate/check", Dir: root,
 		Log:  filepath.Join(store.JobsDir(), "j1.log"),
 		Idle: &jobs.IdleState{Since: time.Date(2026, 12, 14, 10, 7, 0, 0, time.UTC), WaitsOn: "pid 7 (sleep) waits in hrtimer_nanosleep"}}
-	oldIdle, oldAfter := jobs.OnIdle, jobs.IdleAfter
-	t.Cleanup(func() { jobs.OnIdle, jobs.IdleAfter = oldIdle, oldAfter })
-	InstallJobAlerts()
-	jobs.OnIdle(&j)
+	OnIdle(&j)
 	s, _ := Read(root)
 	if s.Alert == nil || s.Alert.Kind != graph.AlertIdle || s.Alert.Reason != graph.IdleReason(j) || s.Alert.Step != "gate/check" {
 		t.Fatalf("alert = %+v", s.Alert)
 	}
 	j.Idle = nil
-	jobs.OnIdle(&j)
+	OnIdle(&j)
 	if s, _ = Read(root); s.Alert != nil {
 		t.Fatalf("not cleared: %+v", s.Alert)
 	}

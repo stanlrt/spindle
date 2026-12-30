@@ -28,7 +28,9 @@ import (
 var BindDir = defaultBindDir
 
 // owner names the caller's owner. Tests replace it to run without one.
-var owner = jobs.Owner
+var owner = func() (pid int, start string) {
+	return (&jobs.Options{OwnerEnv: OwnerEnv()}).Owner()
+}
 
 func defaultBindDir() (string, error) {
 	if testing.Testing() {
