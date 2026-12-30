@@ -1,0 +1,274 @@
+# Parity table: what each feature of spindle does on each tested harness.
+# The rules are in docs/spindle/2026-12-27-feat-repo-graph-dispatcher/spec.md,
+# "Parity table". internal/parity checks this file.
+#
+# A cell has a status:
+#   native   the harness does it. test names the live test that proves it on
+#            the real CLI, as "<package folder>:<TestLive function>" or
+#            "<package folder>:<TestLive function>/<subtest>". The TestLive
+#            prefix marks a test that runs the real CLI and skips visibly
+#            without live consent.
+#   spindle  spindle adds it. test as above.
+#   gap      it does not work. reason, source, version (of the harness) and
+#            checked (a date) are required.
+#   unknown  not proven, which does not mean absent. What only documentation
+#            says, or what a trial without a test showed, stays unknown. note
+#            says what is known, source where it is written (unless note states
+#            "Not looked up" or "Not tried"). Cells with a Seen note also carry
+#            version and checked.
+# Every cell may also have note, source, version and checked.
+#
+# No test of this repository runs a real harness CLI yet, so every cell is
+# unknown. Vendor documentation was read on 2026-12-27 and carries no harness
+# version (agy pages describe a later release than 1.5.31, and Copilot CLI was
+# only read about, not installed). "Documented" means a vendor document or
+# source file states it and nobody tried it. "Seen" means a manual trial
+# without an automated live test (claude -p, claude --bg, or codex exec), which
+# records its own source, version and checked date on the cell.
+
+# Features of today. Only Claude Code has an adapter: internal/harness.
+
+[[feature]]
+id = "session-start-text"
+does = "A new session gets the spindle skill and the state of the current run as context."
+claude-code = { status = "unknown", note = "Shipped as the SessionStart hook in hooks/hooks.json, without a live test.", source = "https://code.claude.com/docs/en/hooks" }
+codex = { status = "unknown", note = "No adapter. Seen: SessionStart runs and its text reaches the agent. Documented: text above about 2,500 tokens goes to a file, unless the hook raises its limit.", source = "trial, codex exec; https://learn.chatgpt.com/docs/hooks.md", version = "0.177.4", checked = 2026-12-29 }
+agy = { status = "unknown", note = "No adapter. Documented: SessionStart returns injectSteps.", source = "https://antigravity.google/docs/hooks.md" }
+copilot = { status = "unknown", note = "No adapter. Documented: sessionStart returns additionalContext.", source = "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-hooks-reference" }
+
+[[feature]]
+id = "turn-end-check"
+does = "The main agent cannot end its turn while steps are ready, or while a run idles with no wait armed."
+claude-code = { status = "unknown", note = "Shipped as the Stop hook, without a live test. Documented: the harness overrides the hook after 8 continuations in a row.", source = "https://code.claude.com/docs/en/hooks" }
+codex = { status = "unknown", note = "No adapter. Seen: Stop with decision = block continued the turn once. Documented: no continuation limit is named; the limit on continuations was not tried.", source = "trial, codex exec; https://learn.chatgpt.com/docs/hooks.md", version = "0.177.4", checked = 2026-12-29 }
+agy = { status = "unknown", note = "No adapter. Documented: Stop accepts decision = continue, at most 10 times by default.", source = "https://antigravity.google/docs/hooks.md; agy changelog, 1.5.22" }
+copilot = { status = "unknown", note = "No adapter. Documented: agentStop accepts decision = block, and is ignored after 8 in a row.", source = "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-hooks-reference" }
+
+[[feature]]
+id = "subagent-report-check"
+does = "A subagent cannot stop while its report is missing or invalid."
+claude-code = { status = "unknown", note = "Shipped as the SubagentStop hook, without a live test.", source = "https://code.claude.com/docs/en/hooks" }
+codex = { status = "unknown", note = "No adapter. Seen: SubagentStop runs; blocking with decision = block was not tried. Documented: SubagentStop accepts decision = block.", source = "trial, codex exec; https://learn.chatgpt.com/docs/hooks.md", version = "0.177.4", checked = 2026-12-29 }
+agy = { status = "unknown", note = "No adapter. No separate event for subagents. By the changelog, Stop hooks apply to them.", source = "agy changelog, 1.5.22" }
+copilot = { status = "unknown", note = "No adapter. Documented: subagentStop can block, but the built-in general-purpose agent sends no such event.", source = "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-hooks-reference" }
+
+[[feature]]
+id = "question-check"
+does = "The blocking question tool of the harness is refused while steps are ready."
+claude-code = { status = "unknown", note = "Shipped as a PreToolUse hook on AskUserQuestion, without a live test.", source = "https://code.claude.com/docs/en/hooks" }
+codex = { status = "unknown", note = "No adapter. Whether a hook sees a question tool was not looked up." }
+agy = { status = "unknown", note = "No adapter. Documented: the hooks page lists ask_question as a tool and PreToolUse can inspect and deny tool calls. Not tried.", source = "https://antigravity.google/docs/hooks.md" }
+copilot = { status = "unknown", note = "No adapter. Documented: preToolUse can match the tool name ask_user. Not tried.", source = "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-hooks-reference" }
+
+[[feature]]
+id = "shell-check"
+does = "During a run, raw flock, background commands of subagents and cut spindle output are refused."
+claude-code = { status = "unknown", note = "Shipped as a PreToolUse hook on Bash, without a live test. Documented: the payload names a subagent by agent_id.", source = "https://code.claude.com/docs/en/hooks" }
+codex = { status = "unknown", note = "No adapter. Seen: PreToolUse runs on shell calls, agent_id is present only in a subagent, and the payload carries the command text with no wait time. Documented: PreToolUse can deny a shell command; refusal was not tried.", source = "trial, codex exec; https://learn.chatgpt.com/docs/hooks.md; https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/hook_runtime.rs", version = "0.177.4", checked = 2026-12-29 }
+agy = { status = "unknown", note = "No adapter. Documented: PreToolUse can deny, and in a subagent conversationId differs from rootConversationId. A hook that crashes lets the call run.", source = "https://antigravity.google/docs/hooks.md" }
+copilot = { status = "unknown", note = "No adapter. Documented: a hook before a tool call can deny it, and agentId names a subagent. A hook that crashes denies, one that times out does not.", source = "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-hooks-reference" }
+
+[[feature]]
+id = "dispatch-record"
+does = "Spindle records when the harness starts the agent of a step."
+claude-code = { status = "unknown", note = "Shipped as a PreToolUse hook on Agent, without a live test.", source = "https://code.claude.com/docs/en/hooks" }
+codex = { status = "unknown", note = "No adapter. Seen: SubagentStart runs and spawn_agent passes the tool hooks, but the task text is not readable there.", source = "trial, codex exec; https://learn.chatgpt.com/docs/hooks.md", version = "0.177.4", checked = 2026-12-29 }
+agy = { status = "unknown", note = "No adapter. Documented: no separate SubagentStart event, but invoke_subagent is a tool with a Prompt argument and PreToolUse receives the tool arguments. Not tried.", source = "https://antigravity.google/docs/hooks.md" }
+copilot = { status = "unknown", note = "No adapter. Documented: a subagentStart event exists, but not for the built-in general-purpose agent.", source = "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-hooks-reference" }
+
+[[feature]]
+id = "agent-token-record"
+does = "Spindle records how many tokens each subagent used."
+claude-code = { status = "unknown", note = "Shipped: the SubagentStop hook sums the transcript that its payload names. No live test.", source = "https://code.claude.com/docs/en/hooks" }
+codex = { status = "unknown", note = "No adapter. Seen: turn.completed carries token usage. Documented: SubagentStop receives agent_transcript_path.", source = "trial, codex exec; https://learn.chatgpt.com/docs/hooks.md", version = "0.177.4", checked = 2026-12-29 }
+agy = { status = "unknown", note = "No adapter. Not looked up." }
+copilot = { status = "unknown", note = "No adapter. Not looked up." }
+
+[[feature]]
+id = "job-owner"
+does = "Spindle knows which harness process owns a job, so it can clean up after a session that is gone."
+claude-code = { status = "unknown", note = "Shipped: the variable CLAUDE_PID names the process. No live test.", source = "internal/harness/claudecode/owner.go" }
+codex = { status = "unknown", note = "No adapter names an owner variable. Spindle falls back to the parent of the session leader.", source = "internal/jobs/tag.go" }
+agy = { status = "unknown", note = "No adapter names an owner variable. Spindle falls back to the parent of the session leader.", source = "internal/jobs/tag.go" }
+copilot = { status = "unknown", note = "No adapter names an owner variable. Spindle falls back to the parent of the session leader.", source = "internal/jobs/tag.go" }
+
+[[feature]]
+id = "role-models"
+does = "Each role runs on the model and effort that the settings name for its tier."
+claude-code = { status = "unknown", note = "The built-in settings map all three tiers. No live test.", source = "internal/config/defaults.toml" }
+codex = { status = "unknown", note = "The built-in settings map all three tiers, not validated.", source = "internal/config/defaults.toml" }
+agy = { status = "unknown", note = "The built-in settings map two of three tiers, not validated.", source = "internal/config/defaults.toml" }
+copilot = { status = "unknown", note = "The built-in settings map no tier.", source = "internal/config/defaults.toml" }
+
+[[feature]]
+id = "nested-search"
+does = "The agent of a step may start read-only search agents of its own."
+claude-code = { status = "unknown", note = "Switched on in the built-in settings. No live test.", source = "internal/config/defaults.toml" }
+codex = { status = "unknown", note = "Not switched on in the built-in settings. Documented in the design spec: default max_depth is 1 so children cannot spawn unless raised to 2. Not tried.", source = "internal/config/defaults.toml; docs/specs/2026-12-13-spindle-design.md, section 10.2" }
+agy = { status = "unknown", note = "Switched on in the built-in settings, but there is no adapter. Documented in the design spec: agy nests subagents up to 10 levels (grant mechanism unverified). Not tried.", source = "internal/config/defaults.toml; docs/specs/2026-12-13-spindle-design.md, section 10.2" }
+copilot = { status = "unknown", note = "Not switched on in the built-in settings. Not looked up.", source = "internal/config/defaults.toml" }
+
+[[feature]]
+id = "advisor-retry"
+does = "If the settings allow it, a writer that failed is tried again on the same model with the advisor tool of the harness."
+claude-code = { status = "unknown", note = "Off in the built-in settings. No live test.", source = "internal/config/defaults.toml" }
+codex = { status = "unknown", note = "Off in the built-in settings. Whether such a tool exists was not looked up.", source = "internal/config/defaults.toml" }
+agy = { status = "unknown", note = "Off in the built-in settings. Whether such a tool exists was not looked up.", source = "internal/config/defaults.toml" }
+copilot = { status = "unknown", note = "Off in the built-in settings. Whether such a tool exists was not looked up.", source = "internal/config/defaults.toml" }
+
+[[feature]]
+id = "resume-writer"
+does = "If the settings allow it, the first two fix rounds go on in the session of the agent that wrote the code."
+claude-code = { status = "unknown", note = "Off in the built-in settings. No live test.", source = "internal/config/defaults.toml" }
+codex = { status = "unknown", note = "Off in the built-in settings. Documented in the design spec: Codex resumes a subagent with followup_task. Not tried.", source = "internal/config/defaults.toml; docs/specs/2026-12-13-spindle-design.md, section 10.2" }
+agy = { status = "unknown", note = "Off in the built-in settings. Resuming a subagent was not looked up.", source = "internal/config/defaults.toml" }
+copilot = { status = "unknown", note = "Off in the built-in settings. Resuming a subagent was not looked up.", source = "internal/config/defaults.toml" }
+
+[[feature]]
+id = "statusline"
+does = "The status line of the harness shows the current run."
+claude-code = { status = "unknown", note = "Shipped: spindle install sets the statusLine command. No live test.", source = "internal/harness/claudecode/settings.go" }
+codex = { status = "unknown", note = "No adapter. Documented in the design spec: built-in items plus status_line_provider (an MCP server tool), not a shell command.", source = "docs/specs/2026-12-13-spindle-design.md, section 10.2" }
+agy = { status = "unknown", note = "No adapter. Documented in the design spec: statusLine.command in settings receives JSON on stdin.", source = "docs/specs/2026-12-13-spindle-design.md, section 10.2" }
+copilot = { status = "unknown", note = "No adapter. Not looked up." }
+
+[[feature]]
+id = "install"
+does = "spindle install sets up hooks, skills and permission rules, and shows each change before it makes it."
+claude-code = { status = "unknown", note = "Shipped as a plugin and edits of the user settings. No live test.", source = "internal/install" }
+codex = { status = "unknown", note = "No adapter. Seen: a hook without trust is skipped silently. Documented: hooks that are not managed are skipped until the user trusts them, and again after each change.", source = "trial, codex exec; https://learn.chatgpt.com/docs/hooks.md", version = "0.177.4", checked = 2026-12-29 }
+agy = { status = "unknown", note = "No adapter. Documented: a global hooks file, for which no trust step was found. From 1.6.2 the hooks of a plugin stay off until reviewed.", source = "https://antigravity.google/docs/hooks.md; agy changelog, 1.6.2" }
+copilot = { status = "unknown", note = "No adapter. Documented: hooks come from a plugin, the user folder or the repository. Those of the repository need folder trust.", source = "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-hooks-reference" }
+
+[[feature]]
+id = "doctor"
+does = "spindle doctor names a setup in which a feature of spindle is silently off."
+claude-code = { status = "unknown", note = "Shipped for the plugin, its SubagentStop hook and the status line. PR 2 adds folder trust and the settings that switch hooks off.", source = "internal/harness/claudecode/doctor.go" }
+codex = { status = "unknown", note = "No adapter. Seen: an untrusted hook is skipped silently, so doctor needs to check hook trust. Documented: the app server can list the hooks.", source = "trial, codex exec; https://learn.chatgpt.com/docs/app-server.md", version = "0.177.4", checked = 2026-12-29 }
+agy = { status = "unknown", note = "No adapter. What agy -p does with hooks in an untrusted folder was not found in the documentation.", source = "https://antigravity.google/docs/workspace-trust.md" }
+copilot = { status = "unknown", note = "No adapter. Documented: disableAllHooks in a repository also turns off the hooks of the user and of plugins.", source = "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-hooks-reference" }
+
+# The harness interface of PR 1. PR 1 has only a fake harness, PR 2 adds the
+# adapter for Claude Code.
+
+[[feature]]
+id = "unattended-start"
+does = "spindle serve starts a session in a task's worktree without a person."
+claude-code = { status = "unknown", note = "Seen: claude --bg --name starts a session without a person.", source = "trial, claude --bg; https://code.claude.com/docs/en/agent-view", version = "2.1.358", checked = 2026-12-29 }
+codex = { status = "unknown", note = "Seen: codex exec --json starts and emits its events, though no sandboxed command ran on the trial machine, and thread.started arrives before the session can be resumed.", source = "trial, codex exec; https://learn.chatgpt.com/docs/non-interactive-mode.md", version = "0.177.4", checked = 2026-12-29 }
+agy = { status = "unknown", note = "Documented: agy -p --output-format stream-json. A call that needs approval is refused, and the run still exits with 0.", source = "https://antigravity.google/docs/cli/headless.md" }
+copilot = { status = "unknown", note = "Documented: copilot -p with --session-id.", source = "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference" }
+
+[[feature]]
+id = "session-state"
+does = "Spindle finds the sessions of a worktree, and sees whether each works, waits for a person or has ended."
+claude-code = { status = "unknown", note = "Seen: claude agents --json --all lists a --bg session with its linked worktree's path; telling working, waiting and ended apart needs status, pid and waitingFor as well as state.", source = "trial, claude --bg; https://code.claude.com/docs/en/agent-view", version = "2.1.358", checked = 2026-12-29 }
+codex = { status = "unknown", note = "Seen: the codex exec --json stream emits thread.started with the id, then turn.completed or turn.failed; thread.started arrives before the session can be resumed.", source = "trial, codex exec; https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/exec/src/exec_events.rs", version = "0.177.4", checked = 2026-12-29 }
+agy = { status = "unknown", note = "Documented: the event stream has init with conversation_id, and result with a status.", source = "https://antigravity.google/docs/cli/headless.md" }
+copilot = { status = "unknown", note = "Documented: the end of the process, and a sessionEnd hook that gives a reason.", source = "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-hooks-reference" }
+
+[[feature]]
+id = "open-session"
+does = "The user can open the session of a task with the command that status prints."
+claude-code = { status = "unknown", note = "Documented: claude attach opens a running or finished background session. Not tried.", source = "https://code.claude.com/docs/en/agent-view" }
+codex = { status = "unknown", note = "By its help text, codex resume <id> opens a session after the run. Opening a running one was not tried.", source = "codex resume --help, 0.177.4" }
+agy = { status = "unknown", note = "By its help text, agy --conversation <id> opens a session after the run. Opening a running one was not tried.", source = "agy --help, 1.5.31" }
+copilot = { status = "unknown", note = "Documented: copilot --resume=<id> opens a session after the run. Opening a running one was not tried.", source = "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference" }
+
+[[feature]]
+id = "session-send"
+does = "Spindle resumes a session that has ended, with a message."
+claude-code = { status = "unknown", note = "Seen: claude --resume <id> --bg keeps the same id only if the process has ended and no extra flags are given, otherwise it starts a copy under a new id (which drops hooks from --settings).", source = "trial, claude --bg; https://code.claude.com/docs/en/agent-view", version = "2.1.358", checked = 2026-12-29 }
+codex = { status = "unknown", note = "Seen: codex exec resume <id> resumes the session and keeps the same id.", source = "trial, codex exec; codex exec resume --help, 0.177.4", version = "0.177.4", checked = 2026-12-29 }
+agy = { status = "unknown", note = "Documented: --conversation <id> resumes a session.", source = "https://antigravity.google/docs/cli/headless.md" }
+copilot = { status = "unknown", note = "Documented: --session-id also resumes the session with that id.", source = "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference" }
+
+[[feature]]
+id = "session-stop"
+does = "Spindle ends a session and knows when it has ended."
+claude-code = { status = "unknown", note = "Seen: claude stop <id> ends the process (pid is gone after about 0.3 s); state stays done if already done, or becomes stopped from working or blocked, so a row without pid is the sign it ended. A background command survives the stop.", source = "trial, claude --bg; https://code.claude.com/docs/en/agent-view", version = "2.1.358", checked = 2026-12-29 }
+codex = { status = "unknown", note = "Seen: SIGTERM and SIGINT give exit code 1 without a final turn event; SessionEnd runs after both, but not after SIGKILL. PR 3 runs it under spindle's job supervisor.", source = "trial, codex exec", version = "0.177.4", checked = 2026-12-29 }
+agy = { status = "unknown", note = "Not looked up." }
+copilot = { status = "unknown", note = "Not looked up." }
+
+[[feature]]
+id = "session-id-in-commands"
+does = "A spindle command knows the session that runs it, so an old session cannot finish a task."
+claude-code = { status = "unknown", note = "Seen: in --bg, CLAUDE_CODE_SESSION_ID equals the id in the session list and in the hook payload.", source = "trial, claude --bg; https://code.claude.com/docs/en/env-vars", version = "2.1.358", checked = 2026-12-29 }
+codex = { status = "unknown", note = "By the source of 0.177.4, CODEX_THREAD_ID and CODEX_SESSION_ID are set for commands; not tried in a live command because no sandboxed command ran.", source = "https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/exec_env.rs" }
+agy = { status = "unknown", note = "Not looked up." }
+copilot = { status = "unknown", note = "Not looked up." }
+
+[[feature]]
+id = "hook-proof"
+does = "A session proves at its start that the hooks of spindle run, or its task does not leave the state starting."
+claude-code = { status = "unknown", note = "Seen: SessionStart runs in --bg and carries the session id; the launch environment is not a reliable way to pass a nonce, a file in the worktree is.", source = "trial, claude --bg; https://code.claude.com/docs/en/hooks", version = "2.1.358", checked = 2026-12-29 }
+codex = { status = "unknown", note = "Seen: codex exec skips an untrusted hook silently. With the bypass flag, SessionStart runs after thread.started and carries the session id.", source = "trial, codex exec; https://learn.chatgpt.com/docs/hooks.md", version = "0.177.4", checked = 2026-12-29 }
+agy = { status = "unknown", note = "Documented: SessionStart exists. What agy -p does in an untrusted folder was not found.", source = "https://antigravity.google/docs/hooks.md" }
+copilot = { status = "unknown", note = "Documented: with -p, the hooks of a repository load only if the folder is trusted or a setting allows them.", source = "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference" }
+
+[[feature]]
+id = "claim-check"
+does = "A builder cannot end its turn without a claim, except while its background work runs."
+claude-code = { status = "unknown", note = "Seen: in --bg, the Stop payload lists running commands and subagents under background_tasks, and after a refused stop the state stays working.", source = "trial, claude --bg; https://code.claude.com/docs/en/hooks", version = "2.1.358", checked = 2026-12-29 }
+codex = { status = "unknown", note = "Seen: Stop can block, and its payload has no field for running work (tried only without running background commands).", source = "trial, codex exec; https://learn.chatgpt.com/docs/hooks.md", version = "0.177.4", checked = 2026-12-29 }
+agy = { status = "unknown", note = "Documented: Stop can continue the turn, and fullyIdle is false while background tasks run.", source = "https://antigravity.google/docs/hooks.md" }
+copilot = { status = "unknown", note = "Documented: agentStop can block. Whether its payload lists running commands was not looked up.", source = "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-hooks-reference" }
+
+[[feature]]
+id = "commit-in-worktree"
+does = "An unattended agent can commit its changes in a linked git worktree."
+claude-code = { status = "unknown", note = "Not tried." }
+codex = { status = "unknown", note = "Documented in the source and spec: the sandbox makes the git directory read-only; not tried because the sandbox did not start on the trial machine.", source = "https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/protocol/src/protocol.rs; docs/spindle/2026-12-27-feat-repo-graph-dispatcher/spec.md" }
+agy = { status = "unknown", note = "Not looked up." }
+copilot = { status = "unknown", note = "Not looked up." }
+
+# Added by PR 2.
+
+[[feature]]
+id = "start-preflight"
+does = "Spindle refuses to start a session in a setup that cannot work, such as a folder without trust, and prints the fix."
+claude-code = { status = "unknown", note = "Seen: claude --bg in an untrusted folder exits with 1 and says Workspace not trusted, and trusting the main checkout covers a linked worktree.", source = "trial, claude --bg; https://code.claude.com/docs/en/errors", version = "2.1.358", checked = 2026-12-29 }
+codex = { status = "unknown", note = "Seen: codex exec starts in an untrusted project without an error (and a session whose sandbox does not start still ends with turn.completed and exit code 0); codex sandbox -- true with the launch settings detects a broken sandbox.", source = "trial, codex exec; codex exec --help, 0.177.4", version = "0.177.4", checked = 2026-12-29 }
+agy = { status = "unknown", note = "Documented: folders have a trust setting. What agy -p does without it was not found.", source = "https://antigravity.google/docs/workspace-trust.md" }
+copilot = { status = "unknown", note = "Documented: --trust-folder exists, but not together with --session-id or --resume.", source = "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference" }
+
+[[feature]]
+id = "claim-without-question"
+does = "An unattended agent runs task finish and task block without a permission question."
+claude-code = { status = "unknown", note = "Not tried in permission mode auto without an allow rule (the trial command had an allow rule); a trial of PR 2." }
+codex = { status = "unknown", note = "Not tried." }
+agy = { status = "unknown", note = "Not tried. Documented: with -p, a call that needs approval is refused.", source = "https://antigravity.google/docs/cli/headless.md" }
+copilot = { status = "unknown", note = "Not tried. Documented: --allow-all and --no-ask-user.", source = "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference" }
+
+[[feature]]
+id = "five-seconds-main"
+does = "A shell command of the main agent goes on in the background after 5 seconds."
+claude-code = { status = "unknown", note = "Seen: in --bg, a command moves to the background after 5 seconds with CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS=5000. The variable does nothing in a subagent, which is the subject of PR 10.", source = "trial, claude --bg; https://code.claude.com/docs/en/env-vars", version = "2.1.358", checked = 2026-12-29 }
+codex = { status = "unknown", note = "Not applied, because the end of a command does not wake the agent. By the source of 0.177.4, a call returns after 10 seconds by default, and the model can choose up to 30.", source = "https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/tools/handlers/unified_exec.rs; https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/unified_exec/mod.rs" }
+agy = { status = "unknown", note = "Documented: a hook can overwrite arguments of a call, and the shell tool takes WaitMsBeforeAsync. That the tool then obeys was not tried.", source = "https://antigravity.google/docs/hooks.md" }
+copilot = { status = "unknown", note = "The command reference names no such argument. A sample of the vendor has initial_wait.", source = "https://github.com/github/copilot-sdk-server-sample" }
+
+[[feature]]
+id = "command-end-wakes-agent"
+does = "The end of a background command, such as spindle wait, starts a new turn of an agent that has ended its turn."
+claude-code = { status = "unknown", note = "Seen: in --bg, the end of a background command wakes an idle session within 0.1 seconds; it does not wake a stopped session.", source = "trial, claude --bg; https://code.claude.com/docs/en/tools-reference", version = "2.1.358", checked = 2026-12-29 }
+codex = { status = "unknown", note = "By the source of 0.177.4, the agent learns of the end only at its next model request. Nothing was found that starts a turn.", source = "https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/context/world_state/command_sessions.rs" }
+agy = { status = "unknown", note = "By the changelog, a finished background task notifies and wakes the agent.", source = "agy changelog, 1.2.16, 1.5.17 and 1.5.27" }
+copilot = { status = "unknown", note = "Documented: the agent is notified, and a notification hook can wake an idle session.", source = "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-hooks-reference" }
+
+[[feature]]
+id = "long-background-command"
+does = "A background command of an unattended session runs until it ends by itself."
+claude-code = { status = "unknown", note = "Seen: in --bg the 30-minute limit appears as a field (no kill was waited out), and under claude -p the result names a 10-minute limit. Documented: the harness stops a moved command after 30 minutes, or 10 with claude -p. Until PR 4, longer work has no safe place.", source = "trial, claude --bg and claude -p; https://code.claude.com/docs/en/tools-reference", version = "2.1.358", checked = 2026-12-29 }
+codex = { status = "unknown", note = "By the source of 0.177.4, one later wait lasts at most 300 seconds by default (DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS). Not tried past 30 seconds.", source = "https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/unified_exec/mod.rs" }
+agy = { status = "unknown", note = "Documented: -p without --print-timeout waits for background tasks to finish. No hard limit was looked up.", source = "agy changelog, 1.5.0" }
+copilot = { status = "unknown", note = "Documented: -p waits at most 600 seconds for background work. COPILOT_TASK_WAIT_TIMEOUT_SECONDS changes that.", source = "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference" }
+
+[[feature]]
+id = "outage-recovery"
+does = "After a usage limit, an expired login or an outage, blocked tasks go on without a reply."
+claude-code = { status = "unknown", note = "Not tried; no verified signal yet. A trial of PR 2, which then designs the feature." }
+codex = { status = "unknown", note = "Not tried; no verified signal." }
+agy = { status = "unknown", note = "Not tried; no verified signal." }
+copilot = { status = "unknown", note = "Not tried; no verified signal." }

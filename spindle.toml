@@ -1,0 +1,12 @@
+# Spindle settings of this repository: its gates. Personal choices and machine
+# paths belong in .spindle/spindle.toml, which git ignores and which overrides
+# this file.
+#
+# The gates need Go, bash and flock on PATH.
+
+[[gates.always]]
+name = "check"
+# The whole repository. The script takes the lock for heavy Go commands itself.
+cmd = "bash scripts/check.sh"
+# The directories that a task changed.
+scoped = "bash scripts/scoped-check.sh {dirs}"

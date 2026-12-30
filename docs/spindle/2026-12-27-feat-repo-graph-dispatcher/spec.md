@@ -910,6 +910,7 @@ Scope: the reviewer role; questions; `reviewing` and `merging`; types of change;
 7. A payment change outside the declared paths waits when the reviewer names the type. So does one in a type without paths, or that the reviewer is unsure about; an unrelated change merges, and `status` warns. A type added after the review makes the change wait. With `merge = "auto"` on the first day, all of them land by themselves.
 8. A branch that opens its own type in `control.toml` still waits. So does a loosened gate.
 9. A planted task whose tests pass but whose new part is never reached is stopped by its `deliverable` entry.
+10. A review of an earlier state is no proof, unlike in the old engine, where an accepted failed review also covered later repairs ("final review not current"). A review ends with findings. The next session commits a file that no finding names, and blocks. The user replies, and the task is finished. It does not land until a review has passed for a key with that file. A `reply` to a task that was blocked after failed reviews is not a pass.
 
 ### PR 6: comparison
 

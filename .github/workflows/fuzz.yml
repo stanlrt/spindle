@@ -104,12 +104,45 @@ jobs:
       failing: ${{ steps.failing.outputs.list }}
       known: ${{ steps.known.outputs.list }}
 
-  # One open issue shows that the nightly run is red: the first red night opens
-  # it, each later one adds a comment, and a green night closes it. Each text
-  # says what the known-failing list excused. This job runs no repository code,
-  # and only it may write issues.
+  # A gap in docs/spindle/parity.toml counts for a limited time and must then be
+  # checked again. A job of its own with its own issue title, so that an old gap
+  # neither turns the fuzz issue red nor hides a fuzz failure, and is still
+  # visible without opening the nightly run.
+  parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Age of the gaps in the parity table
+        run: |
+          set -euo pipefail
+          SPINDLE_PARITY_AGE=1 go test ./internal/parity/ -run '^TestTableAge$' -count=1 -v 2>&1 | tee parity-age.log
+          grep -q '^--- PASS: TestTableAge ' parity-age.log
+      - name: Summarize parity age output
+        id: summary
+        if: ${{ always() }}
+        run: |
+          {
+            echo 'text<<END_OF_PARITY'
+            if [ -f parity-age.log ]; then
+              head -n 40 parity-age.log
+            else
+              echo 'parity age test did not produce output'
+            fi
+            echo 'END_OF_PARITY'
+          } >> "$GITHUB_OUTPUT"
+    outputs:
+      summary: ${{ steps.summary.outputs.text }}
+
+  # One open issue per check shows that the nightly run is red: the first red
+  # night opens it, each later one adds a comment, and a green night closes it.
+  # Fuzz and parity each have their own issue title. This job runs no repository
+  # code, and only it may write issues.
   report:
-    needs: fuzz
+    needs: [fuzz, parity]
     # A scheduled run is always on the default branch.
     if: ${{ always() && (github.event_name == 'schedule' || github.ref_name == github.event.repository.default_branch) }}
     runs-on: ubuntu-latest
@@ -119,37 +152,63 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      TITLE: Nightly fuzz is red
-      RESULT: ${{ needs.fuzz.result }}
+      FUZZ_TITLE: Nightly fuzz is red
+      FUZZ_RESULT: ${{ needs.fuzz.result }}
       FAILING: ${{ needs.fuzz.outputs.failing }}
       KNOWN: ${{ needs.fuzz.outputs.known }}
+      PARITY_TITLE: Nightly parity check is red
+      PARITY_RESULT: ${{ needs.parity.result }}
+      PARITY_SUMMARY: ${{ needs.parity.outputs.summary }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
-      - name: Open, update or close the issue
+      - name: Open, update or close the issues
         run: |
           set -euo pipefail
-          issue=$(gh api --paginate "repos/$GH_REPO/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
-            --jq '.[] | select(.pull_request == null and .title == env.TITLE) | .number' | sort -n | head -n 1)
-          if [ "$RESULT" = success ]; then
-            if [ -n "$issue" ]; then
-              printf 'Green again: %s\n\nWhat the known-failing list excused:\n\n%s\n' "$RUN_URL" "$KNOWN" > body.md
-              gh api "repos/$GH_REPO/issues/$issue/comments" -F body=@body.md --silent
-              gh api -X PATCH "repos/$GH_REPO/issues/$issue" -f state=closed --silent
+          find_issue() {
+            TITLE="$1" gh api --paginate "repos/$GH_REPO/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
+              --jq '.[] | select(.pull_request == null and .title == env.TITLE) | .number' | sort -n | head -n 1
+          }
+          sync_issue() {
+            local title="$1" result="$2" green_body="$3" red_body="$4"
+            local issue
+            issue=$(find_issue "$title")
+            if [ "$result" = success ]; then
+              if [ -n "$issue" ]; then
+                printf '%s\n' "$green_body" > body.md
+                gh api "repos/$GH_REPO/issues/$issue/comments" -F body=@body.md --silent
+                gh api -X PATCH "repos/$GH_REPO/issues/$issue" -f state=closed --silent
+              fi
+              return 0
             fi
-            exit 0
-          fi
-          {
-            echo "The nightly fuzz ended with: $RESULT"
+            printf '%s\n' "$red_body" > body.md
+            if [ -n "$issue" ]; then
+              gh api "repos/$GH_REPO/issues/$issue/comments" -F body=@body.md --silent
+            else
+              gh api "repos/$GH_REPO/issues" -f title="$title" -F body=@body.md --silent
+            fi
+          }
+
+          fuzz_green=$(printf 'Green again: %s\n\nWhat the known-failing list excused:\n\n%s' "$RUN_URL" "$KNOWN")
+          fuzz_red=$(
+            echo "The nightly fuzz ended with: $FUZZ_RESULT"
             echo
             echo "Run: $RUN_URL"
             if [ -n "$FAILING" ]; then
               printf '\nFailing seeds (at most 40):\n\n```\n%s\n```\n' "$FAILING"
             fi
             printf '\nWhat the known-failing list excused:\n\n%s\n' "$KNOWN"
-            printf '\nThe artifact of the run holds the scripts and the logs. Fix the cause and add each seed to a regression list (internal/engine/testdata, internal/fuzz/testdata).\n'
-          } > body.md
-          if [ -n "$issue" ]; then
-            gh api "repos/$GH_REPO/issues/$issue/comments" -F body=@body.md --silent
-          else
-            gh api "repos/$GH_REPO/issues" -f title="$TITLE" -F body=@body.md --silent
-          fi
+            printf '\nThe artifact of the run holds the scripts and the logs. Fix the cause and add each seed to a regression list (internal/engine/testdata, internal/fuzz/testdata).'
+          )
+          sync_issue "$FUZZ_TITLE" "$FUZZ_RESULT" "$fuzz_green" "$fuzz_red"
+
+          parity_green=$(printf 'Green again: %s' "$RUN_URL")
+          parity_red=$(
+            echo "The nightly parity age check ended with: $PARITY_RESULT"
+            echo
+            echo "Run: $RUN_URL"
+            if [ -n "$PARITY_SUMMARY" ]; then
+              printf '\nOutput:\n\n```\n%s\n```\n' "$PARITY_SUMMARY"
+            fi
+            printf '\nRe-check each outdated gap in docs/spindle/parity.toml and update its version and date or its status.'
+          )
+          sync_issue "$PARITY_TITLE" "$PARITY_RESULT" "$parity_green" "$parity_red"
