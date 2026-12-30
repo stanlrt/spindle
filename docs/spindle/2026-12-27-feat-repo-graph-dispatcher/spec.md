@@ -1,12 +1,13 @@
 # Repo graph and dispatcher
 
-Status: proposed. PR 1 can be built from this text, and PR 2 after its trials. Later PRs fix only their interfaces, scope and tests.
+Status: proposed. PR 1 can be built from this text, and so can PR 2, except the parts that its open trials decide. Later PRs fix only their interfaces, scope and tests.
 
 Evidence marks:
 
 - **[T]** tested in a scratch repository with git 2.43.
 - **[D]** stated in the vendor's documentation or source, not tried.
 - **[P]** seen once with `claude -p` 2.1.358, which proves nothing about `claude --bg`.
+- **[O]** observed in trials with real `claude --bg` sessions of version 2.1.358.
 - **[?]** unverified. It needs a trial before code relies on it.
 
 Limits and timeouts are starting values, not measurements. Most studies named here are correlations or single accounts, and few cover small models.
@@ -112,7 +113,7 @@ In one study (FeatureArc, ten agents pooled, Opus 5.5 among them), agents missed
 - `task add` runs each check on a clean checkout of trunk. A check that already passes is refused, because it proves nothing about the new work.
 - A check uses the interface that the spec fixes: a command, a file, a page. The entries stand in milestone order.
 - After a new commit on a builder's branch, `serve` runs trunk's version of the checks on it, in a clean worktree.
-- The builder gets the list of milestones that hold, still fail, or held before and broke, unasked, through a hook after its next tool call **[?]**, or else from the Stop hook and `gate run`.
+- The builder gets the list of milestones that hold, still fail, or held before and broke, unasked, through a hook after its next tool call, which works in Claude Code **[O]** and is open elsewhere **[?]**, or else from the Stop hook and `gate run`.
 - Only on the candidate must all checks pass.
 - A builder that thinks a check is wrong uses `task block`. Only `task add`, from outside the worktree, can change it.
 
@@ -327,6 +328,7 @@ A correction touches no other task.
   harness.json   for each harness: the tasks blocked in a row, their reasons and tries, the time of the stop,
                  its refusal. Written before the record of the task
   records/<id>/<attempt>/   raw records, see "Reports"
+  claude/        settings files of the sessions of Claude Code, see "PR 2"
   log.jsonl      every event, guard result and effect, written before the record. If the next line of a task has
                  the same step number, or its record a lower one, the step did not happen
 ```
@@ -343,20 +345,20 @@ A launch or a resume does this in order:
 4. It writes `.spindle/attempt.json` into the worktree: task, attempt number, harness, role (`builder` or `reviewer`) and a random nonce. Every launch and every resume gets new ones, which voids a claim without a proof. The session id is empty. The attempt now counts as launched.
 5. It starts the session, and adds the session id that the harness reports.
 
-The session-start hook appends its session id and the nonce to `.spindle/seen.jsonl`. A task leaves `starting` only when the proof has the nonce and the id of the session that `serve` started, which reveals hooks that are silently off. If no run can report that id any more, the nonce is enough, and `serve` writes the id into `attempt.json` before it accepts the proof. `attempt.json` is also the role marker, because environment variables may not reach a session that a supervisor hosts **[?]**.
+The session-start hook appends its session id and the nonce to `.spindle/seen.jsonl`. A task leaves `starting` only when the proof has the nonce and the id of the session that `serve` started, which reveals hooks that are silently off. If no run can report that id any more, the nonce is enough, and `serve` writes the id into `attempt.json` before it accepts the proof. `attempt.json` is also the role marker, because the environment of a launch or resume does not reach the session reliably: Claude Code gives a session the environment of the command that started its background service, which may have been another launch **[O]**. The adapter therefore puts `Launch.Env` into the settings of the session, which every resume keeps **[O]**, and nothing that changes from launch to launch goes there.
 
-`task finish` and `task block` refuse a session whose id is not in `attempt.json`, and everyone while that field is empty. The adapter knows where a harness gives commands the id. For Claude Code it is `CLAUDE_CODE_SESSION_ID` **[D] [P]**.
+`task finish` and `task block` refuse a session whose id is not in `attempt.json`, and everyone while that field is empty. The adapter knows where a harness gives commands the id. For Claude Code it is `CLAUDE_CODE_SESSION_ID` **[O]**.
 
 **Lease.** Each attempt has a lease that ends 60 minutes after its last renewal. The hook proof, `input_given`, a new commit and, from PR 4, a running `spindle run` job of the worktree renew it. When it is about to end, `serve` runs `git status` there, and a changed file that is newer than the last renewal renews it too. The harness's word "working" does not. A session that keeps changing files never expires; `status` shows its age. A harness has 5 minutes to report the session that it starts, and the session then 3 minutes for its hook proof. After either limit the event is `launch_failed`. A start that an end of `serve` interrupted has no limit: it is repeated and counts as no failure.
 
 **Claim number.** This is the attempt number with its nonce. A candidate carries the number of the claim it was built from. The step to `merging` compares it with the record under `state.lock`, and trunk must have no `done` line for the task.
 
-**Old sessions.** Step 2 alone prevents two writers, also when a session lives on under the same id. If an old session cannot be stopped, no successor starts, and its claim still counts. From PR 4, a hook also refuses tool calls in a task worktree from a session without a hook proof for the current nonce. What a detached child process still writes makes the worktree dirty or is in the judged diff.
+**Old sessions.** Step 2 prevents two sessions, also when a session lives on under the same id. It does not prevent two writers: an ordinary command that a Claude Code session left in the background runs on after the stop of the session, and can still write **[O]**. Its environment holds the id of the session. So step 2 must also wait for such commands or end them, before the next session starts. If an old session cannot be stopped, no successor starts, and its claim still counts. From PR 4, a hook also refuses tool calls in a task worktree from a session without a hook proof for the current nonce. What a process that escapes this still writes makes the worktree dirty or is in the judged diff.
 
 ### Sessions that stop, hang or hit a limit
 
-- **Waiting for a command.** The Stop hook receives the list of running background work **[D]**, subagents included **[P]**. If the list is not empty, the hook lets the turn end and writes `.spindle/waiting.json`, else it removes that file. While it exists, `idle_without_claim` does not fire, but the lease applies.
-- **Forgotten claim.** Otherwise the Stop hook refuses to end a builder's turn without a claim, and lists both commands. If the turn ends anyway, `serve` sends up to two nudges.
+- **Waiting for a command.** The Stop hook receives the list of running background work **[O]**, subagents included **[P]**. If the list is not empty, the hook lets the turn end and writes `.spindle/waiting.json`, else it removes that file. While it exists, `idle_without_claim` does not fire, but the lease applies.
+- **Forgotten claim.** Otherwise the Stop hook refuses to end a builder's turn without a claim, and lists both commands. If the turn ends anyway, `serve` sends up to two nudges. A session that waits for its next message is still live, and a resume would start a copy of it **[O]**, so a nudge stops the session first.
 - **Usage limit or outage.** No harness has a verified signal **[?]**. A **harness event** is `launch_failed`, `session_lost`, `lease_expired`, `idle_without_claim`, `reviewer_lost`, or a `needs_input` that names no prompt, as with an expired login. It counts and blocks as its row says.
 - **Stop.** When such events blocked two open tasks on one harness, with no commit and no valid claim in between from a session that started after the first block, the harness is **stopped**. `serve` starts and resumes nothing on it, while running sessions go on. `status` shows it under "waiting on you" with the reason of each of these tasks. A task that such an event blocks during the stop joins them.
 - **End.** A `reply` to one of these tasks is a try: this task may start sessions until such an event blocks it again. A commit or valid claim of a session that started after the stop ends it, and so does the closing of all these tasks. Until PR 2 nothing goes on by itself: each blocked task needs its own reply, and two bad tasks hold back the good ones.
@@ -410,14 +412,14 @@ type Harness interface {
     Find(ctx context.Context, dir string) ([]Ref, error) // every live session in dir that the harness knows
     Observe(ctx context.Context, refs []Ref) (map[Ref]Observation, error)
     Send(ctx context.Context, r Ref, text string) (Ref, error) // only for a session that has ended; may return a new id
-    Stop(ctx context.Context, r Ref) error // returns when it has ended; nil if unknown; ErrInTerminal if a person runs it in a terminal
+    Stop(ctx context.Context, r Ref) error // returns when it has ended; nil if unknown; ErrInTerminal if a terminal or a script runs it
     OpenCommand(r Ref) string // printed for the user
     SessionID(getenv func(string) string) string // of the session that runs a command
     DecodeHook(event string, payload []byte) (HookInput, error) // session id, source, folder, background work
 }
 ```
 
-`Assignment` holds the task, worktree, branch, trunk and base commit, the attempt, the inputs (interfaces and approved files of what it needs) and the messages. `Launch` holds name, folder, prompt, model, permission mode and environment. Model, permission mode and the harness's command limit are settings of the executor. The dispatcher writes the text for `Send`. `Ref` is the harness with its session id and the worktree, spelled as the caller gave it. An `Observation` is `Working`, `Idle`, `NeedsInput`, `Ended` or `Missing`, with a detail text. `cmd/spindle` registers each adapter by name, and `attempt.json` tells commands and hooks which one to ask.
+`Assignment` holds the task, worktree, branch, trunk and base commit, the attempt, the inputs (interfaces and approved files of what it needs) and the messages. `Launch` holds name, folder, prompt, model, permission mode and environment. Model, permission mode and the harness's command limit are settings of the executor. The dispatcher writes the text for `Send`. `Ref` is the harness with its session id and the worktree, spelled as the caller gave it. An `Observation` is `Working`, `Idle`, `NeedsInput`, `Ended` or `Missing`, with a detail text. `cmd/spindle` registers each adapter by name, and `attempt.json` tells commands and hooks which one to ask. The caller sets a deadline for each call.
 
 From PR 3, a harness without its own supervisor runs under spindle's job supervisor, which writes process id, session id and event stream to `.spindle/session/` in the worktree. `Find` and `Observe` read them there, also after a restart.
 
@@ -445,7 +447,7 @@ The tested harnesses are Claude Code, Codex, Antigravity CLI and Copilot CLI. Cu
 
 | Harness | Start | State | Open for the user | A finished command wakes the agent | Five-second rule |
 |---|---|---|---|---|---|
-| Claude Code | `claude --bg --name` **[D]** | `claude agents --json --all` **[D]** | `claude attach` **[D]** | yes **[D] [P]** | main agent: `CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS=5000` **[D] [P]**, set by `install` and the launcher, PR 2. Subagents: `BASH_DEFAULT_TIMEOUT_MS` and `BASH_MAX_TIMEOUT_MS`, both 5000 **[P]**, PR 10 |
+| Claude Code | `claude --bg --name` **[O]** | `claude agents --json --all` **[O]** | `claude attach` **[D]** | yes **[O]** | main agent: `CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS=5000` **[O]**, set by `install` and the launcher, PR 2. Subagents: `BASH_DEFAULT_TIMEOUT_MS` and `BASH_MAX_TIMEOUT_MS`, both 5000 **[P]**, PR 10, after a trial of all three together |
 | Codex | `codex exec --json` **[D]** | event stream | `codex resume <id>` after the run | no: only at its next model request **[D]** | not applied. The prompt asks for one long wait |
 | Antigravity | `agy -p --output-format stream-json` **[D]** | event stream | `agy --conversation <id>` after the run | yes **[D]** | a hook overwrites `WaitMsBeforeAsync` **[?]**, PR 10 |
 | Copilot CLI | `copilot -p --session-id` **[D]** | process and hooks | `copilot --resume=<id>` after the run | yes **[D]** | unknown; a candidate argument exists **[?]**, PR 10 |
@@ -454,7 +456,7 @@ The tested harnesses are Claude Code, Codex, Antigravity CLI and Copilot CLI. Cu
 
 By its documentation, Codex's sandbox makes the git directory of a linked worktree read-only. If commits fail there in a trial, `serve` commits when it accepts the claim, and milestone checks run on a snapshot of the worktree.
 
-`doctor` reports a session or harness where the rule is not in force. An unattended Claude Code session stops a command that was moved to the background after 30 minutes **[D]**, or 10 **[P]**. The parity table records that limit until PR 4, when longer work runs under `spindle run`.
+`doctor` reports a session or harness where the rule is not in force. An unattended Claude Code session stops a command that was moved to the background after 30 minutes: a `--bg` session reports this limit, but no such stop was seen **[O]**. With `claude -p` it is 10 **[P]**. The parity table records that limit until PR 4, when longer work runs under `spindle run`.
 
 **Delegation (PR 10).** The session that talks to the user is an orchestrator. A hook steers it towards subagents and never refuses a read.
 
@@ -699,7 +701,7 @@ These rules stay in force, each with a planted violation:
 
 ## PR plan
 
-The user has approved live trials on Claude Code. Those with `--bg`, which PR 2 needs, wait until the user trusts a scratch repository: run `claude` there once and accept the prompt. Consent is still **needed** for live trials of Codex (PR 3), Antigravity and Copilot CLI (PR 10), and the small model and its harness (PR 11). PR 6 runs on Claude Code only, after a cost estimate.
+The user has approved live trials on Claude Code. Those with `--bg`, which PR 2 needs, have run in a scratch repository that the user trusts. "PR 2" lists what is still open. Consent is still **needed** for live trials of Codex (PR 3), Antigravity and Copilot CLI (PR 10), and the small model and its harness (PR 11). PR 6 runs on Claude Code only, after a cost estimate.
 
 If consent for Codex is missing when PR 2 is done, PR 4 starts and PR 3 waits, its parity cells `unknown`.
 
@@ -795,28 +797,57 @@ All limits come from one settings value and one clock, so tests can shorten them
 
 ### PR 2: real Claude Code sessions
 
-**Trials.** In a `--bg` session: the reported state while a background command runs and after the turn has ended; whether the Stop hook sees that command; whether the end of the command wakes the session; whether `--settings` and `--permission-mode` hold; the session id in commands; whether the session list shows the path of a linked worktree; when a resume starts a copy; how soon a new session is listed; whether a hook after a tool call can add text for the agent (`Harness` has no event for it yet); whether a resumed session keeps its model, permission mode and environment; how to pass a prompt over 128 KiB, the limit of Linux for one argument; what spindle sees when the login has expired, the network is gone or, once it happens, a usage limit is hit (in a separate configuration, never by logging the user out). Three more decide on unattended work:
+**Trials.** Answers from `--bg` sessions of version 2.1.358, all **[O]**:
 
-- Is a new linked worktree of a trusted repository trusted? The documentation says yes **[D]**. If not, the user trusts the `worktrees` folder once, and `doctor` asks for it before the first task.
-- Does the session id survive automatic compaction and `/clear`? If not, a hook proof with the current nonce whose source is `compact` or `clear` binds the new id.
-- Can the agent run `task finish` and `task block` in mode `auto` without a question? If not, the launch settings allow exactly these two and `status`.
+- A new session is listed before the start command returns, with its full id and the worktree's own path. For under a second its row has no `pid`.
+- While a command runs after the end of the turn, `status` is `busy` and `state` is `done`. The Stop hook sees the command, and its end wakes the session.
+- After a Stop hook has refused the end of a turn with exit code 2, `state` stays `working` until the next resume, also when the session is idle.
+- `--settings` and `--permission-mode` hold, also after a resume. Commands, hooks and the list show the same session id.
+- A resume goes on under the same id only if the session has ended and the command has no option. Otherwise it starts a copy, prints a note, and exits with 0. The copy of a live session has none of the settings.
+- A stop ends the process within half a second, but not a command in the background. `state` then stays `done`, or becomes `stopped`.
+- The session outlives a launcher that is killed with its process group.
+- The trust of the main checkout covers a linked worktree. The record is in `$CLAUDE_CONFIG_DIR/.claude.json` if that variable is set.
+- A hook after a tool call can add text for the agent. `Harness` has no event for it yet.
+
+Still open **[?]**:
+
+- What spindle sees when the login has expired, the network is gone or, once it happens, a usage limit is hit. This needs a separate configuration, never a logout of the user.
+- Whether the session id survives automatic compaction and `/clear`. If not, a hook proof with the current nonce whose source is `compact` or `clear` binds the new id.
+- Whether the agent can run `task finish` and `task block` in mode `auto` without a question. If not, the launch settings allow exactly these two and `status`.
+- How the settings of a launch merge with those of the user and of plugins, and how two Stop hooks act together. The trials left the user's settings out, and the adapter does not.
+- Whether a resume still finds settings that were passed inline. The program names a file in the temp folder for them. The trials passed a file of their own, and so does the adapter.
+- Whether the three variables of the five-second rule work together in a `--bg` session. The trials set the one for the main agent there, and the two for subagents only with `claude -p`. Until then the launcher sets only the first.
+- What a row says between a resume and its process, during `claude respawn`, after an update of Claude Code, and after a crash. A row without `pid` that says `working` was never seen after the first second of a launch.
+- What `claude stop` does to a session without a process.
+- When a resume prints one of these texts, which were only read in the program: `Previous session is still shutting down`, `Your message is saved and will be delivered when session ...`, `A waiting message hasn't run yet and would be lost`. A trial sends a message right after a stop, with a slow SessionEnd hook. Until then the adapter tries the first refusal again for 10 seconds, and fails on the other two.
+- How long a session is `idle` before it reads its first prompt when the user's settings, hooks and plugins are loaded. Without them it was half a second.
+- What `--bg` does with a prompt that begins with `/`, `!`, `-` or a space, or that is one word. The adapter puts a plain line in front of every prompt.
+- Whether the trust of a parent folder counts. The adapter believes the text of the program: it does, except for the home folder.
+- Whether the end of the control group in which `serve` runs, as with a systemd service, ends the background service and its sessions.
+- How to pass a prompt over 128 KiB, the limit of Linux for one argument. The adapter refuses one.
 
 **Adapter.** `session/claude` launches, observes, and decodes the hook fields that `HookInput` needs. The existing `harness/claudecode` keeps the hooks and settings of the old engine, and stays outside the core because it reaches `graph`.
 
-- Start: `claude --bg --name <name> --permission-mode <mode> --settings <json> "<prompt>"`, with the worktree as working directory. The settings JSON carries the five-second variable. If the end of a command does not wake a `--bg` session, the variable is not set there.
-- Install: `spindle install` writes the variable into the user's settings, names it in its consent line, and keeps an existing value.
-- Find: `claude agents --json --all`, filtered by the worktree's path. The entry gives the full session id **[D]**. Whether the path of a linked worktree matches is **[?]**. `name` may be missing, and so is `state` where `kind` is `interactive` **[P]**.
-- Send: only to a session that has ended, `claude --resume <id> --bg "<text>"`. The harness may start a copy under a new id and print a note **[D]**; the adapter returns the new id.
-- Preflight: minimum version, `--bg` available, folder trust. It refuses with the fixing command, for the main checkout. `Start` reports `Workspace not trusted` as a setup fault.
+- Start: `claude --bg --name <name> --model <model> --permission-mode <mode> --settings <file> "<prompt>"`, with the worktree as working directory. The file lies in `<git common dir>/spindle/claude/` and is named by its content, so every resume finds it. Its `env` carries the variable of the five-second rule for the main agent, which here overrides a value of the user, and `Launch.Env`. The start command prints the short id, and the list gives the full one. `Start` returns when the session has a process. If none appears within 30 seconds, it returns the `Ref` with an error.
+- Install: `spindle install` writes the variable of the main agent into the user's settings, names it in its consent line, and keeps an existing value.
+- Find: `claude agents --json --all`, filtered by the folder. A session is live when its row has a `pid`, or does not say that it has ended. `name` may be missing, and so are `state` and `id` where `kind` is `interactive` **[P]**. Any other gap in a row is an error of the whole list, and so is a `status` without a `pid`: Claude Code updates itself, and a renamed field must not make a live session look ended.
+- Send: only to a session that has ended, `claude --resume <id> --bg "<text>"` without any option. Only the note `woke session <short id>` is a success. After any other output, an error or the end of the context, the adapter waits up to 30 seconds for the session that comes up, a copy or the old one, stops it and fails. A copy may lack the settings, and a resumed session looks ended until it has a process.
+- Stop: `claude stop <id>`, up to three times, until the row has ended. Else it is an error. A session without a process gets 30 seconds to start first. For a row that is not `background` it returns `ErrInTerminal`.
+- Every command of claude has a minute to answer.
+- Preflight: version 2.1.358, the one of the trials, or later, a session list in the known form, and folder trust. It refuses with the fixing command, for the main checkout. `Start` reports `Workspace not trusted` as a setup fault.
 
-| Claude state | Observation | Event |
+`status` decides, not `state`. The first row that fits counts.
+
+| Row in the list | Observation | Event |
 |---|---|---|
-| `working` | Working | none; `input_given` if the task was blocked |
-| `blocked` | NeedsInput, with `waitingFor`, if present, as the detail | `needs_input` |
-| `done` for 2 minutes, no new claim, no `waiting.json` | Idle | `idle_without_claim` |
-| `failed`, `stopped` | Ended | `session_lost`, or `launch_failed` in `starting` |
-| absent in two good polls | Missing | same as Ended |
-| any other value | Working | none; status shows the unknown value |
+| no `pid`, `state` is `done`, `stopped`, `blocked` **[O]** or `failed` **[?]** | Ended | `session_lost`, or `launch_failed` in `starting` |
+| no `pid`, any other `state`. `working` is normal in the first second **[O]**; later it was not seen **[?]** | Working, with a detail that says so | none: only the limits of the launch and the lease end it |
+| `status` is `busy`, also with `state` `done` **[O]** | Working | none; `input_given` if the task was blocked |
+| `status` is `waiting`, or `state` is `blocked` **[O]** | NeedsInput. The detail is `waitingFor`: the kind of prompt, not its text. It can be missing | `needs_input` |
+| `status` is `idle`, `kind` is not `background` | Working: a terminal or `claude -p` runs it | none |
+| `status` is `idle` for 10 seconds, whatever `state` says **[O]**. A new session is idle too until it reads its prompt, so Idle can also mean that it has not begun | Idle | `idle_without_claim`, after 2 minutes without a new claim and without `waiting.json`. A shorter wait could stop a session that starts slowly |
+| absent in two good polls. Rare, because ended sessions stay listed **[O]** | Missing | same as Ended |
+| any other `status` | Working | none; `status` of spindle shows the unknown value |
 
 The reason of `launch_failed` names `spindle doctor`.
 

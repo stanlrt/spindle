@@ -81,6 +81,7 @@ var faults = []struct{ fault, mode, part, want string }{
 	{"a failed poll looks like an answer", plain, "a_call_that_is_cancelled_fails", "Find returned [] and no error"},
 	{"Stop hides that it was cancelled", plain, "a_call_that_is_cancelled_fails", "Stop returned no error"},
 	{"Send hides that it was cancelled", plain, "a_call_that_is_cancelled_fails", "Send returned no error"},
+	{"a resume that is cut off brings up a session later", plain, "a_call_that_is_cut_off_hides_no_session", "after a call that was cut off"},
 	{"DecodeHook accepts everything", plain, "hook_payloads_are_read", "and no error"},
 }
 
@@ -258,6 +259,12 @@ func (b broken) Send(ctx context.Context, r session.Ref, text string) (session.R
 	switch {
 	case b.fault == "Send starts nothing":
 		return r, nil
+	case b.fault == "a resume that is cut off brings up a session later":
+		if end, ok := ctx.Deadline(); ok && time.Until(end) < time.Second {
+			<-ctx.Done()
+			time.AfterFunc(200*time.Millisecond, func() { b.stray(r.Dir) })
+			return r, ctx.Err()
+		}
 	case b.fault == "Send drops the text":
 		text = ""
 	case b.fault == "Send takes an idle session" && b.is(ctx, r, session.Idle):

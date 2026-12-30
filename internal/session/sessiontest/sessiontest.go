@@ -44,6 +44,9 @@ type Subject struct {
 	// Question is a text that the detail holds then. Empty means that the
 	// harness does not tell the question.
 	Question string
+	// OpenName is how the open command names the session with this id. Nil
+	// means by the id itself.
+	OpenName func(id string) string
 	// OpenInTerminal opens a session in the folder as a person does in a
 	// terminal, and ends it with the test. Nil means that the harness does not
 	// know such sessions, and skips the part.
@@ -120,6 +123,7 @@ func Run(t *testing.T, subject func(*testing.T) Subject) {
 		{"a command knows its session", contract.sessionID},
 		{"a folder that is not set up is refused", contract.untrusted},
 		{"a call that is cancelled fails", contract.cancelled},
+		{"a call that is cut off hides no session", contract.cutOff},
 		{"hook payloads are read", contract.hooks},
 	} {
 		t.Run(part.name, func(t *testing.T) {
@@ -152,7 +156,11 @@ func (c contract) start() {
 	if got := c.state(r); got != session.Working {
 		c.Errorf("the session is %v, want working", got)
 	}
-	if cmd := c.Harness.OpenCommand(r); !strings.Contains(cmd, r.ID) {
+	name := r.ID
+	if c.OpenName != nil {
+		name = c.OpenName(r.ID)
+	}
+	if cmd := c.Harness.OpenCommand(r); name == "" || !strings.Contains(cmd, name) {
 		c.Errorf("the open command %q does not name the session %s", cmd, r.ID)
 	}
 }
@@ -502,6 +510,43 @@ func (c contract) cancelled() {
 	}
 	c.sweep() // Send and Start may have started a session all the same
 }
+
+// cutOff ends the context in the middle of a call. A session that has started
+// by then must be found within the delay of the harness, or never come up.
+func (c contract) cutOff() {
+	cut := func(call func(context.Context) (session.Ref, error)) (session.Ref, bool) {
+		for _, after := range []time.Duration{50 * time.Millisecond, 200 * time.Millisecond} {
+			ctx, cancel := context.WithTimeout(c.ctx, after)
+			r, err := call(ctx)
+			cancel()
+			if err == nil { // It was faster.
+				c.stopLater(r)
+				return r, true
+			}
+			c.sweep()
+			for end := time.Now().Add(lateSession); time.Now().Before(end); time.Sleep(pollEvery) {
+				if found := c.find(c.Launch.Dir); len(found) > 0 {
+					c.Fatalf("more than %v after a call that was cut off, %+v came up", c.ListDelay, found)
+				}
+			}
+		}
+		return session.Ref{}, false
+	}
+	l := c.Launch
+	l.Prompt = c.Works
+	r, ok := cut(func(ctx context.Context) (session.Ref, error) { return c.Harness.Start(ctx, l) })
+	if !ok {
+		r = c.launch(c.Works)
+		c.waitLive(r)
+	}
+	c.halt(r)
+	cut(func(ctx context.Context) (session.Ref, error) { return c.Harness.Send(ctx, r, c.Works) })
+	c.sweep()
+}
+
+// lateSession is how long the contract looks for a session that comes up after
+// the delay of the harness.
+const lateSession = 500 * time.Millisecond
 
 func (c contract) hooks() {
 	for _, event := range []string{session.HookStart, session.HookStop} {

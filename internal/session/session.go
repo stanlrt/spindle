@@ -15,11 +15,16 @@ import (
 // An error means that the answer is not known. It is never proof that a
 // session does not exist, and after an error of Start or Send a session may
 // have started.
+//
+// A call waits for the harness, so the caller sets a deadline in ctx for each
+// one. After the end of ctx a call may take a while longer, to stop a session
+// that it has brought up.
 type Harness interface {
 	// Preflight says why no session can start in dir now, or nil.
 	Preflight(ctx context.Context, dir string) error
 	// Start starts a session and returns once the harness has named it. It may
-	// take some time until Find lists the session. The error is a *SetupError
+	// take some time until Find lists the session. A Ref that comes with an
+	// error names a session that has started. The error is a *SetupError
 	// when the user must change something first; nothing has started then.
 	Start(ctx context.Context, l Launch) (Ref, error)
 	// Find lists every live session that runs in dir itself, whichever path
@@ -48,8 +53,9 @@ type Harness interface {
 	DecodeHook(event string, payload []byte) (HookInput, error)
 }
 
-// ErrInTerminal says that a person runs the session in a terminal.
-var ErrInTerminal = errors.New("a person runs this session in a terminal")
+// ErrInTerminal says that the harness does not host the session in the
+// background. A person runs it in a terminal, or a script does.
+var ErrInTerminal = errors.New("a terminal or a script runs this session, not spindle")
 
 // SetupError is a fault that only the user can remove, such as a folder that
 // the harness does not trust. It says nothing about the task.
@@ -88,7 +94,9 @@ type State int
 // The states. The zero value is none of them.
 const (
 	Working State = iota + 1
-	// Idle means that the turn has ended and the session is still open.
+	// Idle means that the turn has ended and the session is still open. A
+	// harness may show a session that starts slowly in the same way, so a
+	// caller waits before it acts on it.
 	Idle
 	// NeedsInput means that it waits for an answer of a person.
 	NeedsInput

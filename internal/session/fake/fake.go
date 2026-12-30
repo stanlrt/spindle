@@ -29,8 +29,8 @@
 //   - What is seen in an outage: Refuse, Setup, Hang, Ask with an empty text,
 //     HangForever, End and FailPolls.
 //
-// One answer is left to PR 2, which holds the trials: whether a hook after a
-// tool call can add a text for the agent. session.Harness has no such event yet.
+// One answer it does not play: a hook after a tool call can add a text for the
+// agent, at least in Claude Code. session.Harness has no such event yet.
 package fake
 
 import (
