@@ -1104,15 +1104,23 @@ harness = "fake"
 	t.Run("adding a task during a gate run does not restart gates", func(t *testing.T) {
 		t.Parallel()
 		w := newPR5World(t, "", "app.txt", "ok\n")
-		gateLog := w.t.TempDir() + "/runs.log"
+		tmp := w.t.TempDir()
+		gateLog := tmp + "/runs.log"
+		releaseFile := tmp + "/release"
+		// Ensure the gate never hangs if the test fails early.
+		t.Cleanup(func() { _ = os.WriteFile(releaseFile, []byte("go\n"), 0o644) })
+		// Pre-create releaseFile during GateProve so the trunk proof does not wait.
+		if err := os.WriteFile(releaseFile, []byte("go\n"), 0o644); err != nil {
+			t.Fatalf("write releaseFile: %v", err)
+		}
 		w.addGateOnTrunk("slow", fmt.Sprintf(`
 rule   = "app.txt must contain ok"
 source = "test"
 owner  = "team"
-cmd    = "echo run >> %s && sleep 0.3 && grep -q ok app.txt"
+cmd    = "echo run >> %s && while [ ! -f %s ]; do sleep 0.02; done && grep -q ok app.txt"
 inputs = ["app.txt"]
 blocks = "yes"
-`, gateLog), `diff --git a/app.txt b/app.txt
+`, gateLog, releaseFile), `diff --git a/app.txt b/app.txt
 --- a/app.txt
 +++ b/app.txt
 @@ -1 +1 @@
@@ -1124,6 +1132,7 @@ blocks = "yes"
 			t.Fatalf("GateProve(slow): %v", err)
 		}
 		_ = os.Remove(gateLog)
+		_ = os.Remove(releaseFile)
 
 		w.play("a", w.script([]fake.Step{fake.Commit("app.txt", "ok\nmore\n")}, w.finish("ok")))
 		w.playReviewer("a", w.reviewScript(reviewTOML("pass", "full", []string{"app.txt"}, nil, nil)))
@@ -1132,9 +1141,22 @@ blocks = "yes"
 		w.add(plan{id: "a", touches: "app.txt"})
 		w.serve()
 
-		// Wait until task a enters Checking, then add task b on trunk!
-		w.reaches("a", lifecycle.Checking)
-		w.add(plan{id: "b", touches: "b.txt"})
+		// Wait until task a is genuinely inside its slow gate run (gateLog created),
+		// then add task b on trunk with needs:["a"] so trunk moves only with task files.
+		w.until("slow gate starts for a", func() bool {
+			_, err := os.Stat(gateLog)
+			return err == nil
+		})
+		w.add(plan{id: "b", needs: []string{"a"}, touches: "b.txt"})
+		// Wait for serve to run multiple passes observing b on trunk while the slow
+		// gate is still blocked, verifying a stays in Checking without restart.
+		time.Sleep(150 * time.Millisecond)
+		if got := w.record("a").State; got != lifecycle.Checking {
+			t.Errorf("expected task a to stay in Checking while slow gate is blocked, got %s", got)
+		}
+		if err := os.WriteFile(releaseFile, []byte("go\n"), 0o644); err != nil {
+			t.Fatalf("release slow gate: %v", err)
+		}
 		w.landed("a")
 		w.landed("b")
 
