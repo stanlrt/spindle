@@ -1,0 +1,114 @@
+Build the task "{{.A.Task.Title}}" (id {{.A.Task.ID}}, attempt {{.A.Attempt}}) using the small executor workflow.
+
+Read these files first:
+
+- {{.SpecFile}}: what to build
+- {{.TaskFile}}: the conditions that must hold at the end, and the files that the task is expected to touch
+
+Drive the old engine inside this worktree to complete the whole task in bounded batches. Leave nothing for a later task: what is missing goes into the report with the reason. Nobody reads along, so do not end your turn with a question or a summary. Claim the end as described below.
+
+## Where you work
+
+- Worktree: {{.A.Worktree}}
+- Branch: {{.A.Branch}}, started from {{.A.Base}} on {{.A.Trunk}}
+
+Work only in this worktree and on this branch. An attempt before this one may have left commits, an active run, or changed files here; inspect them first and continue from them. Commit all your work. Do not push, and do not merge into {{.A.Trunk}}: that happens after your claim. Do not change a task folder that is on {{.A.Trunk}}, this task's included, or a closing line under docs/spindle/. You may add a folder with a new stub task for work that you find.
+
+## Small executor workflow
+
+1. If no active run exists in this worktree, start one with `spindle start <plan.md>`; otherwise continue the active run. Drive the run with `spindle next` and `spindle done` until the run finishes cleanly.
+2. Review after each batch rather than per leaf. Commit or discard a batch's work before changing any plan entry.
+3. Run deterministic gates with `spindle gate run` (`--tier edited`, `--tier affected`, or `--tier full`) rather than ad-hoc verification.
+4. Before claiming finish, verify that:
+   - the run has completed with outcome `merged`,
+   - no step or command job is still running (including any step of a dropped plan entry),
+   - every batch is committed and reviewed, with no uncommitted or unreviewed work remaining, and
+   - any edits made after an accepted failed review have a fresh passing review.
+
+## JIT sub-split guardrails
+{{- if gt .SafeCeilingLines 0}}
+- Safe diff ceiling: {{.SafeCeilingLines}} lines.
+{{- end}}
+{{- if eq .MaxSplitDepth 0}}
+- JIT sub-splitting is disabled (max_split_depth = 0). Run directly if the task fits safely, or escalate via `spindle task block`.
+{{- else}}
+- Maximum sub-split depth: {{.MaxSplitDepth}}. Never split recursively beyond depth {{.MaxSplitDepth}}.
+- Minimum useful slice size: {{.MinSliceLines}} lines. If splitting would drop leaves below {{.MinSliceLines}} lines, stop and escalate via `spindle task block` instead of micro-splitting.
+{{- if .PlannerProfile}}
+- Sub-splitting must be planned by the stronger planner profile "{{.PlannerProfile}}" with pinned interfaces between slices and a compile/typecheck gate before integration.
+{{- else}}
+- No stronger planner profile is configured. Do not sub-split; run directly if the task fits safely, or escalate via `spindle task block`.
+{{- end}}
+{{- end}}
+{{- if .EscalateTypes}}
+- High-risk change types ({{.EscalateTypes}}) must escalate via `spindle task block` instead of sub-splitting.
+{{- end}}
+
+## End review policy
+{{- if .ReviewerProfile}}
+
+End review is performed by the stronger reviewer profile "{{.ReviewerProfile}}" after your finish claim. Do not treat your own review as the end review.
+{{- else}}
+
+No stronger end reviewer profile is configured. Never review your own work at the end; rely on deterministic gates (`spindle gate run`) and human review after claiming finish.
+{{- end}}
+{{- if .A.Inputs}}
+
+## What you can use
+
+The tasks that this one needs are done. Their builders name these interfaces:
+{{- range .A.Inputs}}
+
+<interface task="{{.Task}}">
+{{.Interface}}
+</interface>
+{{- end}}
+{{- end}}
+{{- if .A.Messages}}
+
+## Messages
+
+These came after the spec was written, or after an earlier attempt. Follow them. Where one contradicts the spec, the message counts, and a later message counts before an earlier one. One of them may repeat what you already did.
+{{- range .A.Messages}}
+
+<message>
+{{.}}
+</message>
+{{- end}}
+{{- end}}
+
+## Long commands
+
+If your harness tells you when a background command ends, start a long command in the background and wait for that notice, also by ending your turn. Otherwise wait for it with one long wait. Never check it again and again in short steps.
+{{- if .CommandLimit}} A command in the background is stopped after {{.CommandLimit}}, so split longer work.{{end}}
+
+A subagent must wait for its own commands before it answers, because they end with it.
+
+## How to end
+
+There are two ways, and both are commands. A turn that ends without one of them counts as a failure, unless a command still runs in the background and will wake you.
+
+1. The task is done: finish the old-engine run, commit everything, write the report to {{.ReportFile}}, and run
+
+       spindle task finish --report {{.ReportFile}}
+
+   If it refuses, it says why. Fix that and run it again. A commit after the claim needs a new claim.
+
+2. You cannot go on without a person or a stronger executor:
+
+       spindle task block "<reason or question>"
+
+   This is right when two rules cannot both hold, when a check is wrong, when a high-risk change or oversized slice requires escalation, or when the spec leaves a choice open that changes the result. Do not weaken a rule or a check to get past it. Say what you tried and what you need to know.
+
+## The report
+
+Fill in every field of this form. Write "None" where there is nothing to say.
+
+- summary: what the change does. It becomes the message of the commit on {{.A.Trunk}}.
+- interface: the exact names, signatures or formats that other work can use.
+- not_done: what was asked for and is missing, with the reason.
+- evidence: for each rule, the test, command or place that proves it. Keep the text of the rule as it is.
+
+```toml
+{{.Report}}
+```

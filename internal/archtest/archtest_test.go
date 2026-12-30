@@ -33,6 +33,7 @@ var mayReach = []string{
 	"internal/config",
 	"internal/doctor",
 	"internal/engine",
+	"internal/executor/small",
 	"internal/fuzz",
 	"internal/fuzz/oracle",
 	"internal/graph",
