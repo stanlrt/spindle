@@ -337,9 +337,18 @@ var (
 // job lifecycle (A2) is its own human-reviewed PR (roadmap §6.1); the D1
 // chase rule already ignores a chase whose target is not running. The run
 // chart builder sets it on the root.
+//
+// It also archives a running question about a review whose cause is gone
+// (settledQuestion), so the human is not asked something that no longer
+// matters.
 var runActivity = runAction{Name: "control steps and question waits", Fn: func(c *runCtx) {
 	c.control()
 	c.questions()
+	for _, id := range sortedIDs(c.in.Run.Steps) {
+		if c.in.Run.Steps[id].State == state.StepRunning && c.settledQuestion(id) {
+			c.effect(RunEffect{Kind: RunEffectArchiveStep, Step: id})
+		}
+	}
 }}
 
 // mainRegion adds the main region under the run root: main (initial

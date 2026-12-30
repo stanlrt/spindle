@@ -31,6 +31,10 @@
 # drop-orphan label.
 10398
 
+# test rule: the plan that gave a file to a leaf was adopted between two passes,
+# and an edit dropped that leaf before the harness saw it own the file.
+160980
+
 # known: an edit gave a file to a leaf that had not started, and a later edit
 # took it away again. No leaf declares it any more (handed-orphan).
 100727 31129 40773
@@ -42,7 +46,10 @@
 # and the plan dropped that leaf. Seed 900159 is from a local run.
 900159
 
-# known: the replan a consultant asked for kept the plan, and was issued again.
+# engine: a write during a task review was committed, and no review had seen it.
+160328
+
+# engine: the replan a consultant asked for kept the plan, and was issued again.
 120921
 
 # engine: finish was ready while a step of a dropped task ran.

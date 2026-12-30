@@ -24,6 +24,15 @@ type Input struct {
 	Now  time.Time
 	// Stale maps a step id to true when its stamped result is stale.
 	Stale map[string]bool
+	// Unseen maps a finished task or final review to the files the next commit
+	// on it would take and that it has not seen as they are now. Such a review
+	// is in Stale too, unless its findings need a wave first (AwaitsWave).
+	Unseen map[string][]string
+	// Changed maps a finished stamped step in Stale to the files of its scope
+	// that changed since its result.
+	Changed map[string][]string
+	// WaveFiles lists the files the next final commit would take.
+	WaveFiles []string
 	// BranchClasses is pathclass.Classify of the branch diff.
 	BranchClasses map[string][]string
 	Jobs          []jobs.Job
@@ -61,6 +70,10 @@ type Action struct {
 	Scope  []string
 	// Base is the review base of a final re-review after the gates (F44).
 	Base string `json:",omitempty"`
+	// Reruns is the state.StepRecord.Reruns of a review this action starts.
+	// Changed lists the files that make it run again.
+	Reruns  int      `json:",omitempty"`
+	Changed []string `json:",omitempty"`
 }
 
 // Decision is the result of Decide. Waiting is non-empty only when Ready is

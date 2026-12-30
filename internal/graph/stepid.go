@@ -45,6 +45,8 @@ const (
 	HumanPlanReviewStep = "human/plan-review"
 	// HumanPlanErrorsStep is "human/plan-errors".
 	HumanPlanErrorsStep = "human/plan-errors"
+	// HumanFinalReviewStep is "human/review-final".
+	HumanFinalReviewStep = "human/review-final"
 )
 
 // TaskStep gives "task-<task>/<kind>".
@@ -105,7 +107,7 @@ func HumanStep(name string) string {
 }
 
 // HumanTaskStep gives "human/<kind>-<task>", for kind "consultant",
-// "context" or "parent".
+// "context", "parent" or "review".
 func HumanTaskStep(kind string, task model.TaskID) string {
 	return HumanPrefix + kind + "-" + string(task)
 }

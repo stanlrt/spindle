@@ -337,7 +337,17 @@ func (c *runCtx) nextWriterMove(id model.TaskID, t *plan.Task) writerMove {
 			}
 			return writerMove{human: hid, reason: "the plan consultant needs a human decision: " + cons.Report}
 		case cons.Status == model.StatusReplan:
-			return writerMove{replan: true}
+			// A replan that changes the plan archives the consultant's
+			// record. One that kept it answered nothing: the human decides,
+			// since the same replan would come back without end (S17.7).
+			rp := c.rec(pre + "replan")
+			if rp == nil || rp.State != state.StepDone || cons.Ended.After(rp.Ended) {
+				return writerMove{replan: true}
+			}
+			if h := c.rec(hid); h != nil && h.State == state.StepDone && !rp.Ended.After(h.Ended) {
+				return writerMove{writer: pre + "implement", inputs: nonEmpty(cons.Report, h.Report)}
+			}
+			return writerMove{human: hid, reason: "the plan consultant asked for a replan and the replan kept the plan: " + cons.Report}
 		}
 	}
 	if h := c.rec(hid); wr != nil && h != nil && h.State == state.StepDone && h.Ended.After(wr.Ended) {

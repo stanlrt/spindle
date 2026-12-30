@@ -553,12 +553,28 @@ func worldFixableCheck(id string) bool {
 
 // staleAt reports whether a path in r's scope changed between r's tree and
 // cur.
-func (w *World) staleAt(r *state.StepRecord, cur string) bool {
-	return r.Tree != "" && r.Tree != cur && len(w.diff(r.Tree, cur, r.Scope)) > 0
+func (w *World) staleAt(r *state.StepRecord, cur string) bool { return len(w.changedAt(r, cur)) > 0 }
+
+// changedAt is the engine's changedSince: the paths in r's scope that changed
+// between the tree r ran on, or the tree a stop answer accepted it at, and cur,
+// without those that are again as a review was shown them.
+func (w *World) changedAt(r *state.StepRecord, cur string) []string {
+	if t := graph.AcceptedTree(w.run, r); t != "" {
+		return w.diff(t, cur, r.Scope)
+	}
+	if r.Tree == "" || r.Tree == cur {
+		return nil
+	}
+	out := w.diff(r.Tree, cur, r.Scope)
+	if r.Shown == nil {
+		return out
+	}
+	unlike := w.diff(r.Shown.Tree, cur, nil)
+	return slices.DeleteFunc(out, func(f string) bool { return !slices.Contains(unlike, f) })
 }
 
 // stale maps each done, live, stamped record to whether a path in its scope
-// changed since its tree.
+// changed since its tree, or a review has not seen what a commit takes.
 func (w *World) stale() map[string]bool {
 	cur := w.tree()
 	out := map[string]bool{}
@@ -566,17 +582,87 @@ func (w *World) stale() map[string]bool {
 		if r.State != state.StepDone || r.Tree == "" || state.Archived(id) || !worldStampedStep(id) {
 			continue
 		}
-		out[id] = w.staleAt(r, cur)
+		out[id] = w.staleAt(r, cur) || (len(w.unseen(r, cur)) > 0 && !graph.AwaitsWave(w.run, r))
 	}
 	return out
+}
+
+// unseen is the engine's unseen rule: the files the next commit on review rv
+// takes from tree cur that rv has not seen as they are there. The World has no
+// kept files and no quick mode.
+func (w *World) unseen(rv *state.StepRecord, cur string) []string {
+	if rv.Shown == nil || rv.State != state.StepDone {
+		return nil
+	}
+	if graph.IsFinalReview(rv.ID) {
+		seen := rv.Shown.Tree
+		if t := graph.AcceptedTree(w.run, rv); t != "" {
+			seen = t
+		}
+		if takes := w.waveChanges(cur); len(takes) > 0 {
+			return w.diff(seen, cur, worldLit(takes))
+		}
+		return nil
+	}
+	t, it := w.leaf(rv.Task), w.run.Items[rv.Task]
+	passed := rv.Status == model.StatusPass || rv.Status == model.StatusPassMinor
+	if rv.ID != graph.TaskStep(rv.Task, "review") || t == nil || it == nil || it.Committed || !passed {
+		return nil
+	}
+	takes := w.taskChanges(t, it, cur)
+	out := slices.DeleteFunc(w.diff(rv.Shown.Tree, cur, worldLit(t.Files)), func(f string) bool {
+		return !slices.Contains(takes, f) && !slices.Contains(rv.Shown.Files, f)
+	})
+	for _, f := range takes {
+		if !slices.Contains(rv.Shown.Files, f) && !slices.Contains(out, f) {
+			out = append(out, f)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// taskChanges lists the files the commit of leaf t takes from tree cur.
+func (w *World) taskChanges(t *plan.Task, it *state.ItemState, cur string) []string {
+	base := it.BaseTree
+	if base == "" {
+		base = w.run.BaseCommit
+	}
+	return w.uncommitted(w.diff(base, cur, worldLit(t.Files)), cur)
+}
+
+// uncommitted drops the files that HEAD holds as tree cur does.
+func (w *World) uncommitted(files []string, cur string) []string {
+	dirty := w.diff(w.headTree(), cur, nil)
+	return slices.DeleteFunc(files, func(f string) bool { return !slices.Contains(dirty, f) })
+}
+
+// waveChanges lists the files the next final commit takes from tree cur: the
+// edits since the base tree of the first wave not committed yet.
+func (w *World) waveChanges(cur string) []string {
+	waves := graph.PendingWaves(w.run)
+	if len(waves) == 0 {
+		return nil
+	}
+	return w.uncommitted(w.diff(w.run.Steps[waves[0]].BaseTree, cur, nil), cur)
 }
 
 // facts builds the Decide input.
 func (w *World) facts() graph.Input {
 	cur := w.tree()
 	in := graph.Input{Run: w.run, Plan: w.plan, Cfg: w.cfg, Now: w.now,
-		Stale: w.stale(), JobAlive: map[string]bool{},
-		JobState: map[string]string{}, InfraExits: map[string]int{}}
+		Stale: w.stale(), Unseen: map[string][]string{}, Changed: map[string][]string{}, WaveFiles: w.waveChanges(cur),
+		JobAlive: map[string]bool{}, JobState: map[string]string{}, InfraExits: map[string]int{}}
+	for id, r := range w.run.Steps {
+		if out := w.unseen(r, cur); !state.Archived(id) && len(out) > 0 {
+			in.Unseen[id] = out
+		}
+		if _, stamped := in.Stale[id]; stamped {
+			if out := w.changedAt(r, cur); len(out) > 0 {
+				in.Changed[id] = out
+			}
+		}
+	}
 	in.BranchClasses = pathclass.Classify(w.cfg.Classes, w.diff(w.run.BaseCommit, cur, nil))
 	for _, d := range w.diff(w.headTree(), cur, nil) {
 		if !slices.Contains(w.run.StartDirty, d) {
@@ -653,19 +739,15 @@ func (w *World) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 		if t == nil || rv == nil || it == nil {
 			return false, fmt.Errorf("commit %s: missing review or item", id)
 		}
-		if len(w.diff(rv.Tree, cur, worldLit(t.Files))) > 0 {
+		if len(w.unseen(rv, cur)) > 0 {
 			rv.State = state.StepStale
 			return false, nil
 		}
-		base := it.BaseTree
-		if base == "" {
-			base = w.run.BaseCommit
-		}
-		changed := w.diff(base, rv.Tree, worldLit(t.Files))
+		changed := w.taskChanges(t, it, cur)
 		sha, done := w.commit(changed, tid)
 		if done {
 			w.commits = append(w.commits, oracle.Commit{Task: tid, SHA: sha,
-				MatchesReview: len(w.diff(rv.Tree, w.headTree(), worldLit(changed))) == 0})
+				MatchesReview: len(w.diff(rv.Shown.Tree, w.headTree(), worldLit(changed))) == 0})
 		} else if w.headTask == tid {
 			sha = w.headSHA // priorCommit
 		}
@@ -694,28 +776,16 @@ func (w *World) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 		if fix == nil {
 			return false, fmt.Errorf("commit %s: missing fix wave", id)
 		}
-		reviewTree := cur
-		var reviews []*state.StepRecord
-		for _, rid := range []string{"final/review", "final/refactor"} {
-			if r := w.run.Steps[rid]; r != nil && r.State == state.StepDone && r.Ended.After(fix.Ended) {
-				reviews = append(reviews, r)
-				reviewTree = r.Tree
+		changed := w.waveChanges(cur)
+		if len(changed) > 0 {
+			rv := w.run.Steps["final/review"]
+			if rv == nil || rv.State != state.StepDone {
+				return false, fmt.Errorf("commit %s: final/review has not reviewed %s", id, strings.Join(changed, ", "))
 			}
-		}
-		// The commit holds every wave since the last final commit, from the
-		// first pending wave's base tree.
-		base := fix.BaseTree
-		if waves := graph.PendingWaves(w.run); len(waves) > 0 {
-			if first := w.run.Steps[waves[0]]; first.BaseTree != "" {
-				base = first.BaseTree
+			if len(w.unseen(rv, cur)) > 0 {
+				rv.State = state.StepStale
+				return false, nil
 			}
-		}
-		changed := w.diff(base, reviewTree, nil)
-		if len(changed) > 0 && len(w.diff(reviewTree, cur, worldLit(changed))) > 0 {
-			for _, r := range reviews {
-				r.State = state.StepStale
-			}
-			return false, nil
 		}
 		w.commit(changed, "")
 	default:
@@ -752,7 +822,7 @@ func (w *World) markRunning(d *graph.Decision) {
 		}
 		rec := &state.StepRecord{ID: s.ID, Kind: s.Kind, Role: s.Role, Task: s.Task, State: state.StepRunning,
 			Statuses: s.Statuses, Model: s.Model, Started: w.stamp(), Deadline: s.Deadline,
-			Reason: s.Reason, BaseTree: tree, Attempt: 1, Inputs: a.Inputs, Actions: slices.Clone(s.Actions)}
+			Reason: s.Reason, BaseTree: tree, Attempt: 1, Inputs: a.Inputs, Actions: slices.Clone(s.Actions), Reruns: a.Reruns}
 		if live != nil && len(rec.Inputs) == 0 && !graph.IsFinalReview(s.ID) {
 			rec.Inputs = live.Inputs
 		}
@@ -788,7 +858,23 @@ func (w *World) markRunning(d *graph.Decision) {
 		if s.Kind == model.StepKindAgent && s.Role != model.RoleController {
 			s.Report = worldReportPath(s.ID, rec.Attempt)
 		}
+		w.show(rec, tree)
 		w.run.Steps[s.ID] = rec
+	}
+}
+
+// show records what the package of a review shows, as the engine's writeBrief.
+func (w *World) show(rec *state.StepRecord, tree string) {
+	if !slices.Contains([]model.Role{model.RoleTaskReviewer, model.RoleFinalReviewer, model.RoleRefactorReviewer}, rec.Role) {
+		return
+	}
+	rec.Shown = &state.Shown{Tree: tree}
+	if t, it := w.leaf(rec.Task), w.run.Items[rec.Task]; t != nil && it != nil {
+		base := it.BaseTree
+		if base == "" {
+			base = w.run.BaseCommit
+		}
+		rec.Shown.Files = w.diff(base, tree, worldLit(t.Files))
 	}
 }
 

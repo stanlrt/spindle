@@ -197,7 +197,8 @@ review still runs.
 Every result records the tree SHA it ran on. When the tree changes, results
 whose stamped tree differs become stale, and the engine re-schedules exactly
 the checks whose inputs changed: a UI re-check only if the fix touched UI
-paths; a review re-run only if the fix touched files it cited. The finishing
+paths; a review re-run only if the fix touched files it cited, or if the next
+commit would take work that the review has not seen (addendum S11.5). The finishing
 step requires a passing, current-SHA result for every configured gate and
 check. "Gates ran on old code" cannot happen by construction.
 

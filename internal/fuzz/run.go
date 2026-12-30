@@ -24,6 +24,10 @@ import (
 type Snapshot struct {
 	Run  *state.RunState
 	Plan *plan.Plan
+	// Adopted holds every plan version the engine has adopted, oldest first.
+	// Plan is the live file, which can hold a later edit already: a version
+	// that a step adopted between two passes shows only here.
+	Adopted []*plan.Plan
 	// EditHeld reports that Plan has an edit the engine has not adopted yet.
 	EditHeld bool
 	Cfg      *config.Config
@@ -274,6 +278,7 @@ func (e *episode) loop(maxPasses int) End {
 			e.d.NotePaths(FeatUndeclaredRefused, snap.Refused...)
 		}
 		e.noteOrphans(snap)
+		e.dropClosedQuestions(snap.Run)
 		obs := oracle.Observation{Decision: dec, Run: snap.Run, Plan: snap.Plan, Cfg: snap.Cfg, Stale: snap.Stale}
 		e.add(oracle.CheckDecision(obs)...)
 		e.add(oracle.CheckCommits(snap.Commits)...)
@@ -331,8 +336,7 @@ func (e *episode) loop(maxPasses int) End {
 // every ready step of decision last is a replan the plan consultant asked
 // for, those steps after oracle.ReplanMarker. A plan review beside them is part
 // of the same loop: each replan interrupts it, and the review resumes when the
-// plan is kept (S17.4). A known-failing entry matches only the steps listed
-// there, so no other endless loop passes as this one.
+// plan is kept (S17.4).
 func (e *episode) addTermination(why string, last graph.Decision) {
 	detail := fmt.Sprintf("%s; last trace %q", why, e.lastTrace())
 	var replans []string
@@ -414,6 +418,26 @@ func (e *episode) dispatch(dec graph.Decision, snap Snapshot) (End, bool) {
 		}
 	}
 	return "", false
+}
+
+// dropClosedQuestions takes the human steps whose record the engine archived
+// out of in-flight: it closed the question, so no answer is due.
+func (e *episode) dropClosedQuestions(run *state.RunState) {
+	if run == nil {
+		return
+	}
+	for _, s := range slices.Clone(e.d.inflight) {
+		if s.Kind != model.StepKindHuman || run.Steps[s.ID] != nil {
+			continue
+		}
+		for k := range run.Steps {
+			if state.Archived(k) && state.Unarchived(k) == s.ID {
+				e.release(s.ID)
+				delete(e.d.started, s.ID)
+				break
+			}
+		}
+	}
 }
 
 // replace puts step s in the place of the interrupted one the harness holds.
@@ -502,6 +526,9 @@ func (e *episode) noteOrphans(snap Snapshot) {
 		}
 		v, decided := e.verdicts[p]
 		if !decided {
+			if len(e.owners[p]) == 0 {
+				e.owners[p] = e.droppedOwners(p, snap)
+			}
 			v = e.judgeOrphan(p, snap)
 		}
 		v.holders = slices.DeleteFunc(slices.Clone(v.holders), func(id model.TaskID) bool {
@@ -514,21 +541,50 @@ func (e *episode) noteOrphans(snap Snapshot) {
 	}
 }
 
+// droppedOwners lists the leaves that declared path p in the last adopted plan
+// in which any leaf did, that had started and had not committed, and that the
+// plan has dropped since. No pass saw p pending with such an owner when a step
+// adopted that plan between two passes and the next pass adopted the drop.
+func (e *episode) droppedOwners(p string, snap Snapshot) []model.TaskID {
+	for _, pl := range slices.Backward(snap.Adopted) {
+		var out []model.TaskID
+		declared := false
+		for _, id := range pl.Leaves() {
+			if !slices.Contains(pl.Tasks[id].Files, p) || e.committed[id] {
+				continue
+			}
+			declared = true
+			if e.d.dispatched[id] && !slices.Contains(snap.Plan.Leaves(), id) {
+				out = append(out, id)
+			}
+		}
+		if declared {
+			return out
+		}
+	}
+	return nil
+}
+
 // owns reports that leaf id declares path p or keeps it (S11.5).
 func owns(snap Snapshot, id model.TaskID, p string) bool {
 	it := snap.Run.Items[id]
 	return slices.Contains(snap.Plan.Tasks[id].Files, p) || (it != nil && slices.Contains(it.Kept, p))
 }
 
-// noteOwned adds what each leaf declares and keeps now to what it ever owned.
+// noteOwned adds what each leaf declares and keeps now, and what the adopted
+// plans declared for it, to what it ever owned.
 func (e *episode) noteOwned(snap Snapshot) {
+	for _, pl := range append(slices.Clone(snap.Adopted), snap.Plan) {
+		for _, id := range pl.Leaves() {
+			if e.owned[id] == nil {
+				e.owned[id] = map[string]bool{}
+			}
+			for _, f := range pl.Tasks[id].Files {
+				e.owned[id][f] = true
+			}
+		}
+	}
 	for _, id := range snap.Plan.Leaves() {
-		if e.owned[id] == nil {
-			e.owned[id] = map[string]bool{}
-		}
-		for _, f := range snap.Plan.Tasks[id].Files {
-			e.owned[id][f] = true
-		}
 		if it := snap.Run.Items[id]; it != nil {
 			for _, f := range it.Kept {
 				e.owned[id][f] = true

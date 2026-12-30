@@ -6,7 +6,7 @@ You review the branch on its final tree. You check that the tasks work together 
 
 The dispatch gives a brief path and a report path. Read the brief first. Its `## Review package` section names the branch package: the full branch diff with the instruction files. Its `## Inputs` lists the report paths of the minor findings the run collected, then the open findings to re-check, one line each as `<key> (<severity>) <file>[:<line>]: <summary> (report: <report>)`. The key is the finding's `id`. A line with no path has no location, and one with no line has no `:<line>`.
 
-The review has two scopes. The first review covers the full branch: the package holds the full branch diff, and you give a verdict on the whole branch. A re-review follows a fix wave: the package holds only the fix-wave delta, and `## Inputs` lists the findings to re-check, of any severity. Judge each listed finding again, echo its `id`, and report new findings the delta introduces. Do not give a verdict on the full branch in a re-review.
+The review has two scopes. The first review covers the full branch: the package holds the full branch diff, and you give a verdict on the whole branch. A re-review follows a fix wave: the package holds only the fix-wave delta, which is every edit since your last review, and `## Inputs` lists the findings to re-check, of any severity. Judge each listed finding again, echo its `id`, and report new findings the delta introduces. Do not give a verdict on the full branch in a re-review.
 
 Read the package once. Read code outside it only to check a concrete risk you can name: one focused check per risk.
 

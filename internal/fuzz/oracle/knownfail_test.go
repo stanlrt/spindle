@@ -73,28 +73,6 @@ B | stuck | narrow | uncommitted paths | - | r
 	}
 }
 
-// A termination violation matches the consultant-replan entry only when every
-// step it lists had a consultant replan before.
-func TestMatchScopesReplanLoopToItsTask(t *testing.T) {
-	k, err := ParseKnownFailing("C | termination | consultant-replan | " + strings.TrimSpace(ReplanMarker) + " | - | r\n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f := Facts{Features: []string{"consultant-replan"}, Paths: map[string][]string{"consultant-replan": {"task-1.1/replan"}}}
-	loop := "pass cap 150 reached; last trace \"x\"; " + ReplanMarker
-	for detail, want := range map[string][]string{
-		loop + "task-1.1/replan":                             {"C"},
-		loop + "task-9.9/replan":                             nil,
-		loop + "task-1.1/replan, task-9.9/replan":            nil,
-		`pass cap 150 reached; last trace "task-9.9/replan"`: nil,
-		`pass cap 150 reached; last trace "task-1.1/replan"`: nil,
-	} {
-		if got := k.Match(Violation{Invariant: Termination, Step: RunStep, Detail: detail}, f); !slices.Equal(got, want) {
-			t.Errorf("%s: Match = %v, want %v", detail, got, want)
-		}
-	}
-}
-
 // The detail is matched against "<step>: <detail>", so it can pin the step.
 func TestMatchDetailSeesStep(t *testing.T) {
 	k, err := ParseKnownFailing("D | double-dispatch | - | plan-review: ready | - | r\n")

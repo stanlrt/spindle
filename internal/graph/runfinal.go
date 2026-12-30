@@ -26,17 +26,73 @@ const (
 
 func init() { recordFindingsHook = recordFindings }
 
+// WaveReview is the final review that sees every fix wave of a run in mode, so
+// that a wave commit rests on it: final/review, or final/refactor in quick
+// mode, which has no final/review. Outside quick mode final/refactor may stand
+// from before a wave (R11).
+func WaveReview(mode string) string {
+	if mode == "quick" {
+		return FinalRefactorStep
+	}
+	return FinalReviewStep
+}
+
 // finalReviews lists the final reviews the run needs: final/review outside
-// quick mode, final/refactor when code changed.
-func (c *runCtx) finalReviews() []string {
+// quick mode, final/refactor when code changed. A quick run that changed only
+// documents needs none for the task, but it needs one before a wave commit, and
+// after a commit that a git hook changed: nothing else would review that work.
+func (w *walker) finalReviews() []string {
 	var out []string
-	if !c.quick {
+	if !w.quick {
 		out = append(out, FinalReviewStep)
 	}
-	if pathclass.CodeChanged(c.in.BranchClasses, c.in.Cfg.DocsClasses()) {
+	if pathclass.CodeChanged(w.in.BranchClasses, w.in.Cfg.DocsClasses()) || (w.quick && w.unreviewedWork()) {
 		out = append(out, FinalRefactorStep)
 	}
 	return out
+}
+
+// unreviewedWork reports work that only a final review can still see: the
+// edits of fix waves that are not committed, or a commit that a git hook
+// changed.
+func (w *walker) unreviewedWork() bool {
+	if len(w.in.WaveFiles) > 0 {
+		return true
+	}
+	for _, r := range w.in.Run.Steps {
+		if len(r.Unreviewed) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// AcceptedTree is the tree at which the human accepted the result of final
+// review rv, with the answer stop to human/fix-waves; "" without such an answer.
+// The answer accepts the branch as it is then, so what changed before it is no
+// reason to review again (S17.5).
+func AcceptedTree(run *state.RunState, rv *state.StepRecord) string {
+	h := run.Steps[HumanFixWavesStep]
+	if h == nil || h.State != state.StepDone || !h.Accept || !IsFinalReview(rv.ID) || !h.Ended.After(rv.Ended) {
+		return ""
+	}
+	return h.Tree
+}
+
+// AwaitsWave reports a failed final review that nobody accepted and that no
+// wave, whatever its end, came after. Its findings need a wave, and a review
+// after that wave, so work it has not seen does not make it run again now: the
+// next package starts from the tree this review was shown (waveBase).
+func AwaitsWave(run *state.RunState, rv *state.StepRecord) bool {
+	if !IsFinalReview(rv.ID) || rv.Status != model.StatusFail || AcceptedTree(run, rv) != "" {
+		return false
+	}
+	for k, r := range run.Steps {
+		if IsFinalFix(state.Unarchived(k)) && r.State != state.StepRunning && r.Ended.After(rv.Ended) {
+			return false
+		}
+	}
+	return true
 }
 
 // reviewsCurrent is "all final reviews current" (S17.5): every final review
@@ -404,6 +460,11 @@ var (
 	fngWaveLost = runGuard{Name: "final/fix-<FixWaves+1> started and none runs; a final review is not current", Fn: func(c *runCtx) bool {
 		return c.waveStartedAndGone() && !c.reviewsCurrent()
 	}}
+	// fngCommitStale: the commit would take work no final review has seen, as
+	// when a file changed after the answer stop.
+	fngCommitStale = runGuard{Name: "waves not committed; a final review is not current", Fn: func(c *runCtx) bool {
+		return len(PendingWaves(c.in.Run)) > 0 && !c.reviewsCurrent()
+	}}
 	fngCommitDone = runGuard{Name: "step-done(final/commit-<n>)", Fn: func(c *runCtx) bool {
 		return c.ev.Name == EvStepDone && strings.HasPrefix(c.ev.Step, FinalCommitPrefix)
 	}}
@@ -435,14 +496,17 @@ func (c *runCtx) waveStartedAndGone() bool {
 }
 
 // waveBase returns the re-review base of final review id after done fix
-// waves: the base tree of the earliest done live wave that ended after the
-// review's own last record, so the package holds every wave the review has
-// not seen (R11). It is "" when the review has no record, no done wave ended
-// after it, or a wave ended lost or blocked after it (that re-review keeps
-// the whole branch).
+// waves: the tree the review's own last record was shown, so the package holds
+// every wave and every other edit the review has not seen (R11, S11.5). The
+// base tree of the first wave after it is not enough: an edit made between
+// the review and that wave is already in it. A record that an older binary
+// wrote has no shown tree, and gets that base tree. It is "", the whole
+// branch, when the review has no record, no done wave ended after it, a wave
+// ended lost or blocked after it, or a commit came after it that only a
+// final review sees.
 func (c *runCtx) waveBase(id string) string {
 	r := c.rec(id)
-	if r == nil || c.notDoneWaveAfter(r.Ended) {
+	if r == nil || c.notDoneWaveAfter(r.Ended) || c.lastUnseenCommit().After(startOf(r)) {
 		return ""
 	}
 	var first *state.StepRecord
@@ -457,6 +521,9 @@ func (c *runCtx) waveBase(id string) string {
 	if first == nil {
 		return ""
 	}
+	if r.Shown != nil && r.Shown.Tree != "" {
+		return r.Shown.Tree
+	}
 	return first.BaseTree
 }
 
@@ -464,8 +531,8 @@ func (c *runCtx) waveBase(id string) string {
 var (
 	// fnaActReviewing emits each final review that is not current, with the
 	// reports that hold an open minor as inputs and the re-review base: the
-	// gates head once the gates passed, else the base tree of the first done
-	// wave since the review's own last record.
+	// gates head once the gates passed, else the tree its own last record was
+	// shown when a done wave came after it.
 	fnaActReviewing = runAction{Name: "every final review that is not current", Fn: func(c *runCtx) {
 		if !c.mainActive() {
 			return
@@ -486,15 +553,15 @@ var (
 			// A review emitted once the gates passed carries the commit they
 			// passed on as its base: GatesHead is set only then, so
 			// the first final reviews never get a base. Else a re-review
-			// after done fix waves carries the tree the first wave it has
-			// not seen started on, so it reads those waves' edits only
-			// (R11): final waves are not committed before their re-review.
+			// after done fix waves carries the tree it was shown before, so
+			// it reads only what changed since (R11): final waves are not
+			// committed before their re-review.
 			if c.chart != nil && c.chart.GatesHead != "" {
 				a.Base = c.chart.GatesHead
 			} else {
 				a.Base = c.waveBase(id)
 			}
-			c.emit(a)
+			c.emitReview(a, c.lastFinalWork(), HumanFinalReviewStep)
 		}
 	}}
 	// fnaActFixing emits final/fix-<FixWaves+1> with every open finding
@@ -573,6 +640,7 @@ func finalRegion(b *chart.Spec[*runCtx]) {
 	row(stateMainFinalFixing, EvStepDone, stateMainFinalReviewing, fngWaveDone)
 	row(stateMainFinalFixing, EvStepDone, stateMainFinalReviewing, fngWaveNotDone)
 	row(stateMainFinalCommitting, EvStepDone, stateMainGates, fngCommitDone)
+	row(stateMainFinalCommitting, "", stateMainFinalReviewing, fngCommitStale)
 	// The re-reviews run, then fngWave enters fixing again and its entry
 	// replaces wave FixWaves+1 in place.
 	row(stateMainFinalFixing, "", stateMainFinalReviewing, fngWaveLost)

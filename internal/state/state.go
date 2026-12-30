@@ -181,10 +181,29 @@ type StepRecord struct {
 	// PlanAtStart is the live plan's hash when a plan review started. A live
 	// edit is a fix of that review only when the hash moved since (S17.4).
 	PlanAtStart string `json:"plan_at_start,omitempty"`
+	// Shown is what the package of a task or final review showed. A record
+	// that an older binary started has none.
+	Shown *Shown `json:"shown,omitempty"`
+	// Reruns counts the reviews of the step in a row, up to this one, that
+	// ran again although no writer, wave or commit came after the review before
+	// (S11.5).
+	Reruns int `json:"reruns,omitempty"`
+	// Unreviewed lists the files a commit step committed with other content
+	// than the tree it checked, as a git hook can make it do. A final review
+	// has to see that commit (S11.5).
+	Unreviewed []string `json:"unreviewed,omitempty"`
 	// Actions are the answer actions a human step offers; Action is the
 	// one its answer chose.
 	Actions []string `json:"actions,omitempty"`
 	Action  string   `json:"action,omitempty"`
+}
+
+// Shown is the content a reviewer read. Tree is the tree its package was built
+// from, which holds the contents. Files lists the files a task review's
+// package showed; a final review covers the whole branch and lists none.
+type Shown struct {
+	Tree  string   `json:"tree"`
+	Files []string `json:"files,omitempty"`
 }
 
 // ItemState tracks one plan task through tiers, rounds and commit.
@@ -202,6 +221,11 @@ type ItemState struct {
 	// or when the task stops being a plan leaf and its uncommitted work moves
 	// to PendingBases.
 	BaseTree string `json:"base_tree"`
+	// BaseHead is the tree of HEAD when BaseTree was set. A file that BaseTree
+	// holds with an edit HEAD lacks was edited before the task started; the
+	// review package shows such a file from BaseHead, since the commit takes
+	// that edit too (S11.5).
+	BaseHead string `json:"base_head,omitempty"`
 	// Replan is the reason for a replan; empty means none.
 	Replan string `json:"replan"`
 	// Kept lists files a plan edit removed from this writing leaf while they

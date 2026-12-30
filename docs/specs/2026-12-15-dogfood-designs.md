@@ -759,12 +759,67 @@ Change of 2026-12-28 (pending user review). The task review covers the kept
 files as well as the declared ones, since the commit takes both. A file that
 the edit gives to another uncommitted leaf is not kept: it is that leaf's from
 then on. When a later edit leaves it with no leaf, it falls under the human
-stop above. It never goes back to the first leaf, whose review may have started
-without it: a handed file is never committed on a
-review that did not cover it. Open: an edit that adds an already written file
-to a task whose review has started or passed can still put that file into the
-commit unreviewed (D12 keeps the result). So can a write to a declared file
-while its review runs.
+stop above. It never goes back to the first leaf on its own; an edit can give
+it back.
+
+**A commit takes only what a review has seen** (decision of the user of
+2026-12-28; it changes D12). The record of a task or final review keeps what its
+package showed: the tree the package was built from, which holds the contents,
+and for a task review the names of the files. Before a commit, one check
+(`unseen`, `internal/engine/unseen.go`) compares that with what the commit would
+take. When a file was not shown, or its content differs, the review is stale and
+runs again:
+
+- Task commit: the declared and kept files that changed since the task's base
+  tree and differ from HEAD. This covers a file that an edit moves to a task
+  under review, a file that is given away and back, a dropped task that is
+  declared again with one more file, and a write while the review runs.
+- Final commit: the edits of every wave since the last final commit (S17.5). A
+  final commit without a finished review record is refused.
+
+The package hides nothing in its base either. A commit takes a file as a whole,
+so the package shows it from a content that is committed, or that the same
+review was shown before:
+
+- Task review: a file that already had an edit when the task started is shown
+  from HEAD at that start (`ItemState.BaseHead`), not from the task's base tree,
+  which holds that edit.
+- Final re-review after a done wave: from the tree that the review was shown
+  before, not from the base tree of the wave. So it shows an edit made between
+  the review and the wave too.
+
+The commit of a parent takes the edits of the parent's fixer after a command
+check only. No review comes before it: the final review sees that work. So a
+final review is not current once a task or a parent committed after it started,
+as when a plan edit adds a task to a run whose final review passed, and the
+review after that commit covers the whole branch.
+
+A git hook can rewrite files inside a commit, and a write can land between the
+check and the commit. The engine cannot prevent either. It compares each commit
+with the tree it checked. On a difference it writes a ledger note and records the
+files (`StepRecord.Unreviewed`), and the next final review covers the commit; a
+final review that came before it runs again.
+
+A review whose files did not change never runs again for this reason: not when a
+shown file goes to another task, nor when an edit adds a file that nobody wrote
+or that another task committed. A file that is again as the package showed it is
+reviewed, whatever was written while the review ran. A failed task review is not
+checked, since no commit follows it: its findings go to the fixer, and the review
+after the fix sees the write. A failed final review is not checked either, until
+a wave ends after it or the answer `stop` accepts it: its findings need a wave,
+and the package after that wave shows the write. A record that an older binary
+wrote has no list of files, so only the contents are compared, with the tree at
+the end of that review.
+
+A step that writes a reviewed file each time, such as a generator that a test or
+a gate starts, would repeat the review without end. So every rerun counts that
+follows no fix, wave or commit, whatever made the review stale; a review that
+takes the place of one a chase ended keeps its count. After two reruns in a row
+the run asks `human/review-<task>` or `human/review-final`, and names the files
+and the gates that started before they changed. Each answer allows one more
+review. A fix, a wave or a commit starts a new count. The question closes by
+itself when the review stands again, and when the task commits or leaves the
+plan.
 
 ## S12. Job tags and tests
 
@@ -1168,7 +1223,27 @@ Open findings are the critical and important findings of failed final
 reviews and the open minors of the finding ledger (S17.8); red gates are
 listed separately. "All final reviews current" means every final review
 the run needs (`final/review` outside quick mode, `final/refactor` when
-code changed) is done and not stale.
+code changed) is done and not stale, and no task or parent committed after it
+started (S11.5). A quick run that changed only documents needs no final review
+for its task. It needs `final/refactor` before the commit of a wave that changed
+a file, and after a commit that a git hook changed.
+
+A final review is stale also when the next final commit would take work it has
+not seen (S11.5; decision of the user of 2026-12-28). So a later wave that
+changed the branch, a blocked one included, sends the review back, whatever
+paths it cited, and also when it passed or the human accepted its failure. A
+wave that changed no file sends nothing back. A failed review that nobody
+accepted does not go back for an edit that no wave made: its findings need the
+next wave first.
+
+The answer `stop` accepts the branch as it is at the answer, not edits made
+later. So the tree at the answer is the one that both staleness checks compare
+with, for a cited file too. The reason of `human/fix-waves` names the files whose
+current content no final review has seen.
+
+`final/refactor` may still stand after done waves as it did before (R11), since
+`final/review` sees them; in quick mode, which has no `final/review`, it does
+not.
 
 | From | Event | Guard | To | Actions |
 |---|---|---|---|---|
@@ -1187,9 +1262,10 @@ code changed) is done and not stale.
 | `final.reviewing` | – | all final reviews current; no open finding; waves not committed | `final.committing` | – |
 | `final.reviewing` | – | all final reviews current; no open finding; nothing to commit | `gates` | – |
 | `final.fixing` | `step-done(final/fix-<n>, done or done-with-concerns)` | – | `final.reviewing` | fill the wave's `After` ids (`Apply` already counted `FixWaves`); the input minors become `fixed` unless a re-review reports their id again |
-| `final.fixing` | `step-done(final/fix-<n>, any other status)` | – | `final.reviewing` | the wave is recorded as ended not done; the re-reviews and the commit of its partial edits run as today, and the next wave asks the human first (I9) |
+| `final.fixing` | `step-done(final/fix-<n>, any other status)` | – | `final.reviewing` | the wave is recorded as ended not done; when it changed the branch, every final review runs again before the commit of its partial edits, and the next wave asks the human first (I9) |
 | `final.fixing` | – | a `final/fix-<FixWaves+1>` record started after the last `human/fix-waves` answer and none runs (`waveStartedAndGone`); a final review is not current (a chase stopped the wave after it edited) | `final.reviewing` | – (after the re-reviews the wave runs again and replaces wave `n` in place; it keeps its `BaseTree`) |
 | `final.committing` | `step-done(final/commit-<n>)` | – | `gates` | – |
+| `final.committing` | – | waves not committed; a final review is not current (a file changed after the answer `stop`) | `final.reviewing` | – |
 | `final.escalated` | `step-done(human/fix-waves, answered)` | action `wave` | `final.fixing` | – |
 | `final.escalated` | `step-done(human/fix-waves, answered)` | action `stop`; waves not committed | `final.committing` | every open finding and open minor becomes `accepted` (ledger `accepted`, PR body); `rec.Accept` is set, so `Apply` keeps today's accept path |
 | `final.escalated` | `step-done(human/fix-waves, answered)` | action `stop`; nothing to commit | `gates` | the same actions |
@@ -1310,6 +1386,11 @@ Ignored: every state ignores the condition events it has no row for;
 A repeated cap hit asks `human/consultant-<id>` again. The leaf waits while
 that question is open: it does not go back to the consultant.
 
+A replan that the consultant asked for can keep the plan (S17.4). Then the leaf
+asks `human/consultant-<id>` instead of issuing the same replan again (decision
+of the user of 2026-12-28). The writer after the answer gets the report of the
+consultant and the answer as inputs.
+
 Human task steps carry no task, so `Apply` never routes their records and
 the lifecycle row `needs-human` to `pending` on `human-answered` does not
 fire; `answered` moves the stored phase with the writer the activity emits
@@ -1395,6 +1476,10 @@ shared file as today; `committing` emits `parent-<id>/commit`;
 - `ItemState.Phase` stores each item's and parent's state.
   `StepRecord.Dispatched` holds the dispatch time; `StepRecord.Actions` the
   answer actions of a human step; `StepRecord.Action` the chosen one.
+  `StepRecord.Shown` holds what the package of a task or final review showed,
+  `StepRecord.Reruns` its reruns in a row, `StepRecord.Unreviewed` the files a
+  commit took with content that no review has seen, and `ItemState.BaseHead` the
+  tree of HEAD when the task started (S11.5).
 - Recovery (`graph.Recover`) runs right after `Load`, before job
   collection, and only when `Chart` is nil: item phases from the old
   `PhaseOf`, except that a leaf whose last result spent its ladder or fix
@@ -1715,11 +1800,14 @@ exactly this; a prose fix changes what implementers build and keeps its
 re-review.
 
 D12. Decision (recommended, pending user review; U4): a `files-added`
-change is adopted without review only when every added file meets the
+change is adopted without plan review only when every added file meets the
 S11.4 grant cases (a `tests`-trait file, or a file in a directory of the
 task's declared files; no other unfinished leaf declares it; no `schema`
 trait); any other added file is treated as structural. A step's result is
-dropped only when the task's files no longer cover its scope.
+dropped only when the task's files no longer cover its scope. Changed by the
+user on 2026-12-28: a kept review result does not cover an added file. When the
+commit would take a file or a content that the review was not shown, the review
+runs again (S11.5).
 Alternative: every files-added change without review. Reason: it matches
 the 2026-12-13 user decision on grants; F48 and F21 added files in the
 task's own package, so both stay fixed.

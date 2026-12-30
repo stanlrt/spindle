@@ -68,7 +68,7 @@ func (p *pass) markRunning(d *graph.Decision) error {
 		}
 		rec := &state.StepRecord{ID: s.ID, Kind: s.Kind, Role: s.Role, Task: s.Task, State: state.StepRunning,
 			Statuses: s.Statuses, Model: s.Model, Started: p.stamp(), Deadline: s.Deadline,
-			Reason: s.Reason, BaseTree: tree, Attempt: 1, Inputs: a.Inputs}
+			Reason: s.Reason, BaseTree: tree, Attempt: 1, Inputs: a.Inputs, Reruns: a.Reruns}
 		recordDispatch(rec, *s)
 		if s.ID == graph.PlanReviewStep {
 			// A new plan review: a stray result of an archived one is no
@@ -77,6 +77,9 @@ func (p *pass) markRunning(d *graph.Decision) error {
 			if h, err := planHash(p.rs.PlanPath); err == nil {
 				rec.PlanAtStart = h
 			}
+		}
+		if len(a.Changed) > 0 {
+			p.noteStaleReview(s.ID, s.Task, a.Changed)
 		}
 		if live != nil && len(rec.Inputs) == 0 && inheritInputs(s.ID) {
 			rec.Inputs = live.Inputs
@@ -133,6 +136,9 @@ func (p *pass) markRunning(d *graph.Decision) error {
 						return err
 					}
 					it.BaseTree = base
+					if it.BaseHead, err = p.repo.HeadTree(p.ctx); err != nil {
+						return err
+					}
 				}
 			}
 		} else if graph.IsFinalFix(s.ID) {
@@ -221,11 +227,11 @@ func (p *pass) writeBrief(a *graph.Action, rec *state.StepRecord, tree string) e
 	}
 	reviewer := s.Role == model.RoleTaskReviewer || s.Role == model.RoleFinalReviewer || s.Role == model.RoleRefactorReviewer
 	base, firstParent := briefBase(*a, p.rs)
-	// A final re-review after a done fix wave carries the wave's base and
-	// reads the fix-wave delta only (R9).
+	// A final re-review after a done fix wave carries the tree the review was
+	// shown before, and reads only what changed since: the fix-wave delta (R9).
 	delta := reviewer && s.Role != model.RoleTaskReviewer && a.Base != "" && !firstParent
 	if delta {
-		parts = append(parts, "Scope: fix-wave delta. The review package holds only the edits of the fix waves since the last review, not the full branch.")
+		parts = append(parts, "Scope: fix-wave delta. The review package holds only the edits since the last review, those of the fix waves and any other, not the full branch.")
 	}
 	if s.Reason != "" {
 		parts = append(parts, "## Reason\n\n"+s.Reason)
@@ -265,9 +271,21 @@ func (p *pass) writeBrief(a *graph.Action, rec *state.StepRecord, tree string) e
 			InstructionFiles: p.cfg.Review.InstructionFiles, Delta: delta}
 		if s.Role == model.RoleTaskReviewer && task != nil {
 			if it := p.rs.Items[s.Task]; it != nil && it.BaseTree != "" {
-				opts.Base, opts.FirstParent = it.BaseTree, false
+				base, err := p.taskBase(task, it, tree)
+				if err != nil {
+					return err
+				}
+				opts.Base, opts.FirstParent = base, false
 			}
 			opts.Paths = lit(keptFiles(task, p.rs.Items[s.Task]))
+		}
+		rec.Shown = &state.Shown{Tree: tree}
+		if len(opts.Paths) > 0 {
+			shown, err := p.repo.DiffNames(p.ctx, opts.Base, tree, opts.Paths...)
+			if err != nil {
+				return err
+			}
+			rec.Shown.Files = shown
 		}
 		commit, err := review.BaseCommit(p.ctx, p.repo, opts.Base)
 		if err != nil {
@@ -530,6 +548,8 @@ func (p *pass) done(stepID string, status model.Status, opts DoneOpts) error {
 	case rec == nil && strings.HasPrefix(stepID, graph.ChasePrefix) && p.lastArchived(stepID) != nil:
 		// endMootChase archived it when its target finished.
 		return fmt.Errorf("step %s is not running", stepID)
+	case rec == nil && graph.IsHumanStep(stepID) && p.lastArchived(stepID) != nil:
+		return fmt.Errorf("step %s is closed: what it asked about is settled", stepID)
 	case rec == nil && stepID == graph.PlanReviewStep && p.archivedRunningPlanReview():
 		// A replan archived it while it ran (D2): the plan it reviewed is
 		// gone, and a new plan review is emitted.

@@ -7,8 +7,7 @@
 # Matching (oracle.KnownFailing.Match): detail is a substring of "<step>: <detail>".
 # A stuck violation that lists its uncommitted paths matches only when the
 # matched entries' features left every one of those paths unowned (the
-# driver records the paths per feature). In the same way an endless run that
-# lists the replans it repeats matches only when each of them had the feature.
+# driver records the paths per feature).
 # A graph:/engine: seed scopes the line to that backend level.
 #
 # Not on this list, by design (plan decision 4): a run that noted git-fault
@@ -18,18 +17,6 @@
 W1-a | stuck | drop-orphan | uncommitted paths | - | refactor-report.md "Known-failing for the statechart PR": W1 limit (a)
 W1-N2 | pass-error | git-fault | deadbeefdeadbeefdeadbeefdeadbeefdeadbeef | - | refactor-report.md "Known-failing for the statechart PR": W1 N2
 #
-# accepted-review waits for a design decision: core spec 3.4 re-runs a review
-# only for files it cited, 3.6 rule 4 trusts no result on another tree. A stop
-# answer accepts a failed final review; a later wave for a red gate ends
-# blocked after it wrote files that review did not cite; finish is ready
-# although the review never saw those edits.
-accepted-review | finish-clean | fix-waves-stop | was accepted and has not seen the edits of | - | S17.5 final.fixing row for a wave that ended not done; core spec 3.4 against 3.6 rule 4
-# consultant-replan waits for a design decision: what follows when the replan
-# that the plan consultant asked for keeps the plan. Today the consultant's
-# result stays the newest one, so the same replan is issued on every pass.
-# The detail names the replans that the run repeats, and only when nothing else
-# is ready but the plan review they interrupt.
-consultant-replan | termination | consultant-replan | consultant replan ready again | - | S17.4 rows "plan unchanged and valid" (G56) and S17.7 consulting
 # undeclared-refused needs the grant step of chart-2 (S11.4, human/grant-<task>):
 # a leaf writes a file that its replan cannot declare, for example because
 # another leaf declares it, the replan keeps the plan, and nobody commits the

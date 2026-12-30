@@ -215,6 +215,10 @@ func finalBlockers(o Observation) []string {
 		reviews = append(reviews, finalRefactor)
 	}
 	for _, id := range reviews {
+		if c := commitAfter(o, id); c != "" {
+			out = append(out, id+" has not seen the work of "+c)
+			continue
+		}
 		if acceptedFail(o, id) {
 			continue
 		}
@@ -223,6 +227,26 @@ func finalBlockers(o Observation) []string {
 		}
 	}
 	return out
+}
+
+// commitAfter names a commit of a task or a parent, live or archived, that
+// ended after live final review id started; "" when there is none. That review
+// read a tree without the commit, and a parent's fixer has no other review
+// (S11.5).
+func commitAfter(o Observation, id string) string {
+	r := liveRec(o.Run, id)
+	if r == nil || r.Started.IsZero() {
+		return ""
+	}
+	last := ""
+	for k, c := range o.Run.Steps {
+		step := state.Unarchived(k)
+		if (strings.HasPrefix(step, "task-") || strings.HasPrefix(step, "parent-")) && strings.HasSuffix(step, "/commit") &&
+			c.State == state.StepDone && c.Ended.After(r.Started) && step > last {
+			last = step
+		}
+	}
+	return last
 }
 
 // cleanRefactor reports a done final/refactor that later done fix waves

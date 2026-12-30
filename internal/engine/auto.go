@@ -333,20 +333,14 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 			return false, fmt.Errorf("commit %s: missing review or item", id)
 		}
 		files := keptFiles(t, it)
-		same, err := p.repo.DiffQuiet(p.ctx, rv.Tree, cur, lit(files)...)
-		if err != nil {
+		if missed, err := p.unseen(rv, cur); err != nil {
 			return false, err
-		}
-		if !same {
+		} else if len(missed) > 0 {
 			rv.State = state.StepStale
-			p.note(id, tid, "files changed since the review of task %s; review is stale", tid)
+			p.noteStaleReview(rv.ID, tid, missed)
 			return false, p.save()
 		}
-		base := it.BaseTree
-		if base == "" {
-			base = p.rs.BaseCommit
-		}
-		changed, err := p.repo.DiffNames(p.ctx, base, rv.Tree, lit(files)...)
+		changed, err := p.taskChanges(t, it, cur)
 		if err != nil {
 			return false, err
 		}
@@ -357,6 +351,8 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 		}
 		if !done {
 			sha = p.priorCommit(tid)
+		} else if err := p.checkCommit(rec, cur, changed, sha); err != nil {
+			return false, err
 		}
 		it.Kept = nil
 		p.retirePending(files)
@@ -393,6 +389,11 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 		if err != nil {
 			return false, err
 		}
+		if done {
+			if err := p.checkCommit(rec, cur, changed, sha); err != nil {
+				return false, err
+			}
+		}
 		p.afterCommit(rec, id, tid, sha, done, subject)
 	case strings.HasPrefix(id, graph.FinalCommitPrefix):
 		n := strings.TrimPrefix(id, graph.FinalCommitPrefix)
@@ -400,60 +401,54 @@ func (p *pass) runCommit(a graph.Action, rec *state.StepRecord) (bool, error) {
 		if fix == nil {
 			return false, fmt.Errorf("commit %s: missing fix wave", id)
 		}
-		reviewTree := cur
-		var reviews []*state.StepRecord
-		for _, rid := range []string{graph.FinalReviewStep, graph.FinalRefactorStep} {
-			if r := p.rs.Steps[rid]; r != nil && r.State == state.StepDone && r.Ended.After(fix.Ended) {
-				reviews = append(reviews, r)
-				reviewTree = r.Tree
-			}
-		}
-		// The commit holds every wave since the last final commit: a wave
-		// whose re-review failed or that ended blocked left edits that only
-		// this commit records. Waves run one at a time, so the first pending
-		// wave's base tree is the tree before all of them.
-		base := fix.BaseTree
-		if waves := graph.PendingWaves(p.rs); len(waves) > 0 {
-			if first := p.rs.Steps[waves[0]]; first.BaseTree != "" {
-				base = first.BaseTree
-			}
-		}
-		names, err := p.repo.DiffNames(p.ctx, base, reviewTree)
+		changed, err := p.waveChanges(cur)
 		if err != nil {
 			return false, err
 		}
-		var changed []string
-		folder, inFolder := changeFolder(p.root, p.cfg.Artifacts.Dir, p.rs.PlanPath)
-		for _, nm := range names {
-			if inFolder && p.cfg.Artifacts.Mode == "commit" && (nm == folder || strings.HasPrefix(nm, folder+"/")) {
-				continue
-			}
-			changed = append(changed, nm)
-		}
-		same := true
 		if len(changed) > 0 {
-			var err error
-			if same, err = p.repo.DiffQuiet(p.ctx, reviewTree, cur, lit(changed)...); err != nil {
+			reviewID := graph.WaveReview(p.rs.Mode)
+			rv := p.rs.Steps[reviewID]
+			if rv == nil || rv.State != state.StepDone {
+				return false, fmt.Errorf("commit %s: %s has not reviewed %s", id, reviewID, strings.Join(changed, ", "))
+			}
+			if missed, err := p.unseen(rv, cur); err != nil {
 				return false, err
+			} else if len(missed) > 0 {
+				rv.State = state.StepStale
+				p.noteStaleReview(rv.ID, "", missed)
+				return false, p.save()
 			}
-		}
-		if !same {
-			for _, r := range reviews {
-				r.State = state.StepStale
-			}
-			p.note(id, "", "files changed since the re-review of wave %s; reviews are stale", n)
-			return false, p.save()
 		}
 		subject := p.subject("fix wave " + n)
 		sha, done, err := commitPaths(p, changed, p.message(subject, "Spindle-Wave: "+n))
 		if err != nil {
 			return false, err
 		}
+		if done {
+			if err := p.checkCommit(rec, cur, changed, sha); err != nil {
+				return false, err
+			}
+		}
 		p.afterCommit(rec, id, "", sha, done, subject)
 	default:
 		return false, fmt.Errorf("unknown commit step %s", id)
 	}
 	return true, nil
+}
+
+// checkCommit compares the commit sha that step rec just made of paths with
+// tree, the tree the paths were checked on. It records the files that differ in
+// rec.Unreviewed, so that a final review sees the commit, and writes a ledger
+// note.
+func (p *pass) checkCommit(rec *state.StepRecord, tree string, paths []string, sha string) error {
+	files, err := p.changedByCommit(tree, paths)
+	if err != nil || len(files) == 0 {
+		return err
+	}
+	rec.Unreviewed = files
+	p.note(rec.ID, rec.Task, "commit %s holds %s with content that no review has seen, as when a git hook changes files; the next final review covers it",
+		short(sha), strings.Join(files, ", "))
+	return nil
 }
 
 // priorCommit returns HEAD when it is this task's commit: a pass that

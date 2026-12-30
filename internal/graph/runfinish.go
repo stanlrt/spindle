@@ -72,8 +72,22 @@ func (c *runCtx) gateCause() bool {
 // escalationReason builds the reason of human/fix-waves in the order of the
 // rows into final.escalated: the ended wave, the stalled ids or gates, the
 // wave that changed no open finding (R7), then the ceiling. A configuration
-// with none of them (one recovery restored) keeps the ceiling text.
+// with none of them (one recovery restored) keeps the ceiling text. The reason
+// ends with the files that changed since the last final review: the answer
+// stop accepts them too (S17.5).
 func (c *runCtx) escalationReason() string {
+	reason := c.escalationCause()
+	if files := c.in.Unseen[WaveReview(c.in.Run.Mode)]; len(files) > 0 {
+		reason += "; no final review has seen the current content of " + strings.Join(files, ", ")
+		if !c.gateCause() {
+			reason += ", which stop accepts too"
+		}
+	}
+	return reason
+}
+
+// escalationCause is escalationReason without the unseen files.
+func (c *runCtx) escalationCause() string {
 	run := c.in.Run
 	if r := c.lastWaveNotDone(); r != nil {
 		return fmt.Sprintf("%s ended %s", r.ID, r.Status)

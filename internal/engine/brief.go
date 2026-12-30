@@ -13,7 +13,8 @@ import (
 // package covers only the first-parent commits since it (F44, D19): a final
 // re-review after the gates passed carries Action.Base = Chart.GatesHead and
 // gets the first-parent commits; a final re-review after a done fix wave
-// carries the wave's base tree and gets one tree diff from it (R11); every
+// carries the tree the review was shown before and gets one tree diff from it
+// (R11); every
 // other review covers the whole branch since BaseCommit.
 func briefBase(a graph.Action, rs *state.RunState) (base string, firstParent bool) {
 	if a.Base != "" {

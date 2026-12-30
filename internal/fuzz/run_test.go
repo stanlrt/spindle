@@ -596,3 +596,63 @@ func TestRunNotesTaskReplan(t *testing.T) {
 		t.Errorf("features %v, want %s", r.Features, FeatTaskReplan)
 	}
 }
+
+// The engine closed a question: the harness no longer owes its answer.
+func TestClosedQuestionLeavesInflight(t *testing.T) {
+	const ask = "human/review-1.1"
+	for key, want := range map[string]bool{ask + state.ArchiveMarker + "1": false, ask: true, "human/other": true} {
+		d := NewDriver(NewSource(nil), Benign)
+		d.Adopt(model.Step{ID: ask, Kind: model.StepKindHuman})
+		e := newEpisode(&stub{}, d)
+		e.dropClosedQuestions(&state.RunState{Steps: map[string]*state.StepRecord{key: {ID: ask}}})
+		if e.holds(ask) != want || d.started[ask] != want {
+			t.Errorf("with record %s: held %v, started %v, want %v", key, e.holds(ask), d.started[ask], want)
+		}
+	}
+}
+
+// The plan adopted between two passes gave c.txt to task 1.1; the live plan
+// already dropped that task. The leaf owned the file all the same.
+func TestNoteOwnedReadsTheAdoptedPlans(t *testing.T) {
+	planOf := func(id model.TaskID, files ...string) *plan.Plan {
+		return &plan.Plan{Tasks: map[model.TaskID]*plan.Task{id: {ID: id, Files: files}}, Order: []model.TaskID{id}}
+	}
+	e := newEpisode(&stub{}, NewDriver(NewSource(nil), Benign))
+	e.noteOwned(Snapshot{Run: &state.RunState{}, Plan: planOf("2.1", "a.txt"), Adopted: []*plan.Plan{planOf("1.1", "b.txt"), planOf("1.1", "b.txt", "c.txt")}})
+	if !e.owned["1.1"]["c.txt"] || !e.owned["2.1"]["a.txt"] || e.owned["2.1"]["c.txt"] {
+		t.Errorf("owned %v, want c.txt for 1.1 and a.txt for 2.1", e.owned)
+	}
+}
+
+// The plan that gave c.txt to task 1.1 was adopted between two passes, and the
+// next pass adopted the drop of that task. The file may hold the dropped work
+// when the task had started, so nothing but a person can commit it.
+func TestDropOfAnOwnerNoPassSaw(t *testing.T) {
+	planOf := func(files map[model.TaskID][]string) *plan.Plan {
+		pl := &plan.Plan{Tasks: map[model.TaskID]*plan.Task{}}
+		for _, id := range []model.TaskID{"1.1", "2.1"} {
+			if fs, ok := files[id]; ok {
+				pl.Tasks[id] = &plan.Task{ID: id, Files: fs}
+				pl.Order = append(pl.Order, id)
+			}
+		}
+		return pl
+	}
+	last := planOf(map[model.TaskID][]string{"2.1": {"a.txt"}})
+	adopted := []*plan.Plan{
+		planOf(map[model.TaskID][]string{"1.1": {"b.txt"}, "2.1": {"a.txt", "c.txt"}}),
+		planOf(map[model.TaskID][]string{"1.1": {"b.txt", "c.txt"}, "2.1": {"a.txt"}}),
+		last,
+	}
+	for started, want := range map[bool][]string{true: {"c.txt"}, false: nil} {
+		d := NewDriver(NewSource(nil), Benign)
+		d.Wrote("2.1", "a.txt", "c.txt")
+		d.dispatched["1.1"], d.dispatched["2.1"] = started, true
+		e := newEpisode(&stub{}, d)
+		e.noteOrphans(Snapshot{Run: &state.RunState{PendingBases: map[string]string{"c.txt": "t"},
+			Items: map[model.TaskID]*state.ItemState{"2.1": {}}}, Plan: last, Adopted: adopted})
+		if got := d.FeaturePaths()[FeatDropOrphan]; !slices.Equal(got, want) {
+			t.Errorf("task 1.1 started %v: drop-orphan paths %v, want %v", started, got, want)
+		}
+	}
+}

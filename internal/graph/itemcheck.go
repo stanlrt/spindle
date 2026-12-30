@@ -116,7 +116,7 @@ func (c *runCtx) emitChecks(id model.TaskID, t *plan.Task) {
 	}
 	rv := c.rec(pre + "review")
 	if rv == nil || !c.current(rv.ID) || superseded(rv, wr) {
-		c.emit(review)
+		c.emitReview(review, wr.Ended, HumanTaskStep("review", id))
 		return
 	}
 	if rv.Status == model.StatusPass || rv.Status == model.StatusPassMinor {

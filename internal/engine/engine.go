@@ -836,19 +836,32 @@ func (p *pass) facts() (graph.Input, error) {
 		return graph.Input{}, err
 	}
 	in := graph.Input{Run: p.rs, Plan: p.plan, Cfg: p.cfg, Now: p.now, PlanErrors: p.errs,
-		Stale: map[string]bool{}, JobAlive: map[string]bool{},
+		Stale: map[string]bool{}, Unseen: map[string][]string{}, Changed: map[string][]string{}, JobAlive: map[string]bool{},
 		JobState: map[string]string{}, InfraExits: map[string]int{}, ScopeTrees: map[string]string{},
 		PlanFacts: p.planFacts()}
+	if in.WaveFiles, err = p.waveChanges(tree); err != nil {
+		return in, err
+	}
 	for id, r := range p.rs.Steps {
 		if r.State != state.StepDone || r.Tree == "" || state.Archived(id) || !stampedStep(id) {
 			continue
 		}
 		scope := p.stampScope(r.Scope)
-		s, err := stamp.Stale(p.ctx, p.repo, stamp.Stamp{Tree: r.Tree, Scope: scope}, tree)
+		changed, err := p.changedSince(r, scope, tree)
 		if err != nil {
 			return in, err
 		}
-		in.Stale[id] = s
+		if len(changed) > 0 {
+			in.Changed[id] = changed
+		}
+		unseen, err := p.unseen(r, tree)
+		if err != nil {
+			return in, err
+		}
+		if len(unseen) > 0 {
+			in.Unseen[id] = unseen
+		}
+		in.Stale[id] = len(changed) > 0 || (len(unseen) > 0 && !graph.AwaitsWave(p.rs, r))
 		st, err := p.scopeTree(r.Tree, scope)
 		if err != nil {
 			return in, err
@@ -913,6 +926,28 @@ func (p *pass) facts() (graph.Input, error) {
 		}
 	}
 	return in, nil
+}
+
+// changedSince lists the files of scope that make the result r stale at tree:
+// those that differ from the tree r ended on. For a final review that a stop
+// answer accepted, the tree at the answer counts instead
+// (graph.AcceptedTree). A file that is again as the package of a review showed
+// it is reviewed content, whatever was written while the review ran.
+func (p *pass) changedSince(r *state.StepRecord, scope []string, tree string) ([]string, error) {
+	accepted := graph.AcceptedTree(p.rs, r)
+	ran := r.Tree
+	if accepted != "" {
+		ran = accepted
+	}
+	stale, err := stamp.Stale(p.ctx, p.repo, stamp.Stamp{Tree: ran, Scope: scope}, tree)
+	if err != nil || !stale {
+		return nil, err
+	}
+	changed, err := p.repo.DiffNames(p.ctx, ran, tree, scope...)
+	if err != nil || len(changed) == 0 || accepted != "" || r.Shown == nil || r.Shown.Tree == ran {
+		return changed, err
+	}
+	return p.repo.DiffNames(p.ctx, r.Shown.Tree, tree, lit(changed)...)
 }
 
 // jobStale reports an alive job with a path in its step's scope changed

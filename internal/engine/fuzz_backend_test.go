@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -63,10 +64,24 @@ type engineBackend struct {
 	refused []string
 	// matches caches what matchesReview found per commit sha.
 	matches map[string]reviewMatch
+	// waves caches, per wave commit sha, the files no final review has seen.
+	waves map[string][]string
 	// mtime is the last modification time the backend gave a file.
 	mtime time.Time
 	// asked holds the human steps Ask was tried for and not yet answered.
 	asked map[string]bool
+	// accepted is the last answer stop to human/fix-waves.
+	accepted acceptance
+	// plans caches the adopted plan versions.
+	plans map[int]*plan.Plan
+}
+
+// acceptance is an answer that accepts the branch as it is: the tree at the
+// answer, and the attempt of the final review it came after. The backend takes
+// both itself, so the check does not depend on what the engine recorded.
+type acceptance struct {
+	tree    string
+	attempt int
 }
 
 // fuzzGitDate pins the author and committer dates of every commit, so commit
@@ -131,7 +146,7 @@ func wrapEnv(e *env, sc fuzz.Scenario) *engineBackend {
 		e.t.Fatal(err)
 	}
 	return &engineBackend{e: e, sc: sc, start: e.clock, store: st, repo: repo, planPath: rs.PlanPath,
-		qdir: e.t.TempDir(), last: map[string]string{}, matches: map[string]reviewMatch{}, asked: map[string]bool{}}
+		qdir: e.t.TempDir(), last: map[string]string{}, matches: map[string]reviewMatch{}, waves: map[string][]string{}, asked: map[string]bool{}, plans: map[int]*plan.Plan{}}
 }
 
 // runEngineScript runs one engine-level episode: the scenario and then the
@@ -319,9 +334,23 @@ func (b *engineBackend) Finish(s model.Step, o fuzz.Outcome) error {
 		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 			return err
 		}
+		answered, terr := gitTree(b.root())
+		if terr != nil {
+			return terr
+		}
 		err = Done(ctx, b.root(), s.ID, model.StatusAnswered, DoneOpts{ReportFile: path}, opts)
 		if err == nil {
 			delete(b.asked, s.ID)
+			if o.Accept && slices.Contains(s.Actions, graph.ActionStop) {
+				rs, err := b.store.Load()
+				if err != nil {
+					return err
+				}
+				b.accepted = acceptance{tree: answered}
+				if rv := rs.Steps[graph.WaveReview(rs.Mode)]; rv != nil {
+					b.accepted.attempt = rv.Attempt
+				}
+			}
 		}
 	case model.StepKindControl:
 		if err := b.write(s.ID, o.Writes); err != nil {
@@ -580,6 +609,9 @@ func (b *engineBackend) Snapshot(done bool) (fuzz.Snapshot, error) {
 	}
 	snap := fuzz.Snapshot{Run: rs, Plan: pl, EditHeld: hash != rs.PlanHash, Cfg: cfg, Refused: b.refused, Extra: b.queue}
 	b.queue, b.refused = nil, nil
+	if snap.Adopted, err = b.adopted(rs); err != nil {
+		return fuzz.Snapshot{}, err
+	}
 
 	enc, err := json.MarshalIndent(rs, "", "  ")
 	if err != nil {
@@ -620,6 +652,11 @@ func (b *engineBackend) Snapshot(done bool) (fuzz.Snapshot, error) {
 	if snap.Commits, err = b.commits(ctx, rs, pl); err != nil {
 		return fuzz.Snapshot{}, err
 	}
+	unseen, err := b.waveCommits(ctx, rs)
+	if err != nil {
+		return fuzz.Snapshot{}, err
+	}
+	snap.Extra = append(snap.Extra, unseen...)
 	if done {
 		if snap.Lost, err = b.lost(ctx); err != nil {
 			return fuzz.Snapshot{}, err
@@ -632,6 +669,31 @@ func (b *engineBackend) Snapshot(done bool) (fuzz.Snapshot, error) {
 		}
 	}
 	return snap, nil
+}
+
+// adopted lists the plan versions the engine has adopted, oldest first, from
+// its plan copies. A quick run edits plan-1.md in place, so its first version
+// is plan-0.md.
+func (b *engineBackend) adopted(rs *state.RunState) ([]*plan.Plan, error) {
+	var out []*plan.Plan
+	for v := 1; v <= rs.PlanVersion; v++ {
+		if b.plans[v] == nil {
+			n := v
+			if v == 1 && rs.Mode == "quick" {
+				n = 0
+			}
+			pl, err := plan.ParseFile(b.store.PlanCopyPath(n))
+			if errors.Is(err, fs.ErrNotExist) {
+				continue // a hand-made run
+			}
+			if err != nil {
+				return nil, err
+			}
+			b.plans[v] = pl
+		}
+		out = append(out, b.plans[v])
+	}
+	return out, nil
 }
 
 // stale maps every live gate record to whether a Pool file differs between
@@ -692,13 +754,84 @@ func (b *engineBackend) commits(ctx context.Context, rs *state.RunState, pl *pla
 	return cs, nil
 }
 
+// waveCommits checks that each commit of fix waves holds only edits that
+// final/review (in quick mode final/refactor) has seen. A re-review may show
+// only what changed since the review before, so the packages of all attempts
+// count together (notShown). A package that no reviewer finished, since a chase
+// ended its agent, does not count. The answer stop accepts the branch as it is
+// then, so a commit may also hold a file as it was at that answer, when no
+// later review ran.
+func (b *engineBackend) waveCommits(ctx context.Context, rs *state.RunState) ([]oracle.Violation, error) {
+	out, err := b.repo.Run(ctx, nil, "log", "--format=%H", "--grep=^Spindle-Wave: ", rs.BaseCommit+"..HEAD")
+	if err != nil {
+		return nil, err
+	}
+	var vs []oracle.Violation
+	for _, sha := range strings.Fields(string(out)) {
+		files, ok := b.waves[sha]
+		if !ok {
+			var shown []fileDiff
+			review, attempts := graph.WaveReview(rs.Mode), 0
+			if rv := rs.Steps[review]; rv != nil {
+				attempts = rv.Attempt
+			}
+			lost := map[int]bool{}
+			for k, r := range rs.Steps {
+				if strings.HasPrefix(k, review+state.ArchiveMarker) && r.State == state.StepStale {
+					lost[r.Attempt] = true
+				}
+			}
+			for n := 1; n <= attempts; n++ {
+				if lost[n] {
+					continue
+				}
+				pkg, err := os.ReadFile(b.store.PackagePath(review, n))
+				if errors.Is(err, fs.ErrNotExist) {
+					continue // a hand-made record of an earlier attempt
+				}
+				if err != nil {
+					return nil, err
+				}
+				shown = append(shown, packageDiffs(string(pkg))...)
+			}
+			taken, err := b.taken(ctx, sha)
+			if err != nil {
+				return nil, err
+			}
+			accepted := ""
+			if b.accepted.attempt == attempts {
+				accepted = b.accepted.tree
+			}
+			if files, err = b.notShown(ctx, rs, shown, sha, taken, accepted); err != nil {
+				return nil, err
+			}
+			b.waves[sha] = files
+		}
+		if len(files) > 0 {
+			vs = append(vs, oracle.Violation{Invariant: oracle.ReviewedCommit, Step: graph.FinalPrefix + "commit",
+				Detail: fmt.Sprintf("commit %s takes work no final review has seen: %s", sha, strings.Join(files, ", "))})
+		}
+	}
+	return vs, nil
+}
+
+// taken lists the files commit sha changes.
+func (b *engineBackend) taken(ctx context.Context, sha string) ([]string, error) {
+	out, err := b.repo.Run(ctx, nil, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", sha)
+	if err != nil {
+		return nil, err
+	}
+	return strings.FieldsFunc(string(out), func(r rune) bool { return r == 0 }), nil
+}
+
 // reviewMatch is how a task commit compares with the task's passing review.
 type reviewMatch struct {
-	// same: the commit holds the content of the reviewed tree, in the files
-	// the leaf declares and in every file the commit takes.
+	// same: the commit holds each file the leaf declares and each file it takes
+	// as in the tree the review was shown or as in the tree it ended on.
+	// unreviewed holds the taken files to what the package showed.
 	same bool
 	// unreviewed lists the files the commit takes that the review package
-	// did not show.
+	// did not show with the content of the commit.
 	unreviewed []string
 }
 
@@ -719,38 +852,146 @@ func (b *engineBackend) matchesReview(ctx context.Context, rs *state.RunState, t
 			}
 		}
 	}
-	out, err := b.repo.Run(ctx, nil, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", sha)
+	taken, err := b.taken(ctx, sha)
 	if err != nil {
 		return reviewMatch{}, err
 	}
-	taken := strings.FieldsFunc(string(out), func(r rune) bool { return r == 0 })
 	m := reviewMatch{unreviewed: taken}
 	if rv != nil && rv.Tree != "" {
-		if m.same, err = b.repo.DiffQuiet(ctx, rv.Tree, sha, lit(append(slices.Clone(t.Files), taken...))...); err != nil {
+		files := lit(append(slices.Clone(t.Files), taken...))
+		other, err := b.repo.DiffNames(ctx, rv.Tree, sha, files...)
+		if err != nil {
 			return reviewMatch{}, err
 		}
+		if len(other) > 0 && rv.Shown != nil {
+			if other, err = b.repo.DiffNames(ctx, rv.Shown.Tree, sha, lit(other)...); err != nil {
+				return reviewMatch{}, err
+			}
+		}
+		m.same = len(other) == 0
 		pkg, err := os.ReadFile(b.store.PackagePath(key, rv.Attempt))
 		if err != nil {
 			return reviewMatch{}, err
 		}
-		shown := packageFiles(string(pkg))
-		m.unreviewed = slices.DeleteFunc(taken, func(f string) bool { return shown[f] })
+		if m.unreviewed, err = b.notShown(ctx, rs, packageDiffs(string(pkg)), sha, taken, ""); err != nil {
+			return reviewMatch{}, err
+		}
 	}
 	b.matches[sha] = m
 	return m, nil
 }
 
-// packageFiles is the set of files a review package shows a diff of. The fuzz
-// files have no space in their names.
-func packageFiles(pkg string) map[string]bool {
-	out := map[string]bool{}
-	for _, line := range strings.Split(pkg, "\n") {
-		rest, ok := strings.CutPrefix(line, "diff --git a/")
-		if !ok {
-			continue
+// notShown lists the files of taken whose change in commit sha the diffs of
+// review packages, oldest first, do not show in full. The last diff of a file
+// must end at the content of the commit. And the diffs must lead there from a
+// content that the branch had committed before sha: each one starts at such a
+// content, or where an earlier diff ended. A diff that starts at anything else
+// hides an edit in its base. A file that sha holds as tree accepted does is
+// fine too; accepted may be "".
+func (b *engineBackend) notShown(ctx context.Context, rs *state.RunState, shown []fileDiff, sha string, taken []string, accepted string) ([]string, error) {
+	var out []string
+	for _, f := range taken {
+		blob, err := b.blobAt(ctx, sha, f)
+		if err != nil {
+			return nil, err
 		}
-		from, to, _ := strings.Cut(rest, " b/")
-		out[from], out[to] = true, true
+		if accepted != "" {
+			at, err := b.blobAt(ctx, accepted, f)
+			if err != nil {
+				return nil, err
+			}
+			if at == blob {
+				continue
+			}
+		}
+		known, err := b.committedBlobs(ctx, rs.BaseCommit, sha, f)
+		if err != nil {
+			return nil, err
+		}
+		ok := false
+		for _, d := range shown {
+			if d.file != f {
+				continue
+			}
+			ends := strings.HasPrefix(blob, d.new)
+			if slices.ContainsFunc(known, func(k string) bool { return strings.HasPrefix(k, d.old) || strings.HasPrefix(d.old, k) }) {
+				known = append(known, d.new)
+				ok = ends
+			} else if !ends {
+				ok = false
+			}
+		}
+		if !ok {
+			out = append(out, f)
+		}
+	}
+	return out, nil
+}
+
+// noBlob is what blobAt returns for a file that a tree lacks. A diff of an
+// added or deleted file shows it, abbreviated.
+var noBlob = strings.Repeat("0", 40)
+
+// blobAt is the blob of file f in tree.
+func (b *engineBackend) blobAt(ctx context.Context, tree, f string) (string, error) {
+	entry, err := b.repo.Run(ctx, nil, "ls-tree", tree, "--", lit([]string{f})[0])
+	if err != nil {
+		return "", err
+	}
+	if fields := strings.Fields(string(entry)); len(fields) >= 3 {
+		return fields[2], nil
+	}
+	return noBlob, nil
+}
+
+// committedBlobs lists the contents of file f at base and at every commit
+// after it and before sha.
+func (b *engineBackend) committedBlobs(ctx context.Context, base, sha, f string) ([]string, error) {
+	revs, err := b.repo.Run(ctx, nil, "rev-list", base+".."+sha+"^", "--", lit([]string{f})[0])
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, c := range append(strings.Fields(string(revs)), base) {
+		blob, err := b.blobAt(ctx, c, f)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, blob)
+	}
+	return out, nil
+}
+
+// fileDiff is the diff of one file in a review package: the abbreviated blobs
+// it starts and ends at, all zeros where the file does not exist.
+type fileDiff struct{ file, old, new string }
+
+// packageDiffs lists the diffs of a review package, in order. It reads the
+// package text alone, so it does not depend on what the engine recorded. The
+// fuzz files have no space in their names and keep their mode, so every diff
+// has an index line.
+func packageDiffs(pkg string) []fileDiff {
+	var out []fileDiff
+	file := ""
+	for _, line := range strings.Split(pkg, "\n") {
+		if rest, ok := strings.CutPrefix(line, "diff --git a/"); ok {
+			_, file, _ = strings.Cut(rest, " b/")
+		} else if rest, ok := strings.CutPrefix(line, "index "); ok && file != "" {
+			blobs, _, _ := strings.Cut(rest, " ")
+			from, to, _ := strings.Cut(blobs, "..")
+			out = append(out, fileDiff{file, from, to})
+			file = ""
+		}
+	}
+	return out
+}
+
+// packageFiles maps each file a review package shows a diff of to the
+// abbreviated blob of the content it shows last.
+func packageFiles(pkg string) map[string]string {
+	out := map[string]string{}
+	for _, d := range packageDiffs(pkg) {
+		out[d.file] = d.new
 	}
 	return out
 }

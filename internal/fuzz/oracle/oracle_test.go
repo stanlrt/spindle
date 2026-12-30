@@ -343,3 +343,21 @@ func TestCheckUnseenEdits(t *testing.T) {
 		}
 	}
 }
+
+// A final review that started before a task or a parent committed has not seen
+// that work, so no gate and no finish follows it.
+func TestFinalReviewMissesALaterCommit(t *testing.T) {
+	at := func(min int) time.Time { return time.Date(2026, 12, 13, 10, min, 0, 0, time.UTC) }
+	for step, want := range map[string]bool{"parent-2/commit": true, "task-2.1/commit": true, "task-2.1/review": false} {
+		review := rec("final/review", state.StepDone, model.StatusPass)
+		review.Started, review.Ended = at(1), at(5)
+		later := rec(step, state.StepDone, model.StatusPass)
+		later.Ended = at(3)
+		o := obs(graph.Decision{}, map[model.TaskID]*state.ItemState{"1.1": {Committed: true}, "2.1": {Committed: true}}, review, later)
+		o.Run.Mode = "plan"
+		got := finalBlockers(o)
+		if (len(got) > 0) != want {
+			t.Errorf("%s during the review: blockers %v, want one %v", step, got, want)
+		}
+	}
+}

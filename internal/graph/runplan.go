@@ -459,7 +459,7 @@ var (
 			return
 		}
 		for _, key := range sortedIDs(c.in.Run.Steps) {
-			if strings.HasPrefix(key, TaskStepPrefix(task)) || key == HumanTaskStep("consultant", task) || key == HumanTaskStep("context", task) {
+			if strings.HasPrefix(key, TaskStepPrefix(task)) || key == HumanTaskStep("consultant", task) || key == HumanTaskStep("context", task) || key == HumanTaskStep("review", task) {
 				c.effect(RunEffect{Kind: RunEffectArchiveStep, Step: key})
 			}
 		}

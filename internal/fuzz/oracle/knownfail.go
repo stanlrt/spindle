@@ -103,11 +103,10 @@ func ParseKnownFailing(src string) (KnownFailing, error) {
 // is f.Level, every feature of it is in f.Features, and its detail is "*"
 // or a substring of "<step>: <detail>" of v.
 //
-// A violation that lists its subjects is scoped further: the uncommitted paths
-// of a stuck run, and the replan steps an endless run repeats. An entry matches
-// only when its features' paths in f.Paths hold one of the subjects, and the
-// violation matches at all only when the matching entries' paths together hold
-// every one of them. So a fault in one task cannot mask a stuck or endless run
+// A stuck violation that lists its uncommitted paths is scoped further. An
+// entry matches only when its features' paths in f.Paths hold one of them, and
+// the violation matches at all only when the matching entries' paths together
+// hold every one of them. So a fault in one task cannot mask a stuck run
 // another task caused.
 func (k KnownFailing) Match(v Violation, f Facts) []string {
 	var matched []KnownEntry
@@ -124,7 +123,7 @@ func (k KnownFailing) Match(v Violation, f Facts) []string {
 		}
 		matched = append(matched, e)
 	}
-	paths := subjects(v)
+	paths := uncommittedPaths(v)
 	var ids []string
 	covered := map[string]bool{}
 	for _, e := range matched {
@@ -161,20 +160,11 @@ const (
 	ReplanMarker = "consultant replan ready again: "
 )
 
-// subjects returns what a stuck violation lists after uncommittedMarker and a
-// termination violation after ReplanMarker, or nil for any other violation.
-func subjects(v Violation) []string {
-	marker := ""
-	switch v.Invariant {
-	case Stuck:
-		marker = uncommittedMarker
-	case Termination:
-		marker = ReplanMarker
-	default:
-		return nil
-	}
-	_, rest, ok := strings.Cut(v.Detail, marker)
-	if !ok || rest == "" {
+// uncommittedPaths returns what a stuck violation lists after
+// uncommittedMarker, or nil for any other violation.
+func uncommittedPaths(v Violation) []string {
+	_, rest, ok := strings.Cut(v.Detail, uncommittedMarker)
+	if v.Invariant != Stuck || !ok || rest == "" {
 		return nil
 	}
 	return strings.Split(rest, ", ")

@@ -197,7 +197,7 @@ func handedBeforeReview(t *testing.T) (*engineBackend, *fuzz.Driver, model.Step)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if shown := packageFiles(string(pkg)); len(shown) != 1 || !shown["b.txt"] {
+				if shown := packageFiles(string(pkg)); len(shown) != 1 || shown["b.txt"] == "" {
 					t.Fatalf("the review package shows %v, want b.txt only", shown)
 				}
 				return b, dr, a.Step
@@ -241,7 +241,8 @@ func TestW1bHandedFileIsNeverCommittedUnreviewed(t *testing.T) {
 }
 
 // matchesReview tells a file the reviewer never saw from one it did, although
-// the reviewed tree holds both with the content of the commit.
+// the reviewed tree holds both with the content of the commit. A file it saw
+// with another content counts as not seen.
 func TestMatchesReviewNamesUnreviewedFiles(t *testing.T) {
 	b, _, rv := handedBeforeReview(t)
 	if err := b.Finish(rv, fuzz.Outcome{Status: model.StatusPass}); err != nil {
@@ -266,6 +267,17 @@ func TestMatchesReviewNamesUnreviewedFiles(t *testing.T) {
 		}
 		b.e.git("reset", "-q", "--soft", "HEAD~1")
 		b.e.git("reset", "-q")
+	}
+	b.e.write("b.txt", "written after the review\n")
+	b.e.git("add", "--", "b.txt")
+	b.e.git("commit", "-q", "-m", "by hand")
+	_, rs := b.e.rs()
+	m, err := b.matchesReview(context.Background(), rs, pl.Tasks["1.1"], b.e.git("rev-parse", "HEAD"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(m.unreviewed, []string{"b.txt"}) {
+		t.Errorf("commit of other content: unreviewed %v, want [b.txt]", m.unreviewed)
 	}
 }
 

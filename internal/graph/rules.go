@@ -235,7 +235,7 @@ func (w *walker) emit(a Action) {
 // holds only the steps its Blocks names, so it never empties Ready itself.
 func (w *walker) questions() {
 	for _, id := range sortedIDs(w.in.Run.Steps) {
-		if r := w.in.Run.Steps[id]; IsHumanStep(id) && r.State == state.StepRunning {
+		if r := w.in.Run.Steps[id]; IsHumanStep(id) && r.State == state.StepRunning && !w.settledQuestion(id) {
 			w.wait(id + ": waiting for answer")
 		}
 	}
@@ -744,12 +744,13 @@ func runFinalStarted(run *state.RunState) bool {
 }
 
 // finalCurrent reports a finished review or gate that still stands: not
-// stale, and a failure is not already answered by a later fix wave. A
-// final/refactor made stale only by later done fix waves also stands when
-// refactorStands holds (R11).
+// stale, and a failure is not already answered by a later fix wave. A final
+// review does not stand once work was committed that it has not seen
+// (lastUnseenCommit). A final/refactor made stale only by later done fix waves
+// also stands when refactorStands holds (R11).
 func (w *walker) finalCurrent(id string, fixEnd time.Time) bool {
 	r := w.rec(id)
-	if r == nil {
+	if r == nil || (IsFinalReview(id) && w.lastUnseenCommit().After(startOf(r))) {
 		return false
 	}
 	if !w.current(id) {
@@ -767,6 +768,10 @@ func (w *walker) finalCurrent(id string, fixEnd time.Time) bool {
 // refactor that failed or left an open finding runs again after a wave.
 func (w *walker) refactorStands(r *state.StepRecord, fixEnd time.Time) bool {
 	if !fixEnd.After(r.Ended) || !w.refactorClean(r) || w.notDoneWaveAfter(r.Ended) {
+		return false
+	}
+	// In quick mode no other final review sees the edits of the waves.
+	if w.quick && len(w.in.Unseen[r.ID]) > 0 {
 		return false
 	}
 	for k, o := range w.in.Run.Steps {
@@ -803,6 +808,164 @@ func (w *walker) refactorStands(r *state.StepRecord, fixEnd time.Time) bool {
 	return true
 }
 
+// startOf is when the work of record r started; its end for a record that
+// has no start time.
+func startOf(r *state.StepRecord) time.Time {
+	if r.Started.IsZero() {
+		return r.Ended
+	}
+	return r.Started
+}
+
+// lastUnseenCommit is when the last commit was made that no review of its
+// step covers in full and that only a final review sees: the commit of a task
+// or of a parent, whose fixer has no review of its own, and a wave commit that
+// a git hook changed (state.StepRecord.Unreviewed). It is the zero time when
+// there is none. Archived commits count.
+func (w *walker) lastUnseenCommit() time.Time {
+	var last time.Time
+	for k, r := range w.in.Run.Steps {
+		id := state.Unarchived(k)
+		if r.State != state.StepDone || !r.Ended.After(last) {
+			continue
+		}
+		work := (IsTaskStep(id) || strings.HasPrefix(id, ParentPrefix)) && strings.HasSuffix(id, "/commit")
+		if work || len(r.Unreviewed) > 0 {
+			last = r.Ended
+		}
+	}
+	return last
+}
+
+// maxReruns is how often in a row a review runs again without the human when
+// no writer, wave or commit came after the review before. A step that writes a
+// reviewed file each time, as a generator that a gate starts, would repeat it
+// without end.
+const maxReruns = 2
+
+// lastArchived is the archived record of step id with the highest attempt, or
+// nil.
+func (w *walker) lastArchived(id string) *state.StepRecord {
+	var best *state.StepRecord
+	for k, r := range w.in.Run.Steps {
+		if strings.HasPrefix(k, id+state.ArchiveMarker) && (best == nil || r.Attempt > best.Attempt) {
+			best = r
+		}
+	}
+	return best
+}
+
+// reruns is the state.StepRecord.Reruns of the next review id: 0 after new
+// work, which ended at workEnd, else one more than the finished review has.
+// A review that takes the place of an archived one, as when a chase ended its
+// agent, keeps the count of that one.
+func (w *walker) reruns(id string, workEnd time.Time) int {
+	r, more := w.rec(id), 1
+	if r == nil {
+		r, more = w.lastArchived(id), 0
+	}
+	if r == nil || r.State == state.StepRunning || workEnd.After(startOf(r)) {
+		return 0
+	}
+	return r.Reruns + more
+}
+
+// asksForReview reports that the finished review id, which is not current, may
+// not run again before the human answers ask: it ran maxReruns times again in
+// a row, and each answer allows one more.
+func (w *walker) asksForReview(id string, workEnd time.Time, ask string) bool {
+	r := w.rec(id)
+	return r != nil && w.reruns(id, workEnd) > maxReruns && !w.answeredAfter(ask, r.Ended)
+}
+
+// emitReview emits review a, or the human step ask when the review may not run
+// again yet (asksForReview). workEnd is when the last work ended that review a
+// is due for: a writer, a wave or a commit.
+func (w *walker) emitReview(a Action, workEnd time.Time, ask string) {
+	id := a.Step.ID
+	if r := w.rec(id); r != nil && r.State != state.StepRunning {
+		a.Changed = w.changedSince(id)
+	}
+	if w.asksForReview(id, workEnd, ask) {
+		files := "a file it covers"
+		if len(a.Changed) > 0 {
+			files = strings.Join(a.Changed, ", ")
+		}
+		w.emit(w.humanAction(ask, fmt.Sprintf("%s ran %d times in a row and each time files changed that it had not seen, now %s%s; stop what writes them, then answer to run it again",
+			id, w.rec(id).Reruns+1, files, w.gatesBefore(a.Changed, w.rec(id).Ended))))
+		return
+	}
+	a.Reruns = w.reruns(id, workEnd)
+	w.emit(a)
+}
+
+// changedSince lists, sorted, the files that make the finished review id
+// stale.
+func (w *walker) changedSince(id string) []string {
+	out := slices.Concat(w.in.Unseen[id], w.in.Changed[id])
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// gatesBefore names, for the reason of a question, the gates that ran after t
+// and started before one of files changed: one of them may write the file.
+func (w *walker) gatesBefore(files []string, t time.Time) string {
+	var out []string
+	for _, g := range w.gates() {
+		id := GateStep(g.Name)
+		if r := w.rec(id); r == nil || r.State != state.StepDone || !r.Ended.After(t) {
+			continue
+		}
+		if slices.ContainsFunc(w.in.Changed[id], func(f string) bool { return slices.Contains(files, f) }) {
+			out = append(out, id)
+		}
+	}
+	if len(out) == 0 {
+		return ""
+	}
+	return " (changed since " + strings.Join(out, ", ") + " started)"
+}
+
+// settledQuestion reports a human step that asks whether a review may run
+// again (emitReview) and whose cause is gone: the review is current, new work
+// makes it run anyway, or its task committed or left the plan.
+func (w *walker) settledQuestion(id string) bool {
+	if w.in.Plan == nil {
+		return false
+	}
+	if id == HumanFinalReviewStep {
+		fixEnd, workEnd := w.lastFixEnd(), w.lastFinalWork()
+		return !slices.ContainsFunc(w.finalReviews(), func(rid string) bool {
+			return !w.finalCurrent(rid, fixEnd) && w.asksForReview(rid, workEnd, id)
+		})
+	}
+	task, ok := strings.CutPrefix(id, HumanTaskStep("review", ""))
+	if !ok {
+		return false
+	}
+	tid := model.TaskID(task)
+	t := w.in.Plan.Tasks[tid]
+	if t == nil || len(t.Children) > 0 || w.committed(tid) {
+		return true
+	}
+	review := TaskStep(tid, "review")
+	var workEnd time.Time
+	if wr := w.latestWriter(TaskStepPrefix(tid)); wr != nil {
+		workEnd = wr.Ended
+	}
+	return w.current(review) || !w.asksForReview(review, workEnd, id)
+}
+
+// lastFinalWork is when the last work ended that the final reviews are due
+// for: a fix wave, or a commit only they see.
+func (w *walker) lastFinalWork() time.Time {
+	wave, commit := w.lastWaveEnd(), w.lastUnseenCommit()
+	if commit.After(wave) {
+		return commit
+	}
+	return wave
+}
+
 // refactorClean reports a refactor review that passed, or passed with minors
 // none of which is still open: no open ledger entry of its report and its
 // report not in MinorFindings.
@@ -820,6 +983,18 @@ func (w *walker) refactorClean(r *state.StepRecord) bool {
 		}
 	}
 	return true
+}
+
+// lastWaveEnd is when the last final fix wave ended, whatever its status and
+// live or archived; the zero time when none has.
+func (w *walker) lastWaveEnd() time.Time {
+	var last time.Time
+	for k, r := range w.in.Run.Steps {
+		if IsFinalFix(state.Unarchived(k)) && r.State != state.StepRunning && r.Ended.After(last) {
+			last = r.Ended
+		}
+	}
+	return last
 }
 
 // notDoneWaveAfter reports a final fix wave record, live or archived, that

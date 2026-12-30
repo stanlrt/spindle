@@ -185,7 +185,7 @@ func buildPackage(ctx context.Context, r *gitx.Repo, o PackageOptions) (builtPac
 		fmt.Fprintf(&b, "# Scoped to: %s\n", strings.Join(o.Paths, " "))
 	}
 	if o.Delta {
-		b.WriteString("# Scope: fix-wave delta (only the edits of the fix waves since the last review, not the full branch)\n")
+		b.WriteString("# Scope: fix-wave delta (only the edits since the last review, those of the fix waves and any other, not the full branch)\n")
 	}
 	if o.FirstParent {
 		b.WriteString("# First-parent commits only: each merge commit shows its --remerge-diff (the conflict resolution only)\n")

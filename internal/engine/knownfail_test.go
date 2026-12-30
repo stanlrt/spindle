@@ -12,7 +12,6 @@ import (
 	"github.com/stanlrt/spindle/internal/fuzz/oracle"
 	"github.com/stanlrt/spindle/internal/graph"
 	"github.com/stanlrt/spindle/internal/model"
-	"github.com/stanlrt/spindle/internal/report"
 	"github.com/stanlrt/spindle/internal/state"
 )
 
@@ -149,31 +148,6 @@ var pinned = map[string]pin{
 		}
 		e.agentDone(d, "plan-review", reviewPass)
 		return autopilot(e, faults{fuzz.FeatDrop: {"a.txt"}, fuzz.FeatGitFault: nil})
-	}},
-	// The stop answer accepts the failed final/review. The gate then fails,
-	// and the wave for it ends blocked after it wrote b.txt, a file the
-	// review did not cite.
-	"accepted-review": {run: func(t *testing.T) fuzz.Result {
-		b := newEngineBackend(t, fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: []fuzz.TaskSpec{{ID: "1.1", Files: []string{"a.txt", "b.txt"}}}})
-		for _, o := range []map[string]fuzz.Outcome{
-			{"final/review": {Status: model.StatusFail, Severity: report.SeverityImportant}},
-			{"final/fix-1": {Status: model.StatusBlockedContext}},
-			{"human/fix-waves": {Status: model.StatusAnswered, Accept: true}},
-			{"gate/lint": {Exit: 1}},
-			{"final/fix-1": {Status: model.StatusBlockedContext, Writes: []string{"b.txt"}}},
-		} {
-			driveTo(t, b, o)
-		}
-		d := fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign)
-		d.Note(fuzz.FeatFixWavesStop)
-		return fuzz.Run(b, d, enginePasses)
-	}},
-	// The consultant asks for a replan and the replan keeps the plan.
-	"consultant-replan": {run: func(t *testing.T) fuzz.Result {
-		b := newEngineBackend(t, fuzz.Scenario{Type: "test", Slug: "fuzz-run", Leaves: []fuzz.TaskSpec{{ID: "1.1", Files: []string{"a.txt"}}}})
-		driveTo(t, b, map[string]fuzz.Outcome{"task-1.1/implement": {Status: model.StatusBlockedDesign, Writes: []string{"a.txt"}}})
-		driveTo(t, b, map[string]fuzz.Outcome{"task-1.1/consultant": {Status: model.StatusReplan}})
-		return fuzz.Run(b, fuzz.NewDriver(fuzz.NewSource(nil), fuzz.Benign), 30)
 	}},
 	// Task 1.1 writes d.txt undeclared and ends blocked, so nothing checks its
 	// writes. Task 1.2 ends done: the promote check finds d.txt, blames task
