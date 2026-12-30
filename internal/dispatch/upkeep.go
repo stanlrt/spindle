@@ -56,6 +56,9 @@ type upkeepState struct {
 	Verified map[string]string `json:"verified,omitempty"`
 	// LastDailyCheck records when the last daily full-gate trunk check ran.
 	LastDailyCheck time.Time `json:"last_daily_check,omitzero"`
+	// FastTier holds the latest measured slow full-gate runtime pending plugin
+	// fast-tier proposal evaluation.
+	FastTier *fastTierObservation `json:"fast_tier,omitempty"`
 }
 
 const (
@@ -718,7 +721,26 @@ func (s *server) reconcileUpkeep(records []lifecycle.Record) {
 		break
 	}
 
-	if !dailyDue && !needsCancelOrVerify && !needsCreate {
+	// Check whether a measured slow full-gate run awaits fast-tier proposal evaluation.
+	needsFastTier := false
+	if st.FastTier != nil {
+		if len(s.view.control.Plugins.Dirs) == 0 ||
+			strings.TrimSpace(s.view.control.Gates.Edited) != "" ||
+			strings.TrimSpace(s.view.control.Gates.Affected) != "" ||
+			st.FastTier.Duration <= s.view.control.Plugins.FastTierThreshold {
+			u := s.lockUpkeep()
+			cur := s.loadUpkeepStateLocked()
+			if cur.FastTier != nil && cur.FastTier.Commit == st.FastTier.Commit && cur.FastTier.Duration <= st.FastTier.Duration {
+				cur.FastTier = nil
+				s.saveUpkeepStateLocked(cur)
+			}
+			u()
+		} else {
+			needsFastTier = true
+		}
+	}
+
+	if !dailyDue && !needsCancelOrVerify && !needsCreate && !needsFastTier {
 		return
 	}
 
@@ -935,6 +957,31 @@ func (s *server) runUpkeepPass(ctx context.Context, v *view, now time.Time, dail
 		}
 	}
 
+	// Step 3: evaluate any pending slow full-gate observation via configured plugins.
+	u = s.lockUpkeep()
+	st = s.loadUpkeepStateLocked()
+	pendingFastTier := st.FastTier
+	u()
+	if pendingFastTier != nil {
+		proposed, perr := s.reconcileFastTierProposals(ctx, v, *pendingFastTier)
+		if perr != nil {
+			if ctx.Err() != nil {
+				return changed, nil
+			}
+			return changed, perr
+		}
+		if proposed {
+			changed = true
+		}
+		u := s.lockUpkeep()
+		cur := s.loadUpkeepStateLocked()
+		if cur.FastTier != nil && cur.FastTier.Commit == pendingFastTier.Commit && cur.FastTier.Duration <= pendingFastTier.Duration {
+			cur.FastTier = nil
+			s.saveUpkeepStateLocked(cur)
+		}
+		u()
+	}
+
 	return changed, nil
 }
 
@@ -988,6 +1035,7 @@ func (s *server) runDailyTrunkGateCheck(ctx context.Context, v *view, now time.T
 	j := &job{Repo: s.Repo, trunk: s.trunk, view: v}
 	runner := s.gateRunner()
 	failedOnTrunk := map[string]bool{}
+	var measuredDailyFull time.Duration
 	err := j.inCleanCheckout(ctx, v.Commit, v.control.Setup, filepath.Join(logsDir, "setup.log"), func(c gate.Checkout) error {
 		for _, g := range blocking {
 			resKey := computeGateResultKey(ctx, runner, c, g, v.gateEntries, v.control.Setup, filepath.Join(logsDir, "versions-"+g.Name+".log"))
@@ -995,6 +1043,7 @@ func (s *server) runDailyTrunkGateCheck(ctx context.Context, v *view, now time.T
 			if rerr != nil {
 				return rerr
 			}
+			measuredDailyFull += res.Took
 			s.RecordGateOutcome(g, resKey, res.Outcome, v.Commit)
 			switch res.Outcome {
 			case gate.Passed:
@@ -1015,6 +1064,7 @@ func (s *server) runDailyTrunkGateCheck(ctx context.Context, v *view, now time.T
 			if rerr != nil {
 				return rerr
 			}
+			measuredDailyFull += res.Took
 			switch res.Outcome {
 			case gate.Passed:
 				s.clearUpkeepTrigger(UpkeepTrunkBroken, "full", v.Commit)
@@ -1032,6 +1082,12 @@ func (s *server) runDailyTrunkGateCheck(ctx context.Context, v *view, now time.T
 	})
 	if err != nil {
 		return err
+	}
+	if len(v.control.Plugins.Dirs) > 0 &&
+		strings.TrimSpace(v.control.Gates.Edited) == "" &&
+		strings.TrimSpace(v.control.Gates.Affected) == "" &&
+		measuredDailyFull > v.control.Plugins.FastTierThreshold {
+		s.recordFastTierObservation(v.Commit, measuredDailyFull)
 	}
 
 	// Prove blocking cmd gates whose proof is not yet cached for this commit,

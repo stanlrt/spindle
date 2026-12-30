@@ -205,17 +205,18 @@ type Repo struct {
 	// here is the working tree in which the command runs, main the main checkout.
 	here, main string
 	// dir is spindle/ in the git folder that all worktrees share.
-	dir             string
-	store           *lifecycle.Store
-	gateCache       *trunkGateCache
-	reviewKeyCache  *reviewKeyCache
-	partKeyCache    *partKeyCache
-	gateProofCache  *gateProofCache
-	gateResultCache *gateResultCache
-	taskOnlyCache   *taskOnlyCache
-	gateOutcomes    *gateOutcomeCache
-	metricsMu       *sync.Mutex
-	upkeepMu        *sync.Mutex
+	dir               string
+	store             *lifecycle.Store
+	gateCache         *trunkGateCache
+	reviewKeyCache    *reviewKeyCache
+	partKeyCache      *partKeyCache
+	gateProofCache    *gateProofCache
+	gateResultCache   *gateResultCache
+	taskOnlyCache     *taskOnlyCache
+	pluginEnrichCache *pluginEnrichCache
+	gateOutcomes      *gateOutcomeCache
+	metricsMu         *sync.Mutex
+	upkeepMu          *sync.Mutex
 }
 
 // Open finds the repository around a folder. It creates nothing.
@@ -245,16 +246,17 @@ func Open(ctx context.Context, dir string, o Options) (*Repo, error) {
 	store := filepath.Join(common, "spindle")
 	return &Repo{
 		Options: o, here: here.Root, main: trees[0].dir, dir: store,
-		store:           lifecycle.Open(store, o.Limits.Limits, o.Now),
-		gateCache:       &trunkGateCache{byCommit: map[string]cachedTrunkGates{}},
-		reviewKeyCache:  &reviewKeyCache{byKey: map[reviewKeyLookup]cachedReviewKey{}},
-		partKeyCache:    &partKeyCache{byKey: map[partKeyLookup]string{}},
-		gateProofCache:  &gateProofCache{byProofKey: map[string]gate.Proof{}, byCommitGate: map[commitGateKey]gate.Proof{}},
-		gateResultCache: &gateResultCache{byKey: map[string]gate.Result{}},
-		taskOnlyCache:   &taskOnlyCache{byKey: map[taskOnlyLookup]bool{}},
-		gateOutcomes:    newGateOutcomeCache(),
-		metricsMu:       &sync.Mutex{},
-		upkeepMu:        &sync.Mutex{},
+		store:             lifecycle.Open(store, o.Limits.Limits, o.Now),
+		gateCache:         &trunkGateCache{byCommit: map[string]cachedTrunkGates{}},
+		reviewKeyCache:    &reviewKeyCache{byKey: map[reviewKeyLookup]cachedReviewKey{}},
+		partKeyCache:      &partKeyCache{byKey: map[partKeyLookup]string{}},
+		gateProofCache:    &gateProofCache{byProofKey: map[string]gate.Proof{}, byCommitGate: map[commitGateKey]gate.Proof{}},
+		gateResultCache:   &gateResultCache{byKey: map[string]gate.Result{}},
+		taskOnlyCache:     &taskOnlyCache{byKey: map[taskOnlyLookup]bool{}},
+		pluginEnrichCache: newPluginEnrichCache(),
+		gateOutcomes:      newGateOutcomeCache(),
+		metricsMu:         &sync.Mutex{},
+		upkeepMu:          &sync.Mutex{},
 	}, nil
 }
 

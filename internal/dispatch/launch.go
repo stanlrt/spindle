@@ -170,6 +170,11 @@ func (j *job) tryLaunch(ctx context.Context) (lifecycle.Change, error) {
 		if err != nil {
 			return nil, refusedError{err.Error()}
 		}
+		if j.record.Resume == (lifecycle.Session{}) {
+			if guidance := j.pluginBuilderGuidance(ctx, t, a.Base, head); guidance != "" {
+				l.Prompt = strings.TrimRight(l.Prompt, "\n") + "\n\n" + guidance + "\n"
+			}
+		}
 		break
 	}
 	err = j.outside("write the attempt", func() error {

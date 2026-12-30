@@ -225,13 +225,14 @@ func (s *server) isAllowedToLand(r lifecycle.Record) (allowed bool, landPart str
 	nonPart := nonPartDiffStats(t, stats)
 	nonPartPaths := nonClosingPaths(nonPart)
 	allReviewFiles := candidateFiles(nonPartPaths, t.ID)
-	qs := reviewQuestions(t, s.view, allReviewFiles, nonPartPaths)
+	pluginQs := s.pluginReviewQuestions(s.ctx, s.view, nonPartPaths)
+	qs := append(reviewQuestions(t, s.view, allReviewFiles, nonPartPaths), pluginQs...)
 	var existingRep *task.Review
 	if r.Review != nil && r.Review.Passed && r.Review.Key == rKey {
 		existingRep = &r.Review.Report
 	}
 	dual := requiresDualVendor(s.view, allReviewFiles, existingRep)
-	fastPath := fastPathEligible(s.view, t, bp, nonPart, allReviewFiles, r, len(unproven) == 0)
+	fastPath := len(pluginQs) == 0 && fastPathEligible(s.view, t, bp, nonPart, allReviewFiles, r, len(unproven) == 0)
 	needsReview := !s.disableReview && !(bp.Executor == "small" && bp.Reviewer == "") && len(nonPartPaths) > 0 && !fastPath
 	if needsReview && !isReviewCurrent(r, rKey, s.view.blobs(t.ID), qs, dual) {
 		return false, "", mergepolicy.Decision{}
@@ -247,9 +248,13 @@ func (s *server) isAllowedToLand(r lifecycle.Record) (allowed bool, landPart str
 			decision.Reason = reason
 		}
 	}
-	// A task without a reviewer (e.g. small profile) that has task or gate
-	// questions waits for human approval too.
-	needsHuman := decision.Waits || (bp.Executor == "small" && bp.Reviewer == "" && (len(t.Questions()) > 0 || len(gate.SelectQuestions(s.view.gates, nonClosing)) > 0))
+	// A task without a reviewer (e.g. small profile) that has task, gate, or
+	// plugin review questions waits for human approval too.
+	nonClosingPluginQs := pluginQs
+	if !slices.Equal(nonPartPaths, nonClosing) {
+		nonClosingPluginQs = s.pluginReviewQuestions(s.ctx, s.view, nonClosing)
+	}
+	needsHuman := decision.Waits || (bp.Executor == "small" && bp.Reviewer == "" && (len(t.Questions()) > 0 || len(gate.SelectQuestions(s.view.gates, nonClosing)) > 0 || len(nonClosingPluginQs) > 0))
 	if needsHuman {
 		if !approvalCurrent(r, reviewKey) {
 			// If whole-task merge policy waits, an approved file-backed part

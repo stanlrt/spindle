@@ -128,6 +128,7 @@ func gateFilesForPolicy(v *view) []string {
 		out = append(out, gate.Dir+"/"+g.Name+"/**")
 		out = append(out, g.Owns...)
 	}
+	out = append(out, v.pluginProtectedGlobs...)
 	return out
 }
 
@@ -143,6 +144,14 @@ func reviewQuestions(t task.Task, v *view, allFiles, nonClosingFiles []string) [
 		Files:     allFiles,
 		GateFiles: gateFilesForPolicy(v),
 	})...)
+	return qs
+}
+
+// allReviewQuestions returns reviewQuestions plus any path-matched declarative
+// ReviewQuestions emitted by configured plugins.
+func (r *Repo) allReviewQuestions(ctx context.Context, t task.Task, v *view, allFiles, nonClosingFiles []string) []task.Question {
+	qs := reviewQuestions(t, v, allFiles, nonClosingFiles)
+	qs = append(qs, r.pluginReviewQuestions(ctx, v, nonClosingFiles)...)
 	return qs
 }
 
@@ -322,10 +331,11 @@ func (r *Repo) reviewNeeded(ctx context.Context, tr *trunk.Trunk, v *view, rec l
 		return false, reviewKey, nil
 	}
 	allReviewFiles := candidateFiles(nonPartPaths, t.ID)
-	if fastPathEligible(v, t, bp, nonPart, allReviewFiles, rec, allGatesGreen) {
+	pluginQs := r.pluginReviewQuestions(ctx, v, nonPartPaths)
+	if len(pluginQs) == 0 && fastPathEligible(v, t, bp, nonPart, allReviewFiles, rec, allGatesGreen) {
 		return false, reviewKey, nil
 	}
-	qs := reviewQuestions(t, v, allReviewFiles, nonPartPaths)
+	qs := append(reviewQuestions(t, v, allReviewFiles, nonPartPaths), pluginQs...)
 	rKey := reviewDiffKey(t, stats, reviewKey)
 	var existingRep *task.Review
 	if rec.Review != nil && rec.Review.Passed && rec.Review.Key == rKey {
@@ -386,7 +396,7 @@ func (j *job) review(ctx context.Context) []lifecycle.Change {
 	}
 	rKey := reviewDiffKey(t, stats, reviewKey)
 	allFiles := candidateFiles(nonPartPaths, id)
-	qs := reviewQuestions(t, v, allFiles, nonPartPaths)
+	qs := j.allReviewQuestions(ctx, t, v, allFiles, nonPartPaths)
 	dual := requiresDualVendor(v, allFiles, nil)
 
 	reviewerProfiles, sameVendorNote, err := selectReviewerProfiles(v.control, bp, dual)

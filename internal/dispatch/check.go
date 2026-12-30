@@ -231,8 +231,8 @@ func (s *server) followGates(r lifecycle.Record) lifecycle.Record {
 			}
 		}
 	case lifecycle.MergeReady:
-		if r.Candidate != nil && r.Candidate.Base != "" && r.Candidate.Base != s.view.Commit {
-			if s.relevantGatesChanged(r) {
+		if r.Candidate != nil && r.Candidate.Base != "" {
+			if (r.Candidate.Base != s.view.Commit && s.relevantGatesChanged(r)) || s.pluginReviewStale(r) {
 				return s.change(r, lifecycle.Input{Event: lifecycle.EventGatesChanged, Commit: r.Candidate.Commit})
 			}
 		}
@@ -260,6 +260,40 @@ func (s *server) followGates(r lifecycle.Record) lifecycle.Record {
 	case lifecycle.Planned, lifecycle.Starting, lifecycle.Building, lifecycle.Reviewing, lifecycle.Merging, lifecycle.Done, lifecycle.Cancelled:
 	}
 	return r
+}
+
+// pluginReviewStale reports whether a MergeReady task now requires end review
+// for newly added or updated plugin review questions that its current review
+// has not answered. Returns false immediately with zero overhead when no
+// plugins are configured.
+func (s *server) pluginReviewStale(r lifecycle.Record) bool {
+	if s.view == nil || len(s.view.control.Plugins.Dirs) == 0 || s.disableReview {
+		return false
+	}
+	t, open := s.view.graph.Task(r.Task)
+	if !open {
+		return false
+	}
+	bp, err := s.view.control.profile(t.Profile)
+	if err != nil || (bp.Executor == "small" && bp.Reviewer == "") {
+		return false
+	}
+	_, stats, _, _, ok := s.candidateReviewInfo(r)
+	if !ok {
+		return false
+	}
+	nonPartPaths := nonClosingPaths(nonPartDiffStats(t, stats))
+	if len(nonPartPaths) == 0 {
+		return false
+	}
+	pluginQs := s.pluginReviewQuestions(s.ctx, s.view, nonPartPaths)
+	if len(pluginQs) == 0 {
+		return false
+	}
+	if r.Review == nil || !r.Review.Passed {
+		return true
+	}
+	return !r.Review.Report.Passed(pluginQs)
 }
 
 // relevantGatesChanged reports whether the blocking gates (or their owns
@@ -417,7 +451,7 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 	// gate or milestone check (catches newly approved gates or owns scripts).
 	// Protected paths explicitly named in task.toml touches are allowed through
 	// under trunk's mergepolicy type "gates" (and still cannot set blocks="yes").
-	if protected := unauthorizedProtected(t, changed, v.gates); len(protected) > 0 {
+	if protected := unauthorizedProtected(t, changed, v.gates, v.pluginProtectedGlobs...); len(protected) > 0 {
 		var names []string
 		for _, p := range protected {
 			names = append(names, p.String())
@@ -845,6 +879,33 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 			Run:   j.effect.Run,
 			Text:  strings.Join(errorMsgs, "\n"),
 		}}
+	}
+
+	// Measure full landing-gate duration so configured plugins can propose
+	// fast tiers when no edited/affected tier is configured and runtime exceeds
+	// the configured threshold.
+	if len(v.control.Plugins.Dirs) > 0 &&
+		strings.TrimSpace(v.control.Gates.Edited) == "" &&
+		strings.TrimSpace(v.control.Gates.Affected) == "" {
+		var measuredFull time.Duration
+		if fullRan {
+			measuredFull += fullRes.Took
+		}
+		for _, gr := range gateResults {
+			if gr.Gate.Blocks == gate.Yes {
+				measuredFull += gr.Result.Took
+			}
+		}
+		for _, mr := range milestoneResults {
+			if mr.Kind == gate.MilestoneGate {
+				if g, ok := gateByName[mr.Gate]; ok && g.Blocks == gate.Yes {
+					measuredFull += mr.Result.Took
+				}
+			}
+		}
+		if measuredFull > v.control.Plugins.FastTierThreshold {
+			j.recordFastTierObservation(v.Commit, measuredFull)
+		}
 	}
 
 	// Capture per-task check metrics (gate runs, blocking checks count, diff stats).
@@ -1545,6 +1606,7 @@ func (r *Repo) GateRun(ctx context.Context, tier gate.Tier) (gate.TierReport, []
 	var (
 		gates        []gate.Gate
 		cfg          gate.TierCommands
+		pluginsCfg   PluginsConfig
 		base         string
 		trunkLoaded  bool
 		trunkEntries []trunk.Entry
@@ -1554,6 +1616,7 @@ func (r *Repo) GateRun(ctx context.Context, tier gate.Tier) (gate.TierReport, []
 			trunkLoaded = true
 			gates = v.gates
 			cfg = v.control.Gates
+			pluginsCfg = v.control.Plugins
 			trunkEntries = v.gateEntries
 			if mb, merr := gitRepo.Git(ctx, "merge-base", "HEAD", v.Commit); merr == nil {
 				base = mb
@@ -1567,6 +1630,7 @@ func (r *Repo) GateRun(ctx context.Context, tier gate.Tier) (gate.TierReport, []
 		if data, rerr := os.ReadFile(filepath.Join(r.here, filepath.FromSlash(controlFile))); rerr == nil {
 			if parsed, perr := parseControl(data); perr == nil {
 				cfg = parsed.Gates
+				pluginsCfg = parsed.Plugins
 			}
 		}
 	}
@@ -1599,9 +1663,49 @@ func (r *Repo) GateRun(ctx context.Context, tier gate.Tier) (gate.TierReport, []
 	}
 
 	logsDir := filepath.Join(r.dir, "gate-runs", fmt.Sprintf("%d", r.Now().UnixNano()))
-	rep, err := gate.RunTier(ctx, r.gateRunner(), r.here, head, runnable, tier, changed, cfg, logsDir)
+	effectiveTier := tier
+	effectiveChanged := changed
+	effectiveCfg := cfg
+	pluginFallbackNote := ""
+
+	// When --tier affected has no repository [gates].affected command configured,
+	// consult matching plugins' affected adapters. Any failing, timing-out, or
+	// malformed adapter forces a full gate run with a warning so no check is
+	// silently skipped.
+	if tier == gate.TierAffected && strings.TrimSpace(cfg.Affected) == "" && len(pluginsCfg.Dirs) > 0 {
+		aff, discoverWarns := r.affectedByPlugins(ctx, r.here, pluginsCfg, changed)
+		mergeHints = append(mergeHints, discoverWarns...)
+		for _, w := range aff.Warnings {
+			mergeHints = append(mergeHints, w.String())
+		}
+		switch {
+		case aff.FullFallback || len(discoverWarns) > 0:
+			effectiveTier = gate.TierFull
+			reasons := slices.Clone(aff.Reasons)
+			if len(reasons) == 0 && len(aff.Warnings) > 0 {
+				reasons = append(reasons, aff.Warnings[0].String())
+			}
+			if len(reasons) == 0 && len(discoverWarns) > 0 {
+				reasons = append(reasons, discoverWarns[0])
+			}
+			if len(reasons) == 0 {
+				reasons = append(reasons, "affected plugin requested full verification")
+			}
+			pluginFallbackNote = fmt.Sprintf("plugin affected adapter triggered full gate run (%s)", strings.Join(reasons, "; "))
+		case len(aff.Invoked) > 0 && len(aff.Commands) > 0:
+			effectiveCfg.Affected = joinAffectedCommands(aff.Commands)
+		case len(aff.Invoked) > 0 && len(aff.Targets) > 0:
+			effectiveChanged = expandChangedWithTargets(r.here, changed, aff.Targets)
+			pluginFallbackNote = fmt.Sprintf("plugin affected targets selected: %s", strings.Join(aff.Targets, ", "))
+		}
+	}
+
+	rep, err := gate.RunTier(ctx, r.gateRunner(), r.here, head, runnable, effectiveTier, effectiveChanged, effectiveCfg, logsDir)
 	if err != nil {
 		return rep, nil, mergeHints, err
+	}
+	if pluginFallbackNote != "" {
+		rep.Fallback = pluginFallbackNote
 	}
 
 	if rep.BlockingPassed() {

@@ -33,11 +33,12 @@ type view struct {
 	builders map[string]string
 	// gates holds the valid gates read from trunk, gateProblems any parse
 	// problems on trunk gates, and gateKey fingerprints all blocking gates.
-	gates        []gate.Gate
-	gateFolders  []gate.Folder
-	gateProblems []gate.Problem
-	gateEntries  []trunk.Entry
-	gateKey      string
+	gates                []gate.Gate
+	gateFolders          []gate.Folder
+	gateProblems         []gate.Problem
+	gateEntries          []trunk.Entry
+	gateKey              string
+	pluginProtectedGlobs []string
 }
 
 // readView reads trunk. old may be nil.
@@ -65,6 +66,7 @@ func (r *Repo) readView(ctx context.Context, t *trunk.Trunk, old *view) (*view, 
 	v.gateEntries, v.gateKey = cached.entries, cached.gateKey
 	if v.controlErr != nil && old != nil {
 		v.control = old.control
+		v.pluginProtectedGlobs = old.pluginProtectedGlobs
 	}
 	return v, nil
 }
@@ -79,6 +81,9 @@ func (r *Repo) newView(state trunk.State) *view {
 		}
 	}
 	v.control, v.controlErr = r.readControl(state.Control)
+	if v.controlErr == nil {
+		v.pluginProtectedGlobs = inRepoPluginGlobs(r.main, v.control.Plugins)
+	}
 	return v
 }
 

@@ -201,7 +201,10 @@ func (r *Repo) readBoard(ctx context.Context) (b Board, err error) {
 						nonPartPaths := nonClosingPaths(nonPart)
 						allReviewFiles := candidateFiles(nonPartPaths, tk.ID)
 						rKey := reviewDiffKey(tk, stats, rk)
-						fastPath := fastPathEligible(v, tk, bp, nonPart, allReviewFiles, rec, len(unproven) == 0)
+						hasCurrentReview := rec.Review != nil && rec.Review.Passed && rKey != "" && rec.Review.Key == rKey
+						fastPath := !hasCurrentReview &&
+							fastPathEligible(v, tk, bp, nonPart, allReviewFiles, rec, len(unproven) == 0) &&
+							len(r.pluginReviewQuestions(ctx, v, nonPartPaths)) == 0
 						dec := evaluateMergePolicy(v, rec, bp, allFiles, rKey, fastPath || len(nonPartPaths) == 0)
 						if len(unproven) > 0 {
 							dec.Waits = true

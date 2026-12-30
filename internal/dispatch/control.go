@@ -15,6 +15,7 @@ import (
 	"github.com/stanlrt/spindle/internal/glob"
 	"github.com/stanlrt/spindle/internal/mergepolicy"
 	"github.com/stanlrt/spindle/internal/nudge"
+	"github.com/stanlrt/spindle/internal/plugin"
 )
 
 // controlFile names the settings of the control plane on trunk.
@@ -59,6 +60,23 @@ func DefaultReviewConfig() ReviewConfig {
 	}
 }
 
+// PluginsConfig holds optional plugin discovery and execution settings from
+// [plugins]. Empty Dirs keeps zero plugin overhead for repositories that do
+// not configure plugins.
+type PluginsConfig struct {
+	Dirs              []string
+	Timeout           time.Duration
+	FastTierThreshold time.Duration
+}
+
+// DefaultPluginsConfig returns the zero-overhead defaults for [plugins].
+func DefaultPluginsConfig() PluginsConfig {
+	return PluginsConfig{
+		Timeout:           plugin.DefaultTimeout,
+		FastTierThreshold: plugin.DefaultFastTierThreshold,
+	}
+}
+
 // Control is the content of control.toml.
 type Control struct {
 	// MaxTasks is the number of tasks that may work at once.
@@ -79,6 +97,8 @@ type Control struct {
 	Policy mergepolicy.Policy
 	// Review holds [review] and [review.fast_path] settings.
 	Review ReviewConfig
+	// Plugins holds optional [plugins] settings.
+	Plugins PluginsConfig
 }
 
 // Profile holds the choices that depend on the strength of a model.
@@ -157,6 +177,11 @@ type controlTOML struct {
 			RequireTest *bool `toml:"require_test"`
 		} `toml:"fast_path"`
 	} `toml:"review"`
+	Plugins struct {
+		Dirs              []string `toml:"dirs"`
+		Timeout           *string  `toml:"timeout"`
+		FastTierThreshold *string  `toml:"fast_tier_threshold"`
+	} `toml:"plugins"`
 }
 
 // parseControl reads the file. An empty one gives the defaults.
@@ -219,6 +244,48 @@ func parseControl(data []byte) (Control, error) {
 		revCfg.FastPath.RequireTest = *f.Review.FastPath.RequireTest
 	}
 
+	plugCfg := DefaultPluginsConfig()
+	if f.Plugins.Dirs != nil {
+		plugCfg.Dirs = make([]string, len(f.Plugins.Dirs))
+		for i, d := range f.Plugins.Dirs {
+			if hasControlChar(d) || strings.ContainsRune(d, '\u2028') || strings.ContainsRune(d, '\u2029') {
+				return bad("plugins.dirs", fmt.Sprintf("%q has a control character", d), "write a plain directory path")
+			}
+			if strings.TrimSpace(d) == "" {
+				return bad("plugins.dirs", "cannot contain an empty path", "remove the empty entry or name a plugin directory")
+			}
+			if strings.TrimSpace(d) != d {
+				return bad("plugins.dirs", fmt.Sprintf("%q starts or ends with whitespace", d), fmt.Sprintf("write %q", strings.TrimSpace(d)))
+			}
+			if strings.Contains(d, `\`) {
+				return bad("plugins.dirs", fmt.Sprintf("%q holds a backslash", d), `use "/" as the path separator`)
+			}
+			plugCfg.Dirs[i] = d
+		}
+	}
+	if f.Plugins.Timeout != nil {
+		rawTimeout := *f.Plugins.Timeout
+		if hasControlChar(rawTimeout) {
+			return bad("plugins.timeout", fmt.Sprintf("%q has a control character", rawTimeout), `write a positive duration like "30s"`)
+		}
+		d, err := time.ParseDuration(rawTimeout)
+		if err != nil || d <= 0 {
+			return bad("plugins.timeout", fmt.Sprintf("%q is not a time above zero", rawTimeout), `write it like "30s"`)
+		}
+		plugCfg.Timeout = d
+	}
+	if f.Plugins.FastTierThreshold != nil {
+		rawThresh := *f.Plugins.FastTierThreshold
+		if hasControlChar(rawThresh) {
+			return bad("plugins.fast_tier_threshold", fmt.Sprintf("%q has a control character", rawThresh), `write a positive duration like "60s"`)
+		}
+		d, err := time.ParseDuration(rawThresh)
+		if err != nil || d <= 0 {
+			return bad("plugins.fast_tier_threshold", fmt.Sprintf("%q is not a time above zero", rawThresh), `write it like "60s"`)
+		}
+		plugCfg.FastTierThreshold = d
+	}
+
 	c := Control{
 		MaxTasks:  orDefault(f.MaxTasks, 2),
 		Shared:    f.Shared,
@@ -230,8 +297,9 @@ func parseControl(data []byte) (Control, error) {
 			Affected: strings.TrimSpace(f.Gates.Affected),
 			Full:     strings.TrimSpace(f.Gates.Full),
 		},
-		Policy: policy,
-		Review: revCfg,
+		Policy:  policy,
+		Review:  revCfg,
+		Plugins: plugCfg,
 	}
 	for name, cmd := range map[string]string{"gates.edited": f.Gates.Edited, "gates.affected": f.Gates.Affected, "gates.full": f.Gates.Full} {
 		if hasControlChar(cmd) {
