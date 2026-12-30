@@ -43,7 +43,6 @@ var mayReach = []string{
 	"internal/jobs",
 	"internal/metrics",
 	"internal/plan",
-	"internal/review",
 	"internal/runbind",
 	"internal/shellcheck",
 	"internal/sizecheck",

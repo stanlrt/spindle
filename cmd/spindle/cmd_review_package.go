@@ -6,5 +6,5 @@ import (
 )
 
 func init() {
-	cli.Register(review.ReviewPackageCommand())
+	cli.Register(review.ReviewPackageCommand(reviewSettings))
 }

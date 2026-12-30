@@ -51,7 +51,7 @@ func longJS() string {
 
 func fileIn(t *testing.T, repo, rel, content string) {
 	t.Helper()
-	writeIn(t, filepath.Join(repo, rel), content)
+	testutil.WriteFile(t, filepath.Join(repo, rel), content)
 }
 
 func appendIn(t *testing.T, repo, rel, content string) {
@@ -78,7 +78,7 @@ func replaceIn(t *testing.T, repo, rel, old, repl string) {
 	if !strings.Contains(string(b), old) {
 		t.Fatalf("%s: %q not found", rel, old)
 	}
-	writeIn(t, path, strings.Replace(string(b), old, repl, 1))
+	testutil.WriteFile(t, path, strings.Replace(string(b), old, repl, 1))
 }
 
 func openRepo(t *testing.T, dir string) *gitx.Repo {
@@ -93,7 +93,7 @@ func openRepo(t *testing.T, dir string) *gitx.Repo {
 // pkgFixture is the legacy make_fixture, committed as c1.
 func pkgFixture(t *testing.T) string {
 	t.Helper()
-	repo := newTestRepo(t)
+	repo := testutil.NewRepo(t)
 	fileIn(t, repo, "AGENTS.md", "# Root rules\nROOT_RULE: keep functions small.\n")
 	fileIn(t, repo, "pkg/sub/AGENTS.md", nestedRule)
 	fileIn(t, repo, "pkg/sub/CLAUDE.md", nestedRule)
@@ -103,7 +103,7 @@ func pkgFixture(t *testing.T) string {
 	fileIn(t, repo, "pkg/other/thing.js", "export const other = 1;\n")
 	fileIn(t, repo, "pkg/sub/widget.js", widgetJS())
 	fileIn(t, repo, "pkg/sub/long.js", longJS())
-	commitAll(t, repo, "c1")
+	testutil.CommitAll(t, repo, "c1")
 	return repo
 }
 
@@ -114,7 +114,7 @@ func pkgChange(t *testing.T, repo string) {
 	replaceIn(t, repo, "pkg/sub/long.js", "  let seed = 0;", "  let seed = 1;")
 	fileIn(t, repo, "pkg/other/thing.js", "export const other = 2;\n")
 	fileIn(t, repo, "pkg/sub/fresh.js", "function fresh() {\n"+filler(60, "fresh")+"}\n")
-	commitAll(t, repo, "c2")
+	testutil.CommitAll(t, repo, "c2")
 }
 
 // pkgRun is one case's inputs, for the port and for the legacy script alike.
@@ -156,7 +156,7 @@ func buildConfigNoise(t *testing.T) pkgRun {
 // function file whose path holds a space.
 func buildRename(t *testing.T) pkgRun {
 	t.Helper()
-	repo := newTestRepo(t)
+	repo := testutil.NewRepo(t)
 	var seq strings.Builder
 	for i := 1; i <= 30; i++ {
 		fmt.Fprintf(&seq, "line %d\n", i)
@@ -165,7 +165,7 @@ func buildRename(t *testing.T) pkgRun {
 	fileIn(t, repo, "bin.dat", "\x00\x01\x02")
 	fileIn(t, repo, "old long.js", "function oldLong() {\n"+filler(60, "rl")+
 		"  let mark = 0;\n"+filler(60, "rm")+"}\n")
-	commitAll(t, repo, "r1")
+	testutil.CommitAll(t, repo, "r1")
 	testutil.RunGit(t, repo, "mv", "old.txt", "new.txt")
 	replaceIn(t, repo, "new.txt", "\nline 5\n", "\nline five\n")
 	fileIn(t, repo, "bin.dat", "\x00\x01\x03")
@@ -174,47 +174,47 @@ func buildRename(t *testing.T) pkgRun {
 	}
 	testutil.RunGit(t, repo, "mv", "old long.js", "dir b/new long.js")
 	replaceIn(t, repo, "dir b/new long.js", "  let mark = 0;", "  let mark = 1;")
-	commitAll(t, repo, "r2")
+	testutil.CommitAll(t, repo, "r2")
 	return pkgRun{repo: repo, base: "HEAD~1", head: "HEAD", cap: 45}
 }
 
 func buildBig(t *testing.T) pkgRun {
 	t.Helper()
-	repo := newTestRepo(t)
+	repo := testutil.NewRepo(t)
 	fileIn(t, repo, "huge.js", "function huge() {\n"+filler(20000, "hg")+"  let target = 0;\n}\n")
-	commitAll(t, repo, "b1")
+	testutil.CommitAll(t, repo, "b1")
 	replaceIn(t, repo, "huge.js", "  let target = 0;", "  let target = 1;")
-	commitAll(t, repo, "b2")
+	testutil.CommitAll(t, repo, "b2")
 	return pkgRun{repo: repo, base: "HEAD~1", head: "HEAD", cap: 400}
 }
 
 // buildTypechange: a regular file becomes a symlink, before a capped file.
 func buildTypechange(t *testing.T) pkgRun {
 	t.Helper()
-	repo := newTestRepo(t)
+	repo := testutil.NewRepo(t)
 	fileIn(t, repo, "a.txt", "plain\n")
 	fileIn(t, repo, "z.js", "function longOne() {\n"+filler(30, "aa")+
 		"  let mark = 0;\n"+filler(30, "bb")+"}\n")
-	commitAll(t, repo, "t1")
+	testutil.CommitAll(t, repo, "t1")
 	if err := os.Remove(filepath.Join(repo, "a.txt")); err != nil {
 		t.Fatal(err)
 	}
 	symlinkIn(t, "z.js", filepath.Join(repo, "a.txt"))
 	replaceIn(t, repo, "z.js", "  let mark = 0;", "  let mark = 1;")
-	commitAll(t, repo, "t2")
+	testutil.CommitAll(t, repo, "t2")
 	return pkgRun{repo: repo, base: "HEAD~1", head: "HEAD", cap: 45}
 }
 
 // buildFilemode: core.fileMode=false with an executable file, snapshotted.
 func buildFilemode(t *testing.T) pkgRun {
 	t.Helper()
-	repo := newTestRepo(t)
+	repo := testutil.NewRepo(t)
 	fileIn(t, repo, "run.sh", "#!/bin/sh\necho hi\n")
 	if err := os.Chmod(filepath.Join(repo, "run.sh"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	fileIn(t, repo, "other.txt", "a\n")
-	commitAll(t, repo, "f1")
+	testutil.CommitAll(t, repo, "f1")
 	testutil.RunGit(t, repo, "config", "core.fileMode", "false")
 	appendIn(t, repo, "other.txt", "b\n")
 	head, err := openRepo(t, repo).Snapshot(context.Background())
@@ -359,7 +359,7 @@ func checkPackageGolden(t *testing.T, name, got string, legacy *string) {
 		if legacy == nil {
 			t.Fatalf("-update needs %s set to the legacy script", reviewOracleEnv)
 		}
-		writeIn(t, path, *legacy)
+		testutil.WriteFile(t, path, *legacy)
 	}
 	want, err := os.ReadFile(path)
 	if err != nil {
@@ -413,6 +413,7 @@ func TestBuildPackageCases(t *testing.T) {
 				Paths:            run.paths,
 				Cap:              run.cap,
 				InstructionFiles: testNames,
+				noCommitLine:     true, // the goldens are the legacy script's output
 			})
 			if err != nil {
 				t.Fatalf("BuildPackage: %v", err)
@@ -455,10 +456,9 @@ func TestRootRelativePathspecs(t *testing.T) {
 
 func TestReviewPackageCommandPathspecFromSubdir(t *testing.T) {
 	run := committedChange(t)
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Chdir(filepath.Join(run.repo, "pkg", "sub"))
 	var stdout, stderr bytes.Buffer
-	if code := ReviewPackageCommand().Run(context.Background(), []string{"--print-path", "HEAD~1", "HEAD", "--", "widget.js"}, &stdout, &stderr); code != 0 {
+	if code := ReviewPackageCommand(fixedSettings).Run(context.Background(), []string{"--print-path", "HEAD~1", "HEAD", "--", "widget.js"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("exit %d, stderr %q", code, stderr.String())
 	}
 	b, err := os.ReadFile(strings.TrimSuffix(stdout.String(), "\n"))
@@ -469,14 +469,13 @@ func TestReviewPackageCommandPathspecFromSubdir(t *testing.T) {
 }
 
 func TestReviewPackageCommand(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	run := committedChange(t)
 	goldenDefault, err := filepath.Abs(filepath.Join("testdata", "package", "default.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Chdir(run.repo)
-	cmd := ReviewPackageCommand()
+	cmd := ReviewPackageCommand(fixedSettings)
 
 	scratch, err := workspace.Scratch(run.repo)
 	if err != nil {
@@ -591,17 +590,17 @@ func firstParentPackage(t *testing.T, repo, base, head string) string {
 }
 
 func TestPackageFirstParentSkipsTrunk(t *testing.T) {
-	repo := newTestRepo(t)
+	repo := testutil.NewRepo(t)
 	fileIn(t, repo, "f.txt", "a\nb\nc\n")
-	commitAll(t, repo, "A")
+	testutil.CommitAll(t, repo, "A")
 	testutil.RunGit(t, repo, "checkout", "-q", "-b", "feat")
 	fileIn(t, repo, "f.txt", "a\nFEAT\nc\n")
-	commitAll(t, repo, "B")
+	testutil.CommitAll(t, repo, "B")
 	gates := testutil.RunGit(t, repo, "rev-parse", "HEAD")
 	testutil.RunGit(t, repo, "checkout", "-q", "main")
 	fileIn(t, repo, "f.txt", "a\nTRUNK\nc\n")
 	fileIn(t, repo, "trunk_only.txt", "TRUNK_ONLY_LINE\n")
-	commitAll(t, repo, "T")
+	testutil.CommitAll(t, repo, "T")
 	testutil.RunGit(t, repo, "checkout", "-q", "feat")
 	cmd := exec.Command("git", "merge", "-q", "main", "-m", "M")
 	cmd.Dir = repo
@@ -609,7 +608,7 @@ func TestPackageFirstParentSkipsTrunk(t *testing.T) {
 		t.Fatal("merge: want a conflict")
 	}
 	fileIn(t, repo, "f.txt", "a\nRESOLVED\nc\n")
-	commitAll(t, repo, "M")
+	testutil.CommitAll(t, repo, "M")
 
 	pkg := firstParentPackage(t, repo, gates, "HEAD")
 	mustHave(t, pkg, "# First-parent commits only")
@@ -630,16 +629,16 @@ func TestPackageFirstParentSkipsTrunk(t *testing.T) {
 }
 
 func TestPackageFirstParentLinear(t *testing.T) {
-	repo := newTestRepo(t)
+	repo := testutil.NewRepo(t)
 	fileIn(t, repo, "AGENTS.md", "# Root rules\nROOT_RULE: keep functions small.\n")
 	fileIn(t, repo, "one.txt", "one\n")
 	fileIn(t, repo, "two.txt", "two\n")
-	commitAll(t, repo, "A")
+	testutil.CommitAll(t, repo, "A")
 	base := testutil.RunGit(t, repo, "rev-parse", "HEAD")
 	fileIn(t, repo, "one.txt", "ONE_EDIT\n")
-	commitAll(t, repo, "B")
+	testutil.CommitAll(t, repo, "B")
 	fileIn(t, repo, "two.txt", "TWO_EDIT\n")
-	commitAll(t, repo, "C")
+	testutil.CommitAll(t, repo, "C")
 
 	pkg := firstParentPackage(t, repo, base, "HEAD")
 	b := lineNo(pkg, "+ONE_EDIT")
@@ -693,17 +692,17 @@ func TestPackageRemergeVersion(t *testing.T) {
 // A first-parent range mixing a merge with plain commits shows the merge's
 // conflict resolution and each plain commit, and no trunk line.
 func TestPackageFirstParentMixesMergeAndCommits(t *testing.T) {
-	repo := newTestRepo(t)
+	repo := testutil.NewRepo(t)
 	fileIn(t, repo, "f.txt", "a\nb\nc\n")
-	commitAll(t, repo, "A")
+	testutil.CommitAll(t, repo, "A")
 	testutil.RunGit(t, repo, "checkout", "-q", "-b", "feat")
 	fileIn(t, repo, "f.txt", "a\nFEAT\nc\n")
-	commitAll(t, repo, "B")
+	testutil.CommitAll(t, repo, "B")
 	gates := testutil.RunGit(t, repo, "rev-parse", "HEAD")
 	testutil.RunGit(t, repo, "checkout", "-q", "main")
 	fileIn(t, repo, "f.txt", "a\nTRUNK\nc\n")
 	fileIn(t, repo, "trunk_only.txt", "TRUNK_ONLY_LINE\n")
-	commitAll(t, repo, "T")
+	testutil.CommitAll(t, repo, "T")
 	testutil.RunGit(t, repo, "checkout", "-q", "feat")
 	cmd := exec.Command("git", "merge", "-q", "main", "-m", "M")
 	cmd.Dir = repo
@@ -711,9 +710,9 @@ func TestPackageFirstParentMixesMergeAndCommits(t *testing.T) {
 		t.Fatal("merge: want a conflict")
 	}
 	fileIn(t, repo, "f.txt", "a\nRESOLVED\nc\n")
-	commitAll(t, repo, "M")
+	testutil.CommitAll(t, repo, "M")
 	fileIn(t, repo, "plain.txt", "PLAIN_COMMIT\n")
-	commitAll(t, repo, "P")
+	testutil.CommitAll(t, repo, "P")
 
 	pkg := firstParentPackage(t, repo, gates, "HEAD")
 	mustHave(t, pkg, "### merge ")
@@ -736,9 +735,9 @@ func TestPackageRemergeVersionError(t *testing.T) {
 // gets a commit of that tree on top of HEAD, so `git log` and `git merge-base`
 // work on it; the same tree gives the same commit id.
 func TestBaseCommit(t *testing.T) {
-	repo := newTestRepo(t)
+	repo := testutil.NewRepo(t)
 	fileIn(t, repo, "f.txt", "a\n")
-	commitAll(t, repo, "A")
+	testutil.CommitAll(t, repo, "A")
 	head := testutil.RunGit(t, repo, "rev-parse", "HEAD")
 	r := openRepo(t, repo)
 	ctx := context.Background()
@@ -771,21 +770,21 @@ func TestBaseCommit(t *testing.T) {
 	}
 }
 
-// TestPackageShowState checks R9: with ShowState the header says from the
-// real tree state whether the changes are committed, in place of the fixed
-// no-commit line, and Delta adds the fix-wave delta scope line.
-func TestPackageShowState(t *testing.T) {
-	repo := newTestRepo(t)
+// TestPackageStatesRealState checks R9: without any option the header says from
+// the real tree state whether the changes are committed, for a commit and for
+// a tree, and Delta adds the fix-wave delta scope line.
+func TestPackageStatesRealState(t *testing.T) {
+	repo := testutil.NewRepo(t)
 	fileIn(t, repo, "f.txt", "a\n")
-	commitAll(t, repo, "A")
+	testutil.CommitAll(t, repo, "A")
 	base := testutil.RunGit(t, repo, "rev-parse", "HEAD")
 	fileIn(t, repo, "f.txt", "b\n")
-	commitAll(t, repo, "B")
+	testutil.CommitAll(t, repo, "B")
 	r := openRepo(t, repo)
 	ctx := context.Background()
 	build := func(head string, delta bool) string {
 		t.Helper()
-		got, err := BuildPackage(ctx, r, PackageOptions{Base: base, Head: head, Cap: 400, ShowState: true, Delta: delta})
+		got, err := BuildPackage(ctx, r, PackageOptions{Base: base, Head: head, Cap: 400, Delta: delta})
 		if err != nil {
 			t.Fatalf("BuildPackage: %v", err)
 		}
@@ -797,7 +796,10 @@ func TestPackageShowState(t *testing.T) {
 	mustHave(t, pkg, "# Changes: committed (the head tree is HEAD ")
 	mustLack(t, pkg, "no-commit model")
 	mustLack(t, pkg, "# Scope:")
-	mustHave(t, build("HEAD", false), "# Changes: committed (the head is a commit)")
+	pkg = build("HEAD", false)
+	mustHave(t, pkg, "# Changes: committed (the head is a commit)")
+	mustLack(t, pkg, "no-commit model")
+	mustHave(t, firstParentPackage(t, repo, base, "HEAD"), "# Changes: committed (the head is a commit)")
 
 	fileIn(t, repo, "f.txt", "c\n")
 	tree, err := r.Snapshot(ctx)

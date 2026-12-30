@@ -1,18 +1,23 @@
-package review
+package engine
 
 import (
 	"bytes"
 	"context"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/stanlrt/spindle/internal/gitx"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/plan"
+	"github.com/stanlrt/spindle/internal/testutil"
 	"github.com/stanlrt/spindle/internal/workspace"
 )
 
@@ -40,17 +45,31 @@ const briefPlan = "# Engine plan: demo\n\n" +
 	"```spindle-task\nid = \"5.1\"\nfiles = [\"pkg/sub/widget.js\"]\n```\n\n" +
 	"Leaf body text.\n"
 
+const nestedRule = "# Sub rules\nNESTED_RULE: never read a whole collection in one call.\n"
+
+// testNames are the default instruction file names.
+var testNames = []string{"AGENTS.md", "CLAUDE.md"}
+
+func openRepo(t *testing.T, dir string) *gitx.Repo {
+	t.Helper()
+	r, err := gitx.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
 // briefRepo commits the instruction files the legacy fixture uses, plus the
 // plan, and returns the repo's physical path.
 func briefRepo(t *testing.T) string {
 	t.Helper()
-	repo := newTestRepo(t)
-	fileIn(t, repo, "AGENTS.md", "# Root rules\nROOT_RULE: keep functions small.\n")
-	fileIn(t, repo, "pkg/sub/AGENTS.md", nestedRule)
-	fileIn(t, repo, "pkg/other/AGENTS.md", "SIBLING_RULE: other only.\n")
-	fileIn(t, repo, "README.md", "readme\n")
-	fileIn(t, repo, "plan.md", briefPlan)
-	commitAll(t, repo, "c1")
+	repo := testutil.NewRepo(t)
+	testutil.WriteFile(t, filepath.Join(repo, "AGENTS.md"), "# Root rules\nROOT_RULE: keep functions small.\n")
+	testutil.WriteFile(t, filepath.Join(repo, "pkg/sub/AGENTS.md"), nestedRule)
+	testutil.WriteFile(t, filepath.Join(repo, "pkg/other/AGENTS.md"), "SIBLING_RULE: other only.\n")
+	testutil.WriteFile(t, filepath.Join(repo, "README.md"), "readme\n")
+	testutil.WriteFile(t, filepath.Join(repo, "plan.md"), briefPlan)
+	testutil.CommitAll(t, repo, "c1")
 	return repo
 }
 
@@ -129,7 +148,7 @@ func TestBrief(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := Brief(context.Background(), tt.repo, p, tt.id, tt.context, testNames)
+			got, err := taskBrief(context.Background(), tt.repo, p, tt.id, tt.context, testNames)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -144,7 +163,7 @@ func TestBrief(t *testing.T) {
 				}
 			}
 			for _, line := range tt.hasLines {
-				if !hasLine(got, line) {
+				if !slices.Contains(strings.Split(got, "\n"), line) {
 					t.Errorf("brief lacks line %q:\n%s", line, got)
 				}
 			}
@@ -153,7 +172,7 @@ func TestBrief(t *testing.T) {
 }
 
 func TestBriefStopsAtNextTask(t *testing.T) {
-	got, err := Brief(context.Background(), nil, parseBriefPlan(t), "1", "", testNames)
+	got, err := taskBrief(context.Background(), nil, parseBriefPlan(t), "1", "", testNames)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,9 +182,40 @@ func TestBriefStopsAtNextTask(t *testing.T) {
 }
 
 func TestBriefUnknownTask(t *testing.T) {
-	_, err := Brief(context.Background(), nil, parseBriefPlan(t), "99", "", testNames)
-	if !errors.Is(err, ErrTaskNotFound) {
-		t.Fatalf("err = %v, want ErrTaskNotFound", err)
+	_, err := taskBrief(context.Background(), nil, parseBriefPlan(t), "99", "", testNames)
+	if !errors.Is(err, errTaskNotFound) {
+		t.Fatalf("err = %v, want errTaskNotFound", err)
+	}
+}
+
+// The rest of the file belongs to the old engine. New code must not find an
+// exported name to build on.
+func TestBriefExportsOnlyItsCommand(t *testing.T) {
+	f, err := parser.ParseFile(token.NewFileSet(), "taskbrief.go", nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ast.FileExports(f)
+	var names []string
+	for _, d := range f.Decls {
+		switch d := d.(type) {
+		case *ast.FuncDecl:
+			names = append(names, d.Name.Name)
+		case *ast.GenDecl:
+			for _, s := range d.Specs {
+				switch s := s.(type) {
+				case *ast.ValueSpec:
+					for _, n := range s.Names {
+						names = append(names, n.Name)
+					}
+				case *ast.TypeSpec:
+					names = append(names, s.Name.Name)
+				}
+			}
+		}
+	}
+	if want := []string{"BriefCommand"}; !slices.Equal(names, want) {
+		t.Errorf("taskbrief.go exports %q, want %q", names, want)
 	}
 }
 
@@ -279,7 +329,7 @@ func TestBriefCommand(t *testing.T) {
 }
 
 func TestBriefAncestorHeadingsPrecedeTaskText(t *testing.T) {
-	got, err := Brief(context.Background(), nil, parseBriefPlan(t), "5.1", "", testNames)
+	got, err := taskBrief(context.Background(), nil, parseBriefPlan(t), "5.1", "", testNames)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,14 +370,14 @@ func TestBriefSpecPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := "Spec: " + filepath.Join(r.Root, "docs/spec.md")
-	got, err := Brief(context.Background(), r, p, "1", "", testNames)
+	got, err := taskBrief(context.Background(), r, p, "1", "", testNames)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(got, "\n"+want+"\n") {
 		t.Errorf("brief of a task naming R-ids lacks %q:\n%s", want, got)
 	}
-	got, err = Brief(context.Background(), r, p, "2", "", testNames)
+	got, err = taskBrief(context.Background(), r, p, "2", "", testNames)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,7 +388,7 @@ func TestBriefSpecPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err = Brief(context.Background(), nil, noSpec, "1", "", nil)
+	got, err = taskBrief(context.Background(), nil, noSpec, "1", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

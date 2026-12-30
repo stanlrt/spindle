@@ -2,7 +2,9 @@
 package testutil
 
 import (
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -29,4 +31,40 @@ func RunGit(t *testing.T, dir string, args ...string) string {
 		t.Fatalf("git %v: %v\n%s", args, err, out)
 	}
 	return strings.TrimSpace(string(out))
+}
+
+// NewRepo isolates git with GitEnv, makes an empty repository on branch main
+// and returns its physical path, as git reports it. The repository is one
+// level below its temporary directory, so a test may write files beside it.
+func NewRepo(t *testing.T) string {
+	t.Helper()
+	GitEnv(t)
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(tmp, "repo")
+	if err := os.Mkdir(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	RunGit(t, repo, "init", "-q", "-b", "main")
+	return repo
+}
+
+// WriteFile writes content to path and makes the missing directories above it.
+func WriteFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// CommitAll commits every change in repo, untracked files included.
+func CommitAll(t *testing.T, repo, msg string) {
+	t.Helper()
+	RunGit(t, repo, "add", "-A")
+	RunGit(t, repo, "commit", "-q", "-m", msg)
 }

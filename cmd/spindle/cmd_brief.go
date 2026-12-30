@@ -2,9 +2,9 @@ package main
 
 import (
 	"github.com/stanlrt/spindle/internal/cli"
-	"github.com/stanlrt/spindle/internal/review"
+	"github.com/stanlrt/spindle/internal/engine"
 )
 
 func init() {
-	cli.Register(review.BriefCommand())
+	cli.Register(engine.BriefCommand())
 }

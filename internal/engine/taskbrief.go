@@ -1,4 +1,4 @@
-package review
+package engine
 
 import (
 	"context"
@@ -16,25 +16,26 @@ import (
 	"github.com/stanlrt/spindle/internal/gitx"
 	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/plan"
+	"github.com/stanlrt/spindle/internal/review"
 	"github.com/stanlrt/spindle/internal/workspace"
 )
 
-// ErrTaskNotFound is returned by Brief when the plan has no such task.
-var ErrTaskNotFound = errors.New("task not found")
+// errTaskNotFound is returned by taskBrief when the plan has no such task.
+var errTaskNotFound = errors.New("task not found")
 
 // specRefRe matches a spec requirement id such as R5 or R12.
 var specRefRe = regexp.MustCompile(`\bR[0-9]+\b`)
 
-// Brief renders the brief for task id: the plan's header lines, the spec
+// taskBrief renders the brief for task id: the plan's header lines, the spec
 // path when the task's section names a spec requirement id (R10), one
 // heading line per ancestor, the task's section, a Context section when
 // extra is set, and the configured instruction files (names) that govern the
 // task's files. r nil (no git repository) leaves out the instruction files
 // and keeps the spec path as the plan gives it.
-func Brief(ctx context.Context, r *gitx.Repo, p *plan.Plan, id model.TaskID, extra string, names []string) (string, error) {
+func taskBrief(ctx context.Context, r *gitx.Repo, p *plan.Plan, id model.TaskID, extra string, names []string) (string, error) {
 	t, ok := p.Tasks[id]
 	if !ok {
-		return "", fmt.Errorf("%w: %s", ErrTaskNotFound, id)
+		return "", fmt.Errorf("%w: %s", errTaskNotFound, id)
 	}
 
 	var parts []string
@@ -63,11 +64,11 @@ func Brief(ctx context.Context, r *gitx.Repo, p *plan.Plan, id model.TaskID, ext
 	}
 
 	if r != nil && len(t.Files) > 0 {
-		files, err := InstructionFiles(ctx, r, "", t.Files, names)
+		files, err := review.InstructionFiles(ctx, r, "", t.Files, names)
 		if err != nil {
 			return "", fmt.Errorf("brief: instruction files: %w", err)
 		}
-		if sec := RenderInstructions(files); sec != "" {
+		if sec := review.RenderInstructions(files); sec != "" {
 			parts = append(parts, trimBlock(sec))
 		}
 	}
@@ -160,8 +161,8 @@ func briefMain(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		}
 		names = cfg.Review.InstructionFiles
 	}
-	text, err := Brief(ctx, repo, p, id, "", names)
-	if errors.Is(err, ErrTaskNotFound) {
+	text, err := taskBrief(ctx, repo, p, id, "", names)
+	if errors.Is(err, errTaskNotFound) {
 		fmt.Fprintf(stderr, "spindle brief: task %s not found in %s\n", id, planPath)
 		return 3
 	}

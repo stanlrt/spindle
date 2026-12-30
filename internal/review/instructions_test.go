@@ -29,16 +29,6 @@ const oracleEnv = "INSTRUCTION_FILES_ORACLE"
 // headTree marks a case whose tree is HEAD^{tree}, resolved per fixture.
 const headTree = "HEAD^{tree}"
 
-func writeIn(t *testing.T, path, content string) {
-	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func symlinkIn(t *testing.T, target, link string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
@@ -49,44 +39,21 @@ func symlinkIn(t *testing.T, target, link string) {
 	}
 }
 
-// newTestRepo makes an empty repo at a fresh temp path and returns its
-// physical path, as git reports it.
-func newTestRepo(t *testing.T) string {
-	t.Helper()
-	testutil.GitEnv(t)
-	repo := filepath.Join(t.TempDir(), "repo")
-	if err := os.Mkdir(repo, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	testutil.RunGit(t, repo, "init", "-q", "-b", "main")
-	phys, err := filepath.EvalSymlinks(repo)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return phys
-}
-
-func commitAll(t *testing.T, repo, msg string) {
-	t.Helper()
-	testutil.RunGit(t, repo, "add", "-A")
-	testutil.RunGit(t, repo, "commit", "-q", "-m", msg)
-}
-
 // buildBasic: instruction files at several depths. uncommitted appends a
 // rule to pkg/sub/AGENTS.md after the commit, so only the working tree has it.
 func buildBasic(uncommitted bool) func(t *testing.T) string {
 	return func(t *testing.T) string {
-		repo := newTestRepo(t)
-		writeIn(t, filepath.Join(repo, "AGENTS.md"), "# Root rules\nROOT_RULE: keep functions small.\n")
+		repo := testutil.NewRepo(t)
+		testutil.WriteFile(t, filepath.Join(repo, "AGENTS.md"), "# Root rules\nROOT_RULE: keep functions small.\n")
 		nested := "# Sub rules\nNESTED_RULE: never read a whole collection in one call.\n"
-		writeIn(t, filepath.Join(repo, "pkg", "sub", "AGENTS.md"), nested)
-		writeIn(t, filepath.Join(repo, "pkg", "sub", "CLAUDE.md"), nested)
-		writeIn(t, filepath.Join(repo, "pkg", "sub", "deep", "AGENTS.md"), "DEEP_RULE: deep only.\n")
-		writeIn(t, filepath.Join(repo, "pkg", "other", "AGENTS.md"), "SIBLING_RULE: other only.\n")
-		writeIn(t, filepath.Join(repo, "README.md"), "readme\n")
-		writeIn(t, filepath.Join(repo, "pkg", "other", "thing.js"), "export const other = 1;\n")
-		writeIn(t, filepath.Join(repo, "pkg", "sub", "widget.js"), "function trailing() {\n  return 1;\n}\n")
-		commitAll(t, repo, "c1")
+		testutil.WriteFile(t, filepath.Join(repo, "pkg", "sub", "AGENTS.md"), nested)
+		testutil.WriteFile(t, filepath.Join(repo, "pkg", "sub", "CLAUDE.md"), nested)
+		testutil.WriteFile(t, filepath.Join(repo, "pkg", "sub", "deep", "AGENTS.md"), "DEEP_RULE: deep only.\n")
+		testutil.WriteFile(t, filepath.Join(repo, "pkg", "other", "AGENTS.md"), "SIBLING_RULE: other only.\n")
+		testutil.WriteFile(t, filepath.Join(repo, "README.md"), "readme\n")
+		testutil.WriteFile(t, filepath.Join(repo, "pkg", "other", "thing.js"), "export const other = 1;\n")
+		testutil.WriteFile(t, filepath.Join(repo, "pkg", "sub", "widget.js"), "function trailing() {\n  return 1;\n}\n")
+		testutil.CommitAll(t, repo, "c1")
 		if uncommitted {
 			f, err := os.OpenFile(filepath.Join(repo, "pkg", "sub", "AGENTS.md"), os.O_APPEND|os.O_WRONLY, 0)
 			if err != nil {
@@ -105,44 +72,44 @@ func buildBasic(uncommitted bool) func(t *testing.T) string {
 
 // buildLinks: symlinked instruction files, a dangling one, and a path with a space.
 func buildLinks(t *testing.T) string {
-	repo := newTestRepo(t)
-	writeIn(t, filepath.Join(repo, "AGENTS.md"), "LINK_RULE: root.\n")
+	repo := testutil.NewRepo(t)
+	testutil.WriteFile(t, filepath.Join(repo, "AGENTS.md"), "LINK_RULE: root.\n")
 	symlinkIn(t, "AGENTS.md", filepath.Join(repo, "CLAUDE.md"))
-	writeIn(t, filepath.Join(repo, "sub", "AGENTS.md"), "SUB_RULE: sub.\n")
+	testutil.WriteFile(t, filepath.Join(repo, "sub", "AGENTS.md"), "SUB_RULE: sub.\n")
 	symlinkIn(t, "../AGENTS.md", filepath.Join(repo, "sub", "CLAUDE.md"))
 	symlinkIn(t, "../../missing", filepath.Join(repo, "sub2", "CLAUDE.md"))
-	writeIn(t, filepath.Join(repo, "sp ace", "AGENTS.md"), "SPACE_RULE: spaced.\n")
-	commitAll(t, repo, "links")
+	testutil.WriteFile(t, filepath.Join(repo, "sp ace", "AGENTS.md"), "SPACE_RULE: spaced.\n")
+	testutil.CommitAll(t, repo, "links")
 	return repo
 }
 
 // buildOutside: symlinks that resolve outside the repository. The target
 // text must never be printed.
 func buildOutside(t *testing.T) string {
-	repo := newTestRepo(t)
+	repo := testutil.NewRepo(t)
 	outside := filepath.Join(filepath.Dir(repo), "outside.md")
-	writeIn(t, outside, "SECRET_OUTSIDE: do not print.\n")
-	writeIn(t, filepath.Join(repo, "AGENTS.md"), "IN_RULE: inside.\n")
+	testutil.WriteFile(t, outside, "SECRET_OUTSIDE: do not print.\n")
+	testutil.WriteFile(t, filepath.Join(repo, "AGENTS.md"), "IN_RULE: inside.\n")
 	symlinkIn(t, outside, filepath.Join(repo, "d", "CLAUDE.md"))
 	symlinkIn(t, "../../outside.md", filepath.Join(repo, "e", "CLAUDE.md"))
-	commitAll(t, repo, "ol")
+	testutil.CommitAll(t, repo, "ol")
 	return repo
 }
 
 // buildEscape: a tracked directory symlink that leads outside the repository,
 // with a ../ link target inside it. The target must not be read.
 func buildEscape(t *testing.T) string {
-	repo := newTestRepo(t)
+	repo := testutil.NewRepo(t)
 	base := filepath.Dir(repo)
 	outd := filepath.Join(base, "escape-outside")
 	if err := os.Mkdir(outd, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	writeIn(t, filepath.Join(base, "b", "x"), "SECRET_ESCAPE: do not print.\n")
+	testutil.WriteFile(t, filepath.Join(base, "b", "x"), "SECRET_ESCAPE: do not print.\n")
 	symlinkIn(t, "../b/x", filepath.Join(outd, "CLAUDE.md"))
 	symlinkIn(t, outd, filepath.Join(repo, "sub"))
-	writeIn(t, filepath.Join(repo, "b", "keep"), "decoy\n")
-	commitAll(t, repo, "esc")
+	testutil.WriteFile(t, filepath.Join(repo, "b", "keep"), "decoy\n")
+	testutil.CommitAll(t, repo, "esc")
 	return repo
 }
 
@@ -216,7 +183,7 @@ func checkGolden(t *testing.T, name, got string, legacy *string) {
 		if legacy == nil {
 			t.Fatalf("-update needs %s set to the legacy script", oracleEnv)
 		}
-		writeIn(t, path, *legacy)
+		testutil.WriteFile(t, path, *legacy)
 	}
 	want, err := os.ReadFile(path)
 	if err != nil {
@@ -264,6 +231,12 @@ func TestInstructionFilesGolden(t *testing.T) {
 	}
 }
 
+// fixedSettings stands in for the config. The tests of cmd/spindle cover the
+// loader that the binary uses.
+func fixedSettings(string) (Settings, error) {
+	return Settings{ContextCap: 400, InstructionFiles: testNames}, nil
+}
+
 func TestInstructionFilesCommand(t *testing.T) {
 	script := os.Getenv(oracleEnv)
 	// Absolute golden paths: the cases chdir, which would break relative ones.
@@ -293,9 +266,6 @@ func TestInstructionFilesCommand(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// The command loads the user config; keep the developer's real
-			// ~/.config/spindle/config.toml out of the test.
-			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 			var cwd string
 			switch tt.dir {
 			case "outside":
@@ -313,7 +283,7 @@ func TestInstructionFilesCommand(t *testing.T) {
 			t.Chdir(cwd)
 
 			var stdout, stderr bytes.Buffer
-			code := InstructionFilesCommand().Run(context.Background(), tt.args, &stdout, &stderr)
+			code := InstructionFilesCommand(fixedSettings).Run(context.Background(), tt.args, &stdout, &stderr)
 			if code != tt.wantCode {
 				t.Errorf("exit = %d, want %d (stderr %q)", code, tt.wantCode, stderr.String())
 			}
@@ -407,12 +377,12 @@ func TestBashDirnameMatchesDirname(t *testing.T) {
 var testNames = []string{"AGENTS.md", "CLAUDE.md"}
 
 func TestInstructionFilesConfiguredNames(t *testing.T) {
-	repo := newTestRepo(t)
-	writeIn(t, filepath.Join(repo, "GEMINI.md"), "root gemini\n")
-	writeIn(t, filepath.Join(repo, "AGENTS.md"), "root agents\n")
-	writeIn(t, filepath.Join(repo, "pkg", "GEMINI.md"), "pkg gemini\n")
-	writeIn(t, filepath.Join(repo, "pkg", "x.go"), "package pkg\n")
-	commitAll(t, repo, "init")
+	repo := testutil.NewRepo(t)
+	testutil.WriteFile(t, filepath.Join(repo, "GEMINI.md"), "root gemini\n")
+	testutil.WriteFile(t, filepath.Join(repo, "AGENTS.md"), "root agents\n")
+	testutil.WriteFile(t, filepath.Join(repo, "pkg", "GEMINI.md"), "pkg gemini\n")
+	testutil.WriteFile(t, filepath.Join(repo, "pkg", "x.go"), "package pkg\n")
+	testutil.CommitAll(t, repo, "init")
 	r := openRepo(t, repo)
 	paths := []string{"pkg/x.go"}
 
@@ -442,12 +412,12 @@ func TestInstructionFilesConfiguredNames(t *testing.T) {
 }
 
 func TestInstructionFilesSiblingOrderAndDuplicates(t *testing.T) {
-	repo := newTestRepo(t)
-	writeIn(t, filepath.Join(repo, "pkg", "AGENTS.md"), "pkg\n")
-	writeIn(t, filepath.Join(repo, "pkg", "a.go"), "package pkg\n")
-	writeIn(t, filepath.Join(repo, "pkg-x", "AGENTS.md"), "pkg-x\n")
-	writeIn(t, filepath.Join(repo, "pkg-x", "b.go"), "package x\n")
-	commitAll(t, repo, "init")
+	repo := testutil.NewRepo(t)
+	testutil.WriteFile(t, filepath.Join(repo, "pkg", "AGENTS.md"), "pkg\n")
+	testutil.WriteFile(t, filepath.Join(repo, "pkg", "a.go"), "package pkg\n")
+	testutil.WriteFile(t, filepath.Join(repo, "pkg-x", "AGENTS.md"), "pkg-x\n")
+	testutil.WriteFile(t, filepath.Join(repo, "pkg-x", "b.go"), "package x\n")
+	testutil.CommitAll(t, repo, "init")
 	r := openRepo(t, repo)
 	files, err := InstructionFiles(context.Background(), r, "", []string{"pkg/a.go", "pkg-x/b.go"}, []string{"AGENTS.md", "AGENTS.md"})
 	if err != nil {

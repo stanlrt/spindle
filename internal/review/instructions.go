@@ -1,5 +1,7 @@
 // Package review holds the review helpers ported from the legacy
-// superpowers-custom scripts.
+// superpowers-custom scripts: the package for any two commits, and the
+// instruction files that govern a change. It knows no plan and reads no
+// config; callers pass the settings.
 package review
 
 import (
@@ -15,7 +17,6 @@ import (
 	"strings"
 
 	"github.com/stanlrt/spindle/internal/cli"
-	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/gitx"
 )
 
@@ -141,18 +142,32 @@ func writeNumbered(b *strings.Builder, content []byte) {
 	}
 }
 
+// Settings are the configured values that the commands of this package use.
+type Settings struct {
+	// ContextCap is the most lines of function context kept per file.
+	ContextCap int
+	// InstructionFiles are the file names checked in each directory.
+	InstructionFiles []string
+}
+
+// LoadSettings returns the settings for the repository at root. The caller
+// of a command constructor supplies it, so this package reads no config.
+type LoadSettings func(root string) (Settings, error)
+
 // InstructionFilesCommand is `spindle instruction-files [--tree T] [--] PATH...`.
-func InstructionFilesCommand() cli.Command {
+func InstructionFilesCommand(load LoadSettings) cli.Command {
 	return cli.Command{
 		Name:    "instruction-files",
 		Summary: "print the instruction files that govern PATHs",
-		Run:     instructionFilesMain,
+		Run: func(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+			return instructionFilesMain(ctx, load, args, stdout, stderr)
+		},
 	}
 }
 
 const instructionFilesUsage = "usage: spindle instruction-files [--tree TREEISH] [--] PATH..."
 
-func instructionFilesMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+func instructionFilesMain(ctx context.Context, load LoadSettings, args []string, stdout, stderr io.Writer) int {
 	tree, paths, ok := parseInstructionArgs(args)
 	if !ok {
 		fmt.Fprintln(stderr, instructionFilesUsage)
@@ -174,12 +189,12 @@ func instructionFilesMain(ctx context.Context, args []string, stdout, stderr io.
 			return 2
 		}
 	}
-	cfg, _, err := config.Load(repo.Root)
+	set, err := load(repo.Root)
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle instruction-files: load config: %v\n", err)
 		return 1
 	}
-	files, err := InstructionFiles(ctx, repo, tree, paths, cfg.Review.InstructionFiles)
+	files, err := InstructionFiles(ctx, repo, tree, paths, set.InstructionFiles)
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle instruction-files: %v\n", err)
 		return 1

@@ -13,7 +13,6 @@ import (
 	"strings"
 
 	"github.com/stanlrt/spindle/internal/cli"
-	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/gitx"
 	"github.com/stanlrt/spindle/internal/pathclass"
 	"github.com/stanlrt/spindle/internal/workspace"
@@ -44,13 +43,14 @@ type PackageOptions struct {
 	// those of Base..HEAD and the diff HEAD..Head (the uncommitted
 	// working-tree edits) follows them. Unset: one tree diff Base..Head.
 	FirstParent bool
-	// ShowState replaces the fixed no-commit header line with the real
-	// state of Head: committed when Head is a commit or HEAD's tree, else
-	// uncommitted working-tree edits on top of HEAD (R9).
-	ShowState bool
 	// Delta marks a final re-review after a fix wave: the header says the
 	// package holds the fix-wave delta, not the full branch (R9).
 	Delta bool
+	// noCommitLine replaces the state of Head in the header with the fixed
+	// line of the legacy script, which says that the changes are uncommitted
+	// whatever Head is. Only the review-package command sets it, to keep the
+	// script's output.
+	noCommitLine bool
 }
 
 // baseCommitEnv pins the identity and dates of the commit BaseCommit writes,
@@ -126,7 +126,8 @@ func gitDiff(opts []string, rng []string) []string {
 
 // BuildPackage returns the review package for o: a stat summary, the
 // instruction files that govern the changed files, and the diff with each
-// hunk widened to its enclosing function, capped per file.
+// hunk widened to its enclosing function, capped per file. The header states
+// from the repository whether the changes up to Head are committed (R9).
 func BuildPackage(ctx context.Context, r *gitx.Repo, o PackageOptions) (string, error) {
 	p, err := buildPackage(ctx, r, o)
 	return p.text, err
@@ -188,10 +189,10 @@ func buildPackage(ctx context.Context, r *gitx.Repo, o PackageOptions) (builtPac
 	}
 	if o.FirstParent {
 		b.WriteString("# First-parent commits only: each merge commit shows its --remerge-diff (the conflict resolution only)\n")
-	} else if !o.ShowState {
-		b.WriteString("# (no-commit model: changes are uncommitted in the working tree)\n")
 	}
-	if o.ShowState {
+	if o.noCommitLine {
+		b.WriteString("# (no-commit model: changes are uncommitted in the working tree)\n")
+	} else {
 		line, err := changeState(ctx, r, o.Head)
 		if err != nil {
 			return builtPackage{}, err
@@ -477,11 +478,13 @@ func pickChunks(wide, plain []byte, names []string, capLines int) (body string, 
 }
 
 // ReviewPackageCommand is `spindle review-package [--print-path] BASE HEAD [-- PATHSPEC...]`.
-func ReviewPackageCommand() cli.Command {
+func ReviewPackageCommand(load LoadSettings) cli.Command {
 	return cli.Command{
 		Name:    "review-package",
 		Summary: "write the review package for BASE..HEAD",
-		Run:     reviewPackageMain,
+		Run: func(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+			return reviewPackageMain(ctx, load, args, stdout, stderr)
+		},
 	}
 }
 
@@ -514,7 +517,7 @@ func rootRelativePathspecs(root, wd string, paths []string) []string {
 	return out
 }
 
-func reviewPackageMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+func reviewPackageMain(ctx context.Context, load LoadSettings, args []string, stdout, stderr io.Writer) int {
 	printPath := false
 	if len(args) > 0 && args[0] == "--print-path" {
 		printPath = true
@@ -545,12 +548,12 @@ func reviewPackageMain(ctx context.Context, args []string, stdout, stderr io.Wri
 		return 2
 	}
 	paths = rootRelativePathspecs(repo.Root, wd, paths)
-	cfg, _, err := config.Load(repo.Root)
+	set, err := load(repo.Root)
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle review-package: load config: %v\n", err)
 		return 2
 	}
-	capN, err := resolveContextCap(cfg.Review.ContextCap)
+	capN, err := resolveContextCap(set.ContextCap)
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle review-package: %v\n", err)
 		return 2
@@ -574,7 +577,7 @@ func reviewPackageMain(ctx context.Context, args []string, stdout, stderr io.Wri
 	}
 	out := filepath.Join(scratch, name)
 
-	built, err := buildPackage(ctx, repo, PackageOptions{Base: base, Head: head, Paths: paths, Cap: capN, InstructionFiles: cfg.Review.InstructionFiles})
+	built, err := buildPackage(ctx, repo, PackageOptions{Base: base, Head: head, Paths: paths, Cap: capN, InstructionFiles: set.InstructionFiles, noCommitLine: true})
 	if err != nil {
 		fmt.Fprintf(stderr, "spindle review-package: %v\n", err)
 		return 1
