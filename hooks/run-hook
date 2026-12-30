@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Hook entry point for the spindle plugin.
-# Modes: session-start | stop | check-ask | check-shell | pre-tool-use | agent-stop. Fails open
+# Modes: session-start | stop | check-ask | check-shell | pre-tool-use | post-tool-use | user-prompt-submit | agent-stop. Fails open
 # unless a step is ready, the run idles with no wait armed, or a task-worktree
 # builder ends its turn without a claim (stop), the blocking question tool is
 # used while work is ready (check-ask), a raw flock is run while a run is
@@ -14,10 +14,11 @@ root="$(dirname "$here")"
 spindle="$root/bin/spindle"
 mode="${1:-}"
 
-# session-start, stop, check-shell, pre-tool-use and agent-stop pass the payload on to
-# spindle; every other mode reads and discards it.
+# session-start, stop, check-shell, pre-tool-use, post-tool-use,
+# user-prompt-submit and agent-stop pass the payload on to spindle; every other
+# mode reads and discards it.
 case "$mode" in
-  session-start|stop|check-shell|pre-tool-use|agent-stop) ;;
+  session-start|stop|check-shell|pre-tool-use|post-tool-use|user-prompt-submit|agent-stop) ;;
   *) cat >/dev/null ;;
 esac
 
@@ -71,6 +72,24 @@ case "$mode" in
     fi
     exit 0
     ;;
+  post-tool-use)
+    out="$("$spindle" hook post-tool-use 2>/dev/null)"
+    rc=$?
+    if [ "$rc" -eq 0 ] && [ -n "$out" ]; then
+      printf '%s\n' "$out"
+    elif [ "$rc" -ne 0 ]; then
+      cat >/dev/null
+    fi
+    exit 0
+    ;;
+  user-prompt-submit)
+    "$spindle" hook user-prompt-submit >/dev/null 2>&1
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+      cat >/dev/null
+    fi
+    exit 0
+    ;;
   agent-stop)
     "$spindle" check --agent-stop
     rc=$?
@@ -112,7 +131,7 @@ case "$mode" in
     exit 0
     ;;
   *)
-    echo "usage: run-hook <session-start|stop|check-ask|check-shell|pre-tool-use|agent-stop>" >&2
+    echo "usage: run-hook <session-start|stop|check-ask|check-shell|pre-tool-use|post-tool-use|user-prompt-submit|agent-stop>" >&2
     exit 0
     ;;
 esac

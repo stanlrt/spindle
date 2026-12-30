@@ -138,6 +138,98 @@ func TestPreToolUse(t *testing.T) {
 	}
 }
 
+func TestPostToolUseSteeringOnly(t *testing.T) {
+	payload := `{"hook_event_name":"PostToolUse","session_id":"s1","tool_name":"Read","tool_input":{"file_path":"main.go"},"tool_response":"code"}`
+	script := `#!/usr/bin/env bash
+body="$(cat)"
+printf '{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"args=%s payload=%s"}}\n' "$*" "$body"
+exit 0
+`
+	code, out, errOut := runHookStdin(t, writeFake(t, script), "post-tool-use", payload)
+	if code != 0 || errOut != "" {
+		t.Fatalf("rc 0: code %d stderr %q", code, errOut)
+	}
+	if !strings.Contains(out, "args=hook post-tool-use") || !strings.Contains(out, payload) {
+		t.Fatalf("stdout did not forward args/payload: %q", out)
+	}
+	// Steering-only: non-zero exit (1 or 2) NEVER blocks, suppresses both
+	// stdout and stderr (so non-JSON bytes never leak to Claude Code), and
+	// drains stdin even if the binary exited without reading it.
+	for _, rc := range []string{"1", "2"} {
+		noisy := "#!/usr/bin/env bash\necho 'noisy stdout'\necho 'noisy stderr' >&2\nexit " + rc + "\n"
+		if code, out, errOut := runHookStdin(t, writeFake(t, noisy), "post-tool-use", payload); code != 0 || out != "" || errOut != "" {
+			t.Errorf("post-tool-use noisy rc %s: code %d out %q stderr %q, want exit 0 and quiet", rc, code, out, errOut)
+		}
+		assertDrainsStdin(t, writeFake(t, noisy), "post-tool-use")
+	}
+	// Missing binary fails open (exit 0, quiet, drains stdin).
+	assertDrainsStdin(t, t.TempDir(), "post-tool-use")
+}
+
+func TestUserPromptSubmitSteeringOnly(t *testing.T) {
+	payload := `{"hook_event_name":"UserPromptSubmit","session_id":"s1","prompt":"hello"}`
+	logFile := filepath.Join(t.TempDir(), "seen.txt")
+	script := "#!/usr/bin/env bash\nprintf 'args=%s\\n%s\\n' \"$*\" \"$(cat)\" >" + logFile + "\nexit 0\n"
+	code, out, errOut := runHookStdin(t, writeFake(t, script), "user-prompt-submit", payload)
+	if code != 0 || out != "" || errOut != "" {
+		t.Fatalf("rc 0: code %d stdout %q stderr %q", code, out, errOut)
+	}
+	seen, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(seen), "args=hook user-prompt-submit") || !strings.Contains(string(seen), payload) {
+		t.Fatalf("spindle did not receive args/payload: %q", string(seen))
+	}
+	// Steering-only: even exit 1 or 2 from spindle NEVER blocks, stays quiet,
+	// and drains stdin even if the binary exited without reading it.
+	for _, rc := range []string{"0", "1", "2"} {
+		noisy := "#!/usr/bin/env bash\necho 'noisy stdout'\necho 'noisy stderr' >&2\nexit " + rc + "\n"
+		if code, out, errOut := runHookStdin(t, writeFake(t, noisy), "user-prompt-submit", payload); code != 0 || out != "" || errOut != "" {
+			t.Errorf("user-prompt-submit rc %s: code %d out %q stderr %q, want exit 0 and quiet", rc, code, out, errOut)
+		}
+		if rc != "0" {
+			assertDrainsStdin(t, writeFake(t, noisy), "user-prompt-submit")
+		}
+	}
+	// Missing binary fails open (exit 0, quiet, drains stdin).
+	assertDrainsStdin(t, t.TempDir(), "user-prompt-submit")
+}
+
+func assertDrainsStdin(t *testing.T, pathDir, mode string) {
+	t.Helper()
+	cmd := exec.Command("bash", "run-hook", mode)
+	cmd.Env = []string{"PATH=" + pathDir + ":/usr/bin:/bin", "HOME=" + t.TempDir()}
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stdin = pr
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	if err := cmd.Start(); err != nil {
+		pr.Close()
+		pw.Close()
+		t.Fatal(err)
+	}
+	pr.Close()
+	writeErr := make(chan error, 1)
+	go func() {
+		_, werr := pw.Write([]byte(strings.Repeat("x", 128<<10)))
+		_ = pw.Close()
+		writeErr <- werr
+	}()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("run-hook %s failed: %v stderr %q", mode, err, errb.String())
+	}
+	if werr := <-writeErr; werr != nil {
+		t.Fatalf("run-hook %s did not drain stdin on exit 127: %v", mode, werr)
+	}
+	if out.String() != "" || errb.String() != "" {
+		t.Fatalf("run-hook %s missing binary: out=%q err=%q, want quiet", mode, out.String(), errb.String())
+	}
+}
+
 func TestAgentStop(t *testing.T) {
 	payload := `{"hook_event_name":"SubagentStop","agent_id":"a1"}`
 	code, _, errOut := runHookStdin(t, fakeArgsEcho(t, "2"), "agent-stop", payload)
@@ -395,7 +487,13 @@ func TestHooksJSON(t *testing.T) {
 	if err := json.Unmarshal(b, &doc); err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]string{"SessionStart": "session-start", "Stop": "stop", "SubagentStop": "agent-stop"}
+	want := map[string]string{
+		"SessionStart":     "session-start",
+		"Stop":             "stop",
+		"SubagentStop":     "agent-stop",
+		"PostToolUse":      "post-tool-use",
+		"UserPromptSubmit": "user-prompt-submit",
+	}
 	for event, mode := range want {
 		groups := doc.Hooks[event]
 		if len(groups) != 1 || len(groups[0].Hooks) != 1 ||

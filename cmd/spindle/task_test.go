@@ -19,10 +19,12 @@ import (
 	"time"
 
 	"github.com/stanlrt/spindle/internal/dispatch"
+	"github.com/stanlrt/spindle/internal/executor"
 	"github.com/stanlrt/spindle/internal/land"
 	"github.com/stanlrt/spindle/internal/land/landtest"
 	"github.com/stanlrt/spindle/internal/session"
 	"github.com/stanlrt/spindle/internal/session/fake"
+	"github.com/stanlrt/spindle/internal/task"
 	"github.com/stanlrt/spindle/internal/testutil"
 	"github.com/stanlrt/spindle/internal/trunk"
 )
@@ -985,5 +987,141 @@ func TestDirectLandOnLocalScratchRemote(t *testing.T) {
 	out := testutil.RunGit(t, s.dir, "show", "origin/main:solo.txt")
 	if out != "work on solo" {
 		t.Errorf("origin/main:solo.txt = %q, want %q", out, "work on solo")
+	}
+}
+
+// The released binary registers both "big" and "small" executors and accepts
+// executor = "small" in docs/spindle/control.toml.
+func TestSmallExecutorRegistered(t *testing.T) {
+	t.Parallel()
+	if taskOptions.Executors["big"] == nil {
+		t.Fatal("released taskOptions missing big executor")
+	}
+	if taskOptions.Executors["small"] == nil {
+		t.Fatal("released taskOptions missing small executor")
+	}
+	ex := taskOptions.Executors["small"](dispatch.Profile{
+		Name:       "small",
+		Model:      "example-small-model",
+		Permission: "plan",
+		Reviewer:   "big",
+	})
+	if ex == nil {
+		t.Fatal("small executor factory returned nil")
+	}
+	sample := executor.Assignment{
+		Task: task.Task{
+			ID:      "demo",
+			Title:   "Demo task",
+			Profile: "small",
+			Touches: []string{"demo.txt"},
+			Accept:  []task.Accept{{Rule: "it works", Check: "true", Deliverable: true}},
+		},
+		TaskDir:  ".spindle/task",
+		Worktree: t.TempDir(),
+		Branch:   "spindle/demo",
+		Trunk:    "main",
+		Attempt:  1,
+	}
+	launch, err := ex.Prepare(sample)
+	if err != nil {
+		t.Fatalf("small Prepare failed: %v", err)
+	}
+	if launch.Model != "example-small-model" || launch.Permission != "plan" {
+		t.Errorf("small Launch = {Model:%q Permission:%q}, want {Model:%q Permission:%q}",
+			launch.Model, launch.Permission, "example-small-model", "plan")
+	}
+	// Verify Profile and ReviewerProfile are forwarded so self-review is refused.
+	selfRev := taskOptions.Executors["small"](dispatch.Profile{
+		Name:       "small",
+		Permission: "auto",
+		Reviewer:   "small",
+	})
+	if _, err := selfRev.Prepare(sample); err == nil || !strings.Contains(err.Error(), "matches worker profile") {
+		t.Errorf("small self-review Prepare err = %v, want self-review refusal", err)
+	}
+
+	s := newRepo(t, "docs/spindle/control.toml", "profile = \"small\"\n\n[profiles.small]\nexecutor = \"small\"\nharness = \"claude-code\"\n")
+	s.spindle("task", "add", s.draft("export"))
+	if out := s.spindle("status"); !strings.Contains(out, "1 open: 1 ready") || strings.Contains(out, "does not support") {
+		t.Errorf("status with small executor:\n%s", out)
+	}
+
+	// Unknown executor names both big and small as supported.
+	testutil.RunGit(t, s.dir, "pull", "-q")
+	put(t, filepath.Join(s.dir, "docs/spindle/control.toml"), "[profiles.big]\nexecutor = \"unknown-exec\"\nharness = \"claude-code\"\n")
+	testutil.RunGit(t, s.dir, "commit", "-qam", "unknown executor")
+	testutil.RunGit(t, s.dir, "push", "-q", "origin", "main")
+	if out := s.spindle("status"); !strings.Contains(out, "does not support") || !strings.Contains(out, `"unknown-exec"`) || !strings.Contains(out, "big") || !strings.Contains(out, "small") {
+		t.Errorf("status with unknown executor:\n%s", out)
+	}
+}
+
+// End-to-end verification of `spindle hook post-tool-use` and
+// `spindle hook user-prompt-submit` through the compiled binary, including
+// configuring `nudge_tokens` in `docs/spindle/control.toml` alongside
+// `spindle status` and `spindle serve --once`.
+func TestHooksPostToolUseAndUserPromptSubmit(t *testing.T) {
+	t.Parallel()
+	s := newRepo(t, "docs/spindle/control.toml", "[profiles.big]\nharness = \"claude-code\"\nnudge_tokens = 50\n")
+	s.env = append(s.env, "SPINDLE_NUDGE_TOKENS=", "SPINDLE_ROLE=")
+
+	// Control file with per-profile nudge_tokens is accepted by status and serve.
+	s.spindle("task", "add", s.draft("export"))
+	if out := s.spindle("status"); !strings.Contains(out, "1 open: 1 ready") || strings.Contains(out, "not a known key") {
+		t.Errorf("status with nudge_tokens in control.toml:\n%s", out)
+	}
+	s.spindle("task", "cancel", "export")
+	if out := s.spindle("serve", "--once"); !strings.Contains(out, "the pass is complete") {
+		t.Errorf("serve --once with nudge_tokens in control.toml:\n%s", out)
+	}
+
+	runHook := func(dir, event, stdin string) (int, string, string) {
+		t.Helper()
+		cmd := s.command(dir, "hook", event)
+		cmd.Stdin = strings.NewReader(stdin)
+		var out, errs bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &errs
+		err := cmd.Run()
+		if exit := (*exec.ExitError)(nil); err != nil && !errors.As(err, &exit) {
+			t.Fatal(err)
+		}
+		return cmd.ProcessState.ExitCode(), out.String(), errs.String()
+	}
+
+	// Outside a git repo: always exit 0, quiet.
+	nonRepo := t.TempDir()
+	for _, ev := range []string{"post-tool-use", "user-prompt-submit"} {
+		if code, out, errs := runHook(nonRepo, ev, `{"session_id":"s1"}`); code != 0 || out != "" || errs != "" {
+			t.Errorf("%s outside repo: exit %d, %q, %q", ev, code, out, errs)
+		}
+	}
+
+	// Excluded docs/spindle read produces no nudge.
+	bigText := strings.Repeat("x", 400)
+	if code, out, errs := runHook(s.dir, "post-tool-use", fmt.Sprintf(
+		`{"session_id":"s1","cwd":%q,"tool_name":"Read","tool_input":{"file_path":"docs/spindle/spec.md"},"tool_response":%q}`,
+		s.dir, bigText)); code != 0 || out != "" || errs != "" {
+		t.Errorf("docs/spindle read: exit %d, %q, %q", code, out, errs)
+	}
+
+	// Product code read exceeding threshold emits PostToolUse additionalContext JSON, exit 0.
+	code, out, errs := runHook(s.dir, "post-tool-use", fmt.Sprintf(
+		`{"session_id":"s1","cwd":%q,"tool_name":"Read","tool_input":{"file_path":"app.txt"},"tool_response":%q}`,
+		s.dir, bigText))
+	if code != 0 || errs != "" || !strings.Contains(out, `"hookEventName":"PostToolUse"`) || !strings.Contains(out, "Orchestrator advisory") {
+		t.Fatalf("product read nudge: exit %d, out=%q, err=%q", code, out, errs)
+	}
+
+	// UserPromptSubmit resets counters cleanly, exit 0.
+	if code, out, errs := runHook(s.dir, "user-prompt-submit", fmt.Sprintf(`{"session_id":"s1","cwd":%q}`, s.dir)); code != 0 || out != "" || errs != "" {
+		t.Fatalf("user-prompt-submit: exit %d, %q, %q", code, out, errs)
+	}
+
+	// Product edit emits edit reminder, exit 0.
+	code, out, errs = runHook(s.dir, "post-tool-use", fmt.Sprintf(
+		`{"session_id":"s1","cwd":%q,"tool_name":"Edit","tool_input":{"file_path":"app.txt"}}`, s.dir))
+	if code != 0 || errs != "" || !strings.Contains(out, `"additionalContext"`) || !strings.Contains(out, "app.txt") {
+		t.Fatalf("product edit reminder: exit %d, out=%q, err=%q", code, out, errs)
 	}
 }

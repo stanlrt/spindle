@@ -46,6 +46,7 @@ type call struct {
 	ctx            context.Context
 	options        dispatch.Options
 	args           []string
+	stdin          io.Reader
 	stdout, stderr io.Writer
 }
 
@@ -68,7 +69,7 @@ const (
 	replyUsage     = `spindle task reply <id> ["<text>"] [--fresh] [--now]`
 	approveUsage   = "spindle task approve <id>"
 	cancelUsage    = "spindle task cancel <id>"
-	hookUsage      = "spindle hook session-start|stop|pre-tool-use"
+	hookUsage      = "spindle hook session-start|stop|pre-tool-use|post-tool-use|user-prompt-submit"
 	statusUsage    = "spindle status [<id>]"
 	statusOldUsage = "spindle status [--line | --brief] [--since RFC3339] [--color=auto|always|never]"
 )

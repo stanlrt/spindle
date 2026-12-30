@@ -9,6 +9,7 @@ import (
 	"github.com/stanlrt/spindle/internal/dispatch"
 	"github.com/stanlrt/spindle/internal/executor"
 	"github.com/stanlrt/spindle/internal/executor/big"
+	"github.com/stanlrt/spindle/internal/executor/small"
 	"github.com/stanlrt/spindle/internal/land"
 	"github.com/stanlrt/spindle/internal/session"
 	"github.com/stanlrt/spindle/internal/session/claude"
@@ -27,6 +28,14 @@ var taskOptions = dispatch.Options{
 	Executors: map[string]func(dispatch.Profile) executor.Executor{
 		"big": func(p dispatch.Profile) executor.Executor {
 			return big.Executor{Model: p.Model, Permission: p.Permission}
+		},
+		"small": func(p dispatch.Profile) executor.Executor {
+			return small.New(small.Options{
+				Profile:         p.Name,
+				Model:           p.Model,
+				Permission:      p.Permission,
+				ReviewerProfile: p.Reviewer,
+			})
 		},
 	},
 	Publisher: func(ctx context.Context, t *trunk.Trunk) (land.Publisher, error) {

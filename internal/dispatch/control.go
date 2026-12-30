@@ -14,6 +14,7 @@ import (
 	"github.com/stanlrt/spindle/internal/gate"
 	"github.com/stanlrt/spindle/internal/glob"
 	"github.com/stanlrt/spindle/internal/mergepolicy"
+	"github.com/stanlrt/spindle/internal/nudge"
 )
 
 // controlFile names the settings of the control plane on trunk.
@@ -92,6 +93,7 @@ type Profile struct {
 	Reviewer         string           // optional profile name for end review
 	Merge            mergepolicy.Mode // optional override: "", "auto", "ask", "by-type"
 	ResolveConflicts bool             // default true
+	NudgeTokens      int              // per-user-message orchestrator read-token threshold; 0 disables
 }
 
 // EffectiveVendor returns the normalized vendor identifier for cross-vendor
@@ -138,6 +140,7 @@ type controlTOML struct {
 		Reviewer         string  `toml:"reviewer"`
 		Merge            string  `toml:"merge"`
 		ResolveConflicts *bool   `toml:"resolve_conflicts"`
+		NudgeTokens      *int    `toml:"nudge_tokens"`
 	} `toml:"profiles"`
 	Gates struct {
 		Edited   string `toml:"edited"`
@@ -289,11 +292,23 @@ func parseControl(data []byte) (Control, error) {
 			mergeMode = mergepolicy.Ask
 		}
 		defaultResolve := execName != "small"
+		defaultNudge := nudge.DefaultNudgeTokens
+		if execName == "small" {
+			defaultNudge = 0
+		}
+		nudgeTokens := defaultNudge
+		if p.NudgeTokens != nil {
+			if *p.NudgeTokens < 0 {
+				return bad("profiles."+name+".nudge_tokens", fmt.Sprintf("%d cannot be negative", *p.NudgeTokens), "write 0 to disable nudges or a positive token limit")
+			}
+			nudgeTokens = *p.NudgeTokens
+		}
 		c.Profiles[name] = Profile{
 			Name: name, Executor: execName, Harness: harnessName,
 			Model: p.Model, Permission: perm, Lease: lease,
 			Vendor: strings.TrimSpace(p.Vendor), Reviewer: strings.TrimSpace(p.Reviewer),
 			Merge: mergeMode, ResolveConflicts: orDefault(p.ResolveConflicts, defaultResolve),
+			NudgeTokens: nudgeTokens,
 		}
 	}
 	if _, ok := c.Profiles[c.Profile]; !ok {
@@ -303,6 +318,7 @@ func parseControl(data []byte) (Control, error) {
 		c.Profiles[defaultProfile] = Profile{
 			Name: defaultProfile, Executor: "big", Harness: "claude-code",
 			Permission: "auto", Lease: time.Hour, ResolveConflicts: true,
+			NudgeTokens: nudge.DefaultNudgeTokens,
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(c.Profiles)) {

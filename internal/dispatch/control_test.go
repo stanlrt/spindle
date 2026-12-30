@@ -7,13 +7,14 @@ import (
 	"time"
 
 	"github.com/stanlrt/spindle/internal/mergepolicy"
+	"github.com/stanlrt/spindle/internal/nudge"
 )
 
 func TestParseControl(t *testing.T) {
 	defaultPolicy, _ := mergepolicy.Read(nil)
 	standard := Control{
 		MaxTasks: 2, Shared: []string{"go.sum"}, Profile: "big",
-		Profiles: map[string]Profile{"big": {Name: "big", Executor: "big", Harness: "claude-code", Permission: "auto", Lease: time.Hour, ResolveConflicts: true}},
+		Profiles: map[string]Profile{"big": {Name: "big", Executor: "big", Harness: "claude-code", Permission: "auto", Lease: time.Hour, ResolveConflicts: true, NudgeTokens: nudge.DefaultNudgeTokens}},
 		Policy:   defaultPolicy,
 		Review:   DefaultReviewConfig(),
 	}
@@ -41,7 +42,7 @@ lease      = "60m"
 	got, err = parseControl([]byte("shared = []\nprofile = \"x\"\n[profiles.x]\nmodel = \"m\"\nlease = \"5m\"\n"))
 	want := Control{
 		MaxTasks: 2, Shared: []string{}, Profile: "x",
-		Profiles: map[string]Profile{"x": {Name: "x", Executor: "big", Harness: "claude-code", Model: "m", Permission: "auto", Lease: 5 * time.Minute, ResolveConflicts: true}},
+		Profiles: map[string]Profile{"x": {Name: "x", Executor: "big", Harness: "claude-code", Model: "m", Permission: "auto", Lease: 5 * time.Minute, ResolveConflicts: true, NudgeTokens: nudge.DefaultNudgeTokens}},
 		Policy:   defaultPolicy,
 		Review:   DefaultReviewConfig(),
 	}
@@ -84,12 +85,48 @@ vendor = "vendor-b"
 		!pr5.Review.FastPath.Enabled || pr5.Review.FastPath.MaxLines != 25 || pr5.Review.FastPath.RequireTest {
 		t.Errorf("pr5 review = %+v", pr5.Review)
 	}
-	if p := pr5.Profiles["big"]; p.EffectiveVendor() != "vendor-a" || p.Reviewer != "other" || p.Merge != mergepolicy.ByType || p.ResolveConflicts {
+	if p := pr5.Profiles["big"]; p.EffectiveVendor() != "vendor-a" || p.Reviewer != "other" || p.Merge != mergepolicy.ByType || p.ResolveConflicts || p.NudgeTokens != nudge.DefaultNudgeTokens {
 		t.Errorf("pr5 profile big = %+v", p)
+	}
+	// PR 10: per-profile nudge_tokens defaults and overrides.
+	nudgeCfg, err := parseControl([]byte(`
+[profiles.big]
+harness = "claude-code"
+nudge_tokens = 15000
+
+[profiles.quiet]
+harness = "claude-code"
+nudge_tokens = 0
+
+[profiles.small]
+executor = "small"
+harness = "claude-code"
+
+[profiles.small-opt-in]
+executor = "small"
+harness = "claude-code"
+nudge_tokens = 5000
+`))
+	if err != nil {
+		t.Fatalf("nudge_tokens control failed: %v", err)
+	}
+	if got := nudgeCfg.Profiles["big"].NudgeTokens; got != 15000 {
+		t.Errorf("big.NudgeTokens = %d, want 15000", got)
+	}
+	if got := nudgeCfg.Profiles["quiet"].NudgeTokens; got != 0 {
+		t.Errorf("quiet.NudgeTokens = %d, want 0", got)
+	}
+	if got := nudgeCfg.Profiles["small"].NudgeTokens; got != 0 {
+		t.Errorf("small.NudgeTokens = %d, want 0", got)
+	}
+	if got := nudgeCfg.Profiles["small-opt-in"].NudgeTokens; got != 5000 {
+		t.Errorf("small-opt-in.NudgeTokens = %d, want 5000", got)
 	}
 	for text, want := range map[string]string{
 		"max_tasks = 0":                     "max_tasks: 0 lets no task start; write 1 or more",
 		"max_task = 1":                      "max_task: is not a known key; remove it, or update spindle",
+		"nudge_tokens = 100":                "nudge_tokens: is not a known key; remove it, or update spindle",
+		"[profiles.big]\nnudge_tokens = -1": "profiles.big.nudge_tokens: -1 cannot be negative",
 		"Merge = \"ask\"":                   `Merge: is not a known key; write "merge" in lower case`,
 		"[review]\ncross_vendor = \"bad\"":  `review.cross_vendor: "bad" is not a known word`,
 		"[review]\nshard_lines = -1":        "review.shard_lines: -1 cannot be negative",
