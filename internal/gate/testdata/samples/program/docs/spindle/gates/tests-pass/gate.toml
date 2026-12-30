@@ -1,0 +1,8 @@
+rule     = "The total holds every price"
+source   = "sample repository"
+owner    = "maintainer"
+cmd      = "go test ./... && test \"$(go run . 2 3)\" = 5"
+inputs   = ["**/*.go", "go.mod"]
+versions = "go version"
+env      = ["GOFLAGS"]
+budget   = "5m"

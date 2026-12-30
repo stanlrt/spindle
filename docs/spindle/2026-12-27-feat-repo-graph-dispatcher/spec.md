@@ -495,9 +495,9 @@ blocks   = "proposed"
 
 **Another machine.** `cmd` may send the work to a test rig or a CI system, wait and return the exit code, or 75 when the rig is offline. It gets the commit in `SPINDLE_COMMIT`.
 
-**Plants.** A plant is `plants/<name>.patch`, or a folder `plants/<name>/` with an executable `run` that changes the checkout. The second form suits binary files. On a throwaway clean checkout of trunk with the plant, the gate must fail. A plant that no longer applies, or changes nothing, is a failed proof. A `remote` gate is proven on a planted commit that `serve` publishes on a scratch branch **[?]**.
+**Plants.** A plant is `plants/<name>.patch`, or a folder `plants/<name>/` with an executable `run` that changes the checkout. The second form suits binary files. On a throwaway clean checkout of trunk with the plant, the gate must fail. A plant that no longer applies, changes no file of the `inputs`, or changes a file of `owns`, is a failed proof: the gate would never run for it, or only its check would break. A file in both lists counts as owned. A `remote` gate is proven on a planted commit that `serve` publishes on a scratch branch **[?]**.
 
-**Proof.** A gate is proven when every plant makes it fail and the unmodified tree makes it pass. Its key is the gate definition, its plants, the runner and the output of `versions`. When the key changes, `serve` proves the gate again. Without a valid proof a gate cannot start to block. If a blocking gate loses its proof, its tasks wait for a person under every merge policy.
+**Proof.** A gate is proven when every plant makes it fail and the unmodified tree makes it pass. Its key is the gate definition, the files of `owns`, its plants, the runner, the `setup` command, the output of `versions` and the values of `env`. Only the standard output of `versions` counts, and it must not be empty. In a proof, a run that a signal ended (also as an exit code from 129 to 159), or whose program could not start (126, 127), says nothing, like a run past its time limit. At landing the same run fails. When the key changes, `serve` proves the gate again. Without a valid proof a gate cannot start to block. If a blocking gate loses its proof, its tasks wait for a person under every merge policy.
 
 ### From a stated rule to a blocking check
 
@@ -514,13 +514,13 @@ Gates that a builder adds in its branch land as `proposed` and cannot judge its 
 The rule graph is not stored. Its edges are overlaps of the `inputs` of two gates or questions, found like task collisions.
 
 - **It holds together with the others today.** `gate add` runs the new check and every overlapping blocking check on one clean checkout of trunk. All must pass. If no file matches the `inputs` yet, the approval request says so.
-- **An agent compares the meaning.** `gate add` prints the overlapping rules and questions, and refuses until `compared.toml` in the gate folder has a verdict for each: `compatible`, `conflict` or `unsure`, with one sentence. The skill gives this to a fresh subagent, which code cannot verify. A question whose verdict is not `compatible` enters as `proposed` too, and is asked only after approval.
+- **An agent compares the meaning.** `gate add` prints the overlapping rules and questions, and refuses until `compared.toml` in the gate folder has a verdict for each: `compatible`, `conflict` or `unsure`, with one sentence. Each entry repeats the other `rule`, and a verdict on an older text of it counts as missing. The skill gives this to a fresh subagent, which code cannot verify. A question whose verdict is not `compatible` enters as `proposed` too, and is asked only after approval.
 - **The human sees both** in the approval request: rule, source, owner, the share of tracked files that its `inputs` match, proof, run time, each overlapping rule with its verdict, and other proposals that overlap.
 - **The approval is checked again,** because two proposals can fail together. `approve` repeats the first step on current trunk, and refuses if an overlapping rule has no verdict or a move of trunk touched the `inputs`.
 - **A swing blocks the task.** If the user changes or withdraws one of its rules, the task goes on by itself with cleared counts. Otherwise a reply says which rule wins. Inside one session, `gate run` shows a swing and names `task block`.
 - **Measures.** The log also gives the swings, and the failures that changed the gate instead of the code. `status` shows a rising median of the blocking checks per landed task.
 
-**What this cannot detect:** a conflict that shows only with a future change, that the comparing agent misses, or that runs through a file neither rule lists; two rules that push different tasks back and forth. A flaky gate looks like a swing, so the report names gates with two results for one key.
+**What this cannot detect:** a verdict that is out of date because the own rule of a gate changed that does not block yet; a conflict that shows only with a future change, that the comparing agent misses, or that runs through a file neither rule lists; two rules that push different tasks back and forth. A flaky gate looks like a swing, so the report names gates with two results for one key.
 
 **A check that starts to block while tasks run** counts from its approval on trunk. `gate run` says "merge trunk to run it" if the branch lacks its files. Candidates meet it through `main_moved` and `gates_changed`. If a push came first, `approve` proves the gate again. A failure report says that the rule is newer than the task.
 
@@ -529,7 +529,7 @@ The rule graph is not stored. Its edges are overlaps of the `inputs` of two gate
 `spindle gate run` is the fast tool for an agent at work. It compares the worktree with its merge base, selects gates whose `inputs` match, and reports all failures together.
 
 - At landing, `serve` runs the task's checks, the gates whose `inputs` match the change, and those named in `accept`. A `proposed` gate that fails there informs the reviewer and stops nothing.
-- A result belongs to the contents of the `inputs`, not to a commit or a pull request, and is reused only for the same key. A commit that only adds, cancels or closes tasks keeps all results. If an input changes during the run, nothing is recorded.
+- A result belongs to the contents of the `inputs`, not to a commit or a pull request, and is reused only for the same key. The key of a result is the key of the proof with the files of the `inputs` in place of the plants. A commit that only adds, cancels or closes tasks keeps all results. If a file of `inputs` or `owns` differs from the commit, or git was told to skip it as in a sparse checkout, the gate does not run. If one changes during the run, nothing is recorded.
 - Landing trusts only results that `serve` made in clean checkouts, after `setup`, or the remote check. Agent runs have their own store.
 - A landing failure that the agent's last `gate run` did not show is a **local miss**.
 - A timed gate has `when = "land"` and runs under a machine-wide lock.

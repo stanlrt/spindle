@@ -1,0 +1,6 @@
+rule   = "Every track is at least 0.5 mm wide"
+source = "sample repository"
+owner  = "maintainer"
+cmd    = "tools/check-tracks board/drawing.bin"
+inputs = ["board/**"]
+owns   = ["tools/check-tracks"]

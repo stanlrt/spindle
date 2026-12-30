@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/stanlrt/spindle/internal/tomlread"
 )
 
 // Outcome says how a task was closed.
@@ -114,7 +116,7 @@ func (f ClosedFile) parse(line string) (c Closing, key, rule string) {
 		return c, "task.toml blob", fmt.Sprintf("%q is not a git object id", c.TaskBlob)
 	case c.SpecBlob != NoBlob && !blobPattern.MatchString(c.SpecBlob):
 		return c, "spec.md blob", fmt.Sprintf("%q is not a git object id", c.SpecBlob)
-	case blank(c.Title):
+	case tomlread.Blank(c.Title):
 		return c, "title", "is missing"
 	}
 	return c, "", ""

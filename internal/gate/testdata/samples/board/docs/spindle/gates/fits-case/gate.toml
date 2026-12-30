@@ -1,0 +1,7 @@
+rule   = "The board fits into the case"
+source = "sample repository"
+owner  = "maintainer"
+cmd    = "tools/ask-rig"
+inputs = ["board/**"]
+owns   = ["tools/ask-rig"]
+env    = ["RIG"]

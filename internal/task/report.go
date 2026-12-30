@@ -3,6 +3,8 @@ package task
 import (
 	"fmt"
 	"slices"
+
+	"github.com/stanlrt/spindle/internal/tomlread"
 )
 
 // Report is what a builder hands over with its claim to be finished.
@@ -30,42 +32,42 @@ type Evidence struct {
 // file names the report in the problems.
 func ParseReport(file string, data []byte, rules []string) (Report, []Problem) {
 	var r Report
-	c := &checker{file: file}
-	top, ok := c.open(data)
+	c := &tomlread.File{Name: file}
+	top, ok := c.Open(data)
 	if !ok {
-		return r, c.problems
+		return r, c.Problems
 	}
-	top.only([]string{"summary", "interface", "not_done", "evidence", "answers"})
-	r.Summary, r.Interface, r.NotDone = top.text("summary"), top.text("interface"), top.text("not_done")
-	for _, e := range top.entries("evidence") {
-		e.only([]string{"rule", "proof"})
-		r.Evidence = append(r.Evidence, Evidence{Rule: e.text("rule"), Proof: e.text("proof")})
+	top.Only([]string{"summary", "interface", "not_done", "evidence", "answers"})
+	r.Summary, r.Interface, r.NotDone = top.Text("summary"), top.Text("interface"), top.Text("not_done")
+	for _, e := range top.Entries("evidence") {
+		e.Only([]string{"rule", "proof"})
+		r.Evidence = append(r.Evidence, Evidence{Rule: e.Text("rule"), Proof: e.Text("proof")})
 	}
-	r.Answers = top.findingAnswers()
-	if c.mistyped {
-		return r, c.problems
+	r.Answers = findingAnswers(top)
+	if c.Mistyped {
+		return r, c.Problems
 	}
-	c.need("summary", r.Summary, "say what the change does")
-	c.need("interface", r.Interface, `write the exact names, signatures or formats that other work can use, or "None"`)
-	c.need("not_done", r.NotDone, `write what was asked for and is missing, with the reason, or "None"`)
-	c.evidence(r.Evidence, rules)
-	c.resolutions(r.Answers)
-	return r, c.problems
+	c.Need("summary", r.Summary, "say what the change does")
+	c.Need("interface", r.Interface, `write the exact names, signatures or formats that other work can use, or "None"`)
+	c.Need("not_done", r.NotDone, `write what was asked for and is missing, with the reason, or "None"`)
+	checkEvidence(c, r.Evidence, rules)
+	checkResolutions(c, r.Answers)
+	return r, c.Problems
 }
 
-func (c *checker) evidence(entries []Evidence, rules []string) {
+func checkEvidence(c *tomlread.File, entries []Evidence, rules []string) {
 	proven := map[string]bool{}
 	for i, e := range entries {
 		key := fmt.Sprintf("evidence[%d]", i+1)
 		if !slices.Contains(rules, e.Rule) {
-			c.refuse(key+".rule", fmt.Sprintf("%q is no accept rule of this task", e.Rule), "copy the text of a rule from task.toml")
+			c.Refuse(key+".rule", fmt.Sprintf("%q is no accept rule of this task", e.Rule), "copy the text of a rule from task.toml")
 		}
-		c.need(key+".proof", e.Proof, "name the test, command or place that proves the rule")
+		c.Need(key+".proof", e.Proof, "name the test, command or place that proves the rule")
 		proven[e.Rule] = true
 	}
 	for _, rule := range rules {
 		if !proven[rule] {
-			c.refuse("evidence", fmt.Sprintf("has no entry for the rule %q", rule), "add an [[evidence]] entry with this rule and its proof")
+			c.Refuse("evidence", fmt.Sprintf("has no entry for the rule %q", rule), "add an [[evidence]] entry with this rule and its proof")
 		}
 	}
 }

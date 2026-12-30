@@ -1,0 +1,5 @@
+#!/bin/sh
+# Lets the test rig measure a commit. The rig is another machine, so it gets
+# only the name of the commit and where to fetch it. It answers with its exit
+# code, which is 75 while it is offline.
+exec "$RIG/measure" "$(git rev-parse --path-format=absolute --git-common-dir)" "$SPINDLE_COMMIT"

@@ -1,0 +1,6 @@
+rule   = "A slug holds only lower case letters, digits and single dashes"
+source = "sample repository"
+owner  = "maintainer"
+cmd    = "tests/run"
+inputs = ["lib/**", "tests/**", "tools/**"]
+owns   = ["tests/run"]

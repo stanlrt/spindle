@@ -100,6 +100,51 @@ func TestRunPassesEnv(t *testing.T) {
 	}
 }
 
+// Git sets such variables for its hooks. They name another repository than the
+// one of a Repo.
+func TestRunIgnoresTheVariablesOfGit(t *testing.T) {
+	r, other := newRepo(t), newRepo(t)
+	writeFile(t, filepath.Join(other.Root, "new.txt"), "x\n")
+	testutil.RunGit(t, other.Root, "add", "-A")
+	ctx := context.Background()
+	for name, value := range map[string]string{
+		"GIT_DIR": filepath.Join(other.Root, ".git"), "GIT_COMMON_DIR": filepath.Join(other.Root, ".git"),
+		"GIT_INDEX_FILE": filepath.Join(other.Root, ".git", "index"), "GIT_WORK_TREE": other.Root,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, value)
+			if dir, err := r.Git(ctx, "rev-parse", "--absolute-git-dir"); err != nil || dir != filepath.Join(r.Root, ".git") {
+				t.Errorf("git folder = %q, %v", dir, err)
+			}
+			if files, err := r.Git(ctx, "ls-files"); err != nil || strings.Contains(files, "new.txt") {
+				t.Errorf("files = %q, %v; want those of the own index", files, err)
+			}
+			if again, err := Open(r.Root); err != nil || again.Root != r.Root {
+				t.Errorf("Open = %+v, %v", again, err)
+			}
+			for _, entry := range Environ() {
+				if strings.HasPrefix(entry, name+"=") {
+					t.Errorf("Environ holds %s", entry)
+				}
+			}
+			if out, err := r.Run(ctx, []string{name + "=" + value}, "rev-parse", "--absolute-git-dir"); name == "GIT_DIR" && (err != nil || strings.TrimSpace(string(out)) != value) {
+				t.Errorf("the variable of the caller gives %q, %v", out, err)
+			}
+		})
+	}
+}
+
+func TestRunUsesTheConfig(t *testing.T) {
+	r := newRepo(t)
+	testutil.RunGit(t, r.Root, "config", "core.fsmonitor", "true")
+	r.Config = []string{"core.fsmonitor=false", "user.name=a b"}
+	for key, want := range map[string]string{"core.fsmonitor": "false", "user.name": "a b"} {
+		if got, err := r.Git(context.Background(), "config", key); err != nil || got != want {
+			t.Errorf("%s = %q, %v; want %q", key, got, err, want)
+		}
+	}
+}
+
 func TestHeadTreeAndCurrentBranch(t *testing.T) {
 	r := newRepo(t)
 	ctx := context.Background()

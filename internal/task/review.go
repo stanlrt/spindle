@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/stanlrt/spindle/internal/tomlread"
 )
 
 // Review is the report of the end reviewer.
@@ -76,55 +78,56 @@ const (
 // questions. file names the report in the problems. A refused report comes
 // back empty, so that it can never pass.
 func ParseReview(file string, data []byte, asked []Question) (Review, []Problem) {
-	c := &checker{file: file}
-	if top, ok := c.open(data); ok {
-		if r := c.review(top, asked); len(c.problems) == 0 {
+	c := &tomlread.File{Name: file}
+	if top, ok := c.Open(data); ok {
+		if r := readReview(top, asked); len(c.Problems) == 0 {
 			return r, nil
 		}
 	}
-	return Review{}, c.problems
+	return Review{}, c.Problems
 }
 
-func (c *checker) review(top table, asked []Question) Review {
-	top.only([]string{"verdict", "not_checked", "answers", "findings"})
-	r := Review{Verdict: Verdict(top.text("verdict")), NotChecked: top.text("not_checked")}
-	for _, e := range top.entries("answers") {
-		e.only([]string{"question", "answer", "evidence"})
-		name := e.text("question")
-		r.Answers = append(r.Answers, Answer{Question: name, Text: textOf(asked, name), Reply: Reply(e.text("answer")), Evidence: e.text("evidence")})
+func readReview(top tomlread.Table, asked []Question) Review {
+	c := top.File
+	top.Only([]string{"verdict", "not_checked", "answers", "findings"})
+	r := Review{Verdict: Verdict(top.Text("verdict")), NotChecked: top.Text("not_checked")}
+	for _, e := range top.Entries("answers") {
+		e.Only([]string{"question", "answer", "evidence"})
+		name := e.Text("question")
+		r.Answers = append(r.Answers, Answer{Question: name, Text: textOf(asked, name), Reply: Reply(e.Text("answer")), Evidence: e.Text("evidence")})
 	}
-	findings := top.entries("findings")
+	findings := top.Entries("findings")
 	for _, e := range findings {
-		e.only([]string{"rule", "place", "reason", "questions"})
-		r.Findings = append(r.Findings, Finding{Questions: e.texts("questions"), Rule: strings.TrimSpace(e.text("rule")), Place: strings.TrimSpace(e.line("place")), Reason: e.text("reason")})
+		e.Only([]string{"rule", "place", "reason", "questions"})
+		r.Findings = append(r.Findings, Finding{Questions: e.Texts("questions"), Rule: strings.TrimSpace(e.Text("rule")), Place: strings.TrimSpace(e.Line("place")), Reason: e.Text("reason")})
 	}
-	if c.mistyped {
+	if c.Mistyped {
 		return r
 	}
 	oneOf(c, "verdict", r.Verdict, Pass, Fail)
-	c.answers(r.Answers, asked)
-	c.findings(r.Findings)
+	checkReplies(c, r.Answers, asked)
+	checkFindings(c, r.Findings)
 	for i, e := range findings {
-		if e.has("questions") {
-			c.explained(e.key("questions"), r.Findings[i].Questions, asked)
+		if e.Has("questions") {
+			checkExplained(c, e.Key("questions"), r.Findings[i].Questions, asked)
 		}
 	}
-	c.need("not_checked", r.NotChecked, `write what you could not judge, with the reason, or "None"`)
-	c.verdict(r, asked)
+	c.Need("not_checked", r.NotChecked, `write what you could not judge, with the reason, or "None"`)
+	checkVerdict(c, r, asked)
 	return r
 }
 
-// explained checks the names of the questions that a finding explains.
-func (c *checker) explained(key string, names []string, asked []Question) {
+// checkExplained checks the names of the questions that a finding explains.
+func checkExplained(c *tomlread.File, key string, names []string, asked []Question) {
 	if len(names) == 0 {
-		c.refuse(key, "is empty", "name the questions that the finding explains, or remove the key")
+		c.Refuse(key, "is empty", "name the questions that the finding explains, or remove the key")
 	}
 	for i, name := range names {
 		switch {
 		case !isAsked(asked, name):
-			c.refuse(key, fmt.Sprintf("%q is no question of this review", name), "copy the name of a question that was asked, or remove it")
+			c.Refuse(key, fmt.Sprintf("%q is no question of this review", name), "copy the name of a question that was asked, or remove it")
 		case slices.Contains(names[:i], name):
-			c.refuse(key, fmt.Sprintf("names %q twice", name), "keep one")
+			c.Refuse(key, fmt.Sprintf("names %q twice", name), "keep one")
 		}
 	}
 }
@@ -143,26 +146,26 @@ func textOf(asked []Question, name string) string {
 	return ""
 }
 
-func (c *checker) answers(answers []Answer, asked []Question) {
+func checkReplies(c *tomlread.File, answers []Answer, asked []Question) {
 	first := map[string]string{}
 	for i, a := range answers {
 		entry := fmt.Sprintf("answers[%d]", i+1)
 		switch other, repeated := first[a.Question]; {
-		case blank(a.Question):
-			c.need(entry+".question", a.Question, "copy the name of the question")
+		case tomlread.Blank(a.Question):
+			c.Need(entry+".question", a.Question, "copy the name of the question")
 		case !isAsked(asked, a.Question):
-			c.refuse(entry+".question", fmt.Sprintf("%q is no question of this review", a.Question), "copy the name of a question that was asked")
+			c.Refuse(entry+".question", fmt.Sprintf("%q is no question of this review", a.Question), "copy the name of a question that was asked")
 		case repeated:
-			c.refuse(entry+".question", fmt.Sprintf("%q is answered in %s already", a.Question, other), "keep one answer")
+			c.Refuse(entry+".question", fmt.Sprintf("%q is answered in %s already", a.Question, other), "keep one answer")
 		default:
 			first[a.Question] = entry
 		}
 		oneOf(c, entry+".answer", a.Reply, Yes, No, Unsure)
-		c.substance(entry+".evidence", a.Evidence, "name the place, test or command that shows it")
+		checkSubstance(c, entry+".evidence", a.Evidence, "name the place, test or command that shows it")
 	}
 	for _, q := range asked {
 		if first[q.Name] == "" {
-			c.refuse("answers", fmt.Sprintf("has no entry for the question %q", q.Name), `add an [[answers]] entry with this question, an answer and its evidence; "unsure" is an answer`)
+			c.Refuse("answers", fmt.Sprintf("has no entry for the question %q", q.Name), `add an [[answers]] entry with this question, an answer and its evidence; "unsure" is an answer`)
 		}
 	}
 }
@@ -172,24 +175,24 @@ func findingID(rule, place string) [2]string {
 	return [2]string{strings.ToLower(strings.TrimSpace(rule)), strings.TrimSpace(place)}
 }
 
-func (c *checker) findings(findings []Finding) {
+func checkFindings(c *tomlread.File, findings []Finding) {
 	first := map[[2]string]string{}
 	for i, f := range findings {
 		entry := fmt.Sprintf("findings[%d]", i+1)
-		c.substance(entry+".rule", f.Rule, "write the rule that is broken")
-		c.substance(entry+".place", f.Place, "write the file and line, or the part that is missing")
-		c.substance(entry+".reason", f.Reason, "say how the place breaks the rule")
+		checkSubstance(c, entry+".rule", f.Rule, "write the rule that is broken")
+		checkSubstance(c, entry+".place", f.Place, "write the file and line, or the part that is missing")
+		checkSubstance(c, entry+".reason", f.Reason, "say how the place breaks the rule")
 		id := findingID(f.Rule, f.Place)
-		if other, ok := first[id]; ok && !blank(f.Rule) && !blank(f.Place) {
-			c.refuse(entry, "repeats the rule and the place of "+other, "join the two and their questions, or name each place more exactly, because the builder answers by rule and place")
+		if other, ok := first[id]; ok && !tomlread.Blank(f.Rule) && !tomlread.Blank(f.Place) {
+			c.Refuse(entry, "repeats the rule and the place of "+other, "join the two and their questions, or name each place more exactly, because the builder answers by rule and place")
 			continue
 		}
 		first[id] = entry
 	}
 }
 
-// verdict refuses a verdict that the rest of the report contradicts.
-func (c *checker) verdict(r Review, asked []Question) {
+// checkVerdict refuses a verdict that the rest of the report contradicts.
+func checkVerdict(c *tomlread.File, r Review, asked []Question) {
 	var failed []Question
 	for _, q := range asked {
 		if reply := r.Reply(q); reply != "" && !q.passes(reply) {
@@ -199,19 +202,19 @@ func (c *checker) verdict(r Review, asked []Question) {
 	switch r.Verdict {
 	case Pass:
 		if n := len(r.Findings); n > 0 {
-			c.refuse("verdict", fmt.Sprintf("is %q, but the number of findings is %d", Pass, n), `write "fail", because the builder must answer each finding, or remove what is no finding`)
+			c.Refuse("verdict", fmt.Sprintf("is %q, but the number of findings is %d", Pass, n), `write "fail", because the builder must answer each finding, or remove what is no finding`)
 		}
 		for _, q := range failed {
-			c.refuse("verdict", fmt.Sprintf("is %q, but the answer to %q is %q", Pass, q.Name, r.Reply(q)), fmt.Sprintf(`write "fail" and add a finding with questions = [%q] that says what is wrong or not shown`, q.Name))
+			c.Refuse("verdict", fmt.Sprintf("is %q, but the answer to %q is %q", Pass, q.Name, r.Reply(q)), fmt.Sprintf(`write "fail" and add a finding with questions = [%q] that says what is wrong or not shown`, q.Name))
 		}
 	case Fail:
 		for _, q := range failed {
 			if !slices.ContainsFunc(r.Findings, func(f Finding) bool { return slices.Contains(f.Questions, q.Name) }) {
-				c.refuse("findings", fmt.Sprintf("has no entry for the answer %q to %q", r.Reply(q), q.Name), fmt.Sprintf("add %q to the questions of the finding that explains it, or add a [[findings]] entry with questions = [%[1]q]", q.Name))
+				c.Refuse("findings", fmt.Sprintf("has no entry for the answer %q to %q", r.Reply(q), q.Name), fmt.Sprintf("add %q to the questions of the finding that explains it, or add a [[findings]] entry with questions = [%[1]q]", q.Name))
 			}
 		}
 		if len(r.Findings) == 0 && len(failed) == 0 {
-			c.refuse("verdict", fmt.Sprintf("is %q, but there is no finding", Fail), "add a [[findings]] entry for each thing that the builder must fix or rebut")
+			c.Refuse("verdict", fmt.Sprintf("is %q, but there is no finding", Fail), "add a [[findings]] entry for each thing that the builder must fix or rebut")
 		}
 	}
 }
@@ -237,22 +240,22 @@ func (r Review) Passed(asked []Question) bool {
 }
 
 // findingAnswers reads the answers to findings in the report of a builder.
-func (t table) findingAnswers() []FindingAnswer {
+func findingAnswers(top tomlread.Table) []FindingAnswer {
 	var out []FindingAnswer
-	for _, e := range t.entries("answers") {
-		e.only([]string{"rule", "place", "answer", "reason"})
-		out = append(out, FindingAnswer{Rule: strings.TrimSpace(e.text("rule")), Place: strings.TrimSpace(e.line("place")), Resolution: Resolution(e.text("answer")), Reason: e.text("reason")})
+	for _, e := range top.Entries("answers") {
+		e.Only([]string{"rule", "place", "answer", "reason"})
+		out = append(out, FindingAnswer{Rule: strings.TrimSpace(e.Text("rule")), Place: strings.TrimSpace(e.Line("place")), Resolution: Resolution(e.Text("answer")), Reason: e.Text("reason")})
 	}
 	return out
 }
 
-func (c *checker) resolutions(answers []FindingAnswer) {
+func checkResolutions(c *tomlread.File, answers []FindingAnswer) {
 	for i, a := range answers {
 		entry := fmt.Sprintf("answers[%d]", i+1)
-		c.need(entry+".rule", a.Rule, "copy the rule of the finding")
-		c.need(entry+".place", a.Place, "copy the place of the finding")
+		c.Need(entry+".rule", a.Rule, "copy the rule of the finding")
+		c.Need(entry+".place", a.Place, "copy the place of the finding")
 		oneOf(c, entry+".answer", a.Resolution, Fixed, Rebutted)
-		c.substance(entry+".reason", a.Reason, "say what you changed, or why the finding is wrong")
+		checkSubstance(c, entry+".reason", a.Reason, "say what you changed, or why the finding is wrong")
 	}
 }
 
@@ -260,7 +263,7 @@ func (c *checker) resolutions(answers []FindingAnswer) {
 // of the last review exactly once. ParseReport has checked the answers
 // themselves. file names the report in the problems.
 func CheckAnswers(file string, answers []FindingAnswer, findings []Finding) []Problem {
-	c := &checker{file: file}
+	c := &tomlread.File{Name: file}
 	first := map[[2]string]string{}
 	for i, a := range answers {
 		entry := fmt.Sprintf("answers[%d]", i+1)
@@ -268,42 +271,42 @@ func CheckAnswers(file string, answers []FindingAnswer, findings []Finding) []Pr
 		known := slices.ContainsFunc(findings, func(f Finding) bool { return findingID(f.Rule, f.Place) == id })
 		switch other, repeated := first[id]; {
 		case !known:
-			c.refuse(entry, fmt.Sprintf("%q at %q is no finding of the last review", a.Rule, a.Place), "copy the rule and the place of a finding, or remove the entry")
+			c.Refuse(entry, fmt.Sprintf("%q at %q is no finding of the last review", a.Rule, a.Place), "copy the rule and the place of a finding, or remove the entry")
 		case repeated:
-			c.refuse(entry, "answers the same finding as "+other, "keep one answer")
+			c.Refuse(entry, "answers the same finding as "+other, "keep one answer")
 		default:
 			first[id] = entry
 		}
 	}
 	for _, f := range findings {
 		if first[findingID(f.Rule, f.Place)] == "" {
-			c.refuse("answers", fmt.Sprintf("has no entry for the finding %q at %q", f.Rule, f.Place), `add an [[answers]] entry with this rule and place, the answer "fixed" or "rebutted", and the reason`)
+			c.Refuse("answers", fmt.Sprintf("has no entry for the finding %q at %q", f.Rule, f.Place), `add an [[answers]] entry with this rule and place, the answer "fixed" or "rebutted", and the reason`)
 		}
 	}
-	return c.problems
+	return c.Problems
 }
 
-// substance refuses a value that is missing, blank or "None", where nothing is
+// checkSubstance refuses a value that is missing, blank or "None", where nothing is
 // no valid content.
-func (c *checker) substance(key, value, fix string) {
+func checkSubstance(c *tomlread.File, key, value, fix string) {
 	if strings.EqualFold(strings.TrimRight(strings.TrimSpace(value), "."), "none") {
-		c.refuse(key, fmt.Sprintf("is %q, which is not allowed here", value), fix)
+		c.Refuse(key, fmt.Sprintf("is %q, which is not allowed here", value), fix)
 		return
 	}
-	c.need(key, value, fix)
+	c.Need(key, value, fix)
 }
 
 // oneOf refuses a value that is not one of the allowed words.
-func oneOf[T ~string](c *checker, key string, value T, allowed ...T) {
+func oneOf[T ~string](c *tomlread.File, key string, value T, allowed ...T) {
 	var words []string
 	for _, a := range allowed {
 		words = append(words, fmt.Sprintf("%q", string(a)))
 	}
 	fix := "write one of " + strings.Join(words, ", ")
 	switch {
-	case blank(string(value)):
-		c.need(key, string(value), fix)
+	case tomlread.Blank(string(value)):
+		c.Need(key, string(value), fix)
 	case !slices.Contains(allowed, value):
-		c.refuse(key, fmt.Sprintf("%q is not a known word", string(value)), fix)
+		c.Refuse(key, fmt.Sprintf("%q is not a known word", string(value)), fix)
 	}
 }

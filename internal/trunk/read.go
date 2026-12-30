@@ -98,10 +98,62 @@ func taskFile(p string) (id, name string, ok bool) {
 	return strings.Cut(rest, "/")
 }
 
+// TaskFile reports whether p belongs to an open or a closed task. Adding,
+// changing and closing tasks changes nothing else, so no check of the
+// repository depends on such a file.
+func TaskFile(p string) bool {
+	return inside(p, tasksDir) || inside(p, closedDir) || p == closedDir+".tsv"
+}
+
+// Entry is one file, symlink or submodule in a tree.
+type Entry struct {
+	Path string
+	Mode string // as git writes it, such as "100755"
+	OID  string // the object with the content
+}
+
+// Entries returns all that a commit or tree holds, sorted by path.
+func (t *Trunk) Entries(ctx context.Context, commit string) ([]Entry, error) {
+	files, err := t.list(ctx, commit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Entry, len(files))
+	for i, f := range files {
+		out[i] = Entry{Path: f.path, Mode: f.mode, OID: f.oid}
+	}
+	return out, nil
+}
+
+// Files reads the files under a folder of a commit or tree, sorted by path. It
+// refuses a symlink or submodule, whose content is not in the folder.
+func (t *Trunk) Files(ctx context.Context, commit, folder string) ([]File, error) {
+	files, err := t.list(ctx, commit, folder)
+	if err != nil {
+		return nil, err
+	}
+	var oids []string
+	for _, f := range files {
+		if !strings.HasPrefix(f.mode, "100") {
+			return nil, fmt.Errorf("trunk: %s is not a regular file; put a copy of the file there", f.path)
+		}
+		oids = append(oids, f.oid)
+	}
+	contents, err := t.contents(ctx, oids)
+	if err != nil {
+		return nil, err
+	}
+	var out []File
+	for i, f := range files {
+		out = append(out, File{Path: f.path, Data: contents[i], Exec: f.mode == "100755"})
+	}
+	return out, nil
+}
+
 // treeFile is one file or submodule in a tree.
 type treeFile struct {
-	oid, path string
-	submodule bool
+	mode, oid, path string
+	submodule       bool
 }
 
 // list returns the files and submodules under the given files and folders of a
@@ -118,7 +170,7 @@ func (t *Trunk) list(ctx context.Context, tree string, paths ...string) ([]treeF
 		if len(col) != 3 {
 			return nil, fmt.Errorf("trunk: unexpected ls-tree row %q", row)
 		}
-		files = append(files, treeFile{oid: col[2], path: name, submodule: col[1] == "commit"})
+		files = append(files, treeFile{mode: col[0], oid: col[2], path: name, submodule: col[1] == "commit"})
 	}
 	return files, nil
 }

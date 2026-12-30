@@ -1,6 +1,10 @@
 package task
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/stanlrt/spindle/internal/tomlread"
+)
 
 // Question is one thing that the end reviewer must answer.
 type Question struct {
@@ -59,7 +63,7 @@ func (t Task) Questions() []Question {
 // is the sentence that explains the type, and may be empty.
 func TypeQuestion(name, means string) Question {
 	text := fmt.Sprintf("Does the change belong to the type %q, although no path of the type matched?", name)
-	if !blank(means) {
+	if !tomlread.Blank(means) {
 		text += " The type means: " + means
 	}
 	return Question{Name: "type/" + name, Kind: AskType, Text: text}

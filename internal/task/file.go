@@ -5,10 +5,9 @@ import (
 	"path"
 	"regexp"
 	"strings"
-	"time"
 
-	"github.com/stanlrt/spindle/internal/glob"
 	"github.com/stanlrt/spindle/internal/markdown"
+	"github.com/stanlrt/spindle/internal/tomlread"
 )
 
 // Folder is the folder of one open task.
@@ -64,11 +63,11 @@ var idPattern = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+){0,4}$`)
 // is empty in the task, and every other key keeps its value.
 func Parse(f Folder) (Task, []Problem) {
 	t := Task{ID: f.ID(), Stub: !f.HasSpec}
-	c := &checker{file: f.Dir + "/task.toml"}
-	if top, ok := c.open(f.TOML); ok {
-		c.task(&t, top)
+	c := &tomlread.File{Name: f.Dir + "/task.toml"}
+	if top, ok := c.Open(f.TOML); ok {
+		t.read(top)
 	}
-	problems := append(checkID(f), c.problems...)
+	problems := append(checkID(f), c.Problems...)
 	if f.HasSpec {
 		problems = append(problems, checkSpec(f)...)
 	}
@@ -76,75 +75,75 @@ func Parse(f Folder) (Task, []Problem) {
 }
 
 func checkID(f Folder) []Problem {
-	c := &checker{file: f.Dir}
+	c := &tomlread.File{Name: f.Dir}
 	switch id := f.ID(); {
 	case id == reservedID:
-		c.refuse("id", fmt.Sprintf("%q is reserved", id), "rename the folder")
+		c.Refuse("id", fmt.Sprintf("%q is reserved", id), "rename the folder")
 	case !idPattern.MatchString(id):
-		c.refuse("id", fmt.Sprintf("%q is not kebab-case with at most five words", id), `rename the folder, for example "export-csv"`)
+		c.Refuse("id", fmt.Sprintf("%q is not kebab-case with at most five words", id), `rename the folder, for example "export-csv"`)
 	case len(id) > maxIDLength:
-		c.refuse("id", fmt.Sprintf("has %d characters, but at most %d are allowed", len(id), maxIDLength), "rename the folder")
+		c.Refuse("id", fmt.Sprintf("has %d characters, but at most %d are allowed", len(id), maxIDLength), "rename the folder")
 	}
-	return c.problems
+	return c.Problems
 }
 
 func checkSpec(f Folder) []Problem {
-	c := &checker{file: f.Dir + "/spec.md"}
-	if blank(string(f.Spec)) {
-		c.refuse("content", "is empty", "write the spec, or delete the file to keep the task a stub")
+	c := &tomlread.File{Name: f.Dir + "/spec.md"}
+	if tomlread.Blank(string(f.Spec)) {
+		c.Refuse("content", "is empty", "write the spec, or delete the file to keep the task a stub")
 	}
 	if line := markdown.OpenQuestion(string(f.Spec)); line > 0 {
-		c.refuseAt(line, "## Open questions", "holds an open question", "answer it and move it to ## Decisions, or remove the section")
+		c.RefuseAt(line, "## Open questions", "holds an open question", "answer it and move it to ## Decisions, or remove the section")
 	}
-	return c.problems
+	return c.Problems
 }
 
-// task reads task.toml into t and checks its content.
-func (c *checker) task(t *Task, top table) {
-	top.only([]string{"title", "needs", "touches", "profile", "accept"})
-	t.Title, t.Profile = top.line("title"), top.text("profile")
-	t.Needs, t.Touches = top.texts("needs"), top.texts("touches")
+// read reads task.toml into t and checks its content.
+func (t *Task) read(top tomlread.Table) {
+	top.Only([]string{"title", "needs", "touches", "profile", "accept"})
+	t.Title, t.Profile = top.Line("title"), top.Text("profile")
+	t.Needs, t.Touches = top.Texts("needs"), top.Texts("touches")
 	// Checked even beside a wrong type, because the footprint of a running task
 	// depends on whether its touches can be trusted.
 	for _, g := range t.Touches {
-		c.glob("touches", g)
+		top.Glob("touches", g, "what the task will change")
 	}
-	entries := top.entries("accept")
+	entries := top.Entries("accept")
 	for _, e := range entries {
 		t.Accept = append(t.Accept, readAccept(e))
 	}
-	if c.mistyped {
+	if top.Mistyped {
 		return
 	}
 
-	c.need("title", t.Title, "write one line that names the result")
+	top.Need("title", t.Title, "write one line that names the result")
 	for _, need := range t.Needs {
 		if id, _, ok := strings.Cut(need, "/"); ok {
-			c.refuse("needs", fmt.Sprintf("%q names a condition of a task, which this version cannot wait for", need), fmt.Sprintf("write %q to wait for the whole task", id))
+			top.Refuse("needs", fmt.Sprintf("%q names a condition of a task, which this version cannot wait for", need), fmt.Sprintf("write %q to wait for the whole task", id))
 		}
 	}
 	first := map[string]string{}
 	for i, a := range t.Accept {
-		entries[i].accept(a)
+		checkAccept(entries[i], a)
 		rule := strings.TrimSpace(a.Rule)
 		if other, ok := first[rule]; ok && rule != "" {
-			c.refuse(entries[i].key("rule"), "repeats the rule of "+other, "say in each one what only its judge decides, because evidence is matched by the text of the rule")
+			top.Refuse(entries[i].Key("rule"), "repeats the rule of "+other, "say in each one what only its judge decides, because evidence is matched by the text of the rule")
 			continue
 		}
-		first[rule] = entries[i].entry
+		first[rule] = entries[i].Entry
 	}
 	if !t.Stub {
-		c.complete(*t)
+		t.complete(top.File)
 	}
 }
 
 // complete checks what a task needs before it can start.
-func (c *checker) complete(t Task) {
+func (t *Task) complete(c *tomlread.File) {
 	if len(t.Touches) == 0 {
-		c.refuse("touches", "is missing, but the task has a spec", `list the globs of the files it will change, or "**" for all`)
+		c.Refuse("touches", "is missing, but the task has a spec", `list the globs of the files it will change, or "**" for all`)
 	}
 	if len(t.Accept) == 0 {
-		c.refuse("accept", "is missing, but the task has a spec", "add an [[accept]] entry for each rule that must hold")
+		c.Refuse("accept", "is missing, but the task has a spec", "add an [[accept]] entry for each rule that must hold")
 		return
 	}
 	n := 0
@@ -156,71 +155,58 @@ func (c *checker) complete(t Task) {
 	const fix = "set deliverable = true on the one entry that uses the result the way its user would"
 	switch {
 	case n == 0:
-		c.refuse("accept", "marks no entry as deliverable", fix)
+		c.Refuse("accept", "marks no entry as deliverable", fix)
 	case n > 1:
-		c.refuse("accept", fmt.Sprintf("marks %d entries as deliverable", n), fix)
+		c.Refuse("accept", fmt.Sprintf("marks %d entries as deliverable", n), fix)
 	}
 }
 
-func readAccept(e table) Accept {
-	e.only([]string{"rule", "check", "gate", "question", "budget", "deliverable"}, "human", "files")
+func readAccept(e tomlread.Table) Accept {
+	e.Only([]string{"rule", "check", "gate", "question", "budget", "deliverable"}, "human", "files")
 	return Accept{
-		Rule: e.text("rule"), Check: e.text("check"), Gate: e.text("gate"), Question: e.text("question"),
-		Budget: e.text("budget"), Deliverable: e.flag("deliverable"),
+		Rule: e.Text("rule"), Check: e.Text("check"), Gate: e.Text("gate"), Question: e.Text("question"),
+		Budget: e.Text("budget"), Deliverable: e.Flag("deliverable"),
 	}
 }
 
-// accept checks one [[accept]] entry. A key counts when it is there, also
+// checkAccept checks one [[accept]] entry. A key counts when it is there, also
 // with an empty value.
-func (t table) accept(a Accept) {
-	t.need(t.key("rule"), a.Rule, "write the sentence that must hold")
-	if t.has("human") {
-		t.refuse(t.key("human"), "a condition that a person approves is not supported by this version", "use a question, which the reviewer answers with evidence")
+func checkAccept(t tomlread.Table, a Accept) {
+	t.Need(t.Key("rule"), a.Rule, "write the sentence that must hold")
+	if t.Has("human") {
+		t.Refuse(t.Key("human"), "a condition that a person approves is not supported by this version", "use a question, which the reviewer answers with evidence")
 		return
 	}
-	if t.has("files") {
-		t.refuse(t.key("files"), "belongs to a human entry", "remove it")
+	if t.Has("files") {
+		t.Refuse(t.Key("files"), "belongs to a human entry", "remove it")
 	}
-	t.judge(a)
-	if t.has("budget") {
-		t.budget(a.Budget)
+	checkJudge(t, a)
+	if t.Has("budget") {
+		if !t.Has("check") {
+			t.Refuse(t.Key("budget"), "belongs to a check entry", "remove it")
+		}
+		t.Duration("budget", a.Budget)
 	}
 }
 
-// judge refuses an entry without exactly one judge.
-func (t table) judge(a Accept) {
+// checkJudge refuses an entry without exactly one judge.
+func checkJudge(t tomlread.Table, a Accept) {
 	var named []string
 	empty := false
 	for _, j := range []struct{ name, value string }{{"check", a.Check}, {"gate", a.Gate}, {"question", a.Question}} {
 		switch {
-		case !t.has(j.name):
-		case blank(j.value):
+		case !t.Has(j.name):
+		case tomlread.Blank(j.value):
 			empty = true
-			t.refuse(t.key(j.name), "is empty", "fill it in, or remove it if another key names the judge")
+			t.Refuse(t.Key(j.name), "is empty", "fill it in, or remove it if another key names the judge")
 		default:
 			named = append(named, j.name)
 		}
 	}
 	switch {
 	case len(named) > 1:
-		t.refuse(t.entry, fmt.Sprintf("names %d judges (%s)", len(named), strings.Join(named, ", ")), "keep one, and add an entry for each other one")
+		t.Refuse(t.Entry, fmt.Sprintf("names %d judges (%s)", len(named), strings.Join(named, ", ")), "keep one, and add an entry for each other one")
 	case len(named) == 0 && !empty:
-		t.refuse(t.entry, "names no judge", "give it exactly one of check, gate and question")
-	}
-}
-
-func (t table) budget(value string) {
-	if !t.has("check") {
-		t.refuse(t.key("budget"), "belongs to a check entry", "remove it")
-	}
-	if d, err := time.ParseDuration(value); err != nil || d <= 0 {
-		t.refuse(t.key("budget"), fmt.Sprintf("%q is not a time above zero", value), `write it like "60s"`)
-	}
-}
-
-// glob refuses a glob that glob.Check refuses.
-func (c *checker) glob(key, g string) {
-	if rule, fix := glob.Check(g, "what the task will change"); rule != "" {
-		c.refuse(key, rule, fix)
+		t.Refuse(t.Entry, "names no judge", "give it exactly one of check, gate and question")
 	}
 }

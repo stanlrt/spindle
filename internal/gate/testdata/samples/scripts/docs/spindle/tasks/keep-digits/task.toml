@@ -1,0 +1,6 @@
+title   = "Keep every digit of a title in its slug"
+touches = ["lib/**", "tests/**"]
+
+[[accept]]
+rule = "A slug still holds only the allowed characters"
+gate = "suite-passes"

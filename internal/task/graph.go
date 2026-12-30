@@ -120,7 +120,7 @@ func (n *node) checkClosed(file ClosedFile) {
 	lines, p := file.read()
 	switch {
 	case p != nil:
-		n.refuse(fmt.Sprintf("%q has a closing file that cannot be read (%s)", file.ID, p.what()), p.Fix)
+		n.refuse(fmt.Sprintf("%q has a closing file that cannot be read (%s)", file.ID, p.What()), p.Fix)
 	case lines[len(lines)-1].Outcome == Cancelled:
 		n.refuse(fmt.Sprintf("%q was cancelled", file.ID), "remove the need, or name the task that replaces it")
 	}

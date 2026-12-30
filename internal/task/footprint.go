@@ -33,14 +33,12 @@ func newFootprint(globs, files, shared []string) footprint {
 // collides with f, or "".
 func (f footprint) collide(globs []string) string {
 	for _, own := range globs {
-		for _, g := range f.globs {
-			if glob.PrefixesCollide(own, g) {
-				return fmt.Sprintf("%q and %q", own, g)
-			}
+		if on := Overlap([]string{own}, f.globs); on != "" {
+			return on
 		}
 		prefix := glob.Prefix(own)
 		for _, file := range f.files {
-			if glob.Within(prefix, file) && matches(own, file) {
+			if glob.Within(prefix, file) && Matches(own, file) {
 				return fmt.Sprintf("%q and the changed file %q", own, file)
 			}
 		}
@@ -48,10 +46,24 @@ func (f footprint) collide(globs []string) string {
 	return ""
 }
 
-// matches reports whether g matches the changed file. "app/[id]/**" may mean a
+// Overlap names the first two globs of the lists that may match a common file,
+// which need not exist yet, or "".
+func Overlap(a, b []string) string {
+	for _, own := range a {
+		for _, g := range b {
+			if glob.PrefixesCollide(own, g) {
+				return fmt.Sprintf("%q and %q", own, g)
+			}
+		}
+	}
+	return ""
+}
+
+// Matches reports whether g matches the file. "app/[id]/**" may mean a
 // folder with brackets in its name, although git reads a class of characters.
-// So both readings count: a collision too many only delays a start.
-func matches(g, file string) bool {
+// So both readings count: a match too many only delays a start or runs a
+// check, and one too few would hide a file.
+func Matches(g, file string) bool {
 	if glob.Match(g, file) {
 		return true
 	}

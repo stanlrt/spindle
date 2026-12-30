@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -19,11 +20,35 @@ import (
 // Repo is a git working tree.
 type Repo struct {
 	Root string
+	// Config holds settings, such as "core.fsmonitor=false", that replace those
+	// of the user in every command that Run and the like start.
+	Config []string
+}
+
+// localEnv holds the variables that tie git to one repository, as
+// "git rev-parse --local-env-vars" lists them. Git sets some of them for its
+// hooks. The settings of "git -c" and GIT_CONFIG_COUNT are on that list too,
+// but not here: they name no repository, and git hands them on to submodules.
+var localEnv = []string{
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE",
+	"GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE", "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS",
+	"GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE", "GIT_COMMON_DIR",
+}
+
+// Environ is the environment of this process without the variables that tie
+// git to one repository. With them, a command in one checkout would change the
+// index or the branch of another.
+func Environ() []string {
+	return slices.DeleteFunc(os.Environ(), func(entry string) bool {
+		name, _, _ := strings.Cut(entry, "=")
+		return slices.Contains(localEnv, name)
+	})
 }
 
 // Open finds the working tree that contains dir.
 func Open(dir string) (*Repo, error) {
 	cmd := exec.Command("git", "-C", dir, "rev-parse", "--show-toplevel")
+	cmd.Env = Environ()
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -47,8 +72,8 @@ func OpenCwd() (*Repo, string, error) {
 	return r, wd, nil
 }
 
-// Run runs git in r.Root with env appended to the process environment and
-// returns the raw stdout. On failure the error carries git's stderr.
+// Run runs git in r.Root with env appended to Environ and returns the raw
+// stdout. On failure the error carries git's stderr.
 func (r *Repo) Run(ctx context.Context, env []string, args ...string) ([]byte, error) {
 	return r.RunInput(ctx, env, nil, args...)
 }
@@ -70,11 +95,15 @@ func (r *Repo) RunWarned(ctx context.Context, env []string, input []byte, args .
 	if len(args) == 0 {
 		return nil, "", errors.New("gitx: Run needs a git subcommand")
 	}
-	cmd := exec.CommandContext(ctx, "git", args...)
+	var full []string
+	for _, setting := range r.Config {
+		full = append(full, "-c", setting)
+	}
+	cmd := exec.CommandContext(ctx, "git", append(full, args...)...)
 	cmd.Dir = r.Root
 	// A replace ref makes git show other content for an object than the one that
 	// a push sends. No server knows of it, so spindle reads the real objects.
-	cmd.Env = append(append(os.Environ(), "GIT_NO_REPLACE_OBJECTS=1"), env...)
+	cmd.Env = append(append(Environ(), "GIT_NO_REPLACE_OBJECTS=1"), env...)
 	// A killed git leaves its lock files behind, and they would fail the next
 	// command. Where the signal is unknown, WaitDelay kills git.
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }

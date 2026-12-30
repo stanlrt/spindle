@@ -89,3 +89,53 @@ func TestRead(t *testing.T) {
 		t.Error("a missing commit was read")
 	}
 }
+
+func TestEntriesAndFiles(t *testing.T) {
+	ctx := context.Background()
+	c := newServer(t).clone()
+	change := Change{Message: "chore: add", Put: []File{
+		{Path: "conf/b", Data: []byte("b")}, {Path: "conf/a/run", Data: []byte("#!/bin/sh\n\x00"), Exec: true}, {Path: "conf-other", Data: []byte("x")}, {Path: "conf/empty"},
+	}}
+	commit, err := c.Commit(ctx, func(State) (Change, error) { return change, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := c.Files(ctx, commit, "conf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 3 || files[0].Path != "conf/a/run" || !files[0].Exec || string(files[0].Data) != "#!/bin/sh\n\x00" || files[1].Path != "conf/b" || files[1].Exec || len(files[2].Data) != 0 {
+		t.Errorf("Files = %+v", files)
+	}
+	if none, err := c.Files(ctx, commit, "missing"); err != nil || len(none) != 0 {
+		t.Errorf("Files of a missing folder = %v, %v", none, err)
+	}
+	entries, err := c.Entries(ctx, commit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Entry{
+		{"app.txt", "100644", c.git("rev-parse", commit+":app.txt")}, {"conf-other", "100644", c.git("rev-parse", commit+":conf-other")},
+		{"conf/a/run", "100755", c.git("rev-parse", commit+":conf/a/run")}, {"conf/b", "100644", c.git("rev-parse", commit+":conf/b")},
+		{"conf/empty", "100644", c.git("rev-parse", commit+":conf/empty")}, {"other.txt", "100644", c.git("rev-parse", commit+":other.txt")},
+	}
+	if !slices.Equal(entries, want) {
+		t.Errorf("Entries = %+v\nwant      %+v", entries, want)
+	}
+
+	c.entry("120000", "conf/link")
+	if _, err := c.Files(ctx, c.state().Commit, "conf"); err == nil {
+		t.Error("Files read a symlink as a file")
+	}
+}
+
+func TestTaskFile(t *testing.T) {
+	for p, want := range map[string]bool{
+		"docs/spindle/tasks/a/task.toml": true, "docs/spindle/closed/a.tsv": true, "docs/spindle/closed.tsv": true,
+		"docs/spindle/control.toml": false, "docs/spindle/gates/a/gate.toml": false, "docs/spindle/tasks.md": false, "x/docs/spindle/tasks/a": false,
+	} {
+		if TaskFile(p) != want {
+			t.Errorf("TaskFile(%q) = %t", p, !want)
+		}
+	}
+}

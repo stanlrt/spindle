@@ -1,0 +1,5 @@
+[[compared]]
+with    = "fits-case"
+rule    = "The board fits into the case"
+verdict = "compatible"
+reason  = "The size of the board does not limit the width of a track."
