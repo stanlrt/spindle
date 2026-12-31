@@ -66,14 +66,27 @@ jobs:
           done
 
           stage="$(mktemp -d)"
-          trap 'rm -rf "$stage"' EXIT
+          skills_stage="$(mktemp -d)"
+          trap 'rm -rf "$stage" "$skills_stage"' EXIT
           for name in ci-design frontend ux; do
             cp -R "plugins/$name" "$stage/$name"
           done
-          find "$stage" -name '*_test.go' -delete
+          find "$stage" -name '*.go' -delete
           find "$stage" -type f -exec chmod 0644 {} +
           find "$stage" -path '*/bin/*' -type f -exec chmod 0755 {} +
           tar -czf dist/spindle-plugins.tar.gz -C "$stage" ci-design frontend ux
+
+          skill_names=()
+          for skill_dir in skills/*/; do
+            [ -f "${skill_dir}SKILL.md" ] || continue
+            name="$(basename "$skill_dir")"
+            cp -R "${skill_dir%/}" "$skills_stage/$name"
+            printf 'managed by spindle\n' > "$skills_stage/$name/.spindle-managed"
+            skill_names+=("$name")
+          done
+          find "$skills_stage" -name '*.go' -delete
+          find "$skills_stage" -type f -exec chmod 0644 {} +
+          tar -czf dist/spindle-skills.tar.gz -C "$skills_stage" "${skill_names[@]}"
 
           (cd dist && sha256sum spindle-* > SHA256SUMS)
           cat dist/SHA256SUMS

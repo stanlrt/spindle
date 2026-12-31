@@ -771,3 +771,63 @@ requires = ["browser"]
 		}
 	}
 }
+
+func TestStatusEmptySpindleRepoPrintsHelpfulHint(t *testing.T) {
+	noopOld := cli.Command{Name: "status", Run: func(context.Context, []string, io.Writer, io.Writer) int {
+		return ok
+	}}
+	cmd := Status(func() dispatch.Options {
+		return dispatch.Options{Now: time.Now, Limits: dispatch.DefaultLimits()}
+	}, noopOld, func() bool { return false })
+
+	// 1. Spindle repo (.spindle.toml present) with 0 tasks and no active run -> prints helpful hint.
+	spindleRepo := initNudgeRepo(t)
+	writeTestFile(t, filepath.Join(spindleRepo, ".spindle.toml"), "merge = \"ask\"\n")
+	t.Chdir(spindleRepo)
+
+	var out, errs bytes.Buffer
+	code := cmd.Run(context.Background(), nil, &out, &errs)
+	if code != ok || errs.String() != "" {
+		t.Fatalf("empty spindle status: code=%d stderr=%q", code, errs.String())
+	}
+	if !strings.HasPrefix(out.String(), "0 open tasks, no active run (Spindle is active via .spindle.toml).\n") ||
+		!strings.Contains(out.String(), "spindle new --quick") ||
+		!strings.Contains(out.String(), "spindle serve") {
+		t.Fatalf("unexpected empty spindle status:\n%s", out.String())
+	}
+
+	// 2. Machine flags (--line, --brief) bypass the empty-status hint and stay silent.
+	for _, flag := range []string{"--line", "--brief"} {
+		out.Reset()
+		errs.Reset()
+		code = cmd.Run(context.Background(), []string{flag}, &out, &errs)
+		if code != ok || out.Len() != 0 || errs.Len() != 0 {
+			t.Errorf("status %s: code=%d out=%q err=%q, want silent exit 0", flag, code, out.String(), errs.String())
+		}
+	}
+
+	// 3. Active old-engine run output is preserved as-is without appending the empty hint.
+	activeOld := cli.Command{Name: "status", Run: func(_ context.Context, _ []string, w, _ io.Writer) int {
+		fmt.Fprintln(w, "spindle run demo: 50% (2/4 steps, tasks)")
+		return ok
+	}}
+	cmdActive := Status(func() dispatch.Options {
+		return dispatch.Options{Now: time.Now, Limits: dispatch.DefaultLimits()}
+	}, activeOld, func() bool { return true })
+	out.Reset()
+	errs.Reset()
+	code = cmdActive.Run(context.Background(), nil, &out, &errs)
+	if code != ok || out.String() != "spindle run demo: 50% (2/4 steps, tasks)\n" || errs.Len() != 0 {
+		t.Fatalf("active run status: code=%d out=%q err=%q", code, out.String(), errs.String())
+	}
+
+	// 4. Non-Spindle repo (no .spindle.toml) with 0 tasks and no active run stays silent.
+	plainRepo := initNudgeRepo(t)
+	t.Chdir(plainRepo)
+	out.Reset()
+	errs.Reset()
+	code = cmd.Run(context.Background(), nil, &out, &errs)
+	if code != ok || out.Len() != 0 || errs.Len() != 0 {
+		t.Fatalf("plain repo status: code=%d out=%q err=%q, want silent exit 0", code, out.String(), errs.String())
+	}
+}

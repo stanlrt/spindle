@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -141,7 +142,8 @@ func PlanStatusline(opts StatuslineOptions) (*StatuslinePlan, error) {
 	}
 
 	alreadySpindle := isSpindleStatuslineCommand(existingCmd, plan.ScriptPath)
-	desiredCmd := formatStatuslineCommand(plan.ScriptPath)
+	bareWrapper := alreadySpindle && isBareWrapperCommand(existingCmd)
+	desiredCmd := formatStatuslineCommand(resolveNodeBin(opts.LookPath), plan.ScriptPath)
 
 	// Always keep the wrapper script up to date unless the user already wired a
 	// direct `spindle statusline` command instead of spindle-statusline.cjs.
@@ -153,8 +155,8 @@ func PlanStatusline(opts StatuslineOptions) (*StatuslinePlan, error) {
 		plan.Summary = append(plan.Summary, "install agy statusline wrapper "+plan.ScriptPath)
 	}
 
-	if !alreadySpindle {
-		if existingCmd != "" {
+	if !alreadySpindle || bareWrapper {
+		if !alreadySpindle && existingCmd != "" {
 			wrappedBytes, merr := marshalWrappedCommand(existingCmd)
 			if merr != nil {
 				return nil, merr
@@ -168,11 +170,13 @@ func PlanStatusline(opts StatuslineOptions) (*StatuslinePlan, error) {
 			statusObj = jsonObject{}
 		}
 		statusObj.set("command", mustRawJSON(desiredCmd))
-		if existingCmd == "" && !hasStatusObj {
-			statusObj.set("stack_with_default", mustRawJSON(true))
-		} else if existingCmd == "" {
-			if _, hasStack := statusObj.get("stack_with_default"); !hasStack {
+		if !alreadySpindle {
+			if existingCmd == "" && !hasStatusObj {
 				statusObj.set("stack_with_default", mustRawJSON(true))
+			} else if existingCmd == "" {
+				if _, hasStack := statusObj.get("stack_with_default"); !hasStack {
+					statusObj.set("stack_with_default", mustRawJSON(true))
+				}
 			}
 		}
 		root.set("statusLine", statusObj.marshal())
@@ -184,7 +188,10 @@ func PlanStatusline(opts StatuslineOptions) (*StatuslinePlan, error) {
 		plan.settingsData = formatted
 		plan.NeedsChange = true
 		action := "configure"
-		if exists {
+		switch {
+		case bareWrapper:
+			action = "upgrade"
+		case exists:
 			action = "update"
 		}
 		plan.Summary = append(plan.Summary, fmt.Sprintf("%s agy statusline in %s", action, plan.SettingsPath))
@@ -309,7 +316,7 @@ func CheckStatusline(opts StatuslineOptions) StatuslineCheckState {
 			state.Detail = "wrapper script missing at " + checkPath
 			return state
 		}
-		if runtime.GOOS != "windows" && fi.Mode().Perm()&0o111 == 0 {
+		if isBareWrapperCommand(cmd) && runtime.GOOS != "windows" && fi.Mode().Perm()&0o111 == 0 {
 			state.Detail = "wrapper script is not executable at " + checkPath
 			return state
 		}
@@ -334,21 +341,73 @@ func scriptNeedsWrite(path string, want []byte) bool {
 	return !bytes.Equal(got, want)
 }
 
-func formatStatuslineCommand(scriptPath string) string {
-	if isSafeBarePath(scriptPath) {
-		return scriptPath
+func resolveNodeBin(lookPath func(string) (string, error)) string {
+	if lookPath == nil {
+		lookPath = exec.LookPath
 	}
-	return "'" + strings.ReplaceAll(scriptPath, "'", `'\''`) + "'"
+	if bin, err := lookPath("node"); err == nil && strings.TrimSpace(bin) != "" {
+		return strings.TrimSpace(bin)
+	}
+	return "node"
+}
+
+func formatShellArg(p string) string {
+	return formatShellArgForOS(p, runtime.GOOS == "windows")
+}
+
+func formatShellArgForOS(p string, isWin bool) string {
+	if isSafeBarePathForOS(p, isWin) {
+		return p
+	}
+	if isWin {
+		var b strings.Builder
+		b.WriteByte('"')
+		for i := 0; i < len(p); i++ {
+			if p[i] == '"' {
+				b.WriteString(`\"`)
+			} else {
+				b.WriteByte(p[i])
+			}
+		}
+		b.WriteByte('"')
+		return b.String()
+	}
+	return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
+}
+
+func formatStatuslineCommand(nodeBin, scriptPath string) string {
+	return formatStatuslineCommandForOS(nodeBin, scriptPath, runtime.GOOS == "windows")
+}
+
+func formatStatuslineCommandForOS(nodeBin, scriptPath string, isWin bool) string {
+	nodeBin = strings.TrimSpace(nodeBin)
+	if nodeBin == "" {
+		nodeBin = "node"
+	}
+	return formatShellArgForOS(nodeBin, isWin) + " " + formatShellArgForOS(scriptPath, isWin)
+}
+
+func isBareWrapperCommand(cmd string) bool {
+	return isBareWrapperCommandForOS(cmd, runtime.GOOS == "windows")
+}
+
+func isBareWrapperCommandForOS(cmd string, isWin bool) bool {
+	words := splitShellWordsForOS(strings.TrimSpace(cmd), isWin)
+	return len(words) >= 1 && isScriptBaseName(words[0], isWin)
 }
 
 func isSafeBarePath(p string) bool {
+	return isSafeBarePathForOS(p, runtime.GOOS == "windows")
+}
+
+func isSafeBarePathForOS(p string, isWin bool) bool {
 	if p == "" {
 		return false
 	}
 	for i := 0; i < len(p); i++ {
 		c := p[i]
 		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-			c == '/' || c == '\\' || c == '.' || c == '_' || c == '-' || c == ':' {
+			c == '/' || c == '.' || c == '_' || c == '-' || c == ':' || (isWin && c == '\\') {
 			continue
 		}
 		return false
@@ -356,10 +415,40 @@ func isSafeBarePath(p string) bool {
 	return true
 }
 
+func baseNameForOS(p string, isWin bool) string {
+	if p == "" {
+		return ""
+	}
+	if isWin {
+		p = strings.ReplaceAll(p, `\`, "/")
+	}
+	return path.Base(p)
+}
+
+func isScriptBaseName(p string, isWin bool) bool {
+	base := baseNameForOS(p, isWin)
+	if isWin {
+		return strings.EqualFold(base, StatuslineScriptName)
+	}
+	return base == StatuslineScriptName
+}
+
+func isNodeExecutable(base string) bool {
+	return strings.EqualFold(base, "node") || strings.EqualFold(base, "node.exe")
+}
+
+func isSpindleExecutable(base string) bool {
+	return strings.EqualFold(base, "spindle") || strings.EqualFold(base, "spindle.exe")
+}
+
 func referencedWrapperScriptPath(cmd string) (string, bool) {
-	words := splitShellWords(cmd)
+	return referencedWrapperScriptPathForOS(cmd, runtime.GOOS == "windows")
+}
+
+func referencedWrapperScriptPathForOS(cmd string, isWin bool) (string, bool) {
+	words := splitShellWordsForOS(cmd, isWin)
 	for _, w := range words {
-		if filepath.Base(w) == StatuslineScriptName {
+		if isScriptBaseName(w, isWin) {
 			return w, true
 		}
 	}
@@ -367,27 +456,31 @@ func referencedWrapperScriptPath(cmd string) (string, bool) {
 }
 
 func isSpindleStatuslineCommand(cmd, scriptPath string) bool {
+	return isSpindleStatuslineCommandForOS(cmd, scriptPath, runtime.GOOS == "windows")
+}
+
+func isSpindleStatuslineCommandForOS(cmd, scriptPath string, isWin bool) bool {
 	cmd = strings.TrimSpace(cmd)
 	if cmd == "" {
 		return false
 	}
-	if cmd == scriptPath || cmd == formatStatuslineCommand(scriptPath) {
+	if cmd == scriptPath || cmd == formatShellArgForOS(scriptPath, isWin) {
 		return true
 	}
-	words := splitShellWords(cmd)
+	words := splitShellWordsForOS(cmd, isWin)
 	if len(words) == 0 {
 		return false
 	}
-	first := filepath.Base(words[0])
-	if first == StatuslineScriptName {
+	if isScriptBaseName(words[0], isWin) {
 		return true
 	}
-	if first == "node" || first == "node.exe" {
-		if len(words) >= 2 && filepath.Base(words[1]) == StatuslineScriptName {
+	first := baseNameForOS(words[0], isWin)
+	if isNodeExecutable(first) {
+		if len(words) >= 2 && isScriptBaseName(words[1], isWin) {
 			return true
 		}
 	}
-	if first == "spindle" || first == "spindle.exe" {
+	if isSpindleExecutable(first) {
 		if len(words) >= 2 && words[1] == "statusline" {
 			return true
 		}
@@ -397,13 +490,17 @@ func isSpindleStatuslineCommand(cmd, scriptPath string) bool {
 
 // splitShellWords tokenizes a simple shell command honoring single and double
 // quotes so quoted binary paths are matched accurately. On Windows, backslashes
-// outside quotes are kept literal so drive paths are not mangled.
+// outside quotes and inside double quotes (except before `"`) are kept literal
+// so drive and UNC paths are not mangled.
 func splitShellWords(s string) []string {
+	return splitShellWordsForOS(s, runtime.GOOS == "windows")
+}
+
+func splitShellWordsForOS(s string, isWin bool) []string {
 	var words []string
 	var cur strings.Builder
 	inToken := false
 	var quote byte
-	isWin := runtime.GOOS == "windows"
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if quote != 0 {
@@ -413,7 +510,7 @@ func splitShellWords(s string) []string {
 			}
 			if quote == '"' && c == '\\' && i+1 < len(s) {
 				next := s[i+1]
-				if !isWin || next == '"' || next == '\\' {
+				if (!isWin) || next == '"' {
 					i++
 					cur.WriteByte(next)
 					continue

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -874,4 +875,292 @@ func TestHookAgySessionStartDisablesLegacyPlugins(t *testing.T) {
 	if code != ok || errs != "" {
 		t.Fatalf("agy error did not fail open: code=%d errs=%q", code, errs)
 	}
+}
+
+func TestHookPreToolUseProductCodeGuard(t *testing.T) {
+	t.Setenv(allowDirectEditEnv, "")
+	t.Setenv("SPINDLE_ROLE", "")
+
+	spindleRepo := initSpindleRepo(t, false)
+	plainRepo := initNudgeRepo(t)
+	outsideFile := filepath.Join(t.TempDir(), "outside.go")
+
+	// 1. Claude: denies direct product-code edits in Spindle repo (exit 2 + stderr).
+	for _, tc := range []struct {
+		name    string
+		payload string
+		wantRel string
+	}{
+		{"Edit", `{"session_id":"c1","cwd":` + strconvQuote(spindleRepo) + `,"tool_name":"Edit","tool_input":{"file_path":"internal/app/main.go"}}`, "internal/app/main.go"},
+		{"Write abs", `{"session_id":"c1","cwd":` + strconvQuote(spindleRepo) + `,"tool_name":"Write","tool_input":{"file_path":` + strconvQuote(filepath.Join(spindleRepo, "src/index.ts")) + `}}`, "src/index.ts"},
+		{"MultiEdit", `{"session_id":"c1","cwd":` + strconvQuote(spindleRepo) + `,"tool_name":"MultiEdit","tool_input":{"file_path":"cmd/server/main.go"}}`, "cmd/server/main.go"},
+		{"NotebookEdit", `{"session_id":"c1","cwd":` + strconvQuote(spindleRepo) + `,"tool_name":"NotebookEdit","tool_input":{"notebook_path":"notebooks/train.ipynb"}}`, "notebooks/train.ipynb"},
+	} {
+		t.Run("claude deny "+tc.name, func(t *testing.T) {
+			code, out, errs := runHookWithHarnesses(t, tc.payload, "--format", "claude", "pre-tool-use")
+			if code != refused || out != "" {
+				t.Fatalf("exit=%d out=%q err=%q, want exit 2", code, out, errs)
+			}
+			if !strings.Contains(errs, "Refused: "+tc.wantRel+" is product code") || !strings.Contains(errs, "spindle new --quick") || !strings.Contains(errs, "spindle serve") {
+				t.Errorf("unexpected claude refusal stderr:\n%s", errs)
+			}
+		})
+	}
+
+	// 2. Agy: denies direct product-code edits with {"decision":"deny","reason":...} (exit 0).
+	for _, tc := range []struct {
+		name    string
+		payload string
+		wantRel string
+	}{
+		{"edit_file", `{"conversationId":"a1","hookEventName":"PreToolUse","cwd":` + strconvQuote(spindleRepo) + `,"toolCall":{"name":"edit_file","args":{"Path":` + strconvQuote(filepath.Join(spindleRepo, "pkg/foo.go")) + `}}}`, "pkg/foo.go"},
+		{"write_file", `{"conversationId":"a1","hookEventName":"PreToolUse","cwd":` + strconvQuote(spindleRepo) + `,"toolCall":{"name":"write_file","args":{"Path":"web/app.tsx"}}}`, "web/app.tsx"},
+		{"replace_file_content", `{"conversationId":"a1","hookEventName":"PreToolUse","cwd":` + strconvQuote(spindleRepo) + `,"toolCall":{"name":"replace_file_content","args":{"TargetFile":"lib/core.py"}}}`, "lib/core.py"},
+		{"multi_replace_file_content", `{"conversationId":"a1","hookEventName":"PreToolUse","cwd":` + strconvQuote(spindleRepo) + `,"toolCall":{"name":"multi_replace_file_content","args":{"TargetFile":"lib/util.py"}}}`, "lib/util.py"},
+	} {
+		t.Run("agy deny "+tc.name, func(t *testing.T) {
+			code, out, errs := runHookWithHarnesses(t, tc.payload, "--format", "agy", "pre-tool-use")
+			if code != ok || errs != "" {
+				t.Fatalf("exit=%d out=%q err=%q, want exit 0", code, out, errs)
+			}
+			var dec hookDecisionOutput
+			if err := json.Unmarshal([]byte(out), &dec); err != nil {
+				t.Fatalf("decode agy output %q: %v", out, err)
+			}
+			if dec.Decision != "deny" || !strings.Contains(dec.Reason, "Refused: "+tc.wantRel+" is product code") {
+				t.Errorf("agy decision = %+v, want deny for %s", dec, tc.wantRel)
+			}
+		})
+	}
+
+	// 3. Codex: denies direct product-code edits (including apply_patch) with {"decision":"block","reason":...} (exit 0).
+	for _, tc := range []struct {
+		name    string
+		payload string
+		wantRel string
+	}{
+		{"edit_file", `{"session_id":"x1","cwd":` + strconvQuote(spindleRepo) + `,"tool_name":"edit_file","tool_input":{"path":"internal/api.go"}}`, "internal/api.go"},
+		{"apply_patch", `{"session_id":"x1","cwd":` + strconvQuote(spindleRepo) + `,"tool_name":"apply_patch","tool_input":{"input":"*** Begin Patch\n*** Update File: src/app.rs\n@@\n-a\n+b\n*** End Patch"}}`, "src/app.rs"},
+	} {
+		t.Run("codex deny "+tc.name, func(t *testing.T) {
+			code, out, errs := runHookWithHarnesses(t, tc.payload, "--format", "codex", "pre-tool-use")
+			if code != ok || errs != "" {
+				t.Fatalf("exit=%d out=%q err=%q, want exit 0", code, out, errs)
+			}
+			var dec hookDecisionOutput
+			if err := json.Unmarshal([]byte(out), &dec); err != nil {
+				t.Fatalf("decode codex output %q: %v", out, err)
+			}
+			if dec.Decision != "block" || !strings.Contains(dec.Reason, "Refused: "+tc.wantRel+" is product code") {
+				t.Errorf("codex decision = %+v, want block for %s", dec, tc.wantRel)
+			}
+		})
+	}
+
+	// 4. Allowed planning, docs, task specs, gates, config, control, and outside-repo files.
+	allowedPaths := []string{
+		".spindle.toml",
+		".spindle/drafts/t1/task.toml",
+		"docs/spindle/tasks/t1/spec.md",
+		"docs/spindle/gates/no-cycles/gate.toml",
+		"docs/architecture.txt",
+		"README.md",
+		"AGENTS.md",
+		"CLAUDE.md",
+		".agents/hooks.json",
+		".claude/settings.local.json",
+		".codex/hooks.json",
+		outsideFile,
+	}
+	for _, p := range allowedPaths {
+		t.Run("allow non-product "+p, func(t *testing.T) {
+			agyPayload := `{"conversationId":"a1","hookEventName":"PreToolUse","cwd":` + strconvQuote(spindleRepo) + `,"toolCall":{"name":"write_file","args":{"Path":` + strconvQuote(p) + `}}}`
+			code, out, errs := runHookWithHarnesses(t, agyPayload, "--format", "agy", "pre-tool-use")
+			if code != ok || strings.TrimSpace(out) != `{"decision":"allow"}` || errs != "" {
+				t.Errorf("agy allow %s: exit=%d out=%q err=%q", p, code, out, errs)
+			}
+			claudePayload := `{"session_id":"c1","cwd":` + strconvQuote(spindleRepo) + `,"tool_name":"Write","tool_input":{"file_path":` + strconvQuote(p) + `}}`
+			code, out, errs = runHookWithHarnesses(t, claudePayload, "--format", "claude", "pre-tool-use")
+			if code != ok || out != "" || errs != "" {
+				t.Errorf("claude allow %s: exit=%d out=%q err=%q", p, code, out, errs)
+			}
+		})
+	}
+
+	// 5. Non-Spindle repo (no .spindle.toml) is NEVER blocked.
+	t.Run("allow non-spindle repo", func(t *testing.T) {
+		payload := `{"conversationId":"a1","hookEventName":"PreToolUse","cwd":` + strconvQuote(plainRepo) + `,"toolCall":{"name":"edit_file","args":{"Path":"main.go"}}}`
+		code, out, errs := runHookWithHarnesses(t, payload, "--format", "agy", "pre-tool-use")
+		if code != ok || strings.TrimSpace(out) != `{"decision":"allow"}` || errs != "" {
+			t.Fatalf("non-spindle agy: exit=%d out=%q err=%q", code, out, errs)
+		}
+	})
+
+	// 6. Inside a Spindle task worktree (.spindle/attempt.json + proven session) is ALLOWED.
+	t.Run("allow builder inside task worktree", func(t *testing.T) {
+		const cid = "builder-conv-1"
+		taskDir := initHookTaskRepo(t, agy.Name, cid)
+		writeTestFile(t, filepath.Join(taskDir, ".spindle.toml"), "merge = \"ask\"\n")
+		// Record hook proof via SessionStart.
+		code, _, errs := runHookWithHarnesses(t,
+			`{"conversationId":"`+cid+`","cwd":`+strconvQuote(taskDir)+`,"hookEventName":"SessionStart"}`,
+			"--format", "agy", "session-start",
+		)
+		if code != ok || errs != "" {
+			t.Fatalf("session-start: exit=%d err=%q", code, errs)
+		}
+		code, out, errs := runHookWithHarnesses(t,
+			`{"conversationId":"`+cid+`","cwd":`+strconvQuote(taskDir)+`,"hookEventName":"PreToolUse","toolCall":{"name":"edit_file","args":{"Path":"internal/app/main.go"}}}`,
+			"--format", "agy", "pre-tool-use",
+		)
+		if code != ok || strings.TrimSpace(out) != `{"decision":"allow"}` || errs != "" {
+			t.Fatalf("builder edit_file: exit=%d out=%q err=%q", code, out, errs)
+		}
+	})
+
+	// 7. Active legacy/quick Spindle run allows edits (status.json active=true, current state.json unfinished, or activeRun callback),
+	//    and once finished denies again.
+	t.Run("allow during active run and deny after finished", func(t *testing.T) {
+		runRepo := initSpindleRepo(t, false)
+		statusPath := workspace.StatusFile(runRepo)
+		payload := `{"conversationId":"a1","hookEventName":"PreToolUse","cwd":` + strconvQuote(runRepo) + `,"toolCall":{"name":"edit_file","args":{"Path":"src/app.go"}}}`
+
+		// Active status.json -> allow.
+		writeTestFile(t, statusPath, `{"schema":1,"run":"r1","active":true}`)
+		code, out, errs := runHookWithHarnesses(t, payload, "--format", "agy", "pre-tool-use")
+		if code != ok || strings.TrimSpace(out) != `{"decision":"allow"}` || errs != "" {
+			t.Fatalf("active status.json: exit=%d out=%q err=%q", code, out, errs)
+		}
+
+		// Finished status.json -> deny.
+		writeTestFile(t, statusPath, `{"schema":1,"run":"r1","active":false}`)
+		code, out, errs = runHookWithHarnesses(t, payload, "--format", "agy", "pre-tool-use")
+		if code != ok || !strings.Contains(out, `"decision":"deny"`) || errs != "" {
+			t.Fatalf("finished status.json: exit=%d out=%q err=%q", code, out, errs)
+		}
+
+		// Unfinished .spindle/current + state.json -> allow.
+		writeTestFile(t, filepath.Join(runRepo, workspace.Dir, workspace.CurrentFile), "r2\n")
+		writeTestFile(t, filepath.Join(runRepo, workspace.Dir, "runs", "r2", "state.json"), `{"id":"r2","finished":null}`)
+		code, out, errs = runHookWithHarnesses(t, payload, "--format", "agy", "pre-tool-use")
+		if code != ok || strings.TrimSpace(out) != `{"decision":"allow"}` || errs != "" {
+			t.Fatalf("active state.json: exit=%d out=%q err=%q", code, out, errs)
+		}
+
+		// Finished state.json -> deny.
+		writeTestFile(t, filepath.Join(runRepo, workspace.Dir, "runs", "r2", "state.json"), `{"id":"r2","finished":"2026-12-31T10:00:00Z"}`)
+		code, out, errs = runHookWithHarnesses(t, payload, "--format", "agy", "pre-tool-use")
+		if code != ok || !strings.Contains(out, `"decision":"deny"`) || errs != "" {
+			t.Fatalf("finished state.json: exit=%d out=%q err=%q", code, out, errs)
+		}
+
+		// activeRun callback (e.g. runbind owner binding) -> allow.
+		var outBuf, errBuf bytes.Buffer
+		c := &call{
+			ctx:       context.Background(),
+			options:   dispatch.Options{Now: time.Now, Limits: dispatch.DefaultLimits()},
+			args:      []string{"--format", "agy", "pre-tool-use"},
+			stdin:     strings.NewReader(payload),
+			stdout:    &outBuf,
+			stderr:    &errBuf,
+			activeRun: func(string) bool { return true },
+		}
+		if code := c.hook(); code != ok || strings.TrimSpace(outBuf.String()) != `{"decision":"allow"}` || errBuf.String() != "" {
+			t.Fatalf("activeRun callback: exit=%d out=%q err=%q", code, outBuf.String(), errBuf.String())
+		}
+	})
+
+	// 8. Explicit escape hatch SPINDLE_ALLOW_DIRECT_EDIT=1 allows direct edits.
+	t.Run("escape hatch env var allows edit", func(t *testing.T) {
+		t.Setenv(allowDirectEditEnv, "1")
+		payload := `{"session_id":"c1","cwd":` + strconvQuote(spindleRepo) + `,"tool_name":"Edit","tool_input":{"file_path":"internal/app/main.go"}}`
+		code, out, errs := runHookWithHarnesses(t, payload, "--format", "claude", "pre-tool-use")
+		if code != ok || out != "" || errs != "" {
+			t.Fatalf("escape hatch: exit=%d out=%q err=%q", code, out, errs)
+		}
+	})
+
+	// 9. SPINDLE_ROLE=builder allows direct edits.
+	t.Run("SPINDLE_ROLE=builder allows edit", func(t *testing.T) {
+		t.Setenv("SPINDLE_ROLE", "builder")
+		payload := `{"conversationId":"a1","hookEventName":"PreToolUse","cwd":` + strconvQuote(spindleRepo) + `,"toolCall":{"name":"edit_file","args":{"Path":"internal/app/main.go"}}}`
+		code, out, errs := runHookWithHarnesses(t, payload, "--format", "agy", "pre-tool-use")
+		if code != ok || strings.TrimSpace(out) != `{"decision":"allow"}` || errs != "" {
+			t.Fatalf("SPINDLE_ROLE=builder: exit=%d out=%q err=%q", code, out, errs)
+		}
+	})
+
+	// 10. Symlink & nested-new-dir bypasses are caught and refused.
+	if runtime.GOOS != "windows" {
+		t.Run("symlinked checkout with nested new product subdir is denied", func(t *testing.T) {
+			realRepo := initSpindleRepo(t, false)
+			symParent := t.TempDir()
+			symRepo := filepath.Join(symParent, "repo-link")
+			if err := os.Symlink(realRepo, symRepo); err != nil {
+				t.Fatal(err)
+			}
+			// Nested non-existent dirs under symlinked checkout (like macOS /tmp -> /private/tmp).
+			nestedAbs := filepath.Join(symRepo, "internal", "newpkg", "deep", "foo.go")
+			payload := `{"conversationId":"a1","hookEventName":"PreToolUse","cwd":` + strconvQuote(symRepo) + `,"toolCall":{"name":"write_file","args":{"Path":` + strconvQuote(nestedAbs) + `}}}`
+			code, out, errs := runHookWithHarnesses(t, payload, "--format", "agy", "pre-tool-use")
+			if code != ok || errs != "" {
+				t.Fatalf("symlinked checkout nested new file: exit=%d out=%q err=%q", code, out, errs)
+			}
+			var dec hookDecisionOutput
+			if err := json.Unmarshal([]byte(out), &dec); err != nil || dec.Decision != "deny" || !strings.Contains(dec.Reason, "internal/newpkg/deep/foo.go") {
+				t.Fatalf("expected deny for symlinked checkout nested new file, got %q (%+v)", out, dec)
+			}
+		})
+
+		t.Run("symlinks inside allowed docs dir pointing to product code are denied", func(t *testing.T) {
+			symRepo := initSpindleRepo(t, false)
+			writeTestFile(t, filepath.Join(symRepo, "internal", "app.go"), "package internal\n")
+			if err := os.MkdirAll(filepath.Join(symRepo, "docs"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			// (a) File symlink docs/link.go -> ../internal/app.go
+			if err := os.Symlink(filepath.Join("..", "internal", "app.go"), filepath.Join(symRepo, "docs", "link.go")); err != nil {
+				t.Fatal(err)
+			}
+			// (b) Dir symlink docs/src -> ../internal (writing new nested file through it)
+			if err := os.Symlink(filepath.Join("..", "internal"), filepath.Join(symRepo, "docs", "src")); err != nil {
+				t.Fatal(err)
+			}
+			// (c) Dangling symlink docs/dangling.go -> ../internal/brandnew.go
+			if err := os.Symlink(filepath.Join("..", "internal", "brandnew.go"), filepath.Join(symRepo, "docs", "dangling.go")); err != nil {
+				t.Fatal(err)
+			}
+
+			for _, tc := range []struct {
+				path    string
+				wantRel string
+			}{
+				{"docs/link.go", "internal/app.go"},
+				{"docs/src/sub/new.go", "internal/sub/new.go"},
+				{"docs/dangling.go", "internal/brandnew.go"},
+			} {
+				payload := `{"conversationId":"a1","hookEventName":"PreToolUse","cwd":` + strconvQuote(symRepo) + `,"toolCall":{"name":"write_file","args":{"Path":` + strconvQuote(tc.path) + `}}}`
+				code, out, errs := runHookWithHarnesses(t, payload, "--format", "agy", "pre-tool-use")
+				if code != ok || errs != "" {
+					t.Fatalf("symlink bypass %s: exit=%d out=%q err=%q", tc.path, code, out, errs)
+				}
+				var dec hookDecisionOutput
+				if err := json.Unmarshal([]byte(out), &dec); err != nil || dec.Decision != "deny" || !strings.Contains(dec.Reason, tc.wantRel) {
+					t.Errorf("symlink bypass %s: got %q (%+v), want deny naming %q", tc.path, out, dec, tc.wantRel)
+				}
+			}
+		})
+	}
+
+	// 11. Case-insensitive path classification on darwin/windows allows Docs/notes.txt and .Spindle.toml.
+	t.Run("case-insensitive planning/control paths on darwin and windows", func(t *testing.T) {
+		for _, p := range []string{"Docs/notes.txt", ".Spindle.toml", ".SPINDLE/drafts/a/task.toml", ".Agents/hooks.json"} {
+			if !isPlanningOrControlPathForOS(p, true) {
+				t.Errorf("caseInsensitive=true should allow %q", p)
+			}
+			if isPlanningOrControlPathForOS(p, false) {
+				t.Errorf("caseInsensitive=false should treat %q as product code", p)
+			}
+		}
+	})
 }
