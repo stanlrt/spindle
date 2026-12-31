@@ -7,7 +7,7 @@ import (
 	"github.com/stanlrt/spindle/internal/lifecycle"
 )
 
-// control.toml names an executor that this version does not have while a session
+// .spindle.toml names an executor that this version does not have while a session
 // works. That holds back the next session, and the claim of this one counts.
 func TestAClaimWithoutTheExecutor(t *testing.T) {
 	t.Parallel()

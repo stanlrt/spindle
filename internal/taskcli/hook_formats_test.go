@@ -337,7 +337,7 @@ func strconvQuote(s string) string {
 	return string(b)
 }
 
-// initSpindleRepo creates a git repository with a bare remote, docs/spindle/control.toml,
+// initSpindleRepo creates a git repository with a bare remote, .spindle.toml,
 // and optionally an open task committed on main so Board() reports a non-empty greeting.
 func initSpindleRepo(t *testing.T, withOpenTask bool) string {
 	t.Helper()
@@ -347,7 +347,7 @@ func initSpindleRepo(t *testing.T, withOpenTask bool) string {
 	repo := filepath.Join(top, "repo")
 	testutil.RunGit(t, top, "init", "-q", "--bare", "-b", "main", remote)
 	testutil.RunGit(t, top, "init", "-q", "-b", "main", seed)
-	writeTestFile(t, filepath.Join(seed, "docs/spindle/control.toml"), "[profiles.big]\nharness = \"claude\"\n")
+	writeTestFile(t, filepath.Join(seed, ".spindle.toml"), "[profiles.big]\nharness = \"claude\"\n")
 	if withOpenTask {
 		writeTestFile(t, filepath.Join(seed, "docs/spindle/tasks/demo/task.toml"), "title = \"Demo task\"\n")
 		writeTestFile(t, filepath.Join(seed, "docs/spindle/tasks/demo/spec.md"), "# Demo\n")
@@ -360,7 +360,7 @@ func initSpindleRepo(t *testing.T, withOpenTask bool) string {
 }
 
 func TestHookSessionStartZeroInstallAllFormats(t *testing.T) {
-	t.Run("claude control.toml only without CLAUDE_PLUGIN_ROOT injects using-spindle", func(t *testing.T) {
+	t.Run("claude .spindle.toml only without CLAUDE_PLUGIN_ROOT injects using-spindle", func(t *testing.T) {
 		t.Setenv("CLAUDE_PLUGIN_ROOT", "")
 		repo := initSpindleRepo(t, false)
 		t.Chdir(repo)
@@ -373,7 +373,7 @@ func TestHookSessionStartZeroInstallAllFormats(t *testing.T) {
 		}
 	})
 
-	t.Run("claude control.toml only with CLAUDE_PLUGIN_ROOT stays silent to avoid duplication", func(t *testing.T) {
+	t.Run("claude .spindle.toml only with CLAUDE_PLUGIN_ROOT stays silent to avoid duplication", func(t *testing.T) {
 		t.Setenv("CLAUDE_PLUGIN_ROOT", "/opt/spindle-plugin")
 		repo := initSpindleRepo(t, false)
 		t.Chdir(repo)
@@ -406,7 +406,7 @@ func TestHookSessionStartZeroInstallAllFormats(t *testing.T) {
 		}
 	})
 
-	t.Run("claude plain git repo without control.toml or tasks stays silent", func(t *testing.T) {
+	t.Run("claude plain git repo without .spindle.toml or tasks stays silent", func(t *testing.T) {
 		t.Setenv("CLAUDE_PLUGIN_ROOT", "")
 		plain := initNudgeRepo(t)
 		t.Chdir(plain)
@@ -537,13 +537,13 @@ func TestHookAgyAndCodexNudgeAdvisory(t *testing.T) {
 	t.Setenv(nudgeTokensEnv, "")
 	t.Setenv("SPINDLE_ROLE", "")
 	repo := initNudgeRepo(t)
-	writeTestFile(t, filepath.Join(repo, "docs/spindle/control.toml"), "[profiles.big]\nnudge_tokens = 100\n")
+	writeTestFile(t, filepath.Join(repo, ".spindle.toml"), "[profiles.big]\nnudge_tokens = 100\n")
 	bigBody := strings.Repeat("a", 500)
 
 	t.Run("agy post-tool-use emits overwriteResult, respects subagents, and resets on PreInvocation num=0", func(t *testing.T) {
 		// Reading docs/spindle/** does not trigger nudge -> {}.
 		code, out, errs := runHookWithHarnesses(t,
-			`{"conversationId":"agy-orch-1","rootConversationId":"agy-orch-1","cwd":`+strconvQuote(repo)+`,"hookEventName":"PostToolUse","toolCall":{"name":"read_file","args":{"Path":`+strconvQuote(filepath.Join(repo, "docs/spindle/control.toml"))+`}},"result":`+strconvQuote(bigBody)+`}`,
+			`{"conversationId":"agy-orch-1","rootConversationId":"agy-orch-1","cwd":`+strconvQuote(repo)+`,"hookEventName":"PostToolUse","toolCall":{"name":"read_file","args":{"Path":`+strconvQuote(filepath.Join(repo, ".spindle.toml"))+`}},"result":`+strconvQuote(bigBody)+`}`,
 			"post-tool-use",
 		)
 		if code != ok || strings.TrimSpace(out) != "{}" || errs != "" {

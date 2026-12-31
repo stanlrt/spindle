@@ -254,7 +254,7 @@ func TestHookNudgeOrchestratorReadAndReset(t *testing.T) {
 	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
 	t.Setenv("SPINDLE_ROLE", "")
 	repo := initNudgeRepo(t)
-	writeTestFile(t, filepath.Join(repo, "docs/spindle/control.toml"), "[profiles.big]\nnudge_tokens = 100\n")
+	writeTestFile(t, filepath.Join(repo, ".spindle.toml"), "[profiles.big]\nnudge_tokens = 100\n")
 
 	bigBody := strings.Repeat("a", 500) // 125 tokens (> 100)
 
@@ -563,7 +563,7 @@ func TestHookNudgeSubagentDisabledAndFailOpen(t *testing.T) {
 	t.Run("nudge_tokens=0 disables nudges", func(t *testing.T) {
 		t.Setenv(nudgeTokensEnv, "")
 		repo := initNudgeRepo(t)
-		writeTestFile(t, filepath.Join(repo, "docs/spindle/control.toml"), "[profiles.big]\nnudge_tokens = 0\n")
+		writeTestFile(t, filepath.Join(repo, ".spindle.toml"), "[profiles.big]\nnudge_tokens = 0\n")
 		code, out, errs := runHookWithStdin(t, fmt.Sprintf(
 			`{"session_id":"orch-off","cwd":%q,"tool_name":"Read","tool_input":{"file_path":"main.go"},"tool_response":%q}`,
 			repo, bigBody,
@@ -576,7 +576,7 @@ func TestHookNudgeSubagentDisabledAndFailOpen(t *testing.T) {
 	t.Run("small profile disables orchestrator nudges by default", func(t *testing.T) {
 		t.Setenv(nudgeTokensEnv, "")
 		repo := initNudgeRepo(t)
-		writeTestFile(t, filepath.Join(repo, "docs/spindle/control.toml"), "profile = \"small\"\n\n[profiles.small]\nexecutor = \"small\"\n")
+		writeTestFile(t, filepath.Join(repo, ".spindle.toml"), "profile = \"small\"\n\n[profiles.small]\nexecutor = \"small\"\n")
 		code, out, errs := runHookWithStdin(t, fmt.Sprintf(
 			`{"session_id":"orch-small","cwd":%q,"tool_name":"Read","tool_input":{"file_path":"main.go"},"tool_response":%q}`,
 			repo, bigBody,
@@ -740,8 +740,8 @@ requires = ["browser"]
 `)
 
 	ctrl := fmt.Sprintf("max_tasks = 2\n\n[plugins]\ndirs = [%q]\n", filepath.ToSlash(plugDir))
-	writeTestFile(t, filepath.Join(repo, "docs/spindle/control.toml"), ctrl)
-	testutil.RunGit(t, repo, "add", "docs/spindle/control.toml")
+	writeTestFile(t, filepath.Join(repo, ".spindle.toml"), ctrl)
+	testutil.RunGit(t, repo, "add", ".spindle.toml")
 	testutil.RunGit(t, repo, "commit", "-q", "-m", "add control")
 	testutil.RunGit(t, repo, "push", "-q", "-u", "origin", "main")
 	testutil.RunGit(t, repo, "remote", "set-head", "origin", "--auto")
@@ -765,7 +765,7 @@ requires = ["browser"]
 	if oldRan {
 		t.Fatalf("expected new-engine status overview to run instead of old status fallback")
 	}
-	for _, want := range []string{"warnings:", `plugin "needs-browser" requires capability "browser"`, "[capabilities]", "docs/spindle/control.toml"} {
+	for _, want := range []string{"warnings:", `plugin "needs-browser" requires capability "browser"`, "[capabilities]", ".spindle.toml"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("idle status output missing %q:\n%s", want, out.String())
 		}

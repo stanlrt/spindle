@@ -39,7 +39,7 @@ type Input struct {
 	SetAside   []lifecycle.Copy
 	Harnesses  lifecycle.Harnesses
 	// Faults are the reasons why no new task starts at all, with the way out,
-	// such as an invalid control.toml.
+	// such as an invalid .spindle.toml.
 	Faults []string
 	// Refused says why a task that has no record may not start, with the way
 	// out, such as an unknown profile. The key is the task id.
@@ -51,7 +51,7 @@ type Input struct {
 	// Conditions holds the human conditions (and part landing statuses) of
 	// open tasks that declare accept.human entries, by task id.
 	Conditions map[string][]ConditionStatus
-	// PolicyWarnings lists change types in control.toml that have no paths line.
+	// PolicyWarnings lists change types in .spindle.toml that have no paths line.
 	PolicyWarnings []string
 	// PluginWarnings lists advisory plugin configuration warnings (such as
 	// unbound required capabilities).

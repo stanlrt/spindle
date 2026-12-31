@@ -22,7 +22,10 @@ func TestParseControl(t *testing.T) {
 	if got, err := parseControl(nil); err != nil || !reflect.DeepEqual(got, standard) {
 		t.Errorf("without a file: %+v, %v", got, err)
 	}
-	// The file of the spec holds the defaults.
+	// The file of the spec holds the defaults with explicit flags set.
+	explicitStandard := standard
+	explicitStandard.MaxTasksSet = true
+	explicitStandard.ProfileSet = true
 	got, err := parseControl([]byte(`
 max_tasks = 2
 shared    = ["go.sum"]
@@ -37,12 +40,12 @@ model      = ""
 permission = "auto"
 lease      = "60m"
 `))
-	if err != nil || !reflect.DeepEqual(got, standard) {
+	if err != nil || !reflect.DeepEqual(got, explicitStandard) {
 		t.Errorf("the file of the spec: %+v, %v", got, err)
 	}
 	got, err = parseControl([]byte("shared = []\nprofile = \"x\"\n[profiles.x]\nmodel = \"m\"\nlease = \"5m\"\n"))
 	want := Control{
-		MaxTasks: 2, Shared: []string{}, Profile: "x",
+		MaxTasks: 2, Shared: []string{}, Profile: "x", ProfileSet: true,
 		Profiles: map[string]Profile{"x": {Name: "x", Executor: "big", Harness: "claude-code", Model: "m", Permission: "auto", Lease: 5 * time.Minute, ResolveConflicts: true, NudgeTokens: nudge.DefaultNudgeTokens}},
 		Policy:   defaultPolicy,
 		Review:   DefaultReviewConfig(),
@@ -50,6 +53,26 @@ lease      = "60m"
 	}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("another profile: %+v, %v", got, err)
+	}
+	// Multi-profile config without explicit profile does not synthesize a phantom "big" profile.
+	multi, err := parseControl([]byte(`
+[profiles.claude]
+harness = "claude-code"
+
+[profiles.codex]
+harness = "codex"
+`))
+	if err != nil {
+		t.Fatalf("multi-profile control failed: %v", err)
+	}
+	if multi.ProfileSet || multi.MaxTasksSet {
+		t.Errorf("multi-profile flags: ProfileSet=%v MaxTasksSet=%v, want false/false", multi.ProfileSet, multi.MaxTasksSet)
+	}
+	if _, hasBig := multi.Profiles["big"]; hasBig {
+		t.Errorf("multi-profile config unexpectedly synthesized big profile: %+v", multi.Profiles)
+	}
+	if len(multi.Profiles) != 2 {
+		t.Errorf("multi-profile count = %d, want 2", len(multi.Profiles))
 	}
 	// PR 5 settings: merge, types, [review], [review.fast_path], profile vendor/reviewer/merge/resolve_conflicts.
 	pr5, err := parseControl([]byte(`
@@ -246,7 +269,7 @@ mobile-sim = "simctl"
 		"worktrees = \"/tmp/wt\"":                                        `worktrees: "/tmp/wt" must be relative to the main checkout`,
 		"worktrees = \"../bad\\tdir\"":                                   `has a control character`,
 	} {
-		if _, err := parseControl([]byte(text)); err == nil || !strings.Contains(err.Error(), "docs/spindle/control.toml: "+want) && !strings.Contains(err.Error(), want) {
+		if _, err := parseControl([]byte(text)); err == nil || !strings.Contains(err.Error(), ".spindle.toml: "+want) && !strings.Contains(err.Error(), want) {
 			t.Errorf("%q gives %v, want %q", text, err, want)
 		}
 	}

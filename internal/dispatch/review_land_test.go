@@ -622,7 +622,7 @@ harness = "fake"
 		w.serve()
 		w.reaches("a", lifecycle.MergeReady)
 
-		// Update trunk control.toml to by-type + a brand-new type "public-api".
+		// Update trunk .spindle.toml to by-type + a brand-new type "public-api".
 		w.push(controlFile, `
 max_tasks = 2
 merge = "by-type"
@@ -632,7 +632,7 @@ merge = "ask"
 [profiles.big]
 harness = "fake"
 `)
-		w.until("serve sees new control.toml", func() bool {
+		w.until("serve sees new .spindle.toml", func() bool {
 			return strings.Contains(w.git("show", "origin/main:"+controlFile), "public-api")
 		})
 		// Give serve a couple passes; task must STILL wait because public-api has no answer!
@@ -687,11 +687,11 @@ harness = "fake"
 	})
 }
 
-// Done when #8: A branch that opens its own type in control.toml still waits.
+// Done when #8: A branch that opens its own type in .spindle.toml still waits.
 // So does a loosened gate.
 func TestPR5BranchCannotLoosenPolicyOrGate(t *testing.T) {
 	t.Parallel()
-	t.Run("branch opening control.toml still waits under trunk policy", func(t *testing.T) {
+	t.Run("branch opening .spindle.toml still waits under trunk policy", func(t *testing.T) {
 		t.Parallel()
 		w := newPR5World(t, `
 max_tasks = 2
@@ -702,7 +702,7 @@ merge = "ask"
 [profiles.big]
 harness = "fake"
 `)
-		// Builder edits docs/spindle/control.toml (trying to set merge = "auto").
+		// Builder edits .spindle.toml (trying to set merge = "auto").
 		w.play("a", w.script([]fake.Step{
 			fake.Commit(controlFile, "max_tasks = 2\nmerge = \"auto\"\n[profiles.big]\nharness = \"fake\"\n"),
 		}, w.finish("opened policy")))
@@ -712,12 +712,12 @@ harness = "fake"
 
 		r := w.reaches("a", lifecycle.MergeReady)
 		if r.Lane {
-			t.Fatalf("branch that opened control.toml must still wait without a lane")
+			t.Fatalf("branch that opened .spindle.toml must still wait without a lane")
 		}
 		// Must wait until human approves.
 		time.Sleep(150 * time.Millisecond)
 		if got := w.record("a"); got.State != lifecycle.MergeReady {
-			t.Fatalf("branch editing control.toml auto-landed! state=%s", got.State)
+			t.Fatalf("branch editing .spindle.toml auto-landed! state=%s", got.State)
 		}
 		w.approve("a")
 		w.landed("a")

@@ -70,4 +70,4 @@ Verdicts: `"compatible"`, `"conflict"`, `"unsure"`.
 - `affected`: `[gates].affected` if set, else falls back to matching `when = "edit"` gates (edited-file selection, not `[gates].edited`) with a note.
 - `full` (`--all`): uncached whole-repo authority; all active gates (including `when = "land"`) plus `[gates].full`.
 
-Optional `[gates]` (`edited`, `affected`, `full`) in `docs/spindle/control.toml` receive `SPINDLE_COMMIT` and `SPINDLE_TIER`, plus newline-separated `SPINDLE_CHANGED` during `spindle gate run` when files changed (unset when unchanged or during `spindle serve` landing runs). On a swing, run `spindle task block "<reason>"`.
+Optional `[gates]` (`edited`, `affected`, `full`) in `.spindle.toml` receive `SPINDLE_COMMIT` and `SPINDLE_TIER`, plus newline-separated `SPINDLE_CHANGED` during `spindle gate run` when files changed (unset when unchanged or during `spindle serve` landing runs). On a swing, run `spindle task block "<reason>"`.

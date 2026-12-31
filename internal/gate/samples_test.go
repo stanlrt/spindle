@@ -90,7 +90,7 @@ func newSample(t *testing.T, name string) *sample {
 	if s.state, err = s.trunk.Read(ctx, s.commit); err != nil {
 		t.Fatal(err)
 	}
-	control := &tomlread.File{Name: "docs/spindle/control.toml"}
+	control := &tomlread.File{Name: ".spindle.toml"}
 	if top, ok := control.Open(s.state.Control); ok {
 		s.setup = top.Text("setup")
 	}

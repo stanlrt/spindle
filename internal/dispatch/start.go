@@ -73,7 +73,7 @@ func (s *server) askHarness(r lifecycle.Record) {
 				dual = requiresDualVendor(s.view, candidateFiles(nonPartPaths, t.ID), nil)
 			}
 		}
-		profiles, _, selErr := selectReviewerProfiles(s.view.control, p, dual)
+		profiles, _, selErr := s.selectReviewerProfiles(s.view.control, p, dual)
 		if selErr != nil || len(profiles) == 0 {
 			return
 		}
@@ -140,7 +140,7 @@ func (s *server) mayStart(r lifecycle.Record) (harness string, ok bool) {
 				dual = requiresDualVendor(s.view, candidateFiles(nonPartPaths, t.ID), nil)
 			}
 		}
-		profiles, _, selErr := selectReviewerProfiles(s.view.control, p, dual)
+		profiles, _, selErr := s.selectReviewerProfiles(s.view.control, p, dual)
 		if selErr != nil {
 			// Configuration refusal (e.g. cross_vendor = "require" or dual_vendor
 			// with only one vendor): record refusal without starting Review or

@@ -224,7 +224,7 @@ resp = {
   "proposed_task": {
     "id": "add-fast-tiers-test",
     "title": "Add fast tiers from test plugin",
-    "touches": ["docs/spindle/control.toml"],
+    "touches": [".spindle.toml"],
     "spec": "# Add fast tiers\n\nConfigure fast tiers.\n",
     "accept": [
       {"rule": "fast tiers exist", "question": "Are fast tiers configured?", "deliverable": True}
@@ -1492,7 +1492,7 @@ func TestPR12GuidanceHelpersUTF8AndSweepCap(t *testing.T) {
 }
 
 // TestPluginCapabilitiesBindingStatusWarningAndSlotFolding verifies:
-//  1. Dispatch passes only required capability bindings from control.toml to
+//  1. Dispatch passes only required capability bindings from .spindle.toml to
 //     each plugin's EnrichRequest (never leaking unrequested bindings).
 //  2. Missing required capabilities surface in Board().PluginWarnings and
 //     rendered spindle status output, and disappear once bound.
@@ -1588,7 +1588,7 @@ dirs = [%q]
 			t.Errorf("expected idle board with PluginWarnings to report Used() == true")
 		}
 		overview := taskstatus.Overview(boardUnbound.Input)
-		for _, want := range []string{"warnings:", "frontend", "ux", "browser", "[capabilities]", "docs/spindle/control.toml"} {
+		for _, want := range []string{"warnings:", "frontend", "ux", "browser", "[capabilities]", ".spindle.toml"} {
 			if !strings.Contains(overview, want) {
 				t.Errorf("status overview missing %q:\n%s", want, overview)
 			}
@@ -1656,7 +1656,7 @@ dirs = [%q]
 		}
 		for _, want := range []string{
 			"## Shared review capabilities",
-			"browser: unbound in docs/spindle/control.toml [capabilities]",
+			"browser: unbound in .spindle.toml [capabilities]",
 			"plugins: frontend, ux",
 			"not_checked",
 		} {

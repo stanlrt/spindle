@@ -108,7 +108,7 @@ func newRepo(t *testing.T, files ...string) *site {
 // newSite is newRepo with the fake harness.
 func newSite(t *testing.T) *site {
 	t.Helper()
-	s := newRepo(t, "docs/spindle/control.toml", "[profiles.big]\nharness = \"fake\"\n")
+	s := newRepo(t, ".spindle.toml", "max_tasks = 2\n\n[profiles.big]\nharness = \"fake\"\n")
 	s.fake = fake.Start(t, testLimit)
 	s.fakes.Harness = s.fake.Address()
 	// Only the waits between two looks are shorter. No machine is too slow then.
@@ -565,7 +565,7 @@ func TestStatusNamesAnUnknownProfile(t *testing.T) {
 	t.Parallel()
 	s := newSite(t)
 	s.spindle("task", "add", s.draft("export"))
-	put(t, filepath.Join(s.dir, "docs/spindle/control.toml"), "profile = \"other\"\n\n[profiles.other]\nharness = \"fake\"\n")
+	put(t, filepath.Join(s.dir, ".spindle.toml"), "profile = \"other\"\n\n[profiles.other]\nharness = \"fake\"\n")
 	toml := filepath.Join(s.dir, "docs/spindle/tasks/export/task.toml")
 	testutil.RunGit(t, s.dir, "pull", "-q")
 	data, err := os.ReadFile(toml)
@@ -585,7 +585,7 @@ func TestStatusNamesAnUnknownProfile(t *testing.T) {
 func TestServeNeedsARemoteAndAValidControlFile(t *testing.T) {
 	t.Parallel()
 	s := newSite(t)
-	put(t, filepath.Join(s.dir, "docs/spindle/control.toml"), "max_tasks = 0\n")
+	put(t, filepath.Join(s.dir, ".spindle.toml"), "max_tasks = 0\n")
 	testutil.RunGit(t, s.dir, "commit", "-qam", "break it")
 	testutil.RunGit(t, s.dir, "push", "-q", "origin", "main")
 	checkServeRefusal := func(want string) {
@@ -642,24 +642,24 @@ func TestReleasedBinaryRegistersRealHarnesses(t *testing.T) {
 
 	// A codex profile is also accepted by the released binary.
 	testutil.RunGit(t, s.dir, "pull", "-q")
-	put(t, filepath.Join(s.dir, "docs/spindle/control.toml"), "[profiles.big]\nharness = \"codex\"\npermission = \"workspace-write\"\n")
-	testutil.RunGit(t, s.dir, "add", "docs/spindle/control.toml")
+	put(t, filepath.Join(s.dir, ".spindle.toml"), "[profiles.big]\nharness = \"codex\"\npermission = \"workspace-write\"\n")
+	testutil.RunGit(t, s.dir, "add", ".spindle.toml")
 	testutil.RunGit(t, s.dir, "commit", "-q", "-m", "use codex profile")
 	testutil.RunGit(t, s.dir, "push", "-q", "origin", "main")
 	if out := s.spindle("status"); !strings.Contains(out, "1 open: 1 ready") || strings.Contains(out, "does not support") {
 		t.Errorf("status with codex profile:\n%s", out)
 	}
 
-	// An unknown (or fake) harness in control.toml is reported by status and
+	// An unknown (or fake) harness in .spindle.toml is reported by status and
 	// refused by serve, naming the registered real harnesses.
-	put(t, filepath.Join(s.dir, "docs/spindle/control.toml"), "[profiles.big]\nharness = \"fake\"\n")
+	put(t, filepath.Join(s.dir, ".spindle.toml"), "[profiles.big]\nharness = \"fake\"\n")
 	testutil.RunGit(t, s.dir, "commit", "-qam", "use fake harness")
 	testutil.RunGit(t, s.dir, "push", "-q", "origin", "main")
 	if out := s.spindle("status"); !strings.Contains(out, "does not support") || !strings.Contains(out, `"fake"`) || !strings.Contains(out, "claude-code") || !strings.Contains(out, "codex") {
 		t.Errorf("status with fake harness:\n%s", out)
 	}
 	// Released serve supports local scratch remotes via land.Direct (no GitHub
-	// remote required), so it reaches control.toml validation directly and
+	// remote required), so it reaches .spindle.toml validation directly and
 	// refuses "fake" while naming the registered real harnesses.
 	s.refuses(s.dir, []string{"serve", "--once"}, `does not support "fake"`, "claude-code", "codex")
 	// With the local PR server (and still using the real registered harnesses),
@@ -991,7 +991,7 @@ func TestDirectLandOnLocalScratchRemote(t *testing.T) {
 }
 
 // The released binary registers both "big" and "small" executors and accepts
-// executor = "small" in docs/spindle/control.toml.
+// executor = "small" in .spindle.toml.
 func TestSmallExecutorRegistered(t *testing.T) {
 	t.Parallel()
 	if taskOptions.Executors["big"] == nil {
@@ -1041,7 +1041,7 @@ func TestSmallExecutorRegistered(t *testing.T) {
 		t.Errorf("small self-review Prepare err = %v, want self-review refusal", err)
 	}
 
-	s := newRepo(t, "docs/spindle/control.toml", "profile = \"small\"\n\n[profiles.small]\nexecutor = \"small\"\nharness = \"claude-code\"\n")
+	s := newRepo(t, ".spindle.toml", "profile = \"small\"\n\n[profiles.small]\nexecutor = \"small\"\nharness = \"claude-code\"\n")
 	s.spindle("task", "add", s.draft("export"))
 	if out := s.spindle("status"); !strings.Contains(out, "1 open: 1 ready") || strings.Contains(out, "does not support") {
 		t.Errorf("status with small executor:\n%s", out)
@@ -1049,7 +1049,7 @@ func TestSmallExecutorRegistered(t *testing.T) {
 
 	// Unknown executor names both big and small as supported.
 	testutil.RunGit(t, s.dir, "pull", "-q")
-	put(t, filepath.Join(s.dir, "docs/spindle/control.toml"), "[profiles.big]\nexecutor = \"unknown-exec\"\nharness = \"claude-code\"\n")
+	put(t, filepath.Join(s.dir, ".spindle.toml"), "[profiles.big]\nexecutor = \"unknown-exec\"\nharness = \"claude-code\"\n")
 	testutil.RunGit(t, s.dir, "commit", "-qam", "unknown executor")
 	testutil.RunGit(t, s.dir, "push", "-q", "origin", "main")
 	if out := s.spindle("status"); !strings.Contains(out, "does not support") || !strings.Contains(out, `"unknown-exec"`) || !strings.Contains(out, "big") || !strings.Contains(out, "small") {
@@ -1059,21 +1059,21 @@ func TestSmallExecutorRegistered(t *testing.T) {
 
 // End-to-end verification of `spindle hook post-tool-use` and
 // `spindle hook user-prompt-submit` through the compiled binary, including
-// configuring `nudge_tokens` in `docs/spindle/control.toml` alongside
+// configuring `nudge_tokens` in `.spindle.toml` alongside
 // `spindle status` and `spindle serve --once`.
 func TestHooksPostToolUseAndUserPromptSubmit(t *testing.T) {
 	t.Parallel()
-	s := newRepo(t, "docs/spindle/control.toml", "[profiles.big]\nharness = \"claude-code\"\nnudge_tokens = 50\n")
+	s := newRepo(t, ".spindle.toml", "[profiles.big]\nharness = \"claude-code\"\nnudge_tokens = 50\n")
 	s.env = append(s.env, "SPINDLE_NUDGE_TOKENS=", "SPINDLE_ROLE=")
 
 	// Control file with per-profile nudge_tokens is accepted by status and serve.
 	s.spindle("task", "add", s.draft("export"))
 	if out := s.spindle("status"); !strings.Contains(out, "1 open: 1 ready") || strings.Contains(out, "not a known key") {
-		t.Errorf("status with nudge_tokens in control.toml:\n%s", out)
+		t.Errorf("status with nudge_tokens in .spindle.toml:\n%s", out)
 	}
 	s.spindle("task", "cancel", "export")
 	if out := s.spindle("serve", "--once"); !strings.Contains(out, "the pass is complete") {
-		t.Errorf("serve --once with nudge_tokens in control.toml:\n%s", out)
+		t.Errorf("serve --once with nudge_tokens in .spindle.toml:\n%s", out)
 	}
 
 	runHook := func(dir, event, stdin string) (int, string, string) {

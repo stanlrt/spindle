@@ -17,7 +17,7 @@ import (
 )
 
 // evaluateMergePolicy computes the mergepolicy.Decision for r's candidate using
-// trunk's control.toml (never the branch's). skipReview must be true ONLY when
+// trunk's .spindle.toml (never the branch's). skipReview must be true ONLY when
 // end review was explicitly skipped (either fastPathEligible cleared the
 // candidate or every changed file belongs to a human-approved part).
 func evaluateMergePolicy(v *view, r lifecycle.Record, p Profile, allCandidateFiles []string, expectedReviewKey string, skipReview bool) mergepolicy.Decision {

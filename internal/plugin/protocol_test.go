@@ -55,7 +55,7 @@ func sampleValidProposedTask() ProposedTask {
 		ID:      "add-fast-tiers",
 		Title:   "Add fast gate tiers",
 		Needs:   []string{"base-setup"},
-		Touches: []string{"docs/spindle/control.toml", "scripts/**"},
+		Touches: []string{".spindle.toml", "scripts/**"},
 		Spec:    "# Fast tiers\n\nConfigure fast tiers cleanly.\n",
 		Accept: []ProposedAccept{
 			{

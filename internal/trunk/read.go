@@ -15,8 +15,8 @@ const (
 	tasksDir   = "docs/spindle/tasks"
 	closedDir  = "docs/spindle/closed"
 	closedFile = task.PackedClosedPath
-	// ControlFile holds the settings of the control plane.
-	ControlFile = "docs/spindle/control.toml"
+	// ControlFile holds the settings of the control plane at the repo root.
+	ControlFile = ".spindle.toml"
 )
 
 // State is what one commit says about the tasks.
@@ -32,7 +32,7 @@ type State struct {
 	ClosedProblems []task.Problem
 	// Blobs names the files of each open task as git objects.
 	Blobs map[string]Blobs
-	// Control is the content of control.toml. A missing file is empty, because
+	// Control is the content of .spindle.toml. A missing file is empty, because
 	// both mean that every setting has its default.
 	Control []byte
 }
@@ -41,7 +41,7 @@ type State struct {
 // stands for what is missing.
 type Blobs struct{ Task, Spec, Checks string }
 
-// Read reads the tasks, the closing files and control.toml from a commit or
+// Read reads the tasks, the closing files and .spindle.toml from a commit or
 // tree, with two git processes.
 func (t *Trunk) Read(ctx context.Context, commit string) (State, error) {
 	// With -t, the list has the folders too. It names the one with the checks as

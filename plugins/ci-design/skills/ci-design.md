@@ -10,7 +10,7 @@ Structure repository checks into three explicit tiers:
 2. **`affected` (< 60s):** resolves the transitive dependency graph from changed files and verifies every reachable target. **Must fail closed:** any edit to build manifests, lockfiles, workspace configs, shared tooling, or any graph-resolution failure falls back immediately to `full`.
 3. **`full` (single landing authority):** runs the complete verification suite (`spindle gate run --tier full`) locally before landing and as the sole authority in CI. Never weaken `full` to buy inner-loop speed, and never duplicate separate logic in CI YAML that can drift from local gates.
 
-When measured `full` duration exceeds the fast-feedback threshold (default 60s) and neither `edited` nor `affected` is configured, add scoped fast tiers in `docs/spindle/control.toml` under `[gates]`.
+When measured `full` duration exceeds the fast-feedback threshold (default 60s) and neither `edited` nor `affected` is configured, add scoped fast tiers in `.spindle.toml` under `[gates]`.
 
 ## 2. Single-Binary Compiled Helper Tools
 

@@ -15,8 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/BurntSushi/toml"
-
+	"github.com/stanlrt/spindle/internal/dispatch"
 	"github.com/stanlrt/spindle/internal/session"
 )
 
@@ -28,13 +27,18 @@ type TaskGraphOptions struct {
 	GitVersion func(ctx context.Context) (string, error)
 	// LookPath locates a program on PATH; nil uses exec.LookPath.
 	LookPath func(file string) (string, error)
+	// Getenv reads an environment variable; nil uses os.Getenv.
+	Getenv func(string) string
+	// NumCPU returns the host CPU count; nil uses runtime.NumCPU.
+	NumCPU func() int
+	// RAMBytes returns total host RAM in bytes; nil probes the host OS.
+	RAMBytes func() (uint64, bool)
 	// Timeout bounds each preflight or subprocess check; <= 0 defaults to 15s.
 	Timeout time.Duration
 }
 
 const (
 	defaultPreflightTimeout = 15 * time.Second
-	controlRelPath          = "docs/spindle/control.toml"
 	tasksRelPath            = "docs/spindle/tasks"
 )
 
@@ -44,10 +48,12 @@ var (
 )
 
 // TaskGraphChecks returns a Check covering task-graph prerequisites: git 2.41+
-// (for GIT_ATTR_SOURCE), gh CLI availability, and harness Preflight readiness.
-// Harnesses configured by docs/spindle/control.toml (or the default profile
-// when docs/spindle/tasks/ exists) warn on failure; unconfigured registered
-// harnesses report informational findings so unused harnesses do not fail doctor.
+// (for GIT_ATTR_SOURCE), gh CLI availability, resolved machine config
+// (max_tasks and default profile), and harness Preflight readiness.
+// Harnesses required by the active profile in .spindle.toml (or the default
+// profile when docs/spindle/tasks/ exists) warn on failure; optional inactive
+// profiles and unconfigured registered harnesses report informational findings
+// so unused harnesses do not fail doctor.
 func TaskGraphChecks(opts TaskGraphOptions) Check {
 	return func(repoRoot string) []Finding {
 		timeout := opts.Timeout
@@ -60,7 +66,13 @@ func TaskGraphChecks(opts TaskGraphOptions) Check {
 		if repoRoot == "" || opts.Harnesses == nil {
 			return out
 		}
-		out = append(out, checkHarnesses(repoRoot, opts.Harnesses(), timeout)...)
+		machine := dispatch.MachineEnv{
+			NumCPU:   opts.NumCPU,
+			RAMBytes: opts.RAMBytes,
+			Getenv:   opts.Getenv,
+			LookPath: opts.LookPath,
+		}
+		out = append(out, checkHarnesses(repoRoot, opts.Harnesses(), machine, timeout)...)
 		return out
 	}
 }
@@ -102,76 +114,169 @@ func checkGH(lookPath func(string) (string, error)) Finding {
 	return Finding{Text: "gh " + path}
 }
 
-func checkHarnesses(repoRoot string, harnesses map[string]session.Harness, timeout time.Duration) []Finding {
-	configured, parseWarn := configuredHarnesses(repoRoot)
+func checkHarnesses(repoRoot string, harnesses map[string]session.Harness, machine dispatch.MachineEnv, timeout time.Duration) []Finding {
+	cfg, hasGraph, parseWarn := loadTaskGraphConfig(repoRoot, machine, timeout)
 	var out []Finding
 	if parseWarn != "" {
 		out = append(out, Finding{Warn: true, Text: parseWarn})
+	} else if hasGraph {
+		out = append(out, Finding{
+			Text: fmt.Sprintf("resolved config: max_tasks = %d (%s), profile = %s (%s)",
+				cfg.MaxTasks, cfg.MaxTasksSource, cfg.Profile, cfg.ProfileSource),
+		})
 	}
+
+	configuredHarnesses := map[string]bool{}
+	requiredHarnesses := map[string]bool{}
+	requiredPerms := map[string][]string{}
+	optionalPerms := map[string][]string{}
+	addPerm := func(m map[string][]string, harness, perm string) {
+		if !slices.Contains(m[harness], perm) {
+			m[harness] = append(m[harness], perm)
+		}
+	}
+	if hasGraph && len(cfg.Profiles) > 0 {
+		if active, ok := cfg.Profiles[cfg.Profile]; ok {
+			requiredHarnesses[active.Harness] = true
+			addPerm(requiredPerms, active.Harness, active.Permission)
+			if active.Reviewer != "" && (cfg.Review.CrossVendor == dispatch.CrossVendorRequire || cfg.Review.CrossVendor == dispatch.CrossVendorOff) {
+				if rp, ok := cfg.Profiles[active.Reviewer]; ok {
+					requiredHarnesses[rp.Harness] = true
+					addPerm(requiredPerms, rp.Harness, rp.Permission)
+				}
+			}
+		}
+		for _, name := range slices.Sorted(maps.Keys(cfg.Profiles)) {
+			p := cfg.Profiles[name]
+			configuredHarnesses[p.Harness] = true
+			addPerm(optionalPerms, p.Harness, p.Permission)
+		}
+	}
+
 	names := map[string]bool{}
 	for name := range harnesses {
 		names[name] = true
 	}
-	for name := range configured {
+	for name := range configuredHarnesses {
 		names[name] = true
 	}
-	for _, name := range slices.Sorted(maps.Keys(names)) {
+
+	type preflightResult struct {
+		supported bool
+		err       error
+	}
+	results := make(map[string]preflightResult, len(names))
+	readyConfigured := 0
+	sortedNames := slices.Sorted(maps.Keys(names))
+	for _, name := range sortedNames {
 		h := harnesses[name]
-		req := configured[name]
 		if h == nil {
+			results[name] = preflightResult{supported: false}
+			continue
+		}
+		var perms []string
+		if requiredHarnesses[name] {
+			perms = requiredPerms[name]
+		} else if configuredHarnesses[name] {
+			perms = optionalPerms[name]
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		err := preflightHarness(ctx, h, repoRoot, perms)
+		cancel()
+		results[name] = preflightResult{supported: true, err: err}
+		if err == nil && configuredHarnesses[name] {
+			readyConfigured++
+		}
+	}
+
+	for _, name := range sortedNames {
+		res := results[name]
+		if !res.supported {
 			out = append(out, Finding{Warn: true, Text: fmt.Sprintf("harness %s: not supported by this version of spindle", name)})
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		err := h.Preflight(ctx, repoRoot)
-		cancel()
-		if err == nil {
+		if res.err == nil {
 			out = append(out, Finding{Text: fmt.Sprintf("harness %s: ready", name)})
 			continue
 		}
-		if req {
-			out = append(out, Finding{Warn: true, Text: fmt.Sprintf("harness %s: %v", name, err)})
+		if !configuredHarnesses[name] {
+			out = append(out, Finding{Info: true, Text: fmt.Sprintf("harness %s (not configured): %v", name, res.err)})
+			continue
+		}
+		if requiredHarnesses[name] || readyConfigured == 0 {
+			out = append(out, Finding{Warn: true, Text: fmt.Sprintf("harness %s: %v", name, res.err)})
 		} else {
-			out = append(out, Finding{Info: true, Text: fmt.Sprintf("harness %s (not configured): %v", name, err)})
+			out = append(out, Finding{Info: true, Text: fmt.Sprintf("harness %s (optional profile): %v", name, res.err)})
+		}
+	}
+
+	if hasGraph && parseWarn == "" && cfg.Review.CrossVendor == dispatch.CrossVendorRequire {
+		if active, ok := cfg.Profiles[cfg.Profile]; ok && active.Executor != "small" && active.Reviewer == "" {
+			hasCrossVendorReady := false
+			for _, p := range cfg.Profiles {
+				if p.Executor == "small" {
+					continue
+				}
+				if p.EffectiveVendor() == active.EffectiveVendor() {
+					continue
+				}
+				if res, ok := results[p.Harness]; ok && res.supported && res.err == nil {
+					hasCrossVendorReady = true
+					break
+				}
+			}
+			if !hasCrossVendorReady {
+				out = append(out, Finding{
+					Warn: true,
+					Text: fmt.Sprintf("review.cross_vendor = \"require\", but no cross-vendor reviewer harness is ready for active profile %q (vendor %q)", active.Name, active.EffectiveVendor()),
+				})
+			}
 		}
 	}
 	return out
 }
 
-// configuredHarnesses returns the set of harness names required by repoRoot's
-// task-graph configuration, plus an optional warning if control.toml cannot be
-// read or parsed.
-func configuredHarnesses(repoRoot string) (map[string]bool, string) {
-	controlPath := filepath.Join(repoRoot, filepath.FromSlash(controlRelPath))
+func preflightHarness(ctx context.Context, h session.Harness, repoRoot string, perms []string) error {
+	if pp, ok := h.(session.PermissionPreflighter); ok && len(perms) > 0 {
+		for _, perm := range perms {
+			if err := pp.PreflightPermission(ctx, repoRoot, perm); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return h.Preflight(ctx, repoRoot)
+}
+
+// loadTaskGraphConfig reads .spindle.toml (when present, or default settings
+// when docs/spindle/tasks/ exists) and applies machine-local overrides from
+// .spindle/local.toml (resolved via the main checkout root when inside a linked
+// git worktree), env vars, and host auto-detection.
+func loadTaskGraphConfig(repoRoot string, machine dispatch.MachineEnv, timeout time.Duration) (cfg dispatch.Control, active bool, warn string) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	localRoot := dispatch.MainCheckoutRoot(ctx, repoRoot)
+	cancel()
+
+	controlPath := filepath.Join(repoRoot, dispatch.ControlFile)
 	data, err := os.ReadFile(controlPath)
 	if errors.Is(err, fs.ErrNotExist) {
-		if fi, serr := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(tasksRelPath))); serr == nil && fi.IsDir() {
-			return map[string]bool{"claude-code": true}, ""
+		if fi, serr := os.Stat(filepath.Join(repoRoot, filepath.FromSlash(tasksRelPath))); serr != nil || !fi.IsDir() {
+			if _, lerr := dispatch.LoadLocalConfig(localRoot); lerr != nil {
+				return dispatch.Control{}, false, lerr.Error()
+			}
+			return dispatch.Control{}, false, ""
 		}
-		return nil, ""
+		data = nil
+	} else if err != nil {
+		return dispatch.Control{}, false, fmt.Sprintf("%s: %v", dispatch.ControlFile, err)
 	}
+	parsed, err := dispatch.ParseControl(data)
 	if err != nil {
-		return nil, fmt.Sprintf("%s: %v", controlRelPath, err)
+		return dispatch.Control{}, false, err.Error()
 	}
-	var cfg struct {
-		Profile  string `toml:"profile"`
-		Profiles map[string]struct {
-			Harness string `toml:"harness"`
-		} `toml:"profiles"`
+	resolved, err := dispatch.ResolveMachineConfig(parsed, localRoot, 0, machine)
+	if err != nil {
+		return parsed, true, err.Error()
 	}
-	if _, err := toml.Decode(string(data), &cfg); err != nil {
-		return nil, fmt.Sprintf("%s: %v", controlRelPath, err)
-	}
-	req := map[string]bool{}
-	for _, p := range cfg.Profiles {
-		h := strings.TrimSpace(p.Harness)
-		if h == "" {
-			h = "claude-code"
-		}
-		req[h] = true
-	}
-	if _, hasBig := cfg.Profiles["big"]; !hasBig && (cfg.Profile == "" || cfg.Profile == "big") {
-		req["claude-code"] = true
-	}
-	return req, ""
+	return resolved, true, ""
 }

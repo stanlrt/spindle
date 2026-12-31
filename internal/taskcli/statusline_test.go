@@ -42,7 +42,7 @@ func TestStatuslineSegment(t *testing.T) {
 		}
 	})
 
-	t.Run("git repo without control.toml prints nothing", func(t *testing.T) {
+	t.Run("git repo without .spindle.toml prints nothing", func(t *testing.T) {
 		repo := initNudgeRepo(t)
 		if got := StatuslineSegment(context.Background(), repo, lookup(nil)); got != "" {
 			t.Fatalf("got %q, want empty", got)
@@ -51,7 +51,7 @@ func TestStatuslineSegment(t *testing.T) {
 
 	t.Run("spindle repo with no active records prints ready", func(t *testing.T) {
 		repo := initNudgeRepo(t)
-		writeTestFile(t, filepath.Join(repo, "docs/spindle/control.toml"), "[profiles.big]\nharness = \"claude\"\n")
+		writeTestFile(t, filepath.Join(repo, ".spindle.toml"), "[profiles.big]\nharness = \"claude\"\n")
 		if got := StatuslineSegment(context.Background(), repo, lookup(nil)); got != "spindle: ready" {
 			t.Fatalf("got %q, want %q", got, "spindle: ready")
 		}
@@ -59,7 +59,7 @@ func TestStatuslineSegment(t *testing.T) {
 
 	t.Run("spindle repo with active tasks formats compact counts", func(t *testing.T) {
 		repo := initNudgeRepo(t)
-		writeTestFile(t, filepath.Join(repo, "docs/spindle/control.toml"), "[profiles.big]\nharness = \"claude\"\n")
+		writeTestFile(t, filepath.Join(repo, ".spindle.toml"), "[profiles.big]\nharness = \"claude\"\n")
 		writeTaskRecord(t, repo, "t1", lifecycle.Building)
 		writeTaskRecord(t, repo, "t2", lifecycle.Building)
 		writeTaskRecord(t, repo, "t3", lifecycle.Reviewing)
@@ -75,7 +75,7 @@ func TestStatuslineSegment(t *testing.T) {
 
 	t.Run("spindle repo with merge-ready blocked and unreadable records", func(t *testing.T) {
 		repo := initNudgeRepo(t)
-		writeTestFile(t, filepath.Join(repo, "docs/spindle/control.toml"), "[profiles.big]\nharness = \"claude\"\n")
+		writeTestFile(t, filepath.Join(repo, ".spindle.toml"), "[profiles.big]\nharness = \"claude\"\n")
 		writeTaskRecord(t, repo, "m1", lifecycle.MergeReady)
 		writeTaskRecord(t, repo, "b1", lifecycle.Blocked)
 		writeTestFile(t, filepath.Join(repo, ".git/spindle/tasks/broken.json"), `{"schema":999,"task":"broken","state":"building"}`)
@@ -88,7 +88,7 @@ func TestStatuslineSegment(t *testing.T) {
 
 	t.Run("linked worktree reads shared task store", func(t *testing.T) {
 		repo := initNudgeRepo(t)
-		writeTestFile(t, filepath.Join(repo, "docs/spindle/control.toml"), "[profiles.big]\nharness = \"claude\"\n")
+		writeTestFile(t, filepath.Join(repo, ".spindle.toml"), "[profiles.big]\nharness = \"claude\"\n")
 		testutil.RunGit(t, repo, "add", "-A")
 		testutil.RunGit(t, repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init")
 		wt := filepath.Join(t.TempDir(), "wt")

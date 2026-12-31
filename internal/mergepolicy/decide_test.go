@@ -93,7 +93,7 @@ func TestDecide(t *testing.T) {
 
 		// The files that the core knows for the type gates.
 		{"the settings file", "", Change{Files: []string{File}}, saidNo(),
-			true, types + `gates (changes "docs/spindle/control.toml")`},
+			true, types + `gates (changes ".spindle.toml")`},
 		{"an existing gate", example, Change{Files: []string{"docs/spindle/gates/size/plants/a.patch"}, GateFiles: gateFiles}, saidNo(),
 			true, types + `gates (changes "docs/spindle/gates/size/plants/a.patch")`},
 		{"a file that a gate owns", example, Change{Files: []string{"tools/size/run.sh"}, GateFiles: gateFiles}, saidNo(),
@@ -105,11 +105,11 @@ func TestDecide(t *testing.T) {
 
 		// The whole policy.
 		{"everything open", auto, Change{Files: []string{"internal/auth/a.go", File}}, with("payments", task.Unsure),
-			false, `docs/spindle/control.toml says merge = "auto"`},
+			false, `.spindle.toml says merge = "auto"`},
 		{"everything open without a review", `merge = "auto"`, Change{Files: []string{"main.go"}}, nil,
-			false, `docs/spindle/control.toml says merge = "auto"`},
+			false, `.spindle.toml says merge = "auto"`},
 		{"everything waits", ask + docs, Change{Files: []string{"docs/a.md"}}, saidNo(),
-			true, `docs/spindle/control.toml says merge = "ask"`},
+			true, `.spindle.toml says merge = "ask"`},
 		{"the profile asks", auto, Change{Files: []string{"main.go"}, ProfileAsks: true}, saidNo(),
 			true, `the profile of the task says merge = "ask"`},
 	} {

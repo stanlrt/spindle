@@ -158,11 +158,11 @@ func allBlocked() Input {
 			blocked("c-publish", lifecycle.EventPublishFail, "the candidate could not be published or taken back: no access; close https://github.com/example/app/pull/7 by hand"),
 			blocked("d-start", lifecycle.EventBranchFound, "found the branch spindle/d-start, but no record of the work there; a reply starts a new session in it"),
 			{Task: "e-model", State: lifecycle.Starting, Harness: "claude-code",
-				Refusal: lifecycle.Refused{Reason: "the profile names the unknown model \"big-2\"; change it in docs/spindle/control.toml", At: ago(time.Minute)}},
+				Refusal: lifecycle.Refused{Reason: "the profile names the unknown model \"big-2\"; change it in .spindle.toml", At: ago(time.Minute)}},
 		},
 		Unreadable: []*lifecycle.UnreadableError{{Task: "f-lost", Err: errors.New("its schema is 9, and this spindle knows only 1")}},
 		SetAside:   []lifecycle.Copy{{Task: "f-lost", Path: "/work/app/.git/spindle/tasks/f-lost.json.broken"}},
-		Faults:     []string{"docs/spindle/control.toml:3: max_tasks: is not a number; write it like max_tasks = 2"},
+		Faults:     []string{".spindle.toml:3: max_tasks: is not a number; write it like max_tasks = 2"},
 	}
 }
 
@@ -564,7 +564,7 @@ func TestOpenAgain(t *testing.T) {
 }
 
 func TestRefusedTask(t *testing.T) {
-	const why = `the profile "big-2" is unknown; add it to control.toml`
+	const why = `the profile "big-2" is unknown; add it to .spindle.toml`
 	in := Input{Now: now, Serving: true, Refused: map[string]string{"a": why},
 		Graph: task.NewGraph([]task.Folder{open("a", "A"), open("b", "B", "a")}, nil)}
 	got := Overview(in)

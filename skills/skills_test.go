@@ -178,7 +178,7 @@ func TestMetricsExample(t *testing.T) {
 		"spindle gate withdraw",
 		"compared.toml",
 		"plants/",
-		"docs/spindle/control.toml",
+		".spindle.toml",
 		"[gates]",
 	} {
 		if !strings.Contains(text, want) {

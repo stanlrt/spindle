@@ -13,7 +13,7 @@ func TestCheckProtected(t *testing.T) {
 	changed := []string{
 		"internal/app/foo.go",                    // allowed
 		"docs/spindle/gates/brand-new/gate.toml", // new proposed gate: allowed
-		"docs/spindle/control.toml",              // protected
+		".spindle.toml",                          // protected
 		"docs/spindle/parity.toml",               // protected
 		"docs/spindle/gates/arch/gate.toml",      // protected (existing gate)
 		"internal/archtest/archtest_test.go",     // protected (owns of arch)

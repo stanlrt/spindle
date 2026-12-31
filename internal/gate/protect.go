@@ -25,7 +25,7 @@ var defaultProtected = []struct {
 	glob   string
 	reason string
 }{
-	{"docs/spindle/control.toml", "control plane settings (control.toml)"},
+	{".spindle.toml", "control plane settings (.spindle.toml)"},
 	{"docs/spindle/parity.toml", "harness parity table (parity.toml)"},
 	{".github/workflows/**", "CI workflow"},
 	{".gitlab-ci.yml", "CI workflow"},
@@ -41,7 +41,7 @@ var defaultProtected = []struct {
 }
 
 // CheckProtected checks changed files against the repository's protected paths:
-// control.toml, parity.toml, existing gate folders on trunk, owns globs of
+// .spindle.toml, parity.toml, existing gate folders on trunk, owns globs of
 // existing gates on trunk, CI workflows, and hook settings (plus any
 // caller-provided extraProtected globs).
 //
