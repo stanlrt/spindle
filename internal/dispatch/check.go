@@ -227,7 +227,45 @@ func (s *server) followGates(r lifecycle.Record) lifecycle.Record {
 	case lifecycle.Checking:
 		if r.Candidate != nil && r.Candidate.Base != "" && r.Candidate.Base != s.view.Commit {
 			if !s.onlyTaskFilesChanged(r.Candidate.Base, s.view.Commit) {
-				return s.change(r, lifecycle.Input{Event: lifecycle.EventMainMoved})
+				// Preserve mid-flight pre-review checks when trunk moves cleanly
+				// without conflicting or changing relevant blocking gates so
+				// review starts promptly (v0.1.2 hunk-hash review preservation
+				// keeps the review valid across clean rebases). Post-review
+				// landing rechecks, conflicts, gate changes, or PR-only mode
+				// without a landing backend still restart via EventMainMoved.
+				hasEndReviewer := true
+				if tk, open := s.view.graph.Task(r.Task); open {
+					if bp, err := s.view.control.profile(tk.Profile); err == nil && bp.Executor == "small" && bp.Reviewer == "" {
+						hasEndReviewer = false
+					}
+				}
+				preReviewCheck := !r.Lane && r.LandingPart == "" && !s.disableReview && s.backend != nil && hasEndReviewer && (r.Review == nil || !r.Review.Passed)
+				mustRestart := !preReviewCheck || s.relevantGatesChanged(r)
+				if !mustRestart {
+					hasMergeInfo := false
+					if r.Accepted != "" {
+						if m, ok := s.merges[r.Accepted]; ok {
+							hasMergeInfo = true
+							if m.Conflict || m.Err() != nil {
+								mustRestart = true
+							}
+						}
+					}
+					if !mustRestart && r.Candidate.Commit != "" {
+						if m, ok := s.merges[r.Candidate.Commit]; ok {
+							hasMergeInfo = true
+							if m.Conflict || m.Err() != nil {
+								mustRestart = true
+							}
+						}
+					}
+					if !hasMergeInfo {
+						mustRestart = true // fail closed when merge status is unavailable
+					}
+				}
+				if mustRestart {
+					return s.change(r, lifecycle.Input{Event: lifecycle.EventMainMoved})
+				}
 			}
 		}
 	case lifecycle.MergeReady:
@@ -618,17 +656,66 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 		gateResults      []gate.GateRunResult
 		candEntries      []trunk.Entry
 		dualNotes        []string
-		fullRes          gate.Result
-		fullRan          bool
+		tierRes          gate.Result
+		tierRan          bool
+		tierName         gate.Tier
+		tierCmd          string
 	)
 	if len(extraGates) > 0 {
 		candEntries, _ = j.trunk.Entries(ctx, candCommit)
 	}
 
+	// Compute tamper-proof non-task tree hash for candCommit to look up/store
+	// passing milestone and [gates].full receipts.
+	candCodeTree, _ := j.cachedNonTaskTreeHash(ctx, &gitx.Repo{Root: j.trunk.Dir()}, candCommit)
+
+	milestoneKey := ""
+	milestoneCached := false
+	if hasAcceptCheck && !hasAcceptGate && candCodeTree != "" {
+		milestoneKey = milestoneReceiptKey(candCodeTree, id, t.Accept, v.Blobs[id].Checks, v.control.Setup)
+		if cached, ok := j.lookupMilestoneReceipt(milestoneKey); ok {
+			milestoneResults = cached
+			milestoneCached = true
+		}
+	}
+
+	fullKey := ""
+	fullCached := false
+	if hasFullCmd && candCodeTree != "" {
+		fullKey = fullGateReceiptKey(candCodeTree, v.control.Gates.Full, v.control.Setup, receiptEnvHash(os.Environ()))
+		if cached, ok := j.lookupFullGateReceipt(fullKey); ok {
+			tierRes = cached
+			tierRan = true
+			tierName = gate.TierFull
+			tierCmd = v.control.Gates.Full
+			fullCached = true
+		}
+	}
+
+	// Pre-review fast tier: when end review will run after this check (and a
+	// landing backend will enforce [gates].full before landing), run
+	// [gates].affected (else [gates].edited) pre-review instead of [gates].full
+	// unless a passing [gates].full receipt already covers candCodeTree.
+	fastTierCmd := ""
+	fastTierName := gate.Tier("")
+	if hasFullCmd && !fullCached && !j.record.Lane && j.record.LandingPart == "" && j.backend != nil &&
+		(strings.TrimSpace(v.control.Gates.Affected) != "" || strings.TrimSpace(v.control.Gates.Edited) != "") {
+		if needed, _, rerr := j.reviewNeeded(ctx, j.trunk, v, j.record, t, bp, v.Commit, candCommit, true); rerr == nil && needed {
+			if aff := strings.TrimSpace(v.control.Gates.Affected); aff != "" {
+				fastTierCmd = aff
+				fastTierName = gate.TierAffected
+			} else if ed := strings.TrimSpace(v.control.Gates.Edited); ed != "" {
+				fastTierCmd = ed
+				fastTierName = gate.TierEdited
+			}
+		}
+	}
+	needFullRun := hasFullCmd && !fullCached && fastTierCmd == ""
+
 	err = j.outside("run checks", func() error {
 		// Run milestones in their own clean checkout so untracked files created
 		// by a milestone check cannot dirty a subsequent gate.Run checkout.
-		if hasAcceptCheck || hasAcceptGate {
+		if (hasAcceptCheck || hasAcceptGate) && !milestoneCached {
 			mErr := j.inCleanCheckout(ctx, candCommit, v.control.Setup, filepath.Join(logsDir, "setup-milestones.log"), func(c gate.Checkout) error {
 				var runErr error
 				milestoneResults, runErr = gate.RunMilestones(ctx, runner, c, t, trunkChecks, v.gates, filepath.Join(logsDir, "milestones"))
@@ -637,10 +724,13 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 			if mErr != nil {
 				return mErr
 			}
+			if milestoneKey != "" && allMilestonesPassed(milestoneResults) {
+				j.saveMilestoneReceipt(milestoneKey, candCodeTree, milestoneResults)
+			}
 		}
 		// Run unchanged trunk-selected gates, candidate versions of modified
-		// gates, and [gates].full in a separate clean checkout.
-		if len(extraGates) > 0 || len(modifiedGates) > 0 || hasFullCmd {
+		// gates, and [gates].full (or pre-review fast tier) in a separate clean checkout.
+		if len(extraGates) > 0 || len(modifiedGates) > 0 || needFullRun || fastTierCmd != "" {
 			candOutcomes := map[string]gate.Outcome{}
 			gErr := j.inCleanCheckout(ctx, candCommit, v.control.Setup, filepath.Join(logsDir, "setup-gates.log"), func(c gate.Checkout) error {
 				for _, g := range extraGates {
@@ -694,14 +784,29 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 					trunkInfo.Blocks = gate.Proposed
 					gateResults = append(gateResults, gate.GateRunResult{Gate: trunkInfo, Result: res, Log: logPath})
 				}
-				if hasFullCmd {
+				if needFullRun {
 					logPath := filepath.Join(logsDir, "tier-full.log")
 					var rerr error
-					fullRes, rerr = runFullGateCmd(ctx, runner, c, v.control.Gates.Full, logPath)
+					tierRes, rerr = runFullGateCmd(ctx, runner, c, v.control.Gates.Full, logPath)
 					if rerr != nil {
 						return rerr
 					}
-					fullRan = true
+					tierRan = true
+					tierName = gate.TierFull
+					tierCmd = v.control.Gates.Full
+					if tierRes.Outcome == gate.Passed && fullKey != "" {
+						j.saveFullGateReceipt(fullKey, candCodeTree, tierRes)
+					}
+				} else if fastTierCmd != "" {
+					logPath := filepath.Join(logsDir, "tier-"+string(fastTierName)+".log")
+					var rerr error
+					tierRes, rerr = runTierGateCmd(ctx, runner, c, fastTierName, fastTierCmd, changed, logPath)
+					if rerr != nil {
+						return rerr
+					}
+					tierRan = true
+					tierName = fastTierName
+					tierCmd = fastTierCmd
 				}
 				return nil
 			})
@@ -765,8 +870,8 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 		failedTaskAccept int
 		failedTrunkGates []gate.Gate
 		passedTrunkGates []gate.Gate
-		fullFailed       bool
-		fullPassed       bool
+		tierFailed       bool
+		tierPassed       bool
 		gateByName       = map[string]gate.Gate{}
 	)
 	for _, g := range v.gates {
@@ -809,18 +914,18 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 			failedTrunkGates = append(failedTrunkGates, gr.Gate)
 		}
 	}
-	if fullRan {
-		rule := rounds.Rule{Kind: rounds.Gate, Name: "full"}
-		switch fullRes.Outcome {
+	if tierRan {
+		rule := rounds.Rule{Kind: rounds.Gate, Name: string(tierName)}
+		switch tierRes.Outcome {
 		case gate.Passed:
 			round = append(round, rounds.Result{Rule: rule, Verdict: rounds.Passed})
-			fullPassed = true
+			tierPassed = true
 		case gate.CouldNotRun:
-			errorMsgs = append(errorMsgs, fmt.Sprintf("gate full (%q) could not run: %s", v.control.Gates.Full, fullRes.Why))
+			errorMsgs = append(errorMsgs, fmt.Sprintf("gate %s (%q) could not run: %s", tierName, tierCmd, tierRes.Why))
 		case gate.Failed:
 			round = append(round, rounds.Result{Rule: rule, Verdict: rounds.Failed})
-			failMsgs = append(failMsgs, fmt.Sprintf("gate full (%q) failed: %s", v.control.Gates.Full, fullRes.Why))
-			fullFailed = true
+			failMsgs = append(failMsgs, fmt.Sprintf("gate %s (%q) failed: %s", tierName, tierCmd, tierRes.Why))
+			tierFailed = true
 		}
 	}
 
@@ -905,8 +1010,8 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 		strings.TrimSpace(v.control.Gates.Edited) == "" &&
 		strings.TrimSpace(v.control.Gates.Affected) == "" {
 		var measuredFull time.Duration
-		if fullRan {
-			measuredFull += fullRes.Took
+		if tierRan && tierName == gate.TierFull {
+			measuredFull += tierRes.Took
 		}
 		for _, gr := range gateResults {
 			if gr.Gate.Blocks == gate.Yes {
@@ -927,7 +1032,7 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 
 	// Capture per-task check metrics (gate runs, blocking checks count, diff stats).
 	gateRunsCount := len(milestoneResults) + len(gateResults)
-	if fullRan {
+	if tierRan {
 		gateRunsCount++
 	}
 	blockingChecksCount := len(milestoneResults)
@@ -936,7 +1041,7 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 			blockingChecksCount++
 		}
 	}
-	if fullRan {
+	if tierRan {
 		blockingChecksCount++
 	}
 	diffAdded, diffDeleted, diffFiles := 0, 0, 0
@@ -950,16 +1055,35 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 	}
 
 	// Broken main check (spec "Broken main"):
-	// Always compare failed trunk-selected gates (and [gates].full) against
+	// Always compare failed trunk-selected gates (and [gates].<tier>) against
 	// trunk so trunk-broken gates are never blamed on the builder even in mixed
 	// failure rounds. Task accept entries are never compared against trunk.
+	// When a fast pre-review tier (affected/edited) fails, never pass candidate-
+	// only newly added files in SPINDLE_CHANGED to trunk (which would fail on
+	// trunk with "file not found" and falsely emit main_broken).
 	var trunkBrokenMap map[string]bool
-	if len(failedTrunkGates) > 0 || fullFailed {
-		fullCmd := ""
-		if hasFullCmd {
-			fullCmd = v.control.Gates.Full
+	checkTierFailed := tierFailed
+	checkTierCmd := ""
+	var checkTierChanged []string
+	tierFailedOnNewOnly := false
+	if tierRan {
+		checkTierCmd = tierCmd
+		if tierName != gate.TierFull {
+			existingOnTrunk, hasNewPaths := existingPathsAtCommit(ctx, &gitx.Repo{Root: j.trunk.Dir()}, v.Commit, changed)
+			if len(existingOnTrunk) == 0 {
+				if tierFailed {
+					checkTierFailed = false
+					tierFailedOnNewOnly = true
+				}
+				checkTierCmd = ""
+			} else {
+				checkTierChanged = existingOnTrunk
+				_ = hasNewPaths
+			}
 		}
-		trunkStatus, err := j.checkGatesOnTrunk(ctx, v.Commit, v.control.Setup, failedTrunkGates, passedTrunkGates, fullCmd, fullFailed, fullPassed, filepath.Join(logsDir, "trunk"))
+	}
+	if len(failedTrunkGates) > 0 || checkTierFailed {
+		trunkStatus, err := j.checkGatesOnTrunk(ctx, v.Commit, v.control.Setup, failedTrunkGates, passedTrunkGates, tierName, checkTierCmd, checkTierChanged, checkTierFailed, tierPassed, filepath.Join(logsDir, "trunk"))
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -972,6 +1096,9 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 				Run:   j.effect.Run,
 				Text:  strings.Join(trunkStatus.couldNotRun, "\n"),
 			}}
+		}
+		if tierFailedOnNewOnly {
+			trunkStatus.allFailedOnTrunk = false
 		}
 		trunkBrokenMap = trunkStatus.failedOnTrunk
 		for name := range trunkStatus.failedOnTrunk {
@@ -987,20 +1114,32 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 				j.clearUpkeepTrigger(UpkeepTrunkBroken, g.Name, v.Commit)
 			}
 		}
-		if fullFailed && !trunkStatus.failedOnTrunk["full"] {
-			j.clearUpkeepTrigger(UpkeepTrunkBroken, "full", v.Commit)
+		if checkTierFailed && !trunkStatus.failedOnTrunk[string(tierName)] {
+			j.clearUpkeepTrigger(UpkeepTrunkBroken, string(tierName), v.Commit)
 		}
 		if trunkStatus.allFailedOnTrunk && failedTaskAccept == 0 {
 			j.noteCheckMetrics(id, gateRunsCount, 0, blockingChecksCount, diffAdded, diffDeleted, diffFiles)
 			if trunkStatus.repairedAny {
+				if j.record.Candidate != nil && (!hasFullCmd || (tierRan && tierName == gate.TierFull)) {
+					if res, ok := j.apply(lifecycle.Built{
+						Run:              j.effect.Run,
+						Commit:           candCommit,
+						Base:             v.Commit,
+						ReviewKey:        j.record.Candidate.ReviewKey,
+						GateDualNotes:    j.record.Candidate.GateDualNotes,
+						BrokenMainRepair: true,
+					}); ok {
+						j.record = res.Record
+					}
+				}
 				return gatesPassed(false)
 			}
 			var names []string
 			for _, g := range failedTrunkGates {
 				names = append(names, g.Name)
 			}
-			if fullFailed {
-				names = append(names, "full")
+			if checkTierFailed {
+				names = append(names, string(tierName))
 			}
 			return []lifecycle.Change{lifecycle.Input{
 				Event:  lifecycle.EventMainBroken,
@@ -1036,7 +1175,7 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 						localMisses++
 					}
 				}
-				if fullFailed && !trunkBrokenMap["full"] {
+				if tierFailed && !trunkBrokenMap[string(tierName)] {
 					localMisses++
 				}
 			}
@@ -1055,20 +1194,31 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 }
 
 func runFullGateCmd(ctx context.Context, r gate.Runner, c gate.Checkout, cmd, logPath string) (gate.Result, error) {
+	return runTierGateCmd(ctx, r, c, gate.TierFull, cmd, nil, logPath)
+}
+
+func runTierGateCmd(ctx context.Context, r gate.Runner, c gate.Checkout, tier gate.Tier, cmd string, changed []string, logPath string) (gate.Result, error) {
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
 		return gate.Result{}, err
 	}
 	const limit = 30 * time.Minute
+	env := []string{
+		"SPINDLE_COMMIT=" + c.Commit,
+		"SPINDLE_TIER=" + string(tier),
+	}
+	if len(changed) > 0 {
+		env = append(env, "SPINDLE_CHANGED="+strings.Join(changed, "\n"))
+	}
 	start := time.Now()
 	exit, err := r.Run(ctx, gate.Command{
 		Line:  cmd,
 		Dir:   c.Dir,
-		Env:   []string{"SPINDLE_COMMIT=" + c.Commit, "SPINDLE_TIER=full"},
+		Env:   env,
 		Limit: limit,
 		Log:   logPath,
 	})
 	if err != nil {
-		return gate.Result{}, fmt.Errorf("gate full: %w", err)
+		return gate.Result{}, fmt.Errorf("gate %s: %w", tier, err)
 	}
 	res := gate.Result{Exit: exit, Took: time.Since(start)}
 	switch {
@@ -1091,6 +1241,34 @@ func runFullGateCmd(ctx context.Context, r gate.Runner, c gate.Checkout, cmd, lo
 	return res, nil
 }
 
+// existingPathsAtCommit filters paths to those present in commit's tree so
+// trunk broken-main checks never pass candidate-only newly added files in
+// SPINDLE_CHANGED.
+func existingPathsAtCommit(ctx context.Context, gitRepo *gitx.Repo, commit string, paths []string) (existing []string, hasNew bool) {
+	if gitRepo == nil || commit == "" || len(paths) == 0 {
+		return nil, len(paths) > 0
+	}
+	args := append([]string{"ls-tree", "-r", "-z", "--name-only", "--full-tree", commit, "--"}, paths...)
+	out, err := gitRepo.Run(ctx, []string{"LC_ALL=C"}, args...)
+	if err != nil {
+		return nil, true
+	}
+	present := map[string]bool{}
+	for _, p := range strings.Split(string(out), "\x00") {
+		if p != "" {
+			present[p] = true
+		}
+	}
+	for _, p := range paths {
+		if present[p] {
+			existing = append(existing, p)
+		} else {
+			hasNew = true
+		}
+	}
+	return existing, hasNew
+}
+
 type trunkGateStatus struct {
 	allFailedOnTrunk bool
 	repairedAny      bool
@@ -1098,7 +1276,7 @@ type trunkGateStatus struct {
 	couldNotRun      []string
 }
 
-func (j *job) checkGatesOnTrunk(ctx context.Context, trunkCommit, setup string, failedGates, passedGates []gate.Gate, fullCmd string, fullFailed, fullPassed bool, logsDir string) (trunkGateStatus, error) {
+func (j *job) checkGatesOnTrunk(ctx context.Context, trunkCommit, setup string, failedGates, passedGates []gate.Gate, tierName gate.Tier, tierCmd string, tierChanged []string, tierFailed, tierPassed bool, logsDir string) (trunkGateStatus, error) {
 	st := trunkGateStatus{failedOnTrunk: map[string]bool{}, allFailedOnTrunk: true}
 	if err := os.MkdirAll(logsDir, 0o700); err != nil {
 		return st, err
@@ -1120,16 +1298,16 @@ func (j *job) checkGatesOnTrunk(ctx context.Context, trunkCommit, setup string, 
 				st.allFailedOnTrunk = false
 			}
 		}
-		if fullFailed && fullCmd != "" {
-			res, err := runFullGateCmd(ctx, runner, c, fullCmd, filepath.Join(logsDir, "fail-full.log"))
+		if tierFailed && tierCmd != "" {
+			res, err := runTierGateCmd(ctx, runner, c, tierName, tierCmd, tierChanged, filepath.Join(logsDir, "fail-"+string(tierName)+".log"))
 			if err != nil {
 				return err
 			}
 			switch res.Outcome {
 			case gate.Failed:
-				st.failedOnTrunk["full"] = true
+				st.failedOnTrunk[string(tierName)] = true
 			case gate.CouldNotRun:
-				st.couldNotRun = append(st.couldNotRun, fmt.Sprintf("gate full could not run on trunk: %s", res.Why))
+				st.couldNotRun = append(st.couldNotRun, fmt.Sprintf("gate %s could not run on trunk: %s", tierName, res.Why))
 				st.allFailedOnTrunk = false
 			case gate.Passed:
 				st.allFailedOnTrunk = false
@@ -1155,8 +1333,8 @@ func (j *job) checkGatesOnTrunk(ctx context.Context, trunkCommit, setup string, 
 					return nil
 				}
 			}
-			if fullPassed && fullCmd != "" {
-				res, err := runFullGateCmd(ctx, runner, c, fullCmd, filepath.Join(logsDir, "pass-full.log"))
+			if tierPassed && tierCmd != "" {
+				res, err := runTierGateCmd(ctx, runner, c, tierName, tierCmd, tierChanged, filepath.Join(logsDir, "pass-"+string(tierName)+".log"))
 				if err != nil {
 					return err
 				}
@@ -1164,7 +1342,7 @@ func (j *job) checkGatesOnTrunk(ctx context.Context, trunkCommit, setup string, 
 				case gate.Failed:
 					st.repairedAny = true
 				case gate.CouldNotRun:
-					st.couldNotRun = append(st.couldNotRun, fmt.Sprintf("gate full could not run on trunk: %s", res.Why))
+					st.couldNotRun = append(st.couldNotRun, fmt.Sprintf("gate %s could not run on trunk: %s", tierName, res.Why))
 				case gate.Passed:
 				}
 			}
@@ -1368,6 +1546,15 @@ func (r *Repo) CheckBuilderMilestones(ctx context.Context, id, commit string) ([
 	prev := loadMilestoneResults(stateDir)
 	diffs := gate.CompareMilestones(prev, curr)
 	saveMilestoneResults(stateDir, curr)
+
+	hasAcceptCheck := slices.ContainsFunc(tk.Accept, func(a task.Accept) bool { return a.Check != "" })
+	hasAcceptGate := slices.ContainsFunc(tk.Accept, func(a task.Accept) bool { return a.Gate != "" })
+	if hasAcceptCheck && !hasAcceptGate && allMilestonesPassed(curr) {
+		if treeHash, terr := r.cachedNonTaskTreeHash(ctx, r.git(), commit); terr == nil && treeHash != "" {
+			mKey := milestoneReceiptKey(treeHash, id, tk.Accept, v.Blobs[id].Checks, v.control.Setup)
+			r.saveMilestoneReceipt(mKey, treeHash, curr)
+		}
+	}
 	return diffs, nil
 }
 
@@ -1636,6 +1823,7 @@ func (r *Repo) GateRun(ctx context.Context, tier gate.Tier) (gate.TierReport, []
 		gates        []gate.Gate
 		cfg          gate.TierCommands
 		pluginsCfg   PluginsConfig
+		trunkSetup   string
 		base         string
 		trunkLoaded  bool
 		trunkEntries []trunk.Entry
@@ -1646,6 +1834,7 @@ func (r *Repo) GateRun(ctx context.Context, tier gate.Tier) (gate.TierReport, []
 			gates = v.gates
 			cfg = v.control.Gates
 			pluginsCfg = v.control.Plugins
+			trunkSetup = v.control.Setup
 			trunkEntries = v.gateEntries
 			if mb, merr := gitRepo.Git(ctx, "merge-base", "HEAD", v.Commit); merr == nil {
 				base = mb
@@ -1683,13 +1872,20 @@ func (r *Repo) GateRun(ctx context.Context, tier gate.Tier) (gate.TierReport, []
 	// this branch yet (spec: "gate run says 'merge trunk to run it'").
 	var mergeHints []string
 	var runnable []gate.Gate
+	anyMissingOwned := false
 	for _, g := range gates {
 		if trunkLoaded && missingOwnedFiles(r.here, g, trunkEntries) {
+			anyMissingOwned = true
 			mergeHints = append(mergeHints, fmt.Sprintf("gate %s is newer than this branch; merge trunk to run it", g.Name))
 			continue
 		}
 		runnable = append(runnable, g)
 	}
+
+	// Capture strict worktree cleanliness before running gates so full-tier
+	// receipts are only written when the command ran against an unmodified clean
+	// HEAD checkout with no untracked/ignored artifacts or assume-unchanged files.
+	cleanBefore := isWorktreeCleanForReceipt(ctx, r.here, head)
 
 	logsDir := filepath.Join(r.dir, "gate-runs", fmt.Sprintf("%d", r.Now().UnixNano()))
 	effectiveTier := tier
@@ -1740,6 +1936,20 @@ func (r *Repo) GateRun(ctx context.Context, tier gate.Tier) (gate.TierReport, []
 	if rep.BlockingPassed() {
 		_ = gate.SaveLastGreen(spindleLocal, head)
 		_ = os.Remove(filepath.Join(spindleLocal, localRoundsFile))
+		// Write a tamper-proof full-gate receipt ONLY when trunk's own
+		// [gates].full ran on an unmodified clean HEAD (before AND after),
+		// with no setup command configured on trunk (since live worktrees did
+		// not run setup in a fresh checkout), no missing owned files, and passed.
+		if trunkLoaded && effectiveTier == gate.TierFull && cleanBefore && !anyMissingOwned &&
+			strings.TrimSpace(trunkSetup) == "" &&
+			rep.Delegated && rep.Command == cfg.Full && rep.CommandRes.Outcome == gate.Passed &&
+			strings.TrimSpace(cfg.Full) != "" &&
+			isWorktreeCleanForReceipt(ctx, r.here, head) {
+			if treeHash, terr := r.cachedNonTaskTreeHash(ctx, gitRepo, head); terr == nil && treeHash != "" {
+				key := fullGateReceiptKey(treeHash, cfg.Full, trunkSetup, receiptEnvHash(os.Environ()))
+				r.saveFullGateReceipt(key, treeHash, rep.CommandRes)
+			}
+		}
 		return rep, nil, mergeHints, nil
 	}
 

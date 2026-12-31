@@ -38,7 +38,7 @@ type fakes struct {
 	Harness  string // the address of the fake
 	Server   landtest.Server
 	Limits   dispatch.Limits
-	AutoLand bool // true: keep production Publisher (falls back to nil on local remote) + land.Direct Backend
+	AutoLand bool // true: keep production Publisher (falls back to nil on local remote) + &land.BatchBackend{Trunk: t} Backend
 }
 
 // useFakes gives this process the fakes that the environment names.

@@ -185,6 +185,10 @@ type Candidate struct {
 	// GateDualNotes summarizes trunk vs candidate outcomes for any changed
 	// gates on this candidate so status and PR approval show both results.
 	GateDualNotes []string `json:"gate_dual_notes,omitempty"`
+	// BrokenMainRepair records that CheckGates already evaluated trunk gates
+	// (including [gates].full) and cleared this candidate as repairing at least
+	// one broken trunk gate while another remains broken on trunk.
+	BrokenMainRepair bool `json:"broken_main_repair,omitempty"`
 	// Ref is what a person opens to see it. Empty: not known to be published.
 	Ref string `json:"ref,omitempty"`
 	// PublishedAt is when Publish returned and Ref was recorded.

@@ -19,6 +19,7 @@ import (
 
 	"github.com/stanlrt/spindle/internal/executor"
 	"github.com/stanlrt/spindle/internal/executor/big"
+	"github.com/stanlrt/spindle/internal/gate"
 	"github.com/stanlrt/spindle/internal/gitx"
 	"github.com/stanlrt/spindle/internal/land"
 	"github.com/stanlrt/spindle/internal/land/landtest"
@@ -127,6 +128,23 @@ func playRole(file string, args []string) int {
 		err = r.Block(ctx, os.Getenv, args[2])
 	case "task reply":
 		_, err = r.Reply(ctx, args[2], lifecycle.Reply{Text: args[3]})
+	case "gate run":
+		tierStr := ""
+		for i := 2; i < len(args); i++ {
+			if args[i] == "--tier" && i+1 < len(args) {
+				tierStr = args[i+1]
+				i++
+			}
+		}
+		var tier gate.Tier
+		tier, err = gate.ParseTier(tierStr)
+		if err == nil {
+			var rep gate.TierReport
+			rep, _, _, err = r.GateRun(ctx, tier)
+			if err == nil && !rep.BlockingPassed() {
+				err = errors.New("gate run failed")
+			}
+		}
 	case "hook session-start", "hook stop":
 		payload, err := io.ReadAll(os.Stdin)
 		if err != nil {
