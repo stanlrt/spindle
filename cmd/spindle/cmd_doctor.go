@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"os/exec"
 
 	"github.com/stanlrt/spindle/internal/cli"
 	"github.com/stanlrt/spindle/internal/config"
@@ -24,6 +25,8 @@ func init() {
 		[]doctor.Check{
 			claudecode.DoctorChecks(os.Getenv, home, exe, hasWrappedStatusline, config.StatuslineEmbedded),
 			doctor.AgyLegacyPluginChecks(func() agyplugins.Runner { return agyDoctorRunner() }),
+			doctor.AgyStatuslineChecks(os.Getenv, home, exec.LookPath),
+			doctor.CodexStatuslineChecks(os.Getenv, home, exec.LookPath),
 			doctor.TaskGraphChecks(doctor.TaskGraphOptions{
 				Harnesses: func() map[string]session.Harness { return taskOptions.Harnesses },
 			}),

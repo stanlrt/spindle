@@ -211,6 +211,47 @@ func TestMetricsIsReachable(t *testing.T) {
 	}
 }
 
+func TestSetupSpindleSkill(t *testing.T) {
+	const name = "setup-spindle"
+	b, err := os.ReadFile(filepath.Join(name, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(b)
+	for _, key := range []string{"disable-model-invocation:", "user-invocable: false"} {
+		if strings.Contains(text, key) {
+			t.Errorf("%s/SKILL.md contains %q", name, key)
+		}
+	}
+	for _, want := range []string{
+		"spindle init",
+		"spindle doctor",
+		"[gates]",
+		"edited",
+		"affected",
+		"full",
+		"[capabilities]",
+		"browser",
+		"[plugins]",
+		"[types.*]",
+		"login",
+		"payments",
+		"migrations",
+		"gates",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("%s/SKILL.md does not mention %q", name, want)
+		}
+	}
+	cb, err := os.ReadFile(filepath.Join("using-spindle", "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(cb), name) {
+		t.Errorf("using-spindle/SKILL.md does not link %s", name)
+	}
+}
+
 func TestUsingSpindleEmbedded(t *testing.T) {
 	got := UsingSpindle()
 	if got == "" {

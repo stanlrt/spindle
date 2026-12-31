@@ -111,7 +111,7 @@ func (c *call) hook() int {
 		c.hookUserPromptSubmit(payload)
 		return ok
 	case hookPostToolUse:
-		c.hookPostToolUse(payload)
+		c.hookPostToolUse("claude", payload)
 		return ok
 	}
 	r, err := c.openForHook(payload)
@@ -125,6 +125,9 @@ func (c *call) hook() int {
 	case session.HookStart:
 		text, err := r.SessionStart(c.ctx, payload)
 		if errors.Is(err, dispatch.ErrNoTask) {
+			if hasSpindleConfig(r) {
+				c.recordHookSession("claude", session.HookStart, r.MainRoot(), payload)
+			}
 			legacyNote := c.maybeDisableLegacyPlugins(r, false)
 			includeSkill := os.Getenv("CLAUDE_PLUGIN_ROOT") == ""
 			text, err = c.outsideTaskSessionStart(r, includeSkill)
@@ -137,6 +140,9 @@ func (c *call) hook() int {
 		if err != nil {
 			return c.failHook(err)
 		}
+		if hasSpindleConfig(r) {
+			c.recordHookSession("claude", session.HookStart, r.MainRoot(), payload)
+		}
 		legacyNote := c.maybeDisableLegacyPlugins(r, true)
 		fmt.Fprint(c.stdout, appendHookNote(text, legacyNote))
 		return inTask
@@ -145,12 +151,21 @@ func (c *call) hook() int {
 		refusal, err := r.PreToolUse(c.ctx, os.Getenv, cmd, payload)
 		switch {
 		case errors.Is(err, dispatch.ErrNoTask):
+			if hasSpindleConfig(r) {
+				c.recordHookSession("claude", session.HookPreToolUse, r.MainRoot(), payload)
+			}
 			return ok
 		case err != nil:
 			return c.failHook(err)
 		case refusal != "":
+			if hasSpindleConfig(r) {
+				c.recordHookSession("claude", session.HookPreToolUse, r.MainRoot(), payload)
+			}
 			fmt.Fprintln(c.stderr, refusal)
 			return refused
+		}
+		if hasSpindleConfig(r) {
+			c.recordHookSession("claude", session.HookPreToolUse, r.MainRoot(), payload)
 		}
 		return ok
 	}
@@ -274,6 +289,11 @@ func (c *call) hookAgy(event string, payload []byte) int {
 			return ok
 		}
 		text, err := r.SessionStart(c.ctx, payload)
+		if err == nil || errors.Is(err, dispatch.ErrNoTask) {
+			if hasSpindleConfig(r) {
+				c.recordHookSession("agy", session.HookStart, r.MainRoot(), payload)
+			}
+		}
 		if errors.Is(err, dispatch.ErrNoTask) {
 			// On agy, PreInvocation (invocationNum == 0) fires on every new
 			// user prompt/wakeup (including right after SessionStart on Turn 1).
@@ -327,6 +347,9 @@ func (c *call) hookAgy(event string, payload []byte) int {
 		refusal, err := r.PreToolUse(c.ctx, os.Getenv, cmd, payload)
 		switch {
 		case errors.Is(err, dispatch.ErrNoTask):
+			if hasSpindleConfig(r) {
+				c.recordHookSession("agy", session.HookPreToolUse, r.MainRoot(), payload)
+			}
 			fmt.Fprintln(c.stdout, `{"decision":"allow"}`)
 			return ok
 		case err != nil:
@@ -334,8 +357,14 @@ func (c *call) hookAgy(event string, payload []byte) int {
 			fmt.Fprintln(c.stdout, `{"decision":"allow"}`)
 			return ok
 		case refusal != "":
+			if hasSpindleConfig(r) {
+				c.recordHookSession("agy", session.HookPreToolUse, r.MainRoot(), payload)
+			}
 			c.writeJSON(hookDecisionOutput{Decision: "deny", Reason: refusal})
 			return ok
+		}
+		if hasSpindleConfig(r) {
+			c.recordHookSession("agy", session.HookPreToolUse, r.MainRoot(), payload)
 		}
 		if r.InTask() && agyNeedsWaitCap(payload) {
 			fmt.Fprintln(c.stdout, `{"decision":"allow","overwrite":{"WaitMsBeforeAsync":5000}}`)
@@ -418,7 +447,7 @@ func (c *call) hookCodex(event string, payload []byte) int {
 		c.hookUserPromptSubmit(payload)
 		return ok
 	case hookPostToolUse:
-		c.hookPostToolUse(payload)
+		c.hookPostToolUse("codex", payload)
 		return ok
 	}
 	r, err := c.openForHook(payload)
@@ -438,16 +467,26 @@ func (c *call) hookCodex(event string, payload []byte) int {
 			fmt.Fprintf(c.stderr, "spindle: %v\n", err)
 			return ok
 		}
+		if hasSpindleConfig(r) {
+			c.recordHookSession("codex", session.HookStart, r.MainRoot(), payload)
+		}
 		fmt.Fprint(c.stdout, text)
 		return ok
 	case session.HookPreToolUse:
 		cmd := extractHookCommand(payload)
 		refusal, err := r.PreToolUse(c.ctx, os.Getenv, cmd, payload)
 		if err != nil {
-			if !errors.Is(err, dispatch.ErrNoTask) {
-				fmt.Fprintf(c.stderr, "spindle: %v\n", err)
+			if errors.Is(err, dispatch.ErrNoTask) {
+				if hasSpindleConfig(r) {
+					c.recordHookSession("codex", session.HookPreToolUse, r.MainRoot(), payload)
+				}
+				return ok
 			}
+			fmt.Fprintf(c.stderr, "spindle: %v\n", err)
 			return ok
+		}
+		if hasSpindleConfig(r) {
+			c.recordHookSession("codex", session.HookPreToolUse, r.MainRoot(), payload)
 		}
 		if refusal != "" {
 			c.writeJSON(hookDecisionOutput{Decision: "block", Reason: refusal})
@@ -514,10 +553,15 @@ func (c *call) hookUserPromptSubmit(payload []byte) {
 // hookPostToolUse tracks orchestrator read tokens, edits, and delegations, and
 // emits non-blocking Claude Code PostToolUse additionalContext JSON when a
 // steering advisory triggers. It always fails open.
-func (c *call) hookPostToolUse(payload []byte) {
+func (c *call) hookPostToolUse(agent string, payload []byte) {
 	var doc nudgeHookPayload
 	if len(bytes.TrimSpace(payload)) == 0 || json.Unmarshal(payload, &doc) != nil {
+		c.recordHookSessionFromPayload(agent, hookPostToolUse, payload)
 		return
+	}
+	repo, workDir, hasRepo := openHookWorkDirAndRepo(doc.Cwd)
+	if hasRepo {
+		c.recordHookSessionForRepo(agent, hookPostToolUse, repo, payload)
 	}
 	if strings.TrimSpace(doc.AgentID) != "" {
 		return
@@ -527,10 +571,10 @@ func (c *call) hookPostToolUse(payload []byte) {
 		return
 	}
 	obs, ok := observationFromPayload(doc)
-	if !ok {
+	if !ok || !hasRepo {
 		return
 	}
-	tracker, repoRoot, workDir, ok := c.openNudgeTracker(doc.Cwd)
+	tracker, repoRoot, ok := c.openNudgeTrackerWithRepo(repo)
 	if !ok {
 		return
 	}
@@ -567,11 +611,7 @@ func hookSessionID(fromPayload string) string {
 	return strings.TrimSpace(os.Getenv("CLAUDE_CODE_SESSION_ID"))
 }
 
-func (c *call) openNudgeTracker(cwd string) (*nudge.Tracker, string, string, bool) {
-	// Fast-path suppression via SPINDLE_ROLE without spawning any git subprocess.
-	if envRole, ok := roleFromEnv(); ok && !envRole.AllowsNudge() {
-		return nil, "", "", false
-	}
+func openHookWorkDirAndRepo(cwd string) (*gitx.Repo, string, bool) {
 	dir := "."
 	if candidate := strings.TrimSpace(cwd); candidate != "" {
 		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
@@ -584,19 +624,46 @@ func (c *call) openNudgeTracker(cwd string) (*nudge.Tracker, string, string, boo
 	}
 	repo, err := gitx.Open(workDir)
 	if err != nil {
+		return nil, workDir, false
+	}
+	return repo, workDir, true
+}
+
+func (c *call) openNudgeTracker(cwd string) (*nudge.Tracker, string, string, bool) {
+	// Fast-path suppression via SPINDLE_ROLE without spawning any git subprocess.
+	if envRole, ok := roleFromEnv(); ok && !envRole.AllowsNudge() {
 		return nil, "", "", false
+	}
+	repo, workDir, ok := openHookWorkDirAndRepo(cwd)
+	if !ok {
+		return nil, "", "", false
+	}
+	tracker, repoRoot, ok := c.openNudgeTrackerWithRepo(repo)
+	if !ok {
+		return nil, "", "", false
+	}
+	return tracker, repoRoot, workDir, true
+}
+
+func (c *call) openNudgeTrackerWithRepo(repo *gitx.Repo) (*nudge.Tracker, string, bool) {
+	// Fast-path suppression via SPINDLE_ROLE without spawning any git subprocess.
+	if envRole, ok := roleFromEnv(); ok && !envRole.AllowsNudge() {
+		return nil, "", false
+	}
+	if repo == nil {
+		return nil, "", false
 	}
 	role := detectSessionRole(c.ctx, repo)
 	if !role.AllowsNudge() {
-		return nil, "", "", false
+		return nil, "", false
 	}
 	tokens := resolveNudgeTokens(c.ctx, repo.Root)
 	if tokens <= 0 {
-		return nil, "", "", false
+		return nil, "", false
 	}
 	commonDir, err := repo.Git(c.ctx, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil || commonDir == "" {
-		return nil, "", "", false
+		return nil, "", false
 	}
 	cfg := nudge.DefaultConfig(role)
 	cfg.RepoRoot = repo.Root
@@ -607,9 +674,9 @@ func (c *call) openNudgeTracker(cwd string) (*nudge.Tracker, string, string, boo
 	}
 	tracker, err := nudge.NewTracker(filepath.Join(commonDir, "spindle"), cfg, opts...)
 	if err != nil {
-		return nil, "", "", false
+		return nil, "", false
 	}
-	return tracker, repo.Root, workDir, true
+	return tracker, repo.Root, true
 }
 
 func roleFromEnv() (nudge.Role, bool) {
@@ -1046,8 +1113,13 @@ func (c *call) hookAgyUserPromptSubmit(payload []byte) {
 func (c *call) hookAgyPostToolUse(payload []byte) {
 	var doc agyNudgePayload
 	if len(bytes.TrimSpace(payload)) == 0 || json.Unmarshal(payload, &doc) != nil {
+		c.recordHookSessionFromPayload("agy", hookPostToolUse, payload)
 		fmt.Fprintln(c.stdout, `{}`)
 		return
+	}
+	repo, workDir, hasRepo := openHookWorkDirAndRepo(doc.Cwd)
+	if hasRepo {
+		c.recordHookSessionForRepo("agy", hookPostToolUse, repo, payload)
 	}
 	if strings.TrimSpace(doc.AgentID) != "" || isAgySubagent(doc.ConversationID, doc.RootConversationID) {
 		fmt.Fprintln(c.stdout, `{}`)
@@ -1059,11 +1131,11 @@ func (c *call) hookAgyPostToolUse(payload []byte) {
 		return
 	}
 	obs, ok := agyObservationFromPayload(doc)
-	if !ok {
+	if !ok || !hasRepo {
 		fmt.Fprintln(c.stdout, `{}`)
 		return
 	}
-	tracker, repoRoot, workDir, ok := c.openNudgeTracker(doc.Cwd)
+	tracker, repoRoot, ok := c.openNudgeTrackerWithRepo(repo)
 	if !ok {
 		fmt.Fprintln(c.stdout, `{}`)
 		return
