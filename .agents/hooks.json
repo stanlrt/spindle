@@ -1,0 +1,49 @@
+{
+  "spindle": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "spindle hook --format agy session-start",
+        "timeout": 30
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "spindle hook --format agy session-start",
+        "timeout": 30
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "spindle hook --format agy pre-tool-use",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "spindle hook --format agy post-tool-use",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "spindle hook --format agy stop",
+        "timeout": 30
+      }
+    ]
+  }
+}
