@@ -3,6 +3,8 @@ package dispatch
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 	"github.com/stanlrt/spindle/internal/atomicfile"
 	"github.com/stanlrt/spindle/internal/gate"
 	"github.com/stanlrt/spindle/internal/gitx"
+	"github.com/stanlrt/spindle/internal/glob"
 	"github.com/stanlrt/spindle/internal/lifecycle"
 	"github.com/stanlrt/spindle/internal/mergepolicy"
 	"github.com/stanlrt/spindle/internal/review"
@@ -189,6 +192,9 @@ func gateFilesForPolicy(v *view) []string {
 	out := []string{
 		"docs/spindle/parity.toml",
 		".github/workflows/**",
+		".gitlab-ci.yml",
+		".circleci/**",
+		"ci/**",
 		".agents/hooks.json",
 		".claude/settings.json",
 		".claude/settings.local.json",
@@ -203,6 +209,69 @@ func gateFilesForPolicy(v *view) []string {
 	}
 	out = append(out, v.pluginProtectedGlobs...)
 	return out
+}
+
+// isSensitiveMergeType reports whether typ is a built-in sensitive type
+// (login, payments, migrations, gates) or requires human approval / dual-vendor
+// review. Files matching any sensitive type never use shared patch-hunk hashing.
+func isSensitiveMergeType(typ mergepolicy.Type) bool {
+	switch typ.Name {
+	case "login", "payments", "migrations", mergepolicy.Gates:
+		return true
+	}
+	return typ.Merge == mergepolicy.Ask || typ.DualVendor
+}
+
+// sharedPatchHashPolicy returns a deterministic cache key and predicate telling
+// Trunk.ReviewKeyWithPatchHash which changed non-binary files qualify for
+// whitespace-sensitive patch-hunk hashing across clean rebases:
+//   - repo-wide review.dual_vendor must be false and top-level merge must not
+//     be "ask", AND
+//   - path must match a glob in v.control.Shared, AND
+//   - path must NOT match any sensitive merge-policy type (login, payments,
+//     migrations, gates, or any type with Merge == Ask or DualVendor == true), AND
+//   - path must NOT match any protected gate/control/hook file
+//     (gateFilesForPolicy(v), .spindle.toml, or docs/spindle/gates/**).
+func sharedPatchHashPolicy(v *view) (string, func(path string) bool) {
+	if v == nil || len(v.control.Shared) == 0 || v.control.Review.DualVendor || v.control.Policy.Merge == mergepolicy.Ask {
+		return "", nil
+	}
+	sharedGlobs := slices.Clone(v.control.Shared)
+	excluded := []string{
+		mergepolicy.File,
+		gate.Dir,
+		gate.Dir + "/**",
+	}
+	excluded = append(excluded, gateFilesForPolicy(v)...)
+	for _, typ := range v.control.Policy.Types {
+		if isSensitiveMergeType(typ) {
+			excluded = append(excluded, typ.Paths...)
+		}
+	}
+	sortedShared := slices.Clone(sharedGlobs)
+	slices.Sort(sortedShared)
+	sortedExcluded := slices.Clone(excluded)
+	slices.Sort(sortedExcluded)
+	sortedExcluded = slices.Compact(sortedExcluded)
+
+	h := sha256.New()
+	fmt.Fprintf(h, "m\x00%s\x00dv\x00%t\x00", v.control.Policy.Merge, v.control.Review.DualVendor)
+	for _, g := range sortedShared {
+		fmt.Fprintf(h, "s\x00%s\x00", g)
+	}
+	for _, g := range sortedExcluded {
+		fmt.Fprintf(h, "x\x00%s\x00", g)
+	}
+	key := hex.EncodeToString(h.Sum(nil))
+	return key, func(path string) bool {
+		if !slices.ContainsFunc(sharedGlobs, func(g string) bool { return glob.Match(g, path) }) {
+			return false
+		}
+		if slices.ContainsFunc(sortedExcluded, func(g string) bool { return g == path || glob.Match(g, path) }) {
+			return false
+		}
+		return true
+	}
 }
 
 // reviewQuestions collects every question the end reviewer must answer for t
@@ -388,7 +457,7 @@ func fastPathEligible(v *view, t task.Task, bp Profile, stats []trunk.DiffStat, 
 // reviewNeeded reports whether the candidate requires an end review after gates
 // pass. Files belonging to a part are skipped by end review.
 func (r *Repo) reviewNeeded(ctx context.Context, tr *trunk.Trunk, v *view, rec lifecycle.Record, t task.Task, bp Profile, base, candCommit string, allGatesGreen bool) (needed bool, reviewKey string, err error) {
-	reviewKey, stats, err := r.cachedReviewKey(ctx, tr, base, candCommit, t.ID)
+	reviewKey, stats, err := r.cachedReviewKey(ctx, tr, v, base, candCommit, t.ID)
 	if err != nil {
 		return false, "", err
 	}
@@ -458,7 +527,7 @@ func (j *job) review(ctx context.Context) []lifecycle.Change {
 	// earlier crash of serve before starting a fresh review.
 	j.sweepReviewWorktrees(ctx, id)
 
-	reviewKey, stats, err := j.cachedReviewKey(ctx, j.trunk, cand.Base, cand.Commit, id)
+	reviewKey, stats, err := j.cachedReviewKey(ctx, j.trunk, v, cand.Base, cand.Commit, id)
 	if err != nil {
 		return []lifecycle.Change{lifecycle.Input{Event: lifecycle.EventReviewerLost, Run: j.effect.Run, Text: err.Error()}}
 	}

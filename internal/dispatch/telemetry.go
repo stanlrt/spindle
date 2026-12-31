@@ -204,7 +204,7 @@ func (r *Repo) emitTelemetryIfTerminal(ctx context.Context, t *trunk.Trunk, v *v
 
 	diffAdded, diffDeleted, diffFiles := m.DiffAdded, m.DiffDeleted, m.DiffFiles
 	if t != nil && after.Candidate != nil && after.Candidate.Base != "" && after.Candidate.Commit != "" {
-		if _, stats, err := r.cachedReviewKey(ctx, t, after.Candidate.Base, after.Candidate.Commit, after.Task); err == nil && len(stats) > 0 {
+		if _, stats, err := r.cachedReviewKey(ctx, t, v, after.Candidate.Base, after.Candidate.Commit, after.Task); err == nil && len(stats) > 0 {
 			diffAdded, diffDeleted, diffFiles = sumDiffStats(stats)
 		}
 	}

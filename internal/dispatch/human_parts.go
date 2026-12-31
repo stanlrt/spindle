@@ -188,7 +188,7 @@ func (r *Repo) partContentKey(ctx context.Context, tr *trunk.Trunk, v *view, rec
 		return r.cachedPartKey(ctx, tr, tree, cond.Human, cond.Files)
 	}
 	if rec.Candidate != nil && rec.Candidate.Commit != "" && rec.Candidate.Base != "" {
-		rk, stats, err := r.cachedReviewKey(ctx, tr, rec.Candidate.Base, rec.Candidate.Commit, tk.ID)
+		rk, stats, err := r.cachedReviewKey(ctx, tr, v, rec.Candidate.Base, rec.Candidate.Commit, tk.ID)
 		if err != nil {
 			return "", err
 		}
@@ -201,7 +201,7 @@ func (r *Repo) partContentKey(ctx context.Context, tr *trunk.Trunk, v *view, rec
 	if err != nil {
 		return "", err
 	}
-	rk, stats, err := r.cachedReviewKey(ctx, tr, v.Commit, tree, tk.ID)
+	rk, stats, err := r.cachedReviewKey(ctx, tr, v, v.Commit, tree, tk.ID)
 	if err != nil {
 		return "", err
 	}

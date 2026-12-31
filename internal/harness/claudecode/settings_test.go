@@ -467,3 +467,255 @@ func TestTrustConfigPath(t *testing.T) {
 		t.Fatalf("TrustConfigPath with CLAUDE_CONFIG_DIR = %q", got)
 	}
 }
+
+func TestSetEnabledPluginAndDisableLegacyPlugins(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	orig := `{
+  "env": {
+    "KEEP": "1"
+  },
+  "hooks": {
+    "SessionStart": []
+  },
+  "enabledPlugins": {
+    "spindle@spindle": true,
+    "superpowers@claude-plugins-official": true,
+    "superpowers-custom@local": true,
+    "other@mkt": true
+  },
+  "statusLine": {
+    "type": "command",
+    "command": "my-line"
+  }
+}
+`
+	if err := os.WriteFile(path, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	disabled, err := DisableLegacyPlugins(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDisabled := []string{"superpowers-custom@local", "superpowers@claude-plugins-official"}
+	if !reflect.DeepEqual(disabled, wantDisabled) {
+		t.Fatalf("disabled = %v, want %v", disabled, wantDisabled)
+	}
+	s, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep := s.EnabledPlugins()
+	if !ep["spindle@spindle"] || !ep["other@mkt"] || ep["superpowers@claude-plugins-official"] || ep["superpowers-custom@local"] {
+		t.Fatalf("unexpected enabledPlugins: %+v", ep)
+	}
+	if v, ok := s.Env("KEEP"); !ok || v != "1" {
+		t.Fatalf("env lost: %q, %v", v, ok)
+	}
+	if _, cmd, ok := s.StatusLine(); !ok || cmd != "my-line" {
+		t.Fatalf("statusLine lost: %q, %v", cmd, ok)
+	}
+	raw, _ := os.ReadFile(path)
+	if !strings.Contains(string(raw), `"hooks"`) {
+		t.Fatalf("hooks lost:\n%s", raw)
+	}
+
+	// Second call is a no-op with zero write.
+	fi1, _ := os.Stat(path)
+	disabled2, err := DisableLegacyPlugins(path)
+	if err != nil || len(disabled2) != 0 {
+		t.Fatalf("second DisableLegacyPlugins = %v, %v", disabled2, err)
+	}
+	fi2, _ := os.Stat(path)
+	if !fi1.ModTime().Equal(fi2.ModTime()) {
+		t.Errorf("second DisableLegacyPlugins modified file unnecessarily")
+	}
+
+	// Missing file returns nil, nil without creating anything.
+	missing := filepath.Join(dir, "missing.json")
+	if d, err := DisableLegacyPlugins(missing); err != nil || len(d) != 0 {
+		t.Fatalf("missing file: %v, %v", d, err)
+	}
+	if _, err := os.Stat(missing); !os.IsNotExist(err) {
+		t.Fatalf("missing file was created")
+	}
+}
+
+func TestEffectiveLegacyEnabledAndDisableForRepo(t *testing.T) {
+	home := t.TempDir()
+	repo := t.TempDir()
+	userPath := filepath.Join(home, ".claude", "settings.json")
+	repoPath := filepath.Join(repo, ".claude", "settings.json")
+	localPath := filepath.Join(repo, ".claude", "settings.local.json")
+
+	// Fast no-op when nothing is enabled: does NOT create .claude/ in repo.
+	disabled, err := DisableLegacyPluginsForRepo(repo, userPath)
+	if err != nil || len(disabled) != 0 {
+		t.Fatalf("empty no-op: %v, %v", disabled, err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".claude")); !os.IsNotExist(err) {
+		t.Fatalf("expected .claude dir not to be created on no-op")
+	}
+
+	// User enables official superpowers, repo settings enables custom superpowers.
+	writeFile(t, userPath, `{"enabledPlugins":{"superpowers@official":true,"other@x":true}}`)
+	writeFile(t, repoPath, `{"enabledPlugins":{"superpowers-custom@custom":true}}`)
+	writeFile(t, localPath, `{"env":{"MY_FLAG":"keep"}}`)
+
+	eff := EffectiveLegacyEnabled(repo, userPath)
+	wantEff := []LegacyFinding{
+		{Key: "superpowers-custom@custom", Path: repoPath},
+		{Key: "superpowers@official", Path: userPath},
+	}
+	if !reflect.DeepEqual(eff, wantEff) {
+		t.Fatalf("EffectiveLegacyEnabled = %+v, want %+v", eff, wantEff)
+	}
+
+	disabled, err = DisableLegacyPluginsForRepo(repo, userPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantKeys := []string{"superpowers-custom@custom", "superpowers@official"}
+	if !reflect.DeepEqual(disabled, wantKeys) {
+		t.Fatalf("DisableLegacyPluginsForRepo = %v, want %v", disabled, wantKeys)
+	}
+
+	// User settings and repo settings.json MUST remain untouched!
+	us, _ := Load(userPath)
+	if !us.EnabledPlugins()["superpowers@official"] {
+		t.Errorf("user settings was modified!")
+	}
+	rs, _ := Load(repoPath)
+	if !rs.EnabledPlugins()["superpowers-custom@custom"] {
+		t.Errorf("repo settings.json was modified!")
+	}
+
+	// Repo settings.local.json has both disabled and preserves env.
+	ls, err := Load(localPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lep := ls.EnabledPlugins()
+	if lep["superpowers@official"] || lep["superpowers-custom@custom"] {
+		t.Fatalf("local overrides not false: %+v", lep)
+	}
+	if _, ok := lep["superpowers@official"]; !ok {
+		t.Errorf("superpowers@official key missing from settings.local.json")
+	}
+	if _, ok := lep["superpowers-custom@custom"]; !ok {
+		t.Errorf("superpowers-custom@custom key missing from settings.local.json")
+	}
+	if v, ok := ls.Env("MY_FLAG"); !ok || v != "keep" {
+		t.Errorf("existing env in settings.local.json lost: %q, %v", v, ok)
+	}
+
+	// EffectiveLegacyEnabled is now empty!
+	if eff2 := EffectiveLegacyEnabled(repo, userPath); len(eff2) != 0 {
+		t.Fatalf("EffectiveLegacyEnabled after disable = %+v, want empty", eff2)
+	}
+
+	// Second DisableLegacyPluginsForRepo is a fast no-op.
+	fi1, _ := os.Stat(localPath)
+	if d2, err := DisableLegacyPluginsForRepo(repo, userPath); err != nil || len(d2) != 0 {
+		t.Fatalf("second DisableLegacyPluginsForRepo = %v, %v", d2, err)
+	}
+	fi2, _ := os.Stat(localPath)
+	if !fi1.ModTime().Equal(fi2.ModTime()) {
+		t.Errorf("second DisableLegacyPluginsForRepo rewrote settings.local.json")
+	}
+
+	// If local re-enables a plugin, EffectiveLegacyEnabled reports localPath as source.
+	ls.SetEnabledPlugin("superpowers@official", true)
+	if err := ls.Save(); err != nil {
+		t.Fatal(err)
+	}
+	eff3 := EffectiveLegacyEnabled(repo, userPath)
+	if len(eff3) != 1 || eff3[0].Key != "superpowers@official" || eff3[0].Path != localPath {
+		t.Fatalf("re-enabled local finding = %+v, want key=superpowers@official path=%s", eff3, localPath)
+	}
+}
+
+func TestHasRepoSpindleHooks(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"empty", `{}`, false},
+		{"unrelated hook", `{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo hi"}]}]}}`, false},
+		{"substring non-boundary", `{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"my-spindle hook session-start"}]}]}}`, false},
+		{"non-boundary spindle-hook", `{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo not-spindle-hook"}]}]}}`, false},
+		{"spindle-hook script", `{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"./scripts/spindle-hook session-start"}]}]}}`, true},
+		{"spindle hook cli", `{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"spindle hook --format claude pre-tool-use"}]}]}}`, true},
+		{"single-quoted binary path", `{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"'/usr/local/bin/spindle' hook --format claude session-start"}]}]}}`, true},
+		{"double-quoted binary path", `{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"\"/opt/my dir/spindle\" hook session-start"}]}]}}`, true},
+		{"windows quoted exe path", `{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"\"C:\\tools\\spindle.exe\" hook session-start"}]}]}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "settings.json")
+			writeFile(t, p, tc.body)
+			s, err := Load(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := s.HasRepoSpindleHooks(); got != tc.want {
+				t.Errorf("HasRepoSpindleHooks() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDisableLegacyPluginsPreserves0600AndRefusesMalformedJSON(t *testing.T) {
+	dir := t.TempDir()
+	userPath := filepath.Join(dir, "user-settings.json")
+	if err := os.WriteFile(userPath, []byte(`{"enabledPlugins":{"superpowers@official":true}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := DisableLegacyPlugins(userPath); err != nil || len(d) != 1 {
+		t.Fatalf("DisableLegacyPlugins = %v, %v", d, err)
+	}
+	if fi, err := os.Stat(userPath); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("DisableLegacyPlugins mode = %v, err=%v; want 0600", fi.Mode().Perm(), err)
+	}
+
+	// Malformed JSON in DisableLegacyPlugins returns error without overwriting.
+	badUser := filepath.Join(dir, "bad-user.json")
+	if err := os.WriteFile(badUser, []byte("{not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DisableLegacyPlugins(badUser); err == nil {
+		t.Fatal("expected error for malformed JSON in DisableLegacyPlugins")
+	}
+	if b, _ := os.ReadFile(badUser); string(b) != "{not-json" {
+		t.Fatalf("malformed user settings overwritten: %q", string(b))
+	}
+
+	// DisableLegacyPluginsForRepo preserves 0600 on existing settings.local.json.
+	repo := t.TempDir()
+	userEnabled := filepath.Join(dir, "user-enabled.json")
+	writeFile(t, userEnabled, `{"enabledPlugins":{"superpowers@official":true}}`)
+	localPath := filepath.Join(repo, ".claude", "settings.local.json")
+	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(localPath, []byte(`{"env":{"SECRET":"1"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := DisableLegacyPluginsForRepo(repo, userEnabled); err != nil || len(d) != 1 {
+		t.Fatalf("DisableLegacyPluginsForRepo = %v, %v", d, err)
+	}
+	if fi, err := os.Stat(localPath); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("settings.local.json mode = %v, err=%v; want 0600", fi.Mode().Perm(), err)
+	}
+
+	// Malformed JSON in settings.local.json returns error without clobbering.
+	badRepo := t.TempDir()
+	badLocal := filepath.Join(badRepo, ".claude", "settings.local.json")
+	writeFile(t, badLocal, "{broken")
+	if _, err := DisableLegacyPluginsForRepo(badRepo, userEnabled); err == nil {
+		t.Fatal("expected error for malformed settings.local.json")
+	}
+	if b, _ := os.ReadFile(badLocal); string(b) != "{broken" {
+		t.Fatalf("malformed settings.local.json overwritten: %q", string(b))
+	}
+}

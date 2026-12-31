@@ -232,7 +232,13 @@ func (s *server) followGates(r lifecycle.Record) lifecycle.Record {
 		}
 	case lifecycle.MergeReady:
 		if r.Candidate != nil && r.Candidate.Base != "" {
-			if (r.Candidate.Base != s.view.Commit && s.relevantGatesChanged(r)) || s.pluginReviewStale(r) {
+			reviewKeyDrifted := false
+			if r.Candidate.ReviewKey != "" {
+				if rk, _, _, _, ok := s.candidateReviewInfo(r); ok && rk != r.Candidate.ReviewKey {
+					reviewKeyDrifted = true
+				}
+			}
+			if (r.Candidate.Base != s.view.Commit && s.relevantGatesChanged(r)) || s.pluginReviewStale(r) || reviewKeyDrifted {
 				return s.change(r, lifecycle.Input{Event: lifecycle.EventGatesChanged, Commit: r.Candidate.Commit})
 			}
 		}
@@ -401,6 +407,17 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 	candCommit := ""
 	if j.record.Candidate != nil && j.record.Candidate.Base == v.Commit && j.record.Candidate.ReviewKey != "" {
 		candCommit = j.record.Candidate.Commit
+		reviewKey, _, rkErr := j.cachedReviewKey(ctx, j.trunk, v, v.Commit, candCommit, id)
+		if rkErr != nil {
+			return []lifecycle.Change{lifecycle.Input{Event: lifecycle.EventGateError, Run: j.effect.Run, Text: rkErr.Error()}}
+		}
+		if reviewKey != j.record.Candidate.ReviewKey {
+			res, ok := j.apply(lifecycle.Built{Run: j.effect.Run, Commit: candCommit, Base: v.Commit, ReviewKey: reviewKey})
+			if !ok {
+				return nil
+			}
+			j.record = res.Record
+		}
 	} else {
 		kept, err := j.keptClaim(j.record)
 		if err != nil {
@@ -424,7 +441,7 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 			}
 			return []lifecycle.Change{lifecycle.Input{Event: lifecycle.EventGateError, Run: j.effect.Run, Text: err.Error()}}
 		}
-		reviewKey, _, rkErr := j.cachedReviewKey(ctx, j.trunk, v.Commit, commit, id)
+		reviewKey, _, rkErr := j.cachedReviewKey(ctx, j.trunk, v, v.Commit, commit, id)
 		if rkErr != nil {
 			return []lifecycle.Change{lifecycle.Input{Event: lifecycle.EventGateError, Run: j.effect.Run, Text: rkErr.Error()}}
 		}
@@ -923,7 +940,7 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 		blockingChecksCount++
 	}
 	diffAdded, diffDeleted, diffFiles := 0, 0, 0
-	if _, stats, serr := j.cachedReviewKey(ctx, j.trunk, v.Commit, candCommit, id); serr == nil {
+	if _, stats, serr := j.cachedReviewKey(ctx, j.trunk, v, v.Commit, candCommit, id); serr == nil {
 		diffAdded, diffDeleted, diffFiles = sumDiffStats(stats)
 	}
 

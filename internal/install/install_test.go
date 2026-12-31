@@ -110,8 +110,11 @@ func TestWrapAppendsAndKeepsUserFile(t *testing.T) {
 	if _, _, err := config.Load(t.TempDir()); err != nil {
 		t.Fatalf("user config no longer loads: %v", err)
 	}
-	if !strings.Contains(f.out.String(), claudecode.DisableHint("superpowers-custom@superpowers-custom")) {
-		t.Errorf("no legacy hint in %s", f.out.String())
+	if ep := s.EnabledPlugins(); ep["superpowers-custom@superpowers-custom"] {
+		t.Errorf("legacy plugin was not disabled: %+v", ep)
+	}
+	if !strings.Contains(f.out.String(), "+ disable legacy plugin superpowers-custom@superpowers-custom in "+f.settings) {
+		t.Errorf("no legacy disable line in %s", f.out.String())
 	}
 	if _, err := os.Stat(f.settings + ".spindle-backup"); err != nil {
 		t.Error("no backup")
@@ -558,5 +561,136 @@ func TestInstallCommandStopsOnBadEmbeddedConfig(t *testing.T) {
 	}
 	if _, err := os.Stat(f.settings); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("settings written on a config error: %v", err)
+	}
+}
+
+func TestInstallDisablesLegacyPluginsInUserAndRepoSettings(t *testing.T) {
+	// 1. User-only legacy plugins: disables in user settings WITHOUT creating a
+	// redundant .claude/settings.local.json in RepoRoot.
+	fUser := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"5000"},"enabledPlugins":{"spindle@spindle":true,"superpowers@official":true}}`)
+	repoUserOnly := t.TempDir()
+	eUser := fUser.env("")
+	eUser.RepoRoot = repoUserOnly
+	if err := Run(eUser, Options{Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(repoUserOnly, ".claude", "settings.local.json")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("user-only legacy plugins should not create redundant settings.local.json, stat err=%v", err)
+	}
+	sUserAfter, _ := claudecode.Load(fUser.settings)
+	if len(sUserAfter.LegacyEnabled()) != 0 {
+		t.Fatalf("user legacy plugin not disabled: %v", sUserAfter.LegacyEnabled())
+	}
+
+	// 2. Repo-enabled legacy plugin: dry-run changes nothing, apply disables
+	// user plugins in user settings AND repo-enabled plugins in settings.local.json.
+	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"5000"},"enabledPlugins":{"spindle@spindle":true,"superpowers@official":true,"superpowers-custom@local":true}}`)
+	repo := t.TempDir()
+	repoSettings := filepath.Join(repo, ".claude", "settings.json")
+	if err := os.MkdirAll(filepath.Dir(repoSettings), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(repoSettings, []byte(`{"enabledPlugins":{"superpowers-custom@repo":true}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dry-run plans changes without touching either file.
+	e := f.env("")
+	e.RepoRoot = repo
+	if err := Run(e, Options{DryRun: true, Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	sBefore, _ := claudecode.Load(f.settings)
+	if len(sBefore.LegacyEnabled()) != 2 {
+		t.Fatalf("dry-run modified user settings: %v", sBefore.LegacyEnabled())
+	}
+	localPath := filepath.Join(repo, ".claude", "settings.local.json")
+	if _, err := os.Stat(localPath); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("dry-run created repo settings.local.json: %v", err)
+	}
+
+	// Apply disables user legacy plugins in user settings AND repo-enabled plugin in settings.local.json.
+	f.out.Reset()
+	if err := Run(e, Options{Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	sAfter, _ := claudecode.Load(f.settings)
+	if len(sAfter.LegacyEnabled()) != 0 {
+		t.Fatalf("user settings still has legacy plugins: %v", sAfter.LegacyEnabled())
+	}
+	if !sAfter.EnabledPlugins()[claudecode.PluginKey] {
+		t.Errorf("spindle plugin disabled unexpectedly")
+	}
+	if eff := claudecode.EffectiveLegacyEnabled(repo, f.settings); len(eff) != 0 {
+		t.Fatalf("effective legacy plugins remain after install: %+v", eff)
+	}
+	ls, _ := claudecode.Load(localPath)
+	ep := ls.EnabledPlugins()
+	if ep["superpowers-custom@repo"] {
+		t.Fatalf("repo local settings did not disable superpowers-custom@repo: %+v", ep)
+	}
+	if _, ok := ep["superpowers-custom@repo"]; !ok {
+		t.Fatalf("expected explicit false for superpowers-custom@repo in settings.local.json: %+v", ep)
+	}
+
+	// Reinstall is a complete no-op.
+	f.out.Reset()
+	if err := Run(e, Options{Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(f.out.String(), "nothing to do") {
+		t.Fatalf("reinstall not a no-op:\n%s", f.out.String())
+	}
+}
+
+func TestInstallDisablesAgyLegacyPlugins(t *testing.T) {
+	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"5000"},"enabledPlugins":{"spindle@spindle":true}}`)
+	enabled := map[string]bool{"superpowers": true, "superpowers-custom": true}
+	var disableCalls []string
+	fakeAgy := func(_ context.Context, args ...string) ([]byte, error) {
+		if len(args) >= 2 && args[0] == "plugin" && args[1] == "list" {
+			var list []map[string]any
+			for name, on := range enabled {
+				list = append(list, map[string]any{"name": name, "enabled": on})
+			}
+			return json.Marshal(list)
+		}
+		if len(args) >= 3 && args[0] == "plugin" && args[1] == "disable" {
+			disableCalls = append(disableCalls, args[2])
+			enabled[args[2]] = false
+			return nil, nil
+		}
+		return nil, nil
+	}
+
+	// Dry-run plans disable commands without invoking disable.
+	e := f.env("")
+	e.Agy = fakeAgy
+	if err := Run(e, Options{DryRun: true, Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	if len(disableCalls) != 0 {
+		t.Fatalf("dry-run called agy disable: %v", disableCalls)
+	}
+	if !strings.Contains(f.out.String(), "+ agy plugin disable superpowers") || !strings.Contains(f.out.String(), "+ agy plugin disable superpowers-custom") {
+		t.Fatalf("missing agy disable plan lines:\n%s", f.out.String())
+	}
+
+	// Apply disables both plugins.
+	f.out.Reset()
+	if err := Run(e, Options{Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	if len(disableCalls) != 2 || disableCalls[0] != "superpowers" || disableCalls[1] != "superpowers-custom" {
+		t.Fatalf("disableCalls = %v", disableCalls)
+	}
+
+	// Reinstall is a complete no-op.
+	f.out.Reset()
+	if err := Run(e, Options{Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(f.out.String(), "nothing to do") {
+		t.Fatalf("reinstall after agy disable not a no-op:\n%s", f.out.String())
 	}
 }

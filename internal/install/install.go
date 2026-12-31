@@ -13,24 +13,29 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/stanlrt/spindle/internal/cli"
 	"github.com/stanlrt/spindle/internal/config"
+	"github.com/stanlrt/spindle/internal/gitx"
+	agyplugins "github.com/stanlrt/spindle/internal/harness/agy"
 	"github.com/stanlrt/spindle/internal/harness/claudecode"
 )
 
 // Env is everything Run reads from the outside world.
 type Env struct {
-	Getenv func(string) string
-	Home   string
-	Exe    string // absolute path of this binary
-	TTY    bool   // stdin is a terminal
+	Getenv   func(string) string
+	Home     string
+	Exe      string // absolute path of this binary
+	RepoRoot string // optional git repo root; when set, repo-local legacy plugins are also disabled
+	TTY      bool   // stdin is a terminal
 	// StatuslineEmbedded: the user's statusline already embeds the spindle
 	// segment (statusline.embedded), so install leaves a foreign command alone.
 	StatuslineEmbedded bool
 	In                 io.Reader
 	Out                io.Writer
 	Claude             func(args ...string) error // runs the harness CLI; nil when it is not on PATH
+	Agy                agyplugins.Runner          // runs the agy CLI; nil when it is not on PATH
 }
 
 // Options are the install flags.
@@ -82,11 +87,14 @@ func Run(e Env, o Options) error {
 	}
 
 	var (
-		changes   []string
-		notes     []string
-		settingsW bool    // settings need a write
-		wrapOld   *string // old statusline command to record in the user file
-		runClaude [][]string
+		changes       []string
+		notes         []string
+		settingsW     bool // user settings need a write
+		localSettings *claudecode.Settings
+		localW        bool    // repo .claude/settings.local.json needs a write
+		wrapOld       *string // old statusline command to record in the user file
+		runClaude     [][]string
+		disableAgy    []string
 	)
 
 	var allow []string
@@ -181,8 +189,38 @@ func Run(e Env, o Options) error {
 		}
 	}
 
-	for _, key := range claudecode.LegacyKeys(s.EnabledPlugins()) {
-		notes = append(notes, fmt.Sprintf("%s is enabled; spindle replaces it. Disable it: %s", key, claudecode.DisableHint(key)))
+	legacyUser := s.LegacyEnabled()
+	for _, key := range legacyUser {
+		s.SetEnabledPlugin(key, false)
+		settingsW = true
+		changes = append(changes, fmt.Sprintf("disable legacy plugin %s in %s (spindle replaces it)", key, settingsPath))
+	}
+	if e.RepoRoot != "" {
+		localPath := filepath.Join(e.RepoRoot, ".claude", "settings.local.json")
+		ls, lerr := claudecode.Load(localPath)
+		if lerr != nil {
+			return lerr
+		}
+		repoFindings := claudecode.EffectiveLegacyEnabledWithUser(e.RepoRoot, s)
+		for _, lf := range repoFindings {
+			ls.SetEnabledPlugin(lf.Key, false)
+			localSettings = ls
+			localW = true
+			changes = append(changes, fmt.Sprintf("disable legacy plugin %s in %s (spindle replaces it)", lf.Key, localPath))
+		}
+	}
+	if e.Agy != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		agyLegacy, aerr := agyplugins.ListLegacyEnabled(ctx, e.Agy)
+		cancel()
+		if aerr != nil {
+			notes = append(notes, fmt.Sprintf("cannot list agy plugins (%v); skipping agy legacy plugin check", aerr))
+		} else {
+			for _, name := range agyLegacy {
+				disableAgy = append(disableAgy, name)
+				changes = append(changes, fmt.Sprintf("%s plugin disable %s (spindle replaces it)", agyplugins.CLI, name))
+			}
+		}
 	}
 
 	for _, c := range changes {
@@ -218,6 +256,11 @@ func Run(e Env, o Options) error {
 			return err
 		}
 	}
+	if localW && localSettings != nil {
+		if err := localSettings.Save(); err != nil {
+			return err
+		}
+	}
 	if e.Claude != nil {
 		for _, args := range runClaude {
 			err := e.Claude(args...)
@@ -229,6 +272,16 @@ func Run(e Env, o Options) error {
 				fmt.Fprintf(e.Out, "! %s failed (%v); continuing\n", claudeLine(args), err)
 			default:
 				return fmt.Errorf("install: %s: %w", claudeLine(args), err)
+			}
+		}
+	}
+	if e.Agy != nil {
+		for _, name := range disableAgy {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_, aerr := e.Agy(ctx, "plugin", "disable", name)
+			cancel()
+			if aerr != nil {
+				return fmt.Errorf("install: %s plugin disable %s: %w", agyplugins.CLI, name, aerr)
 			}
 		}
 	}
@@ -350,7 +403,11 @@ func InstallCommand(claude func(ctx context.Context, stdout, stderr io.Writer) f
 				fmt.Fprintln(stderr, "spindle install:", err)
 				return 1
 			}
-			env := Env{Getenv: os.Getenv, Home: home, Exe: exe, StatuslineEmbedded: embedded, In: os.Stdin, Out: stdout}
+			var repoRoot string
+			if repo, err := gitx.Open("."); err == nil {
+				repoRoot = repo.Root
+			}
+			env := Env{Getenv: os.Getenv, Home: home, Exe: exe, RepoRoot: repoRoot, StatuslineEmbedded: embedded, In: os.Stdin, Out: stdout, Agy: agyplugins.DefaultRunner(nil)}
 			if fi, err := os.Stdin.Stat(); err == nil {
 				env.TTY = fi.Mode()&os.ModeCharDevice != 0
 			}
