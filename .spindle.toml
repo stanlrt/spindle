@@ -1,0 +1,37 @@
+# Spindle task-graph control plane settings for this repository.
+# Concurrency (max_tasks) and default profile are auto-detected per machine
+# (override via .spindle/local.toml, SPINDLE_MAX_TASKS, or SPINDLE_PROFILE).
+
+merge = "ask"
+shared = ["go.sum", "docs/spindle/parity.toml"]
+
+[gates]
+# Edited tier runs gofmt, go vet, and exhaustive over directories from SPINDLE_CHANGED.
+edited = "bash -c '[ -n \"${SPINDLE_CHANGED:-}\" ] || exit 0; dirs=(); while IFS= read -r d; do [ -n \"$d\" ] && dirs+=(\"$d\"); done < <(printf \"%s\\n\" \"$SPINDLE_CHANGED\" | while IFS= read -r p; do [ -n \"$p\" ] && dirname -- \"$p\"; done | sort -u); [ ${#dirs[@]} -gt 0 ] || exit 0; bash scripts/scoped-check.sh \"${dirs[@]}\"'"
+# Affected tier is intentionally omitted so the ci-design plugin resolves
+# transitive Go reverse dependencies (and falls back to full on manifest/CI edits).
+full = "bash scripts/check.sh"
+
+[review]
+cross_vendor = "prefer"
+shard_lines = 3000
+
+[plugins]
+dirs = ["plugins"]
+
+[profiles.claude]
+harness = "claude-code"
+executor = "big"
+reviewer = "codex"
+
+[profiles.codex]
+harness = "codex"
+executor = "big"
+reviewer = "agy"
+permission = "danger-full-access"
+
+[profiles.agy]
+harness = "agy"
+executor = "big"
+reviewer = "codex"
+permission = "dangerously-skip-permissions"
