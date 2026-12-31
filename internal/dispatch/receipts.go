@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -149,22 +150,68 @@ func isHarmlessReceiptEnv(name string) bool {
 		}
 	}
 	switch upper {
-	case "PWD", "OLDPWD", "SHLVL", "_", "TERM_SESSION_ID", "WT_SESSION", "ITERM_SESSION_ID":
+	case "PWD", "OLDPWD", "SHLVL", "_", "TERM_SESSION_ID", "WT_SESSION", "ITERM_SESSION_ID",
+		"TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION",
+		"COLUMNS", "LINES", "NO_COLOR", "FORCE_COLOR", "CLICOLOR", "CLICOLOR_FORCE",
+		"PAGER", "GIT_PAGER", "MANPAGER", "LESS", "LS_COLORS":
 		return true
 	}
 	return false
 }
 
+func isPathEnvName(name string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(name, "PATH")
+	}
+	return name == "PATH"
+}
+
+func canonicalAgyBinDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return filepath.Clean(filepath.Join(home, ".gemini", "antigravity-cli", "bin"))
+}
+
+func normalizeReceiptPath(val, agyBinDir string) string {
+	if agyBinDir == "" || val == "" {
+		return val
+	}
+	sep := string(os.PathListSeparator)
+	parts := strings.Split(val, sep)
+	kept := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p != "" {
+			cleaned := filepath.Clean(p)
+			if runtime.GOOS == "windows" {
+				if strings.EqualFold(cleaned, agyBinDir) {
+					continue
+				}
+			} else if cleaned == agyBinDir {
+				continue
+			}
+		}
+		kept = append(kept, p)
+	}
+	return strings.Join(kept, sep)
+}
+
 // receiptEnvHash computes a deterministic SHA-256 over the execution
-// environment after stripping only harmless per-session/harness/shell metadata
-// variables so any PATH/GOFLAGS/LD_PRELOAD/test-skipping override misses serve's
-// environment automatically.
+// environment after stripping only harmless per-session/harness/shell/terminal
+// metadata variables and the canonical Antigravity CLI internal bin dir from
+// PATH, so any custom PATH/GOFLAGS/LD_PRELOAD/test-skipping override misses
+// serve's environment automatically.
 func receiptEnvHash(environ []string) string {
+	agyBinDir := canonicalAgyBinDir()
 	filtered := make([]string, 0, len(environ))
 	for _, kv := range environ {
-		name, _, ok := strings.Cut(kv, "=")
+		name, val, ok := strings.Cut(kv, "=")
 		if !ok || name == "" || isHarmlessReceiptEnv(name) {
 			continue
+		}
+		if isPathEnvName(name) && agyBinDir != "" {
+			kv = name + "=" + normalizeReceiptPath(val, agyBinDir)
 		}
 		filtered = append(filtered, kv)
 	}
