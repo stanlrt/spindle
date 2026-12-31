@@ -18,6 +18,7 @@ func TestParseControl(t *testing.T) {
 		Policy:   defaultPolicy,
 		Review:   DefaultReviewConfig(),
 		Plugins:  DefaultPluginsConfig(),
+		Land:     DefaultLandConfig(),
 	}
 	if got, err := parseControl(nil); err != nil || !reflect.DeepEqual(got, standard) {
 		t.Errorf("without a file: %+v, %v", got, err)
@@ -50,6 +51,7 @@ lease      = "60m"
 		Policy:   defaultPolicy,
 		Review:   DefaultReviewConfig(),
 		Plugins:  DefaultPluginsConfig(),
+		Land:     DefaultLandConfig(),
 	}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("another profile: %+v, %v", got, err)
@@ -206,6 +208,24 @@ fast_tier_threshold = "90s"
 	if plugCfg.Plugins.FastTierThreshold != 90*time.Second {
 		t.Errorf("plugins.fast_tier_threshold = %v, want 90s", plugCfg.Plugins.FastTierThreshold)
 	}
+	// Optional [land] batch_size configuration.
+	for _, tc := range []struct {
+		text string
+		want int
+	}{
+		{"", DefaultLandConfig().BatchSize},
+		{"[land]\nbatch_size = 1\n", 1},
+		{"[land]\nbatch_size = 4\n", 4},
+		{"[land]\nbatch_size = 8\n", 8},
+	} {
+		lc, err := parseControl([]byte(tc.text))
+		if err != nil {
+			t.Fatalf("parseControl(%q) failed: %v", tc.text, err)
+		}
+		if lc.Land.BatchSize != tc.want {
+			t.Errorf("parseControl(%q).Land.BatchSize = %d, want %d", tc.text, lc.Land.BatchSize, tc.want)
+		}
+	}
 	// Optional [capabilities] bindings.
 	capCfg, err := parseControl([]byte(`
 [capabilities]
@@ -241,6 +261,9 @@ mobile-sim = "simctl"
 		"[plugins]\nfast_tier_threshold = \"0s\"":                        `plugins.fast_tier_threshold: "0s" is not a time above zero`,
 		"[plugins]\nfast_tier_threshold = \"bad\"":                       `plugins.fast_tier_threshold: "bad" is not a time above zero`,
 		"[plugins]\nunknown = true":                                      "plugins.unknown: is not a known key",
+		"[land]\nbatch_size = 0":                                         "land.batch_size: 0 must be at least 1",
+		"[land]\nbatch_size = -1":                                        "land.batch_size: -1 must be at least 1",
+		"[land]\nunknown = true":                                         "land.unknown: is not a known key",
 		"[capabilities]\nBrowser = \"tool\"":                             `capabilities.Browser: "Browser" is not kebab-case`,
 		"[capabilities]\nbad_cap = \"tool\"":                             `capabilities.bad_cap: "bad_cap" is not kebab-case`,
 		"[capabilities]\nbrowser = \"\"":                                 "capabilities.browser: cannot be empty",

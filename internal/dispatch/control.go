@@ -14,6 +14,7 @@ import (
 
 	"github.com/stanlrt/spindle/internal/gate"
 	"github.com/stanlrt/spindle/internal/glob"
+	"github.com/stanlrt/spindle/internal/land"
 	"github.com/stanlrt/spindle/internal/mergepolicy"
 	"github.com/stanlrt/spindle/internal/nudge"
 	"github.com/stanlrt/spindle/internal/plugin"
@@ -78,6 +79,21 @@ func DefaultPluginsConfig() PluginsConfig {
 	}
 }
 
+// LandConfig holds optional landing settings from [land].
+type LandConfig struct {
+	// BatchSize is the maximum number of disjoint MergeReady tasks combined into
+	// a single verified batch commit. Defaults to land.DefaultBatchSize (4);
+	// 1 disables multi-task batching and lands one task at a time.
+	BatchSize int
+}
+
+// DefaultLandConfig returns the defaults for [land].
+func DefaultLandConfig() LandConfig {
+	return LandConfig{
+		BatchSize: land.DefaultBatchSize,
+	}
+}
+
 // Control is the content of .spindle.toml.
 type Control struct {
 	// MaxTasks is the number of tasks that may work at once.
@@ -108,6 +124,8 @@ type Control struct {
 	Review ReviewConfig
 	// Plugins holds optional [plugins] settings.
 	Plugins PluginsConfig
+	// Land holds optional [land] batch landing settings.
+	Land LandConfig
 	// Capabilities holds optional repository-level capability bindings from
 	// [capabilities], mapping kebab-case capability names to tool/command names.
 	Capabilities map[string]string
@@ -197,6 +215,9 @@ type controlTOML struct {
 		Timeout           *string  `toml:"timeout"`
 		FastTierThreshold *string  `toml:"fast_tier_threshold"`
 	} `toml:"plugins"`
+	Land struct {
+		BatchSize *int `toml:"batch_size"`
+	} `toml:"land"`
 	Capabilities map[string]string `toml:"capabilities"`
 }
 
@@ -308,6 +329,14 @@ func parseControl(data []byte) (Control, error) {
 		plugCfg.FastTierThreshold = d
 	}
 
+	landCfg := DefaultLandConfig()
+	if f.Land.BatchSize != nil {
+		if *f.Land.BatchSize < 1 {
+			return bad("land.batch_size", fmt.Sprintf("%d must be at least 1", *f.Land.BatchSize), "write 1 to land one task at a time or a larger batch width such as 4")
+		}
+		landCfg.BatchSize = *f.Land.BatchSize
+	}
+
 	var caps map[string]string
 	if len(f.Capabilities) > 0 {
 		caps = make(map[string]string, len(f.Capabilities))
@@ -352,6 +381,7 @@ func parseControl(data []byte) (Control, error) {
 		Policy:       policy,
 		Review:       revCfg,
 		Plugins:      plugCfg,
+		Land:         landCfg,
 		Capabilities: caps,
 	}
 	for name, cmd := range map[string]string{"gates.edited": f.Gates.Edited, "gates.affected": f.Gates.Affected, "gates.full": f.Gates.Full} {

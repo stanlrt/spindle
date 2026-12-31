@@ -154,7 +154,17 @@ func clampBatchSize(n int) int {
 }
 
 func (b *BatchBackend) batchSize() int {
-	return clampBatchSize(b.BatchSize)
+	b.mu.Lock()
+	n := b.BatchSize
+	b.mu.Unlock()
+	return clampBatchSize(n)
+}
+
+// SetBatchSize updates the configured batch width safely for concurrent callers.
+func (b *BatchBackend) SetBatchSize(n int) {
+	b.mu.Lock()
+	b.BatchSize = clampBatchSize(n)
+	b.mu.Unlock()
 }
 
 // Lanes returns the configured batch width (at least 1). It advertises how

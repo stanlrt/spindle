@@ -390,11 +390,12 @@ func (c Progress) apply(s *step) error {
 
 // Built reports the commit of a candidate, before anything publishes it.
 type Built struct {
-	Run           int      `json:"run"`
-	Commit        string   `json:"commit"`
-	Base          string   `json:"base"`
-	ReviewKey     string   `json:"review_key,omitempty"`
-	GateDualNotes []string `json:"gate_dual_notes,omitempty"`
+	Run              int      `json:"run"`
+	Commit           string   `json:"commit"`
+	Base             string   `json:"base"`
+	ReviewKey        string   `json:"review_key,omitempty"`
+	GateDualNotes    []string `json:"gate_dual_notes,omitempty"`
+	BrokenMainRepair bool     `json:"broken_main_repair,omitempty"`
 }
 
 func (c Built) apply(s *step) error {
@@ -403,6 +404,7 @@ func (c Built) apply(s *step) error {
 	}
 	reviewKey := c.ReviewKey
 	dualNotes := c.GateDualNotes
+	brokenMainRepair := c.BrokenMainRepair
 	if s.r.Candidate != nil && s.r.Candidate.Commit == c.Commit {
 		if reviewKey == "" {
 			reviewKey = s.r.Candidate.ReviewKey
@@ -410,14 +412,18 @@ func (c Built) apply(s *step) error {
 		if len(dualNotes) == 0 {
 			dualNotes = s.r.Candidate.GateDualNotes
 		}
+		if !brokenMainRepair {
+			brokenMainRepair = s.r.Candidate.BrokenMainRepair
+		}
 	}
 	s.r.Candidate = &Candidate{
-		Commit:        c.Commit,
-		Base:          c.Base,
-		Attempt:       s.r.Attempt,
-		Nonce:         s.r.Nonce,
-		ReviewKey:     reviewKey,
-		GateDualNotes: slices.Clone(dualNotes),
+		Commit:           c.Commit,
+		Base:             c.Base,
+		Attempt:          s.r.Attempt,
+		Nonce:            s.r.Nonce,
+		ReviewKey:        reviewKey,
+		GateDualNotes:    slices.Clone(dualNotes),
+		BrokenMainRepair: brokenMainRepair,
 	}
 	return nil
 }

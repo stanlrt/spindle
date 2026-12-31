@@ -215,6 +215,8 @@ type Repo struct {
 	partKeyCache      *partKeyCache
 	gateProofCache    *gateProofCache
 	gateResultCache   *gateResultCache
+	treeHashCache     *treeHashCache
+	gateReceiptCache  *gateReceiptCache
 	taskOnlyCache     *taskOnlyCache
 	pluginEnrichCache *pluginEnrichCache
 	gateOutcomes      *gateOutcomeCache
@@ -255,6 +257,8 @@ func Open(ctx context.Context, dir string, o Options) (*Repo, error) {
 		partKeyCache:      &partKeyCache{byKey: map[partKeyLookup]string{}},
 		gateProofCache:    &gateProofCache{byProofKey: map[string]gate.Proof{}, byCommitGate: map[commitGateKey]gate.Proof{}},
 		gateResultCache:   &gateResultCache{byKey: map[string]gate.Result{}},
+		treeHashCache:     &treeHashCache{byCommit: map[string]string{}},
+		gateReceiptCache:  &gateReceiptCache{byKey: map[string]gateReceipt{}},
 		taskOnlyCache:     &taskOnlyCache{byKey: map[taskOnlyLookup]bool{}},
 		pluginEnrichCache: newPluginEnrichCache(),
 		gateOutcomes:      newGateOutcomeCache(),
@@ -607,6 +611,15 @@ type server struct {
 	// faults holds what was logged last about each subject.
 	faults map[string]string
 
+	// batchBusy is true while a multi-task SubmitBatch goroutine is running.
+	// customBatchVerify is true when the caller supplied its own VerifyFunc or
+	// custom batchSubmitter rather than Spindle's verifyBatchCommit.
+	// batchSizeFromControl is true when BatchBackend started with BatchSize == 0
+	// so live updates to [land].batch_size on trunk are synchronized automatically.
+	batchBusy            bool
+	customBatchVerify    bool
+	batchSizeFromControl bool
+
 	// PR 8 background maintenance state (closed.tsv packing, 90-day raw-record
 	// pruning, daily full-gate check, and upkeep reconciliation).
 	packBusy                bool
@@ -665,6 +678,30 @@ func (r *Repo) newServer(ctx context.Context) (s *server, done func(), err error
 	}
 	if s.view.controlErr != nil {
 		return nil, nil, &ControlError{s.view.controlErr}
+	}
+	if bb, ok := s.backend.(*land.BatchBackend); ok {
+		if bb.BatchSize == 0 {
+			s.batchSizeFromControl = true
+			bb.SetBatchSize(s.view.control.Land.BatchSize)
+		}
+		tr := s.trunk
+		repo := s.Repo
+		if bb.Verify == nil {
+			bb.Verify = func(vctx context.Context, commit string) error {
+				return repo.verifyBatchCommit(vctx, tr, commit)
+			}
+		} else {
+			s.customBatchVerify = true
+			customFn := bb.Verify
+			bb.Verify = func(vctx context.Context, commit string) error {
+				if err := repo.verifyBatchCommit(vctx, tr, commit); err != nil {
+					return err
+				}
+				return customFn(vctx, commit)
+			}
+		}
+	} else if _, ok := s.backend.(batchSubmitter); ok {
+		s.customBatchVerify = true
 	}
 	var cancel context.CancelFunc
 	s.ctx, cancel = context.WithCancel(ctx)
@@ -745,6 +782,9 @@ func (r *Repo) Once(ctx context.Context) error {
 		// MergeReady, run lane assignment/completion and any due Publish/Land
 		// within the same --once.
 		s.note()
+		for s.pending > 0 {
+			(<-s.mail)()
+		}
 		for _, rec := range s.records() {
 			if e, ok := rec.Effect(lifecycle.Land); ok && slices.Contains(rec.Due(s.Now()), e) {
 				s.startEffects()

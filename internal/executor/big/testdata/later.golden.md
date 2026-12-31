@@ -45,7 +45,7 @@ A subagent must wait for its own commands before it answers, because they end wi
 
 There are two ways, and both are commands. A turn that ends without one of them counts as a failure, unless a command still runs in the background and will wake you.
 
-1. The task is done: commit everything, write the report to .spindle/report.toml, and run
+1. The task is done: commit everything, verify with `spindle gate run` (`--tier edited` or `--tier affected` while iterating, and `spindle gate run --tier full` on the clean final commit—Spindle reuses a green `full` receipt on the identical clean tree), write the report to .spindle/report.toml, and run
 
        spindle task finish --report .spindle/report.toml
 

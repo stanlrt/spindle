@@ -413,6 +413,9 @@ func (j *job) landPart(ctx context.Context, partName string) []lifecycle.Change 
 	}
 
 	err = j.outside("submit part to backend", func() error {
+		if _, isBatch := j.backend.(*land.BatchBackend); isBatch && !j.customBatchVerify {
+			return (land.Direct{Trunk: j.trunk}).Submit(limited, cand)
+		}
 		return j.backend.Submit(limited, cand)
 	})
 	if err == nil {

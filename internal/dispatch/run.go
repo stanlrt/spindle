@@ -35,6 +35,9 @@ type run struct {
 	effect lifecycle.EffectKind
 	number int
 	cancel context.CancelFunc
+	// batch marks a shared multi-task SubmitBatch run so one sibling closing
+	// as Done mid-bisection does not cancel the remaining siblings.
+	batch bool
 }
 
 // endedRun is a run that ended without a report. It is repeated, but not at once.
@@ -57,7 +60,11 @@ func (s *server) startEffects() {
 		records[r.Task] = r
 	}
 	for l, run := range s.runs {
-		if e, ok := records[l.task].Effect(run.effect); !ok || e.Run != run.number {
+		rec := records[l.task]
+		if e, ok := rec.Effect(run.effect); !ok || e.Run != run.number {
+			if run.batch && rec.State == lifecycle.Done {
+				continue
+			}
 			run.cancel()
 		}
 	}
@@ -106,7 +113,16 @@ func (s *server) start(id string, e lifecycle.Effect) {
 	if e.Kind == lifecycle.Launch {
 		s.launches[id] = r.number
 	}
-	j := &job{Repo: s.Repo, trunk: s.trunk, publisher: s.publisher, backend: s.backend, view: s.view, record: res.Record, effect: begun}
+	j := &job{
+		Repo:              s.Repo,
+		trunk:             s.trunk,
+		publisher:         s.publisher,
+		backend:           s.backend,
+		customBatchVerify: s.customBatchVerify,
+		view:              s.view,
+		record:            res.Record,
+		effect:            begun,
+	}
 	s.beside(func() func() {
 		reported, published, retrySoon := j.do(ctx)
 		return func() {
@@ -127,12 +143,13 @@ func (s *server) start(id string, e lifecycle.Effect) {
 // job is what one run works with. It has the record as Begin left it.
 type job struct {
 	*Repo
-	trunk     *trunk.Trunk
-	publisher land.Publisher
-	backend   land.Backend
-	view      *view
-	record    lifecycle.Record
-	effect    lifecycle.Effect
+	trunk             *trunk.Trunk
+	publisher         land.Publisher
+	backend           land.Backend
+	customBatchVerify bool
+	view              *view
+	record            lifecycle.Record
+	effect            lifecycle.Effect
 	// retrySoon asks the loop to retry an unreported run on the next pass
 	// without waiting Limits.Retry (e.g. when a spec change raced with Launch).
 	retrySoon bool
