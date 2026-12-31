@@ -482,9 +482,11 @@ func (r *Repo) verifyBatchCommit(ctx context.Context, tr *trunk.Trunk, batchComm
 	hasFullCmd := strings.TrimSpace(v.control.Gates.Full) != ""
 	fullKey := ""
 	fullCached := false
+	var fullRes gate.Result
 	if hasFullCmd && batchCodeTree != "" {
 		fullKey = fullGateReceiptKey(batchCodeTree, v.control.Gates.Full, v.control.Setup, receiptEnvHash(os.Environ()))
-		if _, ok := r.lookupFullGateReceipt(fullKey); ok {
+		if cached, ok := r.lookupFullGateReceipt(fullKey); ok && cached.Outcome == gate.Passed {
+			fullRes = cached
 			fullCached = true
 		}
 	}
@@ -568,26 +570,9 @@ func (r *Repo) verifyBatchCommit(ctx context.Context, tr *trunk.Trunk, batchComm
 	runner := r.gateRunner()
 	j := &job{Repo: r, trunk: tr, view: v}
 
-	for _, tm := range milestonesToRun {
-		var mRes []gate.MilestoneResult
-		mErr := j.inCleanCheckout(ctx, batchCommit, v.control.Setup, filepath.Join(logsDir, "setup-milestones-"+tm.tk.ID+".log"), func(c gate.Checkout) error {
-			var runErr error
-			mRes, runErr = gate.RunMilestones(ctx, runner, c, tm.tk, tm.trunkChecks, v.gates, filepath.Join(logsDir, "milestones-"+tm.tk.ID))
-			return runErr
-		})
-		if mErr != nil {
-			return mErr
-		}
-		for _, mr := range mRes {
-			if mr.Result.Outcome != gate.Passed {
-				return fmt.Errorf("task %s milestone %q %s: %s", tm.tk.ID, mr.Rule, mr.Result.Outcome, mr.Result.Why)
-			}
-		}
-		if tm.receiptKey != "" && !tm.hasAcceptGate && allMilestonesPassed(mRes) {
-			r.saveMilestoneReceipt(tm.receiptKey, batchCodeTree, mRes)
-		}
-	}
-
+	// Run applicable blocking trunk gates and [gates].full first so any
+	// included task's [[accept]] check identical to [gates].full can reuse the
+	// passing full result instead of executing [gates].full N+1 times.
 	if len(extraBlocking) > 0 || needFull {
 		var batchEntries []trunk.Entry
 		if len(extraBlocking) > 0 {
@@ -621,6 +606,8 @@ func (r *Repo) verifyBatchCommit(ctx context.Context, tr *trunk.Trunk, batchComm
 				if res.Outcome != gate.Passed {
 					return fmt.Errorf("gate full (%q) %s: %s", v.control.Gates.Full, res.Outcome, res.Why)
 				}
+				fullRes = res
+				fullCached = true
 				if fullKey != "" {
 					r.saveFullGateReceipt(fullKey, batchCodeTree, res)
 				}
@@ -629,6 +616,45 @@ func (r *Repo) verifyBatchCommit(ctx context.Context, tr *trunk.Trunk, batchComm
 		})
 		if gErr != nil {
 			return gErr
+		}
+	}
+
+	for _, tm := range milestonesToRun {
+		runTask := tm.tk
+		var matchedIndices map[int]bool
+		needCheckout := true
+		if fullCached && fullRes.Outcome == gate.Passed {
+			filtered, matched, hasRemaining := filterFullMatchingAccepts(tm.tk, v.control.Gates.Full)
+			if len(matched) > 0 {
+				runTask = filtered
+				matchedIndices = matched
+				needCheckout = hasRemaining
+			}
+		}
+		var runRes []gate.MilestoneResult
+		if needCheckout {
+			mErr := j.inCleanCheckout(ctx, batchCommit, v.control.Setup, filepath.Join(logsDir, "setup-milestones-"+tm.tk.ID+".log"), func(c gate.Checkout) error {
+				var runErr error
+				runRes, runErr = gate.RunMilestones(ctx, runner, c, runTask, tm.trunkChecks, v.gates, filepath.Join(logsDir, "milestones-"+tm.tk.ID))
+				return runErr
+			})
+			if mErr != nil {
+				return mErr
+			}
+		}
+		var mRes []gate.MilestoneResult
+		if len(matchedIndices) > 0 {
+			mRes = mergeDedupedMilestones(tm.tk, runRes, matchedIndices, fullRes)
+		} else {
+			mRes = runRes
+		}
+		for _, mr := range mRes {
+			if mr.Result.Outcome != gate.Passed {
+				return fmt.Errorf("task %s milestone %q %s: %s", tm.tk.ID, mr.Rule, mr.Result.Outcome, mr.Result.Why)
+			}
+		}
+		if tm.receiptKey != "" && !tm.hasAcceptGate && allMilestonesPassed(mRes) {
+			r.saveMilestoneReceipt(tm.receiptKey, batchCodeTree, mRes)
 		}
 	}
 	return nil

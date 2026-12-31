@@ -683,7 +683,7 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 	fullCached := false
 	if hasFullCmd && candCodeTree != "" {
 		fullKey = fullGateReceiptKey(candCodeTree, v.control.Gates.Full, v.control.Setup, receiptEnvHash(os.Environ()))
-		if cached, ok := j.lookupFullGateReceipt(fullKey); ok {
+		if cached, ok := j.lookupFullGateReceipt(fullKey); ok && cached.Outcome == gate.Passed {
 			tierRes = cached
 			tierRan = true
 			tierName = gate.TierFull
@@ -716,13 +716,62 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 		// Run milestones in their own clean checkout so untracked files created
 		// by a milestone check cannot dirty a subsequent gate.Run checkout.
 		if (hasAcceptCheck || hasAcceptGate) && !milestoneCached {
-			mErr := j.inCleanCheckout(ctx, candCommit, v.control.Setup, filepath.Join(logsDir, "setup-milestones.log"), func(c gate.Checkout) error {
-				var runErr error
-				milestoneResults, runErr = gate.RunMilestones(ctx, runner, c, t, trunkChecks, v.gates, filepath.Join(logsDir, "milestones"))
-				return runErr
-			})
-			if mErr != nil {
-				return mErr
+			runTask := t
+			var matchedIndices map[int]bool
+			needCheckout := true
+			if fullCached && tierRes.Outcome == gate.Passed {
+				filtered, matched, hasRemaining := filterFullMatchingAccepts(t, v.control.Gates.Full)
+				if len(matched) > 0 {
+					runTask = filtered
+					matchedIndices = matched
+					needCheckout = hasRemaining
+				}
+			}
+			var runResults []gate.MilestoneResult
+			if needCheckout {
+				mErr := j.inCleanCheckout(ctx, candCommit, v.control.Setup, filepath.Join(logsDir, "setup-milestones.log"), func(c gate.Checkout) error {
+					var runErr error
+					runResults, runErr = gate.RunMilestones(ctx, runner, c, runTask, trunkChecks, v.gates, filepath.Join(logsDir, "milestones"))
+					return runErr
+				})
+				if mErr != nil {
+					return mErr
+				}
+			}
+			if len(matchedIndices) > 0 {
+				milestoneResults = mergeDedupedMilestones(t, runResults, matchedIndices, tierRes)
+			} else {
+				milestoneResults = runResults
+			}
+			// If [gates].full is scheduled to run next and a milestone check in
+			// this clean checkout already ran the exact same command and passed,
+			// reuse that passing result and persist the full receipt instead of
+			// executing [gates].full a second time in checkout #2.
+			if needFullRun && hasFullCmd {
+				var matchedFull *gate.Result
+				allMatchedPassed := true
+				for _, mr := range milestoneResults {
+					if mr.Kind == gate.MilestoneCheck && mr.Index >= 0 && mr.Index < len(t.Accept) && acceptMatchesFullGate(t.Accept[mr.Index], v.control.Gates.Full) {
+						if mr.Result.Outcome == gate.Passed {
+							if matchedFull == nil {
+								resCopy := mr.Result
+								matchedFull = &resCopy
+							}
+						} else {
+							allMatchedPassed = false
+						}
+					}
+				}
+				if matchedFull != nil && allMatchedPassed {
+					tierRes = *matchedFull
+					tierRan = true
+					tierName = gate.TierFull
+					tierCmd = v.control.Gates.Full
+					needFullRun = false
+					if fullKey != "" {
+						j.saveFullGateReceipt(fullKey, candCodeTree, tierRes)
+					}
+				}
 			}
 			if milestoneKey != "" && allMilestonesPassed(milestoneResults) {
 				j.saveMilestoneReceipt(milestoneKey, candCodeTree, milestoneResults)
@@ -1191,6 +1240,72 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 		Round:  round,
 		Text:   reportText,
 	}}
+}
+
+// acceptMatchesFullGate reports whether an accept entry's check command is
+// identical (after trimming whitespace) to trunk's [gates].full command and
+// safe to deduplicate. Commands referencing SPINDLE_CHECK* or SPINDLE_TIER
+// are never deduplicated because milestone and tier checkouts expose different
+// SPINDLE_* variables.
+func acceptMatchesFullGate(a task.Accept, fullCmd string) bool {
+	if a.Gate != "" {
+		return false
+	}
+	trimmedFull := strings.TrimSpace(fullCmd)
+	if trimmedFull == "" || strings.Contains(trimmedFull, "SPINDLE_CHECK") || strings.Contains(trimmedFull, "SPINDLE_TIER") {
+		return false
+	}
+	trimmedCheck := strings.TrimSpace(a.Check)
+	if trimmedCheck == "" || strings.Contains(trimmedCheck, "SPINDLE_CHECK") || strings.Contains(trimmedCheck, "SPINDLE_TIER") {
+		return false
+	}
+	return trimmedCheck == trimmedFull
+}
+
+// filterFullMatchingAccepts returns a shallow copy of tk whose accept entries
+// matching fullCmd have their Check cleared so gate.RunMilestones skips them
+// while preserving original Accept indices for remaining entries.
+func filterFullMatchingAccepts(tk task.Task, fullCmd string) (filtered task.Task, matchedIndices map[int]bool, hasRemaining bool) {
+	filtered = tk
+	filtered.Accept = slices.Clone(tk.Accept)
+	for i, a := range filtered.Accept {
+		if acceptMatchesFullGate(a, fullCmd) {
+			if matchedIndices == nil {
+				matchedIndices = map[int]bool{}
+			}
+			matchedIndices[i] = true
+			filtered.Accept[i].Check = ""
+			continue
+		}
+		if a.Check != "" || a.Gate != "" {
+			hasRemaining = true
+		}
+	}
+	return filtered, matchedIndices, hasRemaining
+}
+
+// mergeDedupedMilestones combines executed milestone results with synthesized
+// passing results for accept entries deduplicated against fullRes, preserving
+// the original tk.Accept order.
+func mergeDedupedMilestones(tk task.Task, executed []gate.MilestoneResult, matchedIndices map[int]bool, fullRes gate.Result) []gate.MilestoneResult {
+	byIdx := make(map[int]gate.MilestoneResult, len(executed))
+	for _, mr := range executed {
+		byIdx[mr.Index] = mr
+	}
+	merged := make([]gate.MilestoneResult, 0, len(executed)+len(matchedIndices))
+	for i, a := range tk.Accept {
+		if matchedIndices[i] {
+			merged = append(merged, gate.MilestoneResult{
+				Index:  i,
+				Rule:   a.Rule,
+				Kind:   gate.MilestoneCheck,
+				Result: fullRes,
+			})
+		} else if mr, ok := byIdx[i]; ok {
+			merged = append(merged, mr)
+		}
+	}
+	return merged
 }
 
 func runFullGateCmd(ctx context.Context, r gate.Runner, c gate.Checkout, cmd, logPath string) (gate.Result, error) {

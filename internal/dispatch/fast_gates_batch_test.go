@@ -1268,3 +1268,414 @@ func (f *failingBatchSubmitter) SubmitBatch(_ context.Context, candidates []land
 	}
 	return res, errors.New("remote rejected push: protected branch")
 }
+
+// TestDedupAcceptCheckMatchingFullGate verifies that identical [[accept]] check
+// commands matching [gates].full are never executed redundantly in j.check or
+// verifyBatchCommit while preserving distinct milestone checks and failure safety.
+func TestDedupAcceptCheckMatchingFullGate(t *testing.T) {
+	t.Parallel()
+
+	addCustomTask := func(t *testing.T, w *world, id, touches, taskTOML string) {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), id)
+		write(t, filepath.Join(dir, "task.toml"), fmt.Sprintf("title = \"Task %s\"\ntouches = [%q]\n%s\n", id, touches, taskTOML))
+		write(t, filepath.Join(dir, "spec.md"), "# Spec "+id+"\n")
+		if _, err := w.open().Add(context.Background(), AddRequest{Dirs: []string{dir}, SkipCheckVerify: true}); err != nil {
+			t.Fatalf("Add %s: %v", id, err)
+		}
+	}
+
+	finishWithEvidence := func(w *world, iface string, rules ...string) []fake.Step {
+		var b strings.Builder
+		fmt.Fprintf(&b, "summary = \"done\"\ninterface = %q\nnot_done = \"None\"\n", iface)
+		for _, rule := range rules {
+			fmt.Fprintf(&b, "\n[[evidence]]\nrule = %q\nproof = \"ran it\"\n", rule)
+		}
+		return []fake.Step{
+			fake.Write(reportFile, b.String()),
+			fake.Claim(w.spindle("task", "finish", "--report", reportFile)...),
+			w.hookStop(),
+		}
+	}
+
+	t.Run("A: pre-existing full receipt skips duplicate accept check while running distinct smoke check", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		fullLog := filepath.Join(tmp, "full.log")
+		smokeLog := filepath.Join(tmp, "smoke.log")
+		fullCmd := fmt.Sprintf("echo full >> %s && grep -qx ok app.txt", fullLog)
+		smokeCmd := fmt.Sprintf("echo smoke >> %s && grep -qx ready a.txt", smokeLog)
+
+		cfg := fmt.Sprintf(`
+max_tasks = 2
+merge = "by-type"
+
+[profiles.big]
+harness = "fake"
+
+[gates]
+full = %q
+`, fullCmd)
+		w := newPR5World(t, cfg, "app.txt", "ok\n")
+		addCustomTask(t, w, "a", "a.txt", fmt.Sprintf(`
+[[accept]]
+rule = "full suite passes"
+check = %q
+
+[[accept]]
+rule = "smoke passes"
+check = %q
+deliverable = true
+`, fullCmd, smokeCmd))
+
+		w.play("a", w.script(
+			[]fake.Step{
+				fake.Commit("a.txt", "ready\n"),
+				fake.Exec(w.spindle("gate", "run", "--tier", "full")...),
+			},
+			finishWithEvidence(w, "a.txt", "full suite passes", "smoke passes"),
+		))
+		w.playReviewer("a", w.reviewScript(reviewTOML("pass", "full", []string{"a.txt"}, nil, nil)))
+		w.serve()
+		w.landed("a")
+
+		if got := countLinesFile(t, fullLog); got != 1 {
+			t.Fatalf("fullCmd ran %d times, want 1 (GateRun only, 0 times in j.check)", got)
+		}
+		if got := countLinesFile(t, smokeLog); got != 1 {
+			t.Fatalf("smokeCmd ran %d times, want 1 (must still run in j.check)", got)
+		}
+	})
+
+	t.Run("B: cache miss runs fullCmd once in milestones, writes full receipt, and skips checkout #2", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		fullLog := filepath.Join(tmp, "full.log")
+		smokeLog := filepath.Join(tmp, "smoke.log")
+		fullCmd := fmt.Sprintf("echo full >> %s && grep -qx ok app.txt", fullLog)
+		smokeCmd := fmt.Sprintf("echo smoke >> %s && grep -qx ready a.txt", smokeLog)
+
+		cfg := fmt.Sprintf(`
+max_tasks = 2
+merge = "by-type"
+
+[profiles.big]
+harness = "fake"
+
+[gates]
+full = %q
+`, fullCmd)
+		w := newPR5World(t, cfg, "app.txt", "ok\n")
+		addCustomTask(t, w, "a", "a.txt", fmt.Sprintf(`
+[[accept]]
+rule = "full suite passes"
+check = %q
+
+[[accept]]
+rule = "smoke passes"
+check = %q
+deliverable = true
+`, fullCmd, smokeCmd))
+
+		w.play("a", w.script(
+			[]fake.Step{fake.Commit("a.txt", "ready\n")},
+			finishWithEvidence(w, "a.txt", "full suite passes", "smoke passes"),
+		))
+		w.playReviewer("a", w.reviewScript(reviewTOML("pass", "full", []string{"a.txt"}, nil, nil)))
+		w.serve()
+		w.landed("a")
+
+		if got := countLinesFile(t, fullLog); got != 1 {
+			t.Fatalf("fullCmd ran %d times on cache miss, want 1 (not 2)", got)
+		}
+		if got := countLinesFile(t, smokeLog); got != 1 {
+			t.Fatalf("smokeCmd ran %d times, want 1", got)
+		}
+		// Full gate receipt must have been persisted.
+		receiptDir := filepath.Join(w.Repo, ".git", "spindle", "gate-receipts")
+		entries, err := os.ReadDir(receiptDir)
+		if err != nil || len(entries) == 0 {
+			t.Fatalf("expected persisted receipts in %s, entries=%v err=%v", receiptDir, entries, err)
+		}
+		foundFullReceipt := false
+		for _, e := range entries {
+			data, rerr := os.ReadFile(filepath.Join(receiptDir, e.Name()))
+			if rerr == nil && strings.Contains(string(data), `"kind":"full"`) {
+				foundFullReceipt = true
+				break
+			}
+		}
+		if !foundFullReceipt {
+			t.Fatalf("expected a persisted full gate receipt in %s", receiptDir)
+		}
+		// Checkout #2 (tier-full.log / setup-gates.log) must have been skipped.
+		checkDirs, err := filepath.Glob(filepath.Join(w.Repo, ".git", "spindle", "records", "a", "1", "checks-*"))
+		if err != nil || len(checkDirs) == 0 {
+			t.Fatalf("expected at least one checks-* dir for attempt 1, got %v err=%v", checkDirs, err)
+		}
+		for _, checkDir := range checkDirs {
+			if _, err := os.Stat(filepath.Join(checkDir, "tier-full.log")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("expected checkout #2 tier-full.log to be skipped in %s, stat err=%v", checkDir, err)
+			}
+			if _, err := os.Stat(filepath.Join(checkDir, "setup-gates.log")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("expected checkout #2 setup-gates.log to be skipped in %s, stat err=%v", checkDir, err)
+			}
+		}
+	})
+
+	t.Run("C: failure case preserves broken-main safety and EventGatesFailed without reusing failed result", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		fullLog := filepath.Join(tmp, "full.log")
+		fullCmd := fmt.Sprintf("echo full >> %s && (! test -f a.txt || grep -qx ready a.txt)", fullLog)
+
+		cfg := fmt.Sprintf(`
+max_tasks = 2
+merge = "by-type"
+
+[profiles.big]
+harness = "fake"
+
+[gates]
+full = %q
+`, fullCmd)
+		w := newPR5World(t, cfg, "app.txt", "ok\n")
+		addCustomTask(t, w, "a", "a.txt", fmt.Sprintf(`
+[[accept]]
+rule = "full suite passes"
+check = %q
+deliverable = true
+`, fullCmd))
+
+		// Attempt 1 commits "draft" -> fullCmd fails -> EventGatesFailed -> retry.
+		// Attempt 2 commits "ready" -> fullCmd passes -> lands cleanly.
+		w.play("a",
+			w.script([]fake.Step{fake.Commit("a.txt", "draft\n")}, finishWithEvidence(w, "a.txt", "full suite passes")),
+			w.script([]fake.Step{fake.Commit("a.txt", "ready\n")}, finishWithEvidence(w, "a.txt", "full suite passes")),
+		)
+		w.playReviewer("a", w.reviewScript(reviewTOML("pass", "full", []string{"a.txt"}, nil, nil)))
+		w.serve()
+		w.landed("a")
+
+		rows := w.rows("a")
+		if !slices.Contains(rows, "checking/gates_failed/retry") {
+			t.Fatalf("expected checking/gates_failed/retry in rows: %v", rows)
+		}
+		if slices.Contains(rows, "checking/main_broken") {
+			t.Fatalf("unexpected main_broken in rows: %v", rows)
+		}
+		// Attempt 1 failed so tier-full.log MUST have run (failed milestone was NOT reused).
+		attempt1Dirs, err := filepath.Glob(filepath.Join(w.Repo, ".git", "spindle", "records", "a", "1", "checks-*"))
+		if err != nil || len(attempt1Dirs) == 0 {
+			t.Fatalf("expected checks-* dir for failed attempt 1, got %v err=%v", attempt1Dirs, err)
+		}
+		foundTierFull := false
+		for _, d := range attempt1Dirs {
+			if _, err := os.Stat(filepath.Join(d, "tier-full.log")); err == nil {
+				foundTierFull = true
+				break
+			}
+		}
+		if !foundTierFull {
+			t.Errorf("expected failed attempt 1 to still run tier-full checkout without reusing failed result (checked %v)", attempt1Dirs)
+		}
+		// Attempt 2 passed so checkout #2 tier-full.log MUST have been skipped.
+		attempt2Dirs, err := filepath.Glob(filepath.Join(w.Repo, ".git", "spindle", "records", "a", "2", "checks-*"))
+		if err != nil || len(attempt2Dirs) == 0 {
+			t.Fatalf("expected checks-* dir for passing attempt 2, got %v err=%v", attempt2Dirs, err)
+		}
+		for _, d := range attempt2Dirs {
+			if _, err := os.Stat(filepath.Join(d, "tier-full.log")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("expected passing attempt 2 to skip tier-full checkout in %s, stat err=%v", d, err)
+			}
+		}
+	})
+
+	t.Run("D: verifyBatchCommit runs fullCmd once across 2 batched tasks while running each smokeCmd", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		fullLog := filepath.Join(tmp, "full.log")
+		smokeALog := filepath.Join(tmp, "smoke-a.log")
+		smokeBLog := filepath.Join(tmp, "smoke-b.log")
+		fullCmd := fmt.Sprintf("echo full >> %s && grep -qx ok app.txt", fullLog)
+		smokeACmd := fmt.Sprintf("echo smoke-a >> %s && grep -qx ready-a a.txt", smokeALog)
+		smokeBCmd := fmt.Sprintf("echo smoke-b >> %s && grep -qx ready-b b.txt", smokeBLog)
+
+		cfg := fmt.Sprintf(`
+max_tasks = 2
+merge = "ask"
+
+[land]
+batch_size = 4
+
+[profiles.big]
+harness = "fake"
+
+[gates]
+affected = "true"
+full = %q
+`, fullCmd)
+		w := newPR5World(t, cfg, "app.txt", "ok\n")
+		var bb *land.BatchBackend
+		var bbMu sync.Mutex
+		w.backend = func(_ context.Context, tr *trunk.Trunk) (land.Backend, error) {
+			b := &land.BatchBackend{Trunk: tr}
+			bbMu.Lock()
+			bb = b
+			bbMu.Unlock()
+			return b, nil
+		}
+
+		addCustomTask(t, w, "a", "a.txt", fmt.Sprintf(`
+[[accept]]
+rule = "full suite passes"
+check = %q
+
+[[accept]]
+rule = "smoke a passes"
+check = %q
+deliverable = true
+`, fullCmd, smokeACmd))
+		addCustomTask(t, w, "b", "b.txt", fmt.Sprintf(`
+[[accept]]
+rule = "full suite passes"
+check = %q
+
+[[accept]]
+rule = "smoke b passes"
+check = %q
+deliverable = true
+`, fullCmd, smokeBCmd))
+
+		w.play("a", w.script(
+			[]fake.Step{fake.Commit("a.txt", "ready-a\n")},
+			finishWithEvidence(w, "a.txt", "full suite passes", "smoke a passes"),
+		))
+		w.playReviewer("a", w.reviewScript(reviewTOML("pass", "full", []string{"a.txt"}, nil, nil)))
+		w.play("b", w.script(
+			[]fake.Step{fake.Commit("b.txt", "ready-b\n")},
+			finishWithEvidence(w, "b.txt", "full suite passes", "smoke b passes"),
+		))
+		w.playReviewer("b", w.reviewScript(reviewTOML("pass", "full", []string{"b.txt"}, nil, nil)))
+
+		// Phase 1: wait for both tasks to finish pre-review + review and park in MergeReady.
+		stop := w.serve()
+		w.reaches("a", lifecycle.MergeReady)
+		w.reaches("b", lifecycle.MergeReady)
+		stop()
+
+		// Clear pre-review counters so we measure verifyBatchCommit exclusively.
+		_ = os.Remove(fullLog)
+		_ = os.Remove(smokeALog)
+		_ = os.Remove(smokeBLog)
+
+		// Phase 2: approve both so followLanes submits a single 2-task batch.
+		w.approve("a")
+		w.approve("b")
+		w.serve()
+		w.landed("a")
+		w.landed("b")
+
+		bbMu.Lock()
+		stats := bb.Stats()
+		bbMu.Unlock()
+		if stats.VerifyRuns != 1 || stats.LandedCount != 2 {
+			t.Fatalf("BatchBackend stats = %+v, want VerifyRuns=1 LandedCount=2", stats)
+		}
+		if got := countLinesFile(t, fullLog); got != 1 {
+			t.Fatalf("verifyBatchCommit ran fullCmd %d times for 2 batched tasks, want 1 (not 3)", got)
+		}
+		if got := countLinesFile(t, smokeALog); got != 1 {
+			t.Fatalf("verifyBatchCommit ran smokeACmd %d times, want 1", got)
+		}
+		if got := countLinesFile(t, smokeBLog); got != 1 {
+			t.Fatalf("verifyBatchCommit ran smokeBCmd %d times, want 1", got)
+		}
+	})
+}
+
+// TestReceiptEnvHashHarmlessTerminalAndAgyPath verifies harmless terminal/pager
+// metadata and the canonical Antigravity CLI bin dir in PATH do not perturb
+// receiptEnvHash, while custom PATH entries and build/test overrides still do.
+func TestReceiptEnvHashHarmlessTerminalAndAgyPath(t *testing.T) {
+	t.Parallel()
+
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		t.Skipf("os.UserHomeDir unavailable: %v", err)
+	}
+	agyBin := filepath.Join(home, ".gemini", "antigravity-cli", "bin")
+	sep := string(os.PathListSeparator)
+
+	basePath := strings.Join([]string{"/usr/bin", "/bin"}, sep)
+	baseEnv := []string{
+		"PATH=" + basePath,
+		"HOME=" + home,
+		"GOFLAGS=-p=1",
+	}
+	baseHash := receiptEnvHash(baseEnv)
+
+	withTerminalAndAgy := []string{
+		"PATH=" + agyBin + sep + basePath,
+		"HOME=" + home,
+		"GOFLAGS=-p=1",
+		"TERM=dumb",
+		"COLORTERM=truecolor",
+		"TERM_PROGRAM=vscode",
+		"TERM_PROGRAM_VERSION=1.99",
+		"COLUMNS=120",
+		"LINES=40",
+		"NO_COLOR=1",
+		"FORCE_COLOR=0",
+		"CLICOLOR=1",
+		"CLICOLOR_FORCE=0",
+		"PAGER=cat",
+		"GIT_PAGER=cat",
+		"MANPAGER=cat",
+		"LESS=-R",
+		"LS_COLORS=di=34",
+	}
+	if got := receiptEnvHash(withTerminalAndAgy); got != baseHash {
+		t.Fatalf("harmless terminal env vars and canonical agy bin dir changed receiptEnvHash: got %s, want %s", got, baseHash)
+	}
+
+	// Trailing path separator on canonical agy bin dir must also normalize identically.
+	withAgyTrailing := []string{
+		"PATH=" + agyBin + string(os.PathSeparator) + sep + basePath,
+		"HOME=" + home,
+		"GOFLAGS=-p=1",
+	}
+	if got := receiptEnvHash(withAgyTrailing); got != baseHash {
+		t.Fatalf("canonical agy bin dir with trailing separator changed receiptEnvHash: got %s, want %s", got, baseHash)
+	}
+
+	// Prepending any custom/untrusted PATH directory must STILL change receiptEnvHash.
+	withFakePath := []string{
+		"PATH=/tmp/fake-bin" + sep + basePath,
+		"HOME=" + home,
+		"GOFLAGS=-p=1",
+	}
+	if got := receiptEnvHash(withFakePath); got == baseHash {
+		t.Fatalf("prepending /tmp/fake-bin to PATH did not change receiptEnvHash")
+	}
+
+	// Setting GOFLAGS=-run=^$ must STILL change receiptEnvHash.
+	withBadGoflags := []string{
+		"PATH=" + basePath,
+		"HOME=" + home,
+		"GOFLAGS=-run=^$",
+	}
+	if got := receiptEnvHash(withBadGoflags); got == baseHash {
+		t.Fatalf("setting GOFLAGS=-run=^$ did not change receiptEnvHash")
+	}
+
+	// Setting LD_PRELOAD or SKIP_TESTS must STILL change receiptEnvHash.
+	withLDPreload := append(slices.Clone(baseEnv), "LD_PRELOAD=/tmp/hook.so")
+	if got := receiptEnvHash(withLDPreload); got == baseHash {
+		t.Fatalf("setting LD_PRELOAD did not change receiptEnvHash")
+	}
+	withSkipTests := append(slices.Clone(baseEnv), "SKIP_TESTS=1")
+	if got := receiptEnvHash(withSkipTests); got == baseHash {
+		t.Fatalf("setting SKIP_TESTS=1 did not change receiptEnvHash")
+	}
+}
