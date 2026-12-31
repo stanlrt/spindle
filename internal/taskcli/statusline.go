@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/stanlrt/spindle/internal/dispatch"
 	"github.com/stanlrt/spindle/internal/gitx"
 	"github.com/stanlrt/spindle/internal/lifecycle"
 )
@@ -17,8 +18,7 @@ const statuslineLocalTimeout = 500 * time.Millisecond
 
 // StatuslineSegment renders a compact, local-only one-line statusline segment
 // for a task-graph repository (zero network or git-fetch calls). It returns ""
-// when dir is not inside a git repository configured with
-// docs/spindle/control.toml.
+// when dir is not inside a git repository configured with .spindle.toml.
 func StatuslineSegment(ctx context.Context, dir string, lookup func(string) (string, bool)) string {
 	if dir == "" {
 		return ""
@@ -27,7 +27,7 @@ func StatuslineSegment(ctx context.Context, dir string, lookup func(string) (str
 	if err != nil {
 		return ""
 	}
-	if _, err := os.Stat(filepath.Join(repo.Root, "docs", "spindle", "control.toml")); err != nil {
+	if _, err := os.Stat(filepath.Join(repo.Root, dispatch.ControlFile)); err != nil {
 		return ""
 	}
 	if ctx == nil {

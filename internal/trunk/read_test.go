@@ -29,8 +29,8 @@ func TestRead(t *testing.T) {
 		File{Path: "docs/spindle/closed/readme.md", Data: []byte("x")},
 		File{Path: "docs/spindle/closed/deep/y.tsv", Data: []byte("x")},
 		File{Path: "docs/spindle/tasks/README.md", Data: []byte("x")},
-		File{Path: "docs/spindle/control.toml", Data: []byte("max_tasks = 3\n")},
-		File{Path: "docs/spindle/control.toml.bak", Data: []byte("x")},
+		File{Path: ".spindle.toml", Data: []byte("max_tasks = 3\n")},
+		File{Path: ".spindle.toml.bak", Data: []byte("x")},
 	)
 	commit, err := c.Commit(ctx, func(State) (Change, error) { return change, nil })
 	if err != nil {
@@ -139,7 +139,7 @@ func TestEntriesAndFiles(t *testing.T) {
 func TestTaskFile(t *testing.T) {
 	for p, want := range map[string]bool{
 		"docs/spindle/tasks/a/task.toml": true, "docs/spindle/closed/a.tsv": true, "docs/spindle/closed.tsv": true,
-		"docs/spindle/control.toml": false, "docs/spindle/gates/a/gate.toml": false, "docs/spindle/tasks.md": false, "x/docs/spindle/tasks/a": false,
+		".spindle.toml": false, "docs/spindle/gates/a/gate.toml": false, "docs/spindle/tasks.md": false, "x/docs/spindle/tasks/a": false,
 	} {
 		if TaskFile(p) != want {
 			t.Errorf("TaskFile(%q) = %t", p, !want)

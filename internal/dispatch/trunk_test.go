@@ -498,7 +498,7 @@ func TestASetupThatHangs(t *testing.T) {
 	}
 }
 
-// control.toml breaks while serve runs. The tasks at work go on, no new one
+// .spindle.toml breaks while serve runs. The tasks at work go on, no new one
 // starts.
 func TestControlBecomesInvalid(t *testing.T) {
 	t.Parallel()
@@ -513,7 +513,7 @@ func TestControlBecomesInvalid(t *testing.T) {
 	w.release("a")
 	w.openPull("a")
 	if n := len(w.runs("b")); n != 0 {
-		t.Error("b started with a broken control.toml")
+		t.Error("b started with a broken .spindle.toml")
 	}
 	stop()
 	if err := w.open().Serve(context.Background()); err == nil || !strings.Contains(err.Error(), "max_tasks: 0 lets no task start") {
@@ -662,7 +662,7 @@ func TestAdd(t *testing.T) {
 		dir, want string
 	}{
 		"unknown need":           {plan{id: "b", needs: []string{"nobody"}}.write(t), `"nobody" is no open or closed task`},
-		"unknown profile":        {plan{id: "b", more: "profile = \"huge\"\n"}.write(t), `profile: "huge" is not in docs/spindle/control.toml`},
+		"unknown profile":        {plan{id: "b", more: "profile = \"huge\"\n"}.write(t), `profile: "huge" is not in .spindle.toml`},
 		"a cycle":                {plan{id: "a", needs: []string{"a"}}.write(t), "is in a cycle"},
 		"a folder of trunk":      {inside, "the next git pull would fail"},
 		"unknown condition need": {plan{id: "b", needs: []string{"a/looks"}}.write(t), `has no human condition "looks"`},

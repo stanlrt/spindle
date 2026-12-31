@@ -58,7 +58,7 @@ func TestRefusedLaunchStopsOldSession(t *testing.T) {
 		t.Fatal("serve did not start a")
 	}
 	p.kill()
-	// Remove profile "special" from control.toml while serve is down, and add b.
+	// Remove profile "special" from .spindle.toml while serve is down, and add b.
 	w.push(controlFile, "max_tasks = 1\n\n[profiles.big]\nharness = \"fake\"\n")
 	w.git("fetch", "-q")
 	w.add(plan{id: "b"})
@@ -437,7 +437,7 @@ func TestAddValidatesProfileWithoutHarnessAdapter(t *testing.T) {
 	}
 	_, err = r.Add(context.Background(), AddRequest{Dirs: []string{plan{id: "a", more: "profile = \"typo\"\n"}.write(t)}})
 	var invalid *InvalidError
-	if !errors.As(err, &invalid) || !strings.Contains(err.Error(), `"typo" is not in docs/spindle/control.toml`) {
+	if !errors.As(err, &invalid) || !strings.Contains(err.Error(), `"typo" is not in .spindle.toml`) {
 		t.Errorf("got %v, want InvalidError for unknown profile", err)
 	}
 }

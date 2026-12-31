@@ -25,10 +25,11 @@ type view struct {
 	graph *task.Graph
 	// closed holds the last outcome of each closed task.
 	closed map[string]task.Outcome
-	// control is the last valid version of control.toml, and controlErr what is
+	// control is the last valid version of .spindle.toml, and controlErr what is
 	// wrong with the present one.
 	control    Control
 	controlErr error
+	localStamp localConfigStamp
 	// builders holds the ends of the builder branches.
 	builders map[string]string
 	// gates holds the valid gates read from trunk, gateProblems any parse
@@ -50,6 +51,17 @@ func (r *Repo) readView(ctx context.Context, t *trunk.Trunk, old *view) (*view, 
 	if old != nil && old.Commit == tips.Trunk {
 		v := *old
 		v.builders = tips.Builders
+		stamp := stampLocalConfig(r.main)
+		if stamp != old.localStamp || old.controlErr != nil {
+			v.localStamp = stamp
+			v.control, v.controlErr = r.readControl(old.State.Control)
+			if v.controlErr != nil {
+				v.control = old.control
+				v.pluginProtectedGlobs = old.pluginProtectedGlobs
+			} else {
+				v.pluginProtectedGlobs = inRepoPluginGlobs(r.main, v.control.Plugins)
+			}
+		}
 		return &v, nil
 	}
 	state, err := t.Read(ctx, tips.Trunk)
@@ -80,6 +92,7 @@ func (r *Repo) newView(state trunk.State) *view {
 			}
 		}
 	}
+	v.localStamp = stampLocalConfig(r.main)
 	v.control, v.controlErr = r.readControl(state.Control)
 	if v.controlErr == nil {
 		v.pluginProtectedGlobs = inRepoPluginGlobs(r.main, v.control.Plugins)

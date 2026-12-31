@@ -292,7 +292,7 @@ cat <<'JSON'
   "proposed_task": {
     "id": "add-fast-tiers",
     "title": "Add fast tiers",
-    "touches": ["docs/spindle/control.toml"],
+    "touches": [".spindle.toml"],
     "spec": "# Fast tiers\n\nAdd scoped tiers.\n",
     "accept": [
       {"rule": "Fast tiers work", "check": "$SPINDLE_CHECKS/fast.sh", "deliverable": true}

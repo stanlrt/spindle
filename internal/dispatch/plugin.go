@@ -441,7 +441,7 @@ func (r *Repo) enrichForPaths(ctx context.Context, v *view, paths []string) (plu
 
 // missingPluginCapabilities inspects discovered plugin manifests (without
 // spawning any plugin subprocesses) and returns actionable warnings for any
-// required capability that has no binding under [capabilities] in control.toml.
+// required capability that has no binding under [capabilities] in .spindle.toml.
 func (r *Repo) missingPluginCapabilities(v *view) []string {
 	if v == nil || len(v.control.Plugins.Dirs) == 0 {
 		return nil
@@ -1059,7 +1059,7 @@ func (s *server) commitProposedTask(ctx context.Context, v *view, prop plugin.Pl
 			}
 		}
 
-		// Re-check control.toml on latest trunk: ensure fast tiers were not
+		// Re-check .spindle.toml on latest trunk: ensure fast tiers were not
 		// added concurrently and validate pt.Profile against trunk's profiles.
 		ctrl := v.control
 		if parsed, perr := parseControl(st.Control); perr == nil {

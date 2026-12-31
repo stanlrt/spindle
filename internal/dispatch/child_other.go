@@ -8,7 +8,7 @@ import (
 	"os/exec"
 )
 
-// shell is the command line that runs a command of control.toml.
+// shell is the command line that runs a command of .spindle.toml.
 func shell(command string) []string { return []string{"cmd", "/C", command} }
 
 // runChild runs a command and ends it with ctx. This system passes no lock on to

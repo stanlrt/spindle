@@ -97,7 +97,7 @@ func (r *Repo) checkFinish(ctx context.Context, t *trunk.Trunk, v *view, rec lif
 			return strings.Join(all, "\n"), nil
 		}
 	}
-	// A profile that is gone from control.toml holds back the next session, not
+	// A profile that is gone from .spindle.toml holds back the next session, not
 	// the work of this one.
 	if p, err := v.control.profile(tk.Profile); err == nil {
 		if mk := r.Executors[p.Executor]; mk != nil {
@@ -158,7 +158,7 @@ func (r *Repo) checkTasks(ctx context.Context, t *trunk.Trunk, v *view, m trunk.
 }
 
 // checkBranchGates refuses a builder branch that modifies protected files
-// (control.toml, parity.toml, existing trunk gates and their owns, CI
+// (.spindle.toml, parity.toml, existing trunk gates and their owns, CI
 // workflows, hook settings) unless explicitly scoped in the task's touches,
 // and always refuses turning blocks = "yes" on a branch.
 func (r *Repo) checkBranchGates(ctx context.Context, t *trunk.Trunk, v *view, tk task.Task, m trunk.Merge) (string, error) {

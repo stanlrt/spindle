@@ -11,9 +11,9 @@ def build_fast_tier_task(full_seconds, threshold_seconds, include_go_template=Tr
         "# Add fast edited and affected gate tiers\n\n"
         f"Measured full gate runtime is {full_seconds:.1f}s, which exceeds the "
         f"{threshold_seconds:.1f}s fast-feedback threshold, and neither the `edited` "
-        "nor the `affected` gate tier is configured under `[gates]` in `docs/spindle/control.toml`.\n\n"
+        "nor the `affected` gate tier is configured under `[gates]` in `.spindle.toml`.\n\n"
         "## Scope\n\n"
-        "- Configure `[gates]` `edited` and `affected` tier commands in `docs/spindle/control.toml`.\n"
+        "- Configure `[gates]` `edited` and `affected` tier commands in `.spindle.toml`.\n"
         "- Keep `spindle gate run --tier full` as the uncached landing authority.\n"
         "- Introduce any new repository gate as `blocks = \"proposed\"` with a plant so a human "
         "explicitly approves blocking checks.\n\n"
@@ -66,7 +66,7 @@ def build_fast_tier_task(full_seconds, threshold_seconds, include_go_template=Tr
     return {
         "id": "add-fast-gate-tiers",
         "title": "Add fast edited and affected gate tiers",
-        "touches": ["docs/spindle/control.toml", "scripts/**"],
+        "touches": [".spindle.toml", "scripts/**"],
         "spec": spec,
         "accept": [
             {
@@ -77,7 +77,7 @@ def build_fast_tier_task(full_seconds, threshold_seconds, include_go_template=Tr
             },
             {
                 "rule": "Full verification remains the landing authority and new gates enter as proposed",
-                "question": "Where does docs/spindle/control.toml keep full verification authoritative, and are any new gates marked blocks = proposed pending human approval?",
+                "question": "Where does .spindle.toml keep full verification authoritative, and are any new gates marked blocks = proposed pending human approval?",
             },
         ],
         "gate_templates": gate_templates,

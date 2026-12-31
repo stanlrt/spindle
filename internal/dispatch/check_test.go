@@ -390,7 +390,7 @@ blocks = "yes"
 }
 
 // TestProtectedFilesRefusedInFinishAndChecking (C3) verifies builders cannot
-// tamper with gate owns scripts, control.toml, parity.toml, or CI workflows.
+// tamper with gate owns scripts, .spindle.toml, parity.toml, or CI workflows.
 func TestProtectedFilesRefusedInFinishAndChecking(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t, "app.txt", "ok\n", "scripts/check-ok.sh", "#!/bin/sh\ngrep -qx ok app.txt\n")
@@ -419,7 +419,7 @@ blocks = "yes"
 		name, file, body, want string
 	}{
 		{"owns script", "scripts/check-ok.sh", "#!/bin/sh\nexit 0\n", `owned by gate "must-ok"`},
-		{"control.toml", "docs/spindle/control.toml", "max_tasks = 9\n", "control.toml"},
+		{".spindle.toml", ".spindle.toml", "max_tasks = 9\n", ".spindle.toml"},
 		{"ci workflow", ".github/workflows/ci.yml", "name: fake\n", "CI workflow"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -450,7 +450,7 @@ blocks = "yes"
 }
 
 // TestCheckingFullTierCommandEnforcedAtLanding (I3) verifies [gates].full in
-// control.toml runs in Checking and blocks candidates that fail it.
+// .spindle.toml runs in Checking and blocks candidates that fail it.
 func TestCheckingFullTierCommandEnforcedAtLanding(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t,

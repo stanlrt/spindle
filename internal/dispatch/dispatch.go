@@ -37,7 +37,7 @@ import (
 
 // Options is what the binary gives to this package.
 type Options struct {
-	// Harnesses and Executors hold what control.toml may name.
+	// Harnesses and Executors hold what .spindle.toml may name.
 	Harnesses map[string]session.Harness
 	Executors map[string]func(Profile) executor.Executor
 	// Publisher makes the one that shows candidates to people. Optional when
@@ -51,8 +51,11 @@ type Options struct {
 	GateRunner gate.Runner
 	Limits     Limits
 	Now        func() time.Time
-	// MaxTasks replaces max_tasks of control.toml. 0: it counts.
+	// MaxTasks replaces max_tasks of .spindle.toml / .spindle/local.toml / env.
+	// 0: let machine resolution decide.
 	MaxTasks int
+	// Machine overrides host probes (CPU, RAM, env, PATH) for tests.
+	Machine MachineEnv
 	// Log takes what goes wrong while Serve goes on.
 	Log func(string)
 	// Ready is called by Serve and Once once startup checks pass and serve.lock
@@ -542,9 +545,9 @@ func fillLimits(l Limits) Limits {
 // Store holds the records of the tasks.
 func (r *Repo) Store() *lifecycle.Store { return r.store }
 
-// HasControl reports whether docs/spindle/control.toml exists in this checkout.
+// HasControl reports whether .spindle.toml exists in this checkout.
 func (r *Repo) HasControl() bool {
-	_, err := os.Stat(filepath.Join(r.here, "docs", "spindle", "control.toml"))
+	_, err := os.Stat(filepath.Join(r.here, ControlFile))
 	return err == nil
 }
 

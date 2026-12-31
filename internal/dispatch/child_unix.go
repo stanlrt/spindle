@@ -19,7 +19,7 @@ import (
 // files then.
 const childGrace = 5 * time.Second
 
-// shell is the command line that runs a command of control.toml.
+// shell is the command line that runs a command of .spindle.toml.
 func shell(command string) []string { return []string{"sh", "-c", command} }
 
 // runChild runs a command that must not go on beside a later one, also when

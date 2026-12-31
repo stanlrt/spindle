@@ -20,7 +20,7 @@ import (
 )
 
 // controlFile names the settings of the control plane on trunk.
-const controlFile = "docs/spindle/control.toml"
+const controlFile = ControlFile
 
 // CrossVendorMode configures whether the end reviewer must come from a
 // different vendor than the builder.
@@ -78,10 +78,14 @@ func DefaultPluginsConfig() PluginsConfig {
 	}
 }
 
-// Control is the content of control.toml.
+// Control is the content of .spindle.toml.
 type Control struct {
 	// MaxTasks is the number of tasks that may work at once.
 	MaxTasks int
+	// MaxTasksSet reports whether max_tasks was explicitly written in .spindle.toml.
+	MaxTasksSet bool
+	// MaxTasksSource names where MaxTasks came from after machine resolution.
+	MaxTasksSource string
 	// Shared holds globs of files that never hold a task back.
 	Shared []string
 	// Setup is the command that prepares a new worktree. Empty: none.
@@ -90,8 +94,12 @@ type Control struct {
 	// checkout. Empty: <name of the checkout>.spindle beside it.
 	Worktrees string
 	// Profile is the one of a task that names none.
-	Profile  string
-	Profiles map[string]Profile
+	Profile string
+	// ProfileSet reports whether profile was explicitly written in .spindle.toml.
+	ProfileSet bool
+	// ProfileSource names where Profile came from after machine resolution.
+	ProfileSource string
+	Profiles      map[string]Profile
 	// Gates holds optional repo-configured tier commands from [gates].
 	Gates gate.TierCommands
 	// Policy is the merge policy by type of change from merge and [types.*].
@@ -190,6 +198,12 @@ type controlTOML struct {
 		FastTierThreshold *string  `toml:"fast_tier_threshold"`
 	} `toml:"plugins"`
 	Capabilities map[string]string `toml:"capabilities"`
+}
+
+// ParseControl parses .spindle.toml bytes without applying machine-local
+// overrides or host auto-detection. An empty slice gives the defaults.
+func ParseControl(data []byte) (Control, error) {
+	return parseControl(data)
 }
 
 // parseControl reads the file. An empty one gives the defaults.
@@ -323,11 +337,13 @@ func parseControl(data []byte) (Control, error) {
 	}
 
 	c := Control{
-		MaxTasks:  orDefault(f.MaxTasks, 2),
-		Shared:    f.Shared,
-		Setup:     strings.TrimSpace(f.Setup),
-		Worktrees: f.Worktrees,
-		Profile:   orDefault(f.Profile, defaultProfile),
+		MaxTasks:    orDefault(f.MaxTasks, 2),
+		MaxTasksSet: f.MaxTasks != nil,
+		Shared:      f.Shared,
+		Setup:       strings.TrimSpace(f.Setup),
+		Worktrees:   f.Worktrees,
+		Profile:     orDefault(f.Profile, defaultProfile),
+		ProfileSet:  f.Profile != nil,
 		Gates: gate.TierCommands{
 			Edited:   strings.TrimSpace(f.Gates.Edited),
 			Affected: strings.TrimSpace(f.Gates.Affected),
@@ -416,14 +432,29 @@ func parseControl(data []byte) (Control, error) {
 			NudgeTokens: nudgeTokens,
 		}
 	}
-	if _, ok := c.Profiles[c.Profile]; !ok {
-		if c.Profile != defaultProfile {
-			return bad("profile", fmt.Sprintf("there is no profile %q", c.Profile), "add [profiles."+c.Profile+"], or name another one")
+	if c.ProfileSet {
+		if _, ok := c.Profiles[c.Profile]; !ok {
+			if c.Profile != defaultProfile {
+				return bad("profile", fmt.Sprintf("there is no profile %q", c.Profile), "add [profiles."+c.Profile+"], or name another one")
+			}
+			c.Profiles[defaultProfile] = Profile{
+				Name: defaultProfile, Executor: "big", Harness: "claude-code",
+				Permission: "auto", Lease: time.Hour, ResolveConflicts: true,
+				NudgeTokens: nudge.DefaultNudgeTokens,
+			}
 		}
-		c.Profiles[defaultProfile] = Profile{
-			Name: defaultProfile, Executor: "big", Harness: "claude-code",
-			Permission: "auto", Lease: time.Hour, ResolveConflicts: true,
-			NudgeTokens: nudge.DefaultNudgeTokens,
+	} else {
+		if len(c.Profiles) == 0 {
+			c.Profiles[defaultProfile] = Profile{
+				Name: defaultProfile, Executor: "big", Harness: "claude-code",
+				Permission: "auto", Lease: time.Hour, ResolveConflicts: true,
+				NudgeTokens: nudge.DefaultNudgeTokens,
+			}
+			c.Profile = defaultProfile
+		} else if _, ok := c.Profiles[defaultProfile]; ok {
+			c.Profile = defaultProfile
+		} else {
+			c.Profile = slices.Sorted(maps.Keys(c.Profiles))[0]
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(c.Profiles)) {
@@ -464,18 +495,19 @@ func hasControlChar(s string) bool {
 	return false
 }
 
-// readControl parses control.toml, checks worktrees placement against the
-// repository, and refuses adapters that this binary cannot run. When
-// parseControl itself succeeds, the parsed Control is returned alongside any
-// placement or adapter error so callers like `task add` can still validate
-// profile names.
+// readControl parses .spindle.toml, resolves machine-local overrides and
+// host defaults, checks worktrees placement against the repository, and refuses
+// adapters that this binary cannot run. When parseControl itself succeeds, the
+// parsed Control is returned alongside any resolution, placement, or adapter
+// error so callers like `task add` can still validate profile names.
 func (r *Repo) readControl(data []byte) (Control, error) {
 	c, err := parseControl(data)
 	if err != nil {
 		return Control{}, err
 	}
-	if r.MaxTasks > 0 {
-		c.MaxTasks = r.MaxTasks
+	c, err = ResolveMachineConfig(c, r.main, r.MaxTasks, r.Machine)
+	if err != nil {
+		return c, err
 	}
 	if err := r.checkWorktrees(c); err != nil {
 		return c, err

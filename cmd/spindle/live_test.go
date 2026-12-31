@@ -52,7 +52,7 @@ func TestLiveChain(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(top) })
 
 	control := "[profiles.big]\nharness = \"claude-code\"\nmodel = \"" + model + "\"\npermission = \"auto\"\n"
-	s := newRepoIn(t, top, "docs/spindle/control.toml", control)
+	s := newRepoIn(t, top, ".spindle.toml", control)
 	h := claude.New()
 	if err := h.Preflight(context.Background(), s.dir); err != nil {
 		t.Fatalf("claude preflight failed in %s: %v", s.dir, err)

@@ -1613,7 +1613,7 @@ func (r *Repo) GateRun(ctx context.Context, tier gate.Tier) (gate.TierReport, []
 		return gate.TierReport{}, nil, nil, fmt.Errorf("read git dir: %w", err)
 	}
 
-	// Read control.toml and gates: prefer trunk when available, fall back to
+	// Read .spindle.toml and gates: prefer trunk when available, fall back to
 	// local working tree only when trunk cannot be opened/read (e.g., no remote).
 	var (
 		gates        []gate.Gate

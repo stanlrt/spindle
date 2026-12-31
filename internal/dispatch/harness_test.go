@@ -131,7 +131,7 @@ func TestAStartThatNeedsASetup(t *testing.T) {
 	}
 }
 
-// The profile of a task can be gone from control.toml by the time of a launch.
+// The profile of a task can be gone from .spindle.toml by the time of a launch.
 func TestAnUnknownProfile(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t, controlFile, control+"\n[profiles.other]\nharness = \"fake\"\n")

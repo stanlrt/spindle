@@ -42,25 +42,68 @@ type reviewSpec struct {
 }
 
 // selectReviewerProfiles picks the reviewer profile(s) for a builder profile
-// according to [review] cross_vendor and dual_vendor settings. It is strictly
-// model-agnostic, comparing only Profile.EffectiveVendor(). sameVendorNote is
-// true only when cross_vendor = "prefer" fell back to a same-vendor reviewer
-// because no other non-small vendor profile was configured.
+// according to [review] cross_vendor and dual_vendor settings, assuming all
+// configured profiles are available.
 func selectReviewerProfiles(c Control, builder Profile, dualVendor bool) (profiles []Profile, sameVendorNote bool, err error) {
+	return selectReviewerProfilesWith(c, builder, dualVendor, nil)
+}
+
+// isProfileAvailable reports whether p's harness is supported by this binary
+// and its CLI binary (for real harnesses) is installed on PATH.
+func (r *Repo) isProfileAvailable(p Profile) bool {
+	if r.Harnesses != nil && r.Harnesses[p.Harness] == nil {
+		return false
+	}
+	return isHarnessBinaryAvailable(p.Harness, r.Machine.lookPath())
+}
+
+// selectReviewerProfiles picks reviewer profile(s) using r's host harness
+// availability checks so cross_vendor = "prefer" gracefully falls back when an
+// optional cross-vendor harness is not installed on this machine.
+func (r *Repo) selectReviewerProfiles(c Control, builder Profile, dualVendor bool) (profiles []Profile, sameVendorNote bool, err error) {
+	return selectReviewerProfilesWith(c, builder, dualVendor, r.isProfileAvailable)
+}
+
+// selectReviewerProfilesWith picks the reviewer profile(s) for a builder
+// profile according to [review] cross_vendor and dual_vendor settings. It is
+// strictly model-agnostic, comparing only Profile.EffectiveVendor(). When
+// available is non-nil, harnesses that are not installed on this machine are
+// skipped under cross_vendor = "prefer" (falling back to another installed
+// cross-vendor profile or the builder's own profile) and reported clearly under
+// cross_vendor = "require". sameVendorNote is true only when cross_vendor =
+// "prefer" fell back to a same-vendor reviewer.
+func selectReviewerProfilesWith(c Control, builder Profile, dualVendor bool, available func(Profile) bool) (profiles []Profile, sameVendorNote bool, err error) {
 	sortedNames := slices.Sorted(maps.Keys(c.Profiles))
 	builderVendor := builder.EffectiveVendor()
+	avail := func(p Profile) bool {
+		if available == nil {
+			return true
+		}
+		return available(p)
+	}
 
-	findDistinct := func(excludeVendors ...string) (Profile, bool) {
+	findDistinct := func(requireAvail bool, excludeVendors ...string) (Profile, bool) {
 		for _, name := range sortedNames {
 			p := c.Profiles[name]
-			if p.Executor == "small" && builder.Executor != "small" {
-				continue // never auto-select a small executor to review a big builder
+			if p.Executor == "small" {
+				continue // never auto-select a small executor as reviewer
 			}
-			if !slices.Contains(excludeVendors, p.EffectiveVendor()) {
-				return p, true
+			if slices.Contains(excludeVendors, p.EffectiveVendor()) {
+				continue
 			}
+			if requireAvail && !avail(p) {
+				continue
+			}
+			return p, true
 		}
 		return Profile{}, false
+	}
+
+	missingHint := func(harness string) string {
+		if bin, ok := harnessBinary(harness); ok && bin != harness {
+			return fmt.Sprintf("%s (%s)", harness, bin)
+		}
+		return harness
 	}
 
 	var primary Profile
@@ -70,22 +113,46 @@ func selectReviewerProfiles(c Control, builder Profile, dualVendor bool) (profil
 		if !ok {
 			return nil, false, fmt.Errorf("%s: profile %q names unknown reviewer %q", controlFile, builder.Name, builder.Reviewer)
 		}
-		if c.Review.CrossVendor == CrossVendorRequire && rp.EffectiveVendor() == builderVendor {
-			return nil, false, fmt.Errorf("profile %q names reviewer %q with the same vendor %q, but review.cross_vendor = \"require\"; configure a cross-vendor reviewer profile or set review.cross_vendor = \"prefer\"", builder.Name, rp.Name, builderVendor)
+		if c.Review.CrossVendor == CrossVendorRequire {
+			if rp.EffectiveVendor() == builderVendor {
+				return nil, false, fmt.Errorf("profile %q names reviewer %q with the same vendor %q, but review.cross_vendor = \"require\"; configure a cross-vendor reviewer profile or set review.cross_vendor = \"prefer\"", builder.Name, rp.Name, builderVendor)
+			}
+			if !avail(rp) {
+				return nil, false, fmt.Errorf("profile %q names reviewer %q using harness %s, which is not installed on PATH, and review.cross_vendor = \"require\"; install %s or set review.cross_vendor = \"prefer\"", builder.Name, rp.Name, missingHint(rp.Harness), missingHint(rp.Harness))
+			}
+			primary = rp
+		} else if c.Review.CrossVendor == CrossVendorPrefer {
+			if avail(rp) {
+				primary = rp
+				sameVendorNote = rp.EffectiveVendor() == builderVendor
+			} else if alt, ok := findDistinct(true, builderVendor); ok {
+				primary = alt
+				sameVendorNote = false
+			} else if builder.Executor == "small" {
+				// Never fall back to small self-review; small without an
+				// available stronger reviewer has no end reviewer.
+				return nil, false, nil
+			} else {
+				primary = builder
+				sameVendorNote = true
+			}
+		} else { // CrossVendorOff
+			primary = rp
+			sameVendorNote = false
 		}
-		primary = rp
-		sameVendorNote = c.Review.CrossVendor == CrossVendorPrefer && rp.EffectiveVendor() == builderVendor
 	case builder.Executor == "small":
 		// Per spec: small without an explicit stronger reviewer has no end reviewer.
 		return nil, false, nil
 	case c.Review.CrossVendor == CrossVendorRequire:
-		rp, ok := findDistinct(builderVendor)
-		if !ok {
+		if rp, ok := findDistinct(true, builderVendor); ok {
+			primary = rp
+		} else if unavail, had := findDistinct(false, builderVendor); had {
+			return nil, false, fmt.Errorf("review.cross_vendor = \"require\", but no cross-vendor reviewer harness is installed on PATH (configured profile %q uses %s); install %s or set review.cross_vendor = \"prefer\"", unavail.Name, missingHint(unavail.Harness), missingHint(unavail.Harness))
+		} else {
 			return nil, false, fmt.Errorf("review.cross_vendor = \"require\", but every configured profile uses vendor %q; add a profile with another vendor or set review.cross_vendor = \"prefer\"", builderVendor)
 		}
-		primary = rp
 	case c.Review.CrossVendor == CrossVendorPrefer:
-		if rp, ok := findDistinct(builderVendor); ok {
+		if rp, ok := findDistinct(true, builderVendor); ok {
 			primary = rp
 		} else {
 			primary = builder
@@ -101,11 +168,14 @@ func selectReviewerProfiles(c Control, builder Profile, dualVendor bool) (profil
 	}
 
 	// Dual-vendor requires two reviewers with distinct vendors.
-	second, ok := findDistinct(primary.EffectiveVendor(), builderVendor)
+	second, ok := findDistinct(true, primary.EffectiveVendor(), builderVendor)
 	if !ok {
-		second, ok = findDistinct(primary.EffectiveVendor())
+		second, ok = findDistinct(true, primary.EffectiveVendor())
 	}
 	if !ok {
+		if unavail, had := findDistinct(false, primary.EffectiveVendor()); had {
+			return nil, false, fmt.Errorf("dual-vendor review is required for this change, but no second-vendor reviewer harness is installed on PATH (configured profile %q uses %s); install %s", unavail.Name, missingHint(unavail.Harness), missingHint(unavail.Harness))
+		}
 		return nil, false, fmt.Errorf("dual-vendor review is required for this change, but all configured profiles use vendor %q; add a second profile with a distinct vendor", primary.EffectiveVendor())
 	}
 	return []Profile{primary, second}, false, nil
@@ -403,7 +473,7 @@ func (j *job) review(ctx context.Context) []lifecycle.Change {
 	qs := append(reviewQuestions(t, v, allFiles, nonPartPaths), pluginQs...)
 	dual := requiresDualVendor(v, allFiles, nil)
 
-	reviewerProfiles, sameVendorNote, err := selectReviewerProfiles(v.control, bp, dual)
+	reviewerProfiles, sameVendorNote, err := j.selectReviewerProfiles(v.control, bp, dual)
 	if err != nil {
 		// Config error (e.g. cross_vendor = "require" or dual_vendor with only
 		// one vendor): refuse launch without blaming a healthy harness.
@@ -464,7 +534,7 @@ func (j *job) review(ctx context.Context) []lifecycle.Change {
 		// If Pass 0 recognized a change type with dual_vendor = true outside its
 		// declared paths, dynamically schedule the second distinct-vendor pass!
 		if passIdx == 0 && len(reviewerProfiles) == 1 && vr.Passed(qs) && requiresDualVendor(v, allFiles, &vr) {
-			dualProfiles, _, derr := selectReviewerProfiles(v.control, bp, true)
+			dualProfiles, _, derr := j.selectReviewerProfiles(v.control, bp, true)
 			if derr != nil {
 				return []lifecycle.Change{lifecycle.LaunchRefused{Run: j.effect.Run, Reason: derr.Error()}}
 			}

@@ -19,7 +19,7 @@ import (
 func TestStatuslineTaskGraphIntegration(t *testing.T) {
 	lookup := func(string) (string, bool) { return "", false }
 
-	// Plain git repo without docs/spindle/control.toml -> silent.
+	// Plain git repo without .spindle.toml -> silent.
 	plain := t.TempDir()
 	testutil.RunGit(t, plain, "init", "-q", "-b", "main")
 	var out bytes.Buffer
@@ -29,12 +29,8 @@ func TestStatuslineTaskGraphIntegration(t *testing.T) {
 		t.Fatalf("plain repo: code=%d out=%q", code, out.String())
 	}
 
-	// Add docs/spindle/control.toml -> "spindle: ready".
-	ctrlDir := filepath.Join(plain, "docs", "spindle")
-	if err := os.MkdirAll(ctrlDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(ctrlDir, "control.toml"), []byte("[profiles.big]\nharness = \"claude\"\n"), 0o644); err != nil {
+	// Add .spindle.toml -> "spindle: ready".
+	if err := os.WriteFile(filepath.Join(plain, ".spindle.toml"), []byte("[profiles.big]\nharness = \"claude\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	out.Reset()

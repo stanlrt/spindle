@@ -63,23 +63,24 @@ func escapesRepo(rel string) bool {
 	return rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// isSpindleOwnedPath reports whether a cleaned slash-separated path lies
-// inside docs/spindle/** or .spindle/**.
+// isSpindleOwnedPath reports whether a cleaned slash-separated path is
+// .spindle.toml or lies inside docs/spindle/** or .spindle/**.
 func isSpindleOwnedPath(clean string) bool {
 	if clean == "" || clean == "." {
 		return false
 	}
-	return clean == "docs/spindle" ||
+	return clean == ".spindle.toml" ||
+		clean == "docs/spindle" ||
 		strings.HasPrefix(clean, "docs/spindle/") ||
 		clean == ".spindle" ||
 		strings.HasPrefix(clean, ".spindle/")
 }
 
 // IsExcludedPath reports whether p is excluded from the orchestrator's read
-// token budget. Built-in exclusions cover docs/spindle/** (specs, task/gate/
-// control/closed/parity files) and .spindle/** (drafts, reports, notes, claims,
-// records). Optional customGlobs are checked against the cleaned path via
-// internal/glob.Match.
+// token budget. Built-in exclusions cover .spindle.toml, docs/spindle/**
+// (specs, task/gate/closed/parity files), and .spindle/** (drafts, reports,
+// notes, claims, records, local config). Optional customGlobs are checked
+// against the cleaned path via internal/glob.Match.
 func IsExcludedPath(p string, customGlobs ...string) bool {
 	return isExcludedPathWithRoot("", p, customGlobs)
 }

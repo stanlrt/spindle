@@ -22,7 +22,7 @@ func (e *DraftError) Error() string { return e.Err.Error() }
 
 func (e *DraftError) Unwrap() error { return e.Err }
 
-// ControlError is a control.toml with which Serve does not start.
+// ControlError is a .spindle.toml with which Serve does not start.
 type ControlError struct{ Err error }
 
 func (e *ControlError) Error() string { return e.Err.Error() }
@@ -237,7 +237,7 @@ func (r *Repo) readBoard(ctx context.Context) (b Board, err error) {
 func (s *server) refusedTasks(entries []task.Entry) map[string]string {
 	out := map[string]string{}
 	if s.view.control.Profiles == nil {
-		return out // control.toml cannot be read, which holds back every task
+		return out // .spindle.toml cannot be read, which holds back every task
 	}
 	for _, e := range entries {
 		if e.View != task.Ready && e.View != task.Held {

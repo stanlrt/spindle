@@ -180,10 +180,10 @@ func TestExclusionRulesEndToEnd(t *testing.T) {
 		{Kind: ObsRead, Path: "docs/spindle/tasks/a/spec.md", Bytes: 100000},
 		{Kind: ObsRead, Path: "docs/spindle/tasks/a/task.toml", Bytes: 100000},
 		{Kind: ObsRead, Path: "docs/spindle/gates/g/gate.toml", Bytes: 100000},
-		{Kind: ObsRead, Path: "docs/spindle/control.toml", Bytes: 100000},
+		{Kind: ObsRead, Path: ".spindle.toml", Bytes: 100000},
 		{Kind: ObsRead, Path: "docs/spindle/closed/a.tsv", Bytes: 100000},
 		{Kind: ObsRead, Path: "docs/spindle/parity.toml", Bytes: 100000},
-		{Kind: ObsRead, Path: filepath.Join(repoRoot, "docs", "spindle", "control.toml"), Bytes: 100000},
+		{Kind: ObsRead, Path: filepath.Join(repoRoot, ".spindle.toml"), Bytes: 100000},
 		{Kind: ObsRead, Path: ".spindle/drafts/a/spec.md", Bytes: 100000},
 		{Kind: ObsRead, Path: ".spindle/report.toml", Bytes: 100000},
 		{Kind: ObsRead, Path: "docs/custom/plan.md", Bytes: 100000},
@@ -244,7 +244,7 @@ func TestProductEditReminder(t *testing.T) {
 		".spindle/drafts/foo/spec.md",
 		".spindle/drafts/foo/task.toml",
 		"docs/spindle/tasks/foo/spec.md",
-		"docs/spindle/control.toml",
+		".spindle.toml",
 	} {
 		dec, err := tr.OnObservation("sess-edit", Observation{Kind: ObsEdit, Path: p})
 		if err != nil {

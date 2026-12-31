@@ -41,7 +41,7 @@ func ParseTier(s string) (Tier, error) {
 }
 
 // TierCommands holds optional repository-configured commands for each tier
-// (configured under [gates] in docs/spindle/control.toml).
+// (configured under [gates] in .spindle.toml).
 type TierCommands struct {
 	Edited   string
 	Affected string
@@ -214,7 +214,7 @@ func RunTier(ctx context.Context, r Runner, dir, commit string, gates []Gate, ti
 			rep.Took = time.Since(start)
 			return rep, nil
 		}
-		rep.Fallback = "no affected command configured in docs/spindle/control.toml [gates]; falling back to edited-file gate selection"
+		rep.Fallback = "no affected command configured in .spindle.toml [gates]; falling back to edited-file gate selection"
 		selected = SelectForTier(gates, TierEdited, changed)
 	case TierFull:
 		if strings.TrimSpace(cfg.Full) != "" {

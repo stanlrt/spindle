@@ -585,7 +585,7 @@ func (c *call) openNudgeTracker(cwd string) (*nudge.Tracker, string, string, boo
 	if !role.AllowsNudge() {
 		return nil, "", "", false
 	}
-	tokens := resolveNudgeTokens(repo.Root)
+	tokens := resolveNudgeTokens(c.ctx, repo.Root)
 	if tokens <= 0 {
 		return nil, "", "", false
 	}
@@ -689,9 +689,9 @@ type nudgeControlTOML struct {
 
 // resolveNudgeTokens returns the configured orchestrator read-token threshold
 // (0 disables nudges). Precedence: SPINDLE_NUDGE_TOKENS env var, then
-// docs/spindle/control.toml ([profiles.<active>].nudge_tokens, or 0 when the
-// active profile uses executor = "small"), then nudge.DefaultNudgeTokens.
-func resolveNudgeTokens(repoRoot string) int {
+// .spindle.toml ([profiles.<active>].nudge_tokens, or 0 when the active
+// profile uses executor = "small"), then nudge.DefaultNudgeTokens.
+func resolveNudgeTokens(ctx context.Context, repoRoot string) int {
 	if raw := strings.TrimSpace(os.Getenv(nudgeTokensEnv)); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil {
 			if n <= 0 {
@@ -700,8 +700,18 @@ func resolveNudgeTokens(repoRoot string) int {
 			return n
 		}
 	}
-	data, err := os.ReadFile(filepath.Join(repoRoot, "docs", "spindle", "control.toml"))
+	data, err := os.ReadFile(filepath.Join(repoRoot, dispatch.ControlFile))
 	if err == nil && len(data) > 0 {
+		if ctrl, perr := dispatch.ParseControl(data); perr == nil {
+			prof := ctrl.Profile
+			localRoot := dispatch.MainCheckoutRoot(ctx, repoRoot)
+			if resolved, _, rerr := dispatch.ResolveProfile(ctrl, localRoot, dispatch.MachineEnv{}); rerr == nil && resolved != "" {
+				prof = resolved
+			}
+			if p, ok := ctrl.Profiles[prof]; ok {
+				return p.NudgeTokens
+			}
+		}
 		var doc nudgeControlTOML
 		if _, err := toml.Decode(string(data), &doc); err == nil {
 			prof := strings.TrimSpace(doc.Profile)
@@ -877,7 +887,7 @@ func extractHookCommand(payload []byte) string {
 
 // outsideTaskSessionStart builds the SessionStart context for a session running
 // outside a task worktree. When includeSkill is true and the repository uses
-// Spindle (either via docs/spindle/control.toml or an active board greeting),
+// Spindle (either via .spindle.toml or an active board greeting),
 // it prepends the embedded using-spindle skill.
 func (c *call) outsideTaskSessionStart(r *dispatch.Repo, includeSkill bool) (string, error) {
 	greeting, err := c.greeting(r)
