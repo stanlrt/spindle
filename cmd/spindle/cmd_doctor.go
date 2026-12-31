@@ -27,6 +27,7 @@ func init() {
 			doctor.AgyLegacyPluginChecks(func() agyplugins.Runner { return agyDoctorRunner() }),
 			doctor.AgyStatuslineChecks(os.Getenv, home, exec.LookPath),
 			doctor.CodexStatuslineChecks(os.Getenv, home, exec.LookPath),
+			doctor.SkillsChecks(home),
 			doctor.TaskGraphChecks(doctor.TaskGraphOptions{
 				Harnesses: func() map[string]session.Harness { return taskOptions.Harnesses },
 			}),
@@ -34,6 +35,7 @@ func init() {
 		[]doctor.Fix{
 			claudecode.RefreshFix(os.Getenv, home),
 			doctor.CombineLegacyPluginsFix(claudecode.LegacyPluginsFix(os.Getenv, home), func() agyplugins.Runner { return agyDoctorRunner() }),
+			doctor.SkillsFix(home),
 		}))
 }
 

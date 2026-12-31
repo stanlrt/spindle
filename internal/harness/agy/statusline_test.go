@@ -128,8 +128,9 @@ func TestStatuslineFreshInstallAndIdempotentNoop(t *testing.T) {
 	if !ok {
 		t.Fatalf("missing statusLine object: %v", doc)
 	}
-	if sl["command"] != scriptPath {
-		t.Fatalf("statusLine.command = %v, want %q", sl["command"], scriptPath)
+	wantCmd := formatStatuslineCommand("node", scriptPath)
+	if sl["command"] != wantCmd {
+		t.Fatalf("statusLine.command = %v, want %q", sl["command"], wantCmd)
 	}
 	if sl["stack_with_default"] != true {
 		t.Fatalf("statusLine.stack_with_default = %v, want true", sl["stack_with_default"])
@@ -456,7 +457,7 @@ func TestStatuslinePathsWithSpacesSingleQuotesAndCustomRefCheck(t *testing.T) {
 	customDir := t.TempDir()
 	missingScript := filepath.Join(t.TempDir(), "elsewhere", StatuslineScriptName)
 	body, _ := json.Marshal(map[string]any{
-		"statusLine": map[string]any{"command": formatStatuslineCommand(missingScript)},
+		"statusLine": map[string]any{"command": formatStatuslineCommand("node", missingScript)},
 	})
 	if err := os.WriteFile(filepath.Join(customDir, SettingsFileName), body, 0o600); err != nil {
 		t.Fatal(err)
@@ -472,5 +473,166 @@ func TestStatuslinePathsWithSpacesSingleQuotesAndCustomRefCheck(t *testing.T) {
 	})
 	if stMissing.Configured || !strings.Contains(stMissing.Detail, missingScript) {
 		t.Fatalf("CheckStatusline custom ref = %+v, want missing at %q", stMissing, missingScript)
+	}
+}
+
+func TestStatuslineResolvesNodePathAndUpgradesBareCommand(t *testing.T) {
+	cfgDir := filepath.Join(t.TempDir(), "agy-upgrade")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	scriptPath := filepath.Join(cfgDir, StatuslineScriptName)
+	settingsPath := filepath.Join(cfgDir, SettingsFileName)
+
+	// Simulate an older Spindle install that wrote a bare script path.
+	if err := os.WriteFile(scriptPath, []byte(statuslineScriptSource), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	initial, _ := json.Marshal(map[string]any{
+		"statusLine": map[string]any{
+			"command":            scriptPath,
+			"stack_with_default": false,
+			"custom":             "keep",
+		},
+	})
+	if err := os.WriteFile(settingsPath, initial, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	const customNode = "/opt/custom node/o'brien/node"
+	opts := StatuslineOptions{
+		Getenv: func(k string) string {
+			if k == AppDataDirEnv {
+				return cfgDir
+			}
+			return ""
+		},
+		LookPath: func(name string) (string, error) {
+			switch name {
+			case CLI:
+				return "/usr/local/bin/agy", nil
+			case "node":
+				return customNode, nil
+			default:
+				return "", exec.ErrNotFound
+			}
+		},
+	}
+
+	// Backward compatibility: CheckStatusline recognizes bare script path as configured.
+	stBefore := CheckStatusline(opts)
+	if !stBefore.Configured {
+		t.Fatalf("CheckStatusline on legacy bare command = %+v, want Configured=true", stBefore)
+	}
+
+	// Install upgrades bare script path to explicit quoted node + script without wrapping.
+	plan, err := InstallStatusline(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !plan.NeedsChange || !plan.writeSettings || plan.writeWrapped {
+		t.Fatalf("upgrade plan = %+v, want writeSettings=true writeWrapped=false", plan)
+	}
+	if _, err := os.Stat(filepath.Join(cfgDir, StatuslineWrappedFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("upgrade should not create wrapped file, err=%v", err)
+	}
+
+	raw, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	sl := doc["statusLine"].(map[string]any)
+	wantCmd := formatStatuslineCommand(customNode, scriptPath)
+	if sl["command"] != wantCmd {
+		t.Fatalf("upgraded statusLine.command = %v, want %q", sl["command"], wantCmd)
+	}
+	if sl["stack_with_default"] != false || sl["custom"] != "keep" {
+		t.Fatalf("existing statusLine fields altered on upgrade: %v", sl)
+	}
+
+	// Re-running after upgrade is an idempotent no-op, and CheckStatusline stays ok.
+	plan2, err := PlanStatusline(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan2.NeedsChange {
+		t.Fatalf("2nd run after upgrade expected NeedsChange=false, got %+v", plan2)
+	}
+	stAfter := CheckStatusline(opts)
+	if !stAfter.Configured {
+		t.Fatalf("CheckStatusline after upgrade = %+v, want Configured=true", stAfter)
+	}
+
+	// Wrapper script keeps #!/usr/bin/env node shebang on line 1.
+	scriptBytes, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(scriptBytes), "#!/usr/bin/env node\n") {
+		t.Fatalf("wrapper script missing shebang on line 1: %q", string(scriptBytes[:min(len(scriptBytes), 40)]))
+	}
+}
+
+func TestStatuslineWindowsQuotingCaseSensitivityAndUnixBackslash(t *testing.T) {
+	// 1. Windows double-quotes paths with spaces and round-trips cleanly.
+	winNode := `C:\Program Files\nodejs\node.exe`
+	winScript := `C:\Users\Alex Smith\.gemini\antigravity-cli\spindle-statusline.cjs`
+	cmd := formatStatuslineCommandForOS(winNode, winScript, true)
+	want := `"C:\Program Files\nodejs\node.exe" "C:\Users\Alex Smith\.gemini\antigravity-cli\spindle-statusline.cjs"`
+	if cmd != want {
+		t.Fatalf("Windows formatStatuslineCommand = %q, want %q", cmd, want)
+	}
+	words := splitShellWordsForOS(cmd, true)
+	if len(words) != 2 || words[0] != winNode || words[1] != winScript {
+		t.Fatalf("Windows splitShellWords = %#v, want [%q %q]", words, winNode, winScript)
+	}
+	if !isSpindleStatuslineCommandForOS(cmd, winScript, true) {
+		t.Fatalf("Windows isSpindleStatuslineCommand(%q) = false, want true", cmd)
+	}
+	if ref, ok := referencedWrapperScriptPathForOS(cmd, true); !ok || ref != winScript {
+		t.Fatalf("Windows referencedWrapperScriptPath = (%q, %v), want (%q, true)", ref, ok, winScript)
+	}
+	if isBareWrapperCommandForOS(cmd, true) {
+		t.Fatalf("Windows node+script misclassified as bare wrapper")
+	}
+
+	// 2. Windows UNC path with spaces preserves leading double backslashes on round-trip.
+	uncNode := `\\fileserver\Program Files\node\NODE.EXE`
+	uncCmd := formatStatuslineCommandForOS(uncNode, winScript, true)
+	uncWords := splitShellWordsForOS(uncCmd, true)
+	if len(uncWords) != 2 || uncWords[0] != uncNode {
+		t.Fatalf("Windows UNC round-trip = %#v, want node %q", uncWords, uncNode)
+	}
+
+	// 3. Windows PATHEXT uppercase executables and script names are recognized.
+	for _, upperCmd := range []string{
+		`"C:\Program Files\nodejs\NODE.EXE" "C:\Users\Alex\.gemini\antigravity-cli\SPINDLE-STATUSLINE.CJS"`,
+		`"C:\Tools\SPINDLE.EXE" statusline`,
+		`C:\Users\Alex\.gemini\antigravity-cli\SPINDLE-STATUSLINE.CJS`,
+	} {
+		if !isSpindleStatuslineCommandForOS(upperCmd, winScript, true) {
+			t.Errorf("Windows case-insensitive recognition failed for %q", upperCmd)
+		}
+	}
+	if !isBareWrapperCommandForOS(`C:\Users\Alex\SPINDLE-STATUSLINE.CJS`, true) {
+		t.Errorf("Windows uppercase bare wrapper not detected")
+	}
+
+	// 4. Unix quotes paths containing backslashes (backslash is not safe bare on Unix).
+	unixBackslash := `/tmp/dir\with\slash/spindle-statusline.cjs`
+	if isSafeBarePathForOS(unixBackslash, false) {
+		t.Fatalf("Unix isSafeBarePath(%q) = true, want false", unixBackslash)
+	}
+	unixQuoted := formatShellArgForOS(unixBackslash, false)
+	if unixQuoted != "'"+unixBackslash+"'" {
+		t.Fatalf("Unix formatShellArg(%q) = %q, want single-quoted", unixBackslash, unixQuoted)
+	}
+	unixWords := splitShellWordsForOS(unixQuoted, false)
+	if len(unixWords) != 1 || unixWords[0] != unixBackslash {
+		t.Fatalf("Unix backslash round-trip = %#v, want [%q]", unixWords, unixBackslash)
 	}
 }

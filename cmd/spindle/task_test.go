@@ -410,7 +410,7 @@ func TestAChainOfTasksCompletes(t *testing.T) {
 			t.Errorf("%s had %d sessions", id, n)
 		}
 	}
-	if out := s.spindle("status"); out != "" {
+	if out := s.spindle("status"); !strings.HasPrefix(out, "0 open tasks, no active run (Spindle is active via .spindle.toml).\n") {
 		t.Errorf("status after the end:\n%s", out)
 	}
 	if out := s.spindle("status", "model"); !strings.Contains(out, "model was closed as done on ") {

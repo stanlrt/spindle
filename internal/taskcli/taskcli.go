@@ -26,6 +26,7 @@ type CommandOption func(*commandConfig)
 type commandConfig struct {
 	disableLegacyPlugins    func(repoRoot string) ([]string, error)
 	disableAgyLegacyPlugins func() ([]string, error)
+	activeRun               func(dir string) bool
 }
 
 // WithDisableLegacyPlugins wires the repo-local legacy-plugin disabler invoked
@@ -41,6 +42,14 @@ func WithDisableLegacyPlugins(fn func(repoRoot string) ([]string, error)) Comman
 func WithDisableAgyLegacyPlugins(fn func() ([]string, error)) CommandOption {
 	return func(cfg *commandConfig) {
 		cfg.disableAgyLegacyPlugins = fn
+	}
+}
+
+// WithActiveRun wires a callback reporting whether a legacy/quick Spindle run
+// is active for dir (including process-owner bindings across worktrees).
+func WithActiveRun(fn func(dir string) bool) CommandOption {
+	return func(cfg *commandConfig) {
+		cfg.activeRun = fn
 	}
 }
 
@@ -62,6 +71,7 @@ func Commands(options func() dispatch.Options, opts ...CommandOption) []cli.Comm
 				stderr:                  stderr,
 				disableLegacyPlugins:    cfg.disableLegacyPlugins,
 				disableAgyLegacyPlugins: cfg.disableAgyLegacyPlugins,
+				activeRun:               cfg.activeRun,
 			})
 		}
 	}
@@ -89,6 +99,7 @@ type call struct {
 	stdout, stderr          io.Writer
 	disableLegacyPlugins    func(repoRoot string) ([]string, error)
 	disableAgyLegacyPlugins func() ([]string, error)
+	activeRun               func(dir string) bool
 }
 
 func (c *call) say(format string, args ...any) { fmt.Fprintf(c.stdout, format+"\n", args...) }

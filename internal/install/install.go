@@ -22,6 +22,7 @@ import (
 	agyplugins "github.com/stanlrt/spindle/internal/harness/agy"
 	"github.com/stanlrt/spindle/internal/harness/claudecode"
 	codexharness "github.com/stanlrt/spindle/internal/harness/codex"
+	"github.com/stanlrt/spindle/skills"
 )
 
 // Env is everything Run reads from the outside world.
@@ -100,6 +101,7 @@ func Run(e Env, o Options) error {
 		disableAgy    []string
 		agyStatus     *agyplugins.StatuslinePlan
 		codexStatus   *codexharness.StatuslinePlan
+		skillsPlan    *skills.InstallPlan
 	)
 
 	var allow []string
@@ -268,6 +270,15 @@ func Run(e Env, o Options) error {
 		changes = append(changes, codexStatus.Summary...)
 	}
 
+	skillsPlan, err = skills.PlanInstall(e.Home)
+	if err != nil {
+		return err
+	}
+	if skillsPlan.NeedsChange {
+		changes = append(changes, skillsPlan.Summary...)
+	}
+	notes = append(notes, skillsPlan.Notes...)
+
 	for _, c := range changes {
 		fmt.Fprintln(e.Out, "+ "+c)
 	}
@@ -337,6 +348,11 @@ func Run(e Env, o Options) error {
 	}
 	if codexStatus != nil && codexStatus.NeedsChange {
 		if err := codexStatus.Apply(); err != nil {
+			return fmt.Errorf("install: %w", err)
+		}
+	}
+	if skillsPlan != nil && skillsPlan.NeedsChange {
+		if err := skillsPlan.Apply(); err != nil {
 			return fmt.Errorf("install: %w", err)
 		}
 	}

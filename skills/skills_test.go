@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -278,5 +280,148 @@ func TestUsingSpindleEmbedded(t *testing.T) {
 		if stripped := stripFrontMatter(tc.in); stripped != tc.want {
 			t.Errorf("%s: stripFrontMatter = %q, want %q", tc.name, stripped, tc.want)
 		}
+	}
+}
+
+func TestAllSkillsEmbedded(t *testing.T) {
+	paths, err := filepath.Glob("*/SKILL.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := All()
+	if len(got) != len(paths) {
+		t.Fatalf("All() returned %d skills, want %d on disk", len(got), len(paths))
+	}
+	byName := make(map[string][]byte, len(got))
+	for i, sk := range got {
+		if i > 0 && got[i-1].Name >= sk.Name {
+			t.Errorf("All() not strictly sorted: %q before %q", got[i-1].Name, sk.Name)
+		}
+		byName[sk.Name] = sk.Content
+	}
+	for _, p := range paths {
+		name := filepath.Dir(p)
+		want, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		content, ok := byName[name]
+		if !ok {
+			t.Errorf("All() missing skill %q", name)
+			continue
+		}
+		if string(content) != string(want) {
+			t.Errorf("All()[%q] bytes differ from %s", name, p)
+		}
+	}
+}
+
+func TestInstallSkillsSymlinkAndNonDirSafety(t *testing.T) {
+	home := t.TempDir()
+	skillsDir := InstallDir(home)
+	if err := os.MkdirAll(skillsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Regular file at skillDir ("spindle") must be treated as Foreign/Skipped without ENOTDIR.
+	nonDirPath := filepath.Join(skillsDir, "spindle")
+	if err := os.WriteFile(nonDirPath, []byte("not a directory\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wantForeign := []string{"spindle"}
+
+	if runtime.GOOS != "windows" {
+		// 2. Symlinked skillDir ("brainstorming" -> external dir) must never be written through.
+		extDir := t.TempDir()
+		extSkill := filepath.Join(extDir, "SKILL.md")
+		if err := os.WriteFile(extSkill, []byte("external skill\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(extDir, filepath.Join(skillsDir, "brainstorming")); err != nil {
+			t.Fatal(err)
+		}
+
+		// 3. Dangling SKILL.md symlink ("metrics/SKILL.md" -> missing target) must be preserved, not overwritten.
+		metricsDir := filepath.Join(skillsDir, "metrics")
+		if err := os.MkdirAll(metricsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		danglingTarget := filepath.Join(t.TempDir(), "does-not-exist.md")
+		if err := os.Symlink(danglingTarget, filepath.Join(metricsDir, "SKILL.md")); err != nil {
+			t.Fatal(err)
+		}
+
+		// 4. Symlink SKILL.md pointing to an existing file ("writing-plans/SKILL.md") must not be overwritten.
+		wpDir := filepath.Join(skillsDir, "writing-plans")
+		if err := os.MkdirAll(wpDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		targetFile := filepath.Join(t.TempDir(), "real-plan.md")
+		if err := os.WriteFile(targetFile, []byte("user linked plan\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(targetFile, filepath.Join(wpDir, "SKILL.md")); err != nil {
+			t.Fatal(err)
+		}
+
+		wantForeign = []string{"brainstorming", "metrics", "spindle", "writing-plans"}
+	}
+
+	plan, err := Install(home)
+	if err != nil {
+		t.Fatalf("Install failed on symlink/non-dir slots: %v", err)
+	}
+	for _, name := range wantForeign {
+		if !slices.Contains(plan.Skipped, name) {
+			t.Errorf("plan.Skipped = %v, want %q skipped", plan.Skipped, name)
+		}
+	}
+
+	// Regular file at skillDir remains untouched.
+	if b, err := os.ReadFile(nonDirPath); err != nil || string(b) != "not a directory\n" {
+		t.Fatalf("non-dir file modified: %q err=%v", string(b), err)
+	}
+
+	if runtime.GOOS != "windows" {
+		// External symlinked dir untouched and has no .spindle-managed marker.
+		linkTarget, err := os.Readlink(filepath.Join(skillsDir, "brainstorming"))
+		if err != nil {
+			t.Fatalf("brainstorming symlink broken: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(linkTarget, managedMarker)); err == nil {
+			t.Errorf("Install wrote .spindle-managed through symlinked skillDir")
+		}
+		if b, err := os.ReadFile(filepath.Join(linkTarget, "SKILL.md")); err != nil || string(b) != "external skill\n" {
+			t.Errorf("Install overwrote external SKILL.md through symlink: %q err=%v", string(b), err)
+		}
+
+		// Dangling symlink still exists as a symlink and did not create its target.
+		danglingPath := filepath.Join(skillsDir, "metrics", "SKILL.md")
+		fi, err := os.Lstat(danglingPath)
+		if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("dangling symlink altered: info=%v err=%v", fi, err)
+		}
+
+		// Target of writing-plans symlink untouched.
+		wpTarget, err := os.Readlink(filepath.Join(skillsDir, "writing-plans", "SKILL.md"))
+		if err != nil {
+			t.Fatalf("writing-plans symlink broken: %v", err)
+		}
+		if b, err := os.ReadFile(wpTarget); err != nil || string(b) != "user linked plan\n" {
+			t.Errorf("Install overwrote symlinked SKILL.md target: %q err=%v", string(b), err)
+		}
+	}
+
+	// Other skills were installed cleanly, and Check reports Foreign accurately.
+	st := Check(home)
+	if st.Detail != "" || st.OK || len(st.Missing) != 0 || len(st.Outdated) != 0 {
+		t.Fatalf("Check = %+v, want only Foreign entries and no missing/outdated/detail", st)
+	}
+	if !slices.Equal(st.Foreign, wantForeign) {
+		t.Fatalf("Check.Foreign = %v, want %v", st.Foreign, wantForeign)
+	}
+	if len(st.Installed) != len(All())-len(wantForeign) {
+		t.Fatalf("Check.Installed = %v, want %d skills installed", st.Installed, len(All())-len(wantForeign))
 	}
 }

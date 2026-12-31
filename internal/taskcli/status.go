@@ -1,6 +1,7 @@
 package taskcli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +13,9 @@ import (
 	"github.com/stanlrt/spindle/internal/dispatch"
 	"github.com/stanlrt/spindle/internal/taskstatus"
 )
+
+const emptySpindleStatus = "0 open tasks, no active run (Spindle is active via .spindle.toml).\n" +
+	"Next: run `spindle new --quick <type> <slug>` for a single-branch change, or add tasks under docs/spindle/tasks/ and run `spindle serve`.\n"
 
 // Status puts the task graph before the digest of old, which is `spindle
 // status` of the old engine. Any flag, and any call in a repository without
@@ -51,6 +55,9 @@ func Status(options func() dispatch.Options, old cli.Command, running func() boo
 			return failed
 		}
 		if !b.Used() {
+			if len(pos) == 0 {
+				return runOldOrEmptyStatus(ctx, run, r, stdout, stderr)
+			}
 			return run(ctx, args, stdout, stderr)
 		}
 		if len(pos) > 1 {
@@ -61,7 +68,7 @@ func Status(options func() dispatch.Options, old cli.Command, running func() boo
 			return c.detail(r, b, pos[0])
 		}
 		if !b.Busy() && len(b.PluginWarnings) == 0 {
-			return run(ctx, nil, stdout, stderr)
+			return runOldOrEmptyStatus(ctx, run, r, stdout, stderr)
 		}
 		fmt.Fprint(stdout, taskstatus.Overview(b.Input))
 		if !running() {
@@ -71,6 +78,19 @@ func Status(options func() dispatch.Options, old cli.Command, running func() boo
 		return run(ctx, nil, stdout, stderr)
 	}
 	return old
+}
+
+func runOldOrEmptyStatus(ctx context.Context, run func(context.Context, []string, io.Writer, io.Writer) int, r *dispatch.Repo, stdout, stderr io.Writer) int {
+	var buf bytes.Buffer
+	code := run(ctx, nil, &buf, stderr)
+	if buf.Len() > 0 {
+		_, _ = stdout.Write(buf.Bytes())
+		return code
+	}
+	if code == ok && hasSpindleConfig(r) {
+		fmt.Fprint(stdout, emptySpindleStatus)
+	}
+	return code
 }
 
 func (c *call) detail(r *dispatch.Repo, b dispatch.Board, id string) int {

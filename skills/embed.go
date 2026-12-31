@@ -1,12 +1,45 @@
 package skills
 
 import (
-	_ "embed"
+	"embed"
+	"io/fs"
+	"path"
+	"slices"
 	"strings"
 )
 
 //go:embed using-spindle/SKILL.md
 var usingSpindleRaw string
+
+//go:embed */SKILL.md
+var allFS embed.FS
+
+// Skill is one embedded Spindle skill document.
+type Skill struct {
+	Name    string
+	Content []byte
+}
+
+// All returns every embedded Spindle skill sorted by Name.
+func All() []Skill {
+	matches, err := fs.Glob(allFS, "*/SKILL.md")
+	if err != nil {
+		return nil
+	}
+	slices.Sort(matches)
+	out := make([]Skill, 0, len(matches))
+	for _, p := range matches {
+		data, err := allFS.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		out = append(out, Skill{
+			Name:    path.Dir(p),
+			Content: data,
+		})
+	}
+	return out
+}
 
 // UsingSpindle returns the using-spindle skill markdown with its leading YAML
 // front matter stripped.

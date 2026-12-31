@@ -10,7 +10,9 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,6 +32,7 @@ const (
 	hookPostToolUse      = "post-tool-use"
 	hookUserPromptSubmit = "user-prompt-submit"
 	nudgeTokensEnv       = "SPINDLE_NUDGE_TOKENS"
+	allowDirectEditEnv   = "SPINDLE_ALLOW_DIRECT_EDIT"
 )
 
 // hook runs in every session of the harness, whatever its folder. For Claude
@@ -151,21 +154,18 @@ func (c *call) hook() int {
 		refusal, err := r.PreToolUse(c.ctx, os.Getenv, cmd, payload)
 		switch {
 		case errors.Is(err, dispatch.ErrNoTask):
-			if hasSpindleConfig(r) {
-				c.recordHookSession("claude", session.HookPreToolUse, r.MainRoot(), payload)
-			}
-			return ok
+			refusal = c.checkProductEditGuard(r, payload)
 		case err != nil:
 			return c.failHook(err)
-		case refusal != "":
-			if hasSpindleConfig(r) {
-				c.recordHookSession("claude", session.HookPreToolUse, r.MainRoot(), payload)
-			}
-			fmt.Fprintln(c.stderr, refusal)
-			return refused
+		case refusal == "":
+			refusal = c.checkProductEditGuard(r, payload)
 		}
 		if hasSpindleConfig(r) {
 			c.recordHookSession("claude", session.HookPreToolUse, r.MainRoot(), payload)
+		}
+		if refusal != "" {
+			fmt.Fprintln(c.stderr, refusal)
+			return refused
 		}
 		return ok
 	}
@@ -347,24 +347,20 @@ func (c *call) hookAgy(event string, payload []byte) int {
 		refusal, err := r.PreToolUse(c.ctx, os.Getenv, cmd, payload)
 		switch {
 		case errors.Is(err, dispatch.ErrNoTask):
-			if hasSpindleConfig(r) {
-				c.recordHookSession("agy", session.HookPreToolUse, r.MainRoot(), payload)
-			}
-			fmt.Fprintln(c.stdout, `{"decision":"allow"}`)
-			return ok
+			refusal = c.checkProductEditGuard(r, payload)
 		case err != nil:
 			fmt.Fprintf(c.stderr, "spindle: %v\n", err)
 			fmt.Fprintln(c.stdout, `{"decision":"allow"}`)
 			return ok
-		case refusal != "":
-			if hasSpindleConfig(r) {
-				c.recordHookSession("agy", session.HookPreToolUse, r.MainRoot(), payload)
-			}
-			c.writeJSON(hookDecisionOutput{Decision: "deny", Reason: refusal})
-			return ok
+		case refusal == "":
+			refusal = c.checkProductEditGuard(r, payload)
 		}
 		if hasSpindleConfig(r) {
 			c.recordHookSession("agy", session.HookPreToolUse, r.MainRoot(), payload)
+		}
+		if refusal != "" {
+			c.writeJSON(hookDecisionOutput{Decision: "deny", Reason: refusal})
+			return ok
 		}
 		if r.InTask() && agyNeedsWaitCap(payload) {
 			fmt.Fprintln(c.stdout, `{"decision":"allow","overwrite":{"WaitMsBeforeAsync":5000}}`)
@@ -475,15 +471,14 @@ func (c *call) hookCodex(event string, payload []byte) int {
 	case session.HookPreToolUse:
 		cmd := extractHookCommand(payload)
 		refusal, err := r.PreToolUse(c.ctx, os.Getenv, cmd, payload)
-		if err != nil {
-			if errors.Is(err, dispatch.ErrNoTask) {
-				if hasSpindleConfig(r) {
-					c.recordHookSession("codex", session.HookPreToolUse, r.MainRoot(), payload)
-				}
-				return ok
-			}
+		switch {
+		case errors.Is(err, dispatch.ErrNoTask):
+			refusal = c.checkProductEditGuard(r, payload)
+		case err != nil:
 			fmt.Fprintf(c.stderr, "spindle: %v\n", err)
 			return ok
+		case refusal == "":
+			refusal = c.checkProductEditGuard(r, payload)
 		}
 		if hasSpindleConfig(r) {
 			c.recordHookSession("codex", session.HookPreToolUse, r.MainRoot(), payload)
@@ -1238,6 +1233,252 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+// checkProductEditGuard refuses direct edits/writes to product code inside a
+// Spindle-managed repository (.spindle.toml present) when the session is
+// neither a Spindle task worker (builder/reviewer worktree or SPINDLE_ROLE)
+// nor operating inside an active Spindle run.
+func (c *call) checkProductEditGuard(r *dispatch.Repo, payload []byte) string {
+	if v := strings.TrimSpace(os.Getenv(allowDirectEditEnv)); v == "1" || strings.EqualFold(v, "true") {
+		return ""
+	}
+	if !hasSpindleConfig(r) {
+		return ""
+	}
+	targets := extractEditTargets(payload)
+	if len(targets) == 0 {
+		return ""
+	}
+	if r.InTask() {
+		return ""
+	}
+	repoRoot := r.Root()
+	if role := detectSessionRole(c.ctx, &gitx.Repo{Root: repoRoot}); role == nudge.RoleBuilder || role == nudge.RoleReviewer {
+		return ""
+	}
+	workDir := canonicalizePath(extractHookCwd(payload))
+	if c.hasActiveSpindleRun(repoRoot, workDir) {
+		return ""
+	}
+	canonicalRoot := canonicalizePath(repoRoot)
+	for _, target := range targets {
+		p := target
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(workDir, p)
+		}
+		p = canonicalizePath(p)
+		rel, err := filepath.Rel(canonicalRoot, p)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		clean := path.Clean(filepath.ToSlash(rel))
+		if isPlanningOrControlPath(clean) {
+			continue
+		}
+		return fmt.Sprintf(
+			"Refused: %s is product code in a Spindle-managed repository. Do not edit product code directly on a branch. Start work through Spindle: run 'spindle new --quick <type> <slug>' + 'spindle start' for a single-branch change, or create task folders under docs/spindle/tasks/ and run 'spindle serve' for parallel tasks. (Read the using-spindle / brainstorming / writing-plans / writing-tasks skills first.)",
+			clean,
+		)
+	}
+	return ""
+}
+
+// canonicalizePath resolves symlinks through the deepest existing ancestor of p
+// (including dangling symlinks) and reattaches any non-existent trailing path
+// components. This defeats both symlinked-checkout + multi-level new-dir
+// bypasses and symlinks inside allowed directories pointing to product code.
+func canonicalizePath(p string) string {
+	if strings.TrimSpace(p) == "" {
+		return p
+	}
+	cur, err := filepath.Abs(p)
+	if err != nil {
+		cur = filepath.Clean(p)
+	}
+	const maxSymlinkHops = 40
+	for hops := 0; hops < maxSymlinkHops; hops++ {
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			return real
+		}
+		// Walk upward until we hit either a symlink (which may be dangling) or
+		// an existing ancestor whose symlinks can be resolved.
+		var suffix []string
+		walk := cur
+		followedDangling := false
+		for {
+			if fi, lerr := os.Lstat(walk); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+				linkTarget, rerr := os.Readlink(walk)
+				if rerr != nil {
+					break
+				}
+				resolved := linkTarget
+				if !filepath.IsAbs(resolved) {
+					resolved = filepath.Join(filepath.Dir(walk), resolved)
+				}
+				for i := len(suffix) - 1; i >= 0; i-- {
+					resolved = filepath.Join(resolved, suffix[i])
+				}
+				cur = filepath.Clean(resolved)
+				followedDangling = true
+				break
+			}
+			parent := filepath.Dir(walk)
+			if parent == walk {
+				return cur
+			}
+			suffix = append(suffix, filepath.Base(walk))
+			walk = parent
+			if real, rerr := filepath.EvalSymlinks(walk); rerr == nil {
+				for i := len(suffix) - 1; i >= 0; i-- {
+					real = filepath.Join(real, suffix[i])
+				}
+				return real
+			}
+		}
+		if !followedDangling {
+			return cur
+		}
+	}
+	return cur
+}
+
+func (c *call) hasActiveSpindleRun(repoRoot, workDir string) bool {
+	if c.activeRun != nil && c.activeRun(workDir) {
+		return true
+	}
+	return hasActiveRunFiles(repoRoot)
+}
+
+func hasActiveRunFiles(repoRoot string) bool {
+	if strings.TrimSpace(repoRoot) == "" {
+		return false
+	}
+	if raw, err := os.ReadFile(workspace.StatusFile(repoRoot)); err == nil {
+		var snap struct {
+			Active bool `json:"active"`
+		}
+		if json.Unmarshal(raw, &snap) == nil && snap.Active {
+			return true
+		}
+	}
+	if runDir, ok, err := workspace.CurrentRunDir(repoRoot); err == nil && ok {
+		if raw, err := os.ReadFile(filepath.Join(runDir, "state.json")); err == nil {
+			var st struct {
+				Finished *string `json:"finished"`
+			}
+			if json.Unmarshal(raw, &st) == nil && (st.Finished == nil || strings.TrimSpace(*st.Finished) == "") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isPlanningOrControlPath reports whether a repo-relative slash-separated path
+// is a planning, docs, task-spec, gate, or harness/Spindle control file that
+// may be edited outside a builder worktree or active Spindle run.
+func isPlanningOrControlPath(clean string) bool {
+	return isPlanningOrControlPathForOS(clean, runtime.GOOS == "darwin" || runtime.GOOS == "windows")
+}
+
+func isPlanningOrControlPathForOS(clean string, caseInsensitive bool) bool {
+	if clean == "" || clean == "." {
+		return true
+	}
+	check := clean
+	if caseInsensitive {
+		check = strings.ToLower(clean)
+	}
+	if check == ".spindle.toml" ||
+		check == ".spindle" || strings.HasPrefix(check, ".spindle/") ||
+		check == "docs" || strings.HasPrefix(check, "docs/") ||
+		check == ".agents" || strings.HasPrefix(check, ".agents/") ||
+		check == ".claude" || strings.HasPrefix(check, ".claude/") ||
+		check == ".codex" || strings.HasPrefix(check, ".codex/") {
+		return true
+	}
+	return strings.HasSuffix(strings.ToLower(clean), ".md")
+}
+
+func isEditToolName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "edit", "write", "multiedit", "notebookedit",
+		"edit_file", "write_file", "replace_file_content", "multi_replace_file_content",
+		"write_to_file", "apply_patch":
+		return true
+	}
+	return false
+}
+
+func extractEditTargets(payload []byte) []string {
+	if len(bytes.TrimSpace(payload)) == 0 {
+		return nil
+	}
+	var doc struct {
+		ToolName  string          `json:"tool_name"`
+		ToolInput json.RawMessage `json:"tool_input"`
+		ToolCall  struct {
+			Name string          `json:"name"`
+			Args json.RawMessage `json:"args"`
+		} `json:"toolCall"`
+	}
+	if err := json.Unmarshal(payload, &doc); err != nil {
+		return nil
+	}
+	toolName := firstNonEmpty(doc.ToolCall.Name, doc.ToolName)
+	if !isEditToolName(toolName) {
+		return nil
+	}
+	rawArgs := firstNonEmptyJSON(doc.ToolCall.Args, doc.ToolInput)
+	if len(rawArgs) == 0 {
+		return nil
+	}
+	var args struct {
+		FilePath     string `json:"file_path"`
+		Path         string `json:"path"`
+		PathCap      string `json:"Path"`
+		TargetFile   string `json:"TargetFile"`
+		TargetLower  string `json:"target_file"`
+		NotebookPath string `json:"notebook_path"`
+		NotebookCap  string `json:"NotebookPath"`
+		Patch        string `json:"patch"`
+		Input        string `json:"input"`
+	}
+	if err := json.Unmarshal(rawArgs, &args); err == nil {
+		if target := firstNonEmpty(args.FilePath, args.Path, args.PathCap, args.TargetFile, args.TargetLower, args.NotebookPath, args.NotebookCap); target != "" {
+			return []string{target}
+		}
+		if strings.EqualFold(strings.TrimSpace(toolName), "apply_patch") {
+			if patchText := firstNonEmpty(args.Patch, args.Input); patchText != "" {
+				return extractApplyPatchTargets(patchText)
+			}
+		}
+		return nil
+	}
+	if strings.EqualFold(strings.TrimSpace(toolName), "apply_patch") {
+		var patchText string
+		if err := json.Unmarshal(rawArgs, &patchText); err == nil && strings.TrimSpace(patchText) != "" {
+			return extractApplyPatchTargets(patchText)
+		}
+	}
+	return nil
+}
+
+func extractApplyPatchTargets(patchText string) []string {
+	var out []string
+	for _, rawLine := range strings.Split(strings.ReplaceAll(patchText, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		for _, prefix := range []string{"*** Update File:", "*** Add File:", "*** Delete File:", "*** Move to:"} {
+			if rest, ok := strings.CutPrefix(line, prefix); ok {
+				if p := strings.TrimSpace(rest); p != "" {
+					out = append(out, p)
+				}
+				break
+			}
+		}
+	}
+	return out
 }
 
 func (c *call) failHook(err error) int {

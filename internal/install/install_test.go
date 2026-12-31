@@ -16,6 +16,7 @@ import (
 	agyharness "github.com/stanlrt/spindle/internal/harness/agy"
 	"github.com/stanlrt/spindle/internal/harness/claudecode"
 	codexharness "github.com/stanlrt/spindle/internal/harness/codex"
+	"github.com/stanlrt/spindle/skills"
 )
 
 type fixture struct {
@@ -44,6 +45,13 @@ func (f *fixture) env(yes string) Env {
 		Getenv: func(string) string { return "" }, Home: f.home, Exe: "/opt/bin/spindle",
 		TTY: yes != "", In: strings.NewReader(yes), Out: &f.out,
 		Claude: func(args ...string) error { f.claude = append(f.claude, args); return nil },
+	}
+}
+
+func installFixtureSkills(t *testing.T, home string) {
+	t.Helper()
+	if _, err := skills.Install(home); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -77,6 +85,16 @@ func TestFreshInstallWithYes(t *testing.T) {
 	if len(f.claude) != 2 || strings.Join(f.claude[0], " ") != strings.Join(want[0], " ") ||
 		strings.Join(f.claude[1], " ") != strings.Join(want[1], " ") {
 		t.Errorf("claude calls = %v, want %v", f.claude, want)
+	}
+	for _, sk := range skills.All() {
+		got, err := os.ReadFile(filepath.Join(f.home, ".agents", "skills", sk.Name, "SKILL.md"))
+		if err != nil {
+			t.Errorf("skill %s not installed: %v", sk.Name, err)
+			continue
+		}
+		if !bytes.Equal(got, sk.Content) {
+			t.Errorf("skill %s content mismatch", sk.Name)
+		}
 	}
 }
 
@@ -140,6 +158,7 @@ func TestNoTTYWithoutYesChangesNothing(t *testing.T) {
 
 func TestReinstallIsNoop(t *testing.T) {
 	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"5000"},"enabledPlugins":{"spindle@spindle":true}}`)
+	installFixtureSkills(t, f.home)
 	if err := Run(f.env(""), Options{Yes: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -150,6 +169,7 @@ func TestReinstallIsNoop(t *testing.T) {
 
 func TestInstallPreservesExistingAutoBackgroundEnv(t *testing.T) {
 	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"10000","OTHER":"keep"},"enabledPlugins":{"spindle@spindle":true}}`)
+	installFixtureSkills(t, f.home)
 	if err := Run(f.env(""), Options{Yes: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -167,6 +187,7 @@ func TestInstallPreservesExistingAutoBackgroundEnv(t *testing.T) {
 
 func TestInstallNotesNonStringAutoBackgroundEnv(t *testing.T) {
 	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":5000},"enabledPlugins":{"spindle@spindle":true}}`)
+	installFixtureSkills(t, f.home)
 	if err := Run(f.env(""), Options{Yes: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -196,12 +217,16 @@ func TestDryRunAndDeclineChangeNothing(t *testing.T) {
 			if _, err := os.Stat(f.settings + ".spindle-backup"); err == nil {
 				t.Error("backup made without a write")
 			}
+			if _, err := os.Stat(skills.InstallDir(f.home)); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("skills dir created on %s: %v", name, err)
+			}
 		})
 	}
 }
 
 func TestNoClaudePrintsRunLines(t *testing.T) {
 	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"5000"}}`)
+	installFixtureSkills(t, f.home)
 	e := f.env("")
 	e.Claude = nil
 	if err := Run(e, Options{Yes: true}); err != nil {
@@ -292,6 +317,7 @@ func TestEmptyExeNeverMatchesArbitraryCommand(t *testing.T) {
 
 func TestNotesOnlyDoesNotSayNothingToDo(t *testing.T) {
 	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"5000"}}`)
+	installFixtureSkills(t, f.home)
 	e := f.env("")
 	e.Claude = nil
 	if err := Run(e, Options{Yes: true}); err != nil {
@@ -458,6 +484,7 @@ func TestRepointKeepsWrappedSettingsPath(t *testing.T) {
 
 func TestEmbeddedForeignCommandLeftAlone(t *testing.T) {
 	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"node /h/line.js","refreshInterval":5},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"5000"},"enabledPlugins":{"spindle@spindle":true}}`)
+	installFixtureSkills(t, f.home)
 	env := f.env("")
 	env.StatuslineEmbedded = true
 	if err := Run(env, Options{Yes: true}); err != nil {
@@ -756,5 +783,73 @@ func TestInstallWiresAgyAndCodexStatuslines(t *testing.T) {
 	}
 	if !strings.Contains(f.out.String(), "nothing to do") {
 		t.Fatalf("reinstall not a no-op:\n%s", f.out.String())
+	}
+}
+
+func TestInstallSkillsUpdateAndPreserveForeign(t *testing.T) {
+	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"5000"},"enabledPlugins":{"spindle@spindle":true}}`)
+
+	// Create a foreign custom skill (no .spindle-managed marker).
+	foreignDir := filepath.Join(skills.InstallDir(f.home), "brainstorming")
+	if err := os.MkdirAll(foreignDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const foreignBody = "---\nname: brainstorming\ndescription: Custom user skill\n---\n\n# Custom\n"
+	if err := os.WriteFile(filepath.Join(foreignDir, "SKILL.md"), []byte(foreignBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create an outdated Spindle-managed skill (with .spindle-managed marker).
+	managedDir := filepath.Join(skills.InstallDir(f.home), "spindle")
+	if err := os.MkdirAll(managedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(managedDir, "SKILL.md"), []byte("old spindle skill\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(managedDir, ".spindle-managed"), []byte("managed by spindle\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Apply installs missing skills, updates managed outdated skill, and preserves foreign skill.
+	if err := Run(f.env(""), Options{Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	out := f.out.String()
+	if !strings.Contains(out, "+ install ") || !strings.Contains(out, "+ update 1 spindle skill(s)") || !strings.Contains(out, "! skill brainstorming at ") {
+		t.Fatalf("unexpected output:\n%s", out)
+	}
+
+	// Foreign skill must remain untouched.
+	gotForeign, err := os.ReadFile(filepath.Join(foreignDir, "SKILL.md"))
+	if err != nil || string(gotForeign) != foreignBody {
+		t.Fatalf("foreign skill modified: %q err=%v", string(gotForeign), err)
+	}
+
+	// Managed skill must now match bundled content.
+	var wantSpindle []byte
+	for _, sk := range skills.All() {
+		if sk.Name == "spindle" {
+			wantSpindle = sk.Content
+		}
+	}
+	gotManaged, err := os.ReadFile(filepath.Join(managedDir, "SKILL.md"))
+	if err != nil || !bytes.Equal(gotManaged, wantSpindle) {
+		t.Fatalf("managed skill not updated: err=%v", err)
+	}
+
+	// Check reports the foreign skill and no missing/outdated skills.
+	st := skills.Check(f.home)
+	if st.OK || len(st.Missing) != 0 || len(st.Outdated) != 0 || len(st.Foreign) != 1 || st.Foreign[0] != "brainstorming" {
+		t.Fatalf("skills.Check = %+v, want only Foreign=[brainstorming]", st)
+	}
+
+	// Second run has no changes to apply (only the foreign skill note).
+	f.out.Reset()
+	if err := Run(f.env(""), Options{Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(f.out.String(), "nothing to do") {
+		t.Fatalf("2nd run expected nothing to do:\n%s", f.out.String())
 	}
 }
