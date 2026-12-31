@@ -53,20 +53,35 @@ func DoctorChecks(getenv func(string) string, home, exe string, hasWrapped func(
 			if s == nil {
 				continue
 			}
-			enabled := s.EnabledPlugins()
-			for _, key := range LegacyKeys(enabled) {
-				out = append(out, doctor.Finding{Warn: true, Text: key + " is enabled in " + s.Path +
-					"; spindle replaces it. Disable it: " + DisableHint(key)})
-			}
-			if enabled[PluginKey] {
+			if s.EnabledPlugins()[PluginKey] {
 				pluginOn = true
 			}
 		}
+		for _, lf := range effectiveLegacyEnabledFrom(loaded) {
+			out = append(out, doctor.Finding{Warn: true, Text: lf.Key + " is enabled in " + lf.Path +
+				"; spindle replaces it. Disable it: spindle doctor --fix legacy-plugins (or " + DisableHint(lf.Key) + ")"})
+		}
+		repoHooksPath := ""
+		for i := 1; i < len(loaded); i++ {
+			if loaded[i] != nil && loaded[i].HasRepoSpindleHooks() {
+				repoHooksPath = loaded[i].Path
+				break
+			}
+		}
+		repoHooksConfigured := repoHooksPath != ""
 		if pluginOn {
 			out = append(out, doctor.Finding{Text: "plugin " + PluginKey + " enabled"})
 			if userOK {
-				out = append(out, pluginHookFindings(filepath.Dir(files[0]))...)
+				for _, f := range pluginHookFindings(filepath.Dir(files[0])) {
+					if repoHooksConfigured && f.Warn {
+						f.Warn = false
+						f.Info = true
+					}
+					out = append(out, f)
+				}
 			}
+		} else if repoHooksConfigured {
+			out = append(out, doctor.Finding{Info: true, Text: "repo-level spindle hooks configured in " + repoHooksPath + "; global plugin " + PluginKey + " is optional"})
 		} else {
 			out = append(out, doctor.Finding{Warn: true, Text: "plugin " + PluginKey + " is not enabled; run spindle install"})
 		}
@@ -311,6 +326,48 @@ func RefreshFix(getenv func(string) string, home string) doctor.Fix {
 				return err
 			}
 			fmt.Fprintf(w, "removed statusLine.refreshInterval from %s; a later spindle install sets it again\n", path)
+			return nil
+		},
+	}
+}
+
+// LegacyPluginsFix is the fix "legacy-plugins": it disables all enabled legacy
+// plugins (superpowers@* and superpowers-custom@*) in user settings and, when
+// run inside a git repository, in <repoRoot>/.claude/settings.local.json.
+func LegacyPluginsFix(getenv func(string) string, home string) doctor.Fix {
+	return doctor.Fix{
+		Name:    "legacy-plugins",
+		Summary: "disable conflicting legacy superpowers plugins in Claude Code settings",
+		Run: func(w io.Writer) error {
+			userPath := SettingsPath(getenv, home)
+			if !filepath.IsAbs(userPath) {
+				return fmt.Errorf("claudecode: user settings path %q is not absolute (HOME unset?)", userPath)
+			}
+			var repoRoot string
+			if repo, err := gitx.Open("."); err == nil {
+				repoRoot = repo.Root
+			}
+			userDisabled, err := DisableLegacyPlugins(userPath)
+			if err != nil {
+				return err
+			}
+			var repoDisabled []string
+			if repoRoot != "" {
+				repoDisabled, err = DisableLegacyPluginsForRepo(repoRoot, userPath)
+				if err != nil {
+					return err
+				}
+			}
+			if len(userDisabled) == 0 && len(repoDisabled) == 0 {
+				fmt.Fprintln(w, "no legacy plugins enabled")
+				return nil
+			}
+			if len(userDisabled) > 0 {
+				fmt.Fprintf(w, "disabled %s in %s\n", strings.Join(userDisabled, ", "), userPath)
+			}
+			if len(repoDisabled) > 0 {
+				fmt.Fprintf(w, "disabled %s in %s\n", strings.Join(repoDisabled, ", "), filepath.Join(repoRoot, ".claude", "settings.local.json"))
+			}
 			return nil
 		},
 	}

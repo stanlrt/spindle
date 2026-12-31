@@ -19,11 +19,50 @@ import (
 	"github.com/stanlrt/spindle/internal/trunk"
 )
 
+// CommandOption configures optional host integrations for taskcli commands
+// without importing harness-specific packages into core.
+type CommandOption func(*commandConfig)
+
+type commandConfig struct {
+	disableLegacyPlugins    func(repoRoot string) ([]string, error)
+	disableAgyLegacyPlugins func() ([]string, error)
+}
+
+// WithDisableLegacyPlugins wires the repo-local legacy-plugin disabler invoked
+// on Claude Code SessionStart inside Spindle-configured repositories.
+func WithDisableLegacyPlugins(fn func(repoRoot string) ([]string, error)) CommandOption {
+	return func(cfg *commandConfig) {
+		cfg.disableLegacyPlugins = fn
+	}
+}
+
+// WithDisableAgyLegacyPlugins wires the agy legacy-plugin disabler invoked on
+// agy SessionStart inside Spindle-configured repositories.
+func WithDisableAgyLegacyPlugins(fn func() ([]string, error)) CommandOption {
+	return func(cfg *commandConfig) {
+		cfg.disableAgyLegacyPlugins = fn
+	}
+}
+
 // Commands returns serve, task and hook. options is asked again for each call.
-func Commands(options func() dispatch.Options) []cli.Command {
+func Commands(options func() dispatch.Options, opts ...CommandOption) []cli.Command {
+	var cfg commandConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
 	bind := func(run func(*call) int) func(context.Context, []string, io.Writer, io.Writer) int {
 		return func(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-			return run(&call{ctx: ctx, options: options(), args: args, stdout: stdout, stderr: stderr})
+			return run(&call{
+				ctx:                     ctx,
+				options:                 options(),
+				args:                    args,
+				stdout:                  stdout,
+				stderr:                  stderr,
+				disableLegacyPlugins:    cfg.disableLegacyPlugins,
+				disableAgyLegacyPlugins: cfg.disableAgyLegacyPlugins,
+			})
 		}
 	}
 	return []cli.Command{
@@ -43,11 +82,13 @@ const (
 
 // call is one command at work.
 type call struct {
-	ctx            context.Context
-	options        dispatch.Options
-	args           []string
-	stdin          io.Reader
-	stdout, stderr io.Writer
+	ctx                     context.Context
+	options                 dispatch.Options
+	args                    []string
+	stdin                   io.Reader
+	stdout, stderr          io.Writer
+	disableLegacyPlugins    func(repoRoot string) ([]string, error)
+	disableAgyLegacyPlugins func() ([]string, error)
 }
 
 func (c *call) say(format string, args ...any) { fmt.Fprintf(c.stdout, format+"\n", args...) }

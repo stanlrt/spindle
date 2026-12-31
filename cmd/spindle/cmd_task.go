@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/stanlrt/spindle/internal/cli"
@@ -10,6 +12,8 @@ import (
 	"github.com/stanlrt/spindle/internal/executor"
 	"github.com/stanlrt/spindle/internal/executor/big"
 	"github.com/stanlrt/spindle/internal/executor/small"
+	agyplugins "github.com/stanlrt/spindle/internal/harness/agy"
+	"github.com/stanlrt/spindle/internal/harness/claudecode"
 	"github.com/stanlrt/spindle/internal/land"
 	"github.com/stanlrt/spindle/internal/session"
 	"github.com/stanlrt/spindle/internal/session/agy"
@@ -59,7 +63,37 @@ var taskOptions = dispatch.Options{
 }
 
 func init() {
-	for _, c := range taskcli.Commands(func() dispatch.Options { return taskOptions }) {
+	for _, c := range taskcli.Commands(
+		func() dispatch.Options { return taskOptions },
+		taskcli.WithDisableLegacyPlugins(disableClaudeLegacyPlugins),
+		taskcli.WithDisableAgyLegacyPlugins(disableAgyLegacyPlugins),
+	) {
 		cli.Register(c)
 	}
+}
+
+func disableClaudeLegacyPlugins(repoRoot string) ([]string, error) {
+	home, _ := os.UserHomeDir()
+	userSettings := claudecode.SettingsPath(os.Getenv, home)
+	if !filepath.IsAbs(userSettings) {
+		userSettings = ""
+	}
+	return claudecode.DisableLegacyPluginsForRepo(repoRoot, userSettings)
+}
+
+func disableAgyLegacyPlugins() ([]string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return nil, nil
+	}
+	if !agyplugins.HasSuperpowersPluginDir(home) {
+		return nil, nil
+	}
+	run := agyplugins.DefaultRunner(nil)
+	if run == nil {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return agyplugins.DisableLegacyPlugins(ctx, run)
 }

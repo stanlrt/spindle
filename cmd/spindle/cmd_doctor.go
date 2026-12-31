@@ -6,9 +6,16 @@ import (
 	"github.com/stanlrt/spindle/internal/cli"
 	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/doctor"
+	agyplugins "github.com/stanlrt/spindle/internal/harness/agy"
 	"github.com/stanlrt/spindle/internal/harness/claudecode"
 	"github.com/stanlrt/spindle/internal/session"
 )
+
+// agyDoctorRunner resolves the `agy` CLI runner lazily at doctor execution
+// time (and can be replaced in tests without invoking the host `agy` binary).
+var agyDoctorRunner = func() agyplugins.Runner {
+	return agyplugins.DefaultRunner(nil)
+}
 
 func init() {
 	home, _ := os.UserHomeDir()
@@ -16,11 +23,15 @@ func init() {
 	cli.Register(doctor.DoctorCommand(
 		[]doctor.Check{
 			claudecode.DoctorChecks(os.Getenv, home, exe, hasWrappedStatusline, config.StatuslineEmbedded),
+			doctor.AgyLegacyPluginChecks(func() agyplugins.Runner { return agyDoctorRunner() }),
 			doctor.TaskGraphChecks(doctor.TaskGraphOptions{
 				Harnesses: func() map[string]session.Harness { return taskOptions.Harnesses },
 			}),
 		},
-		[]doctor.Fix{claudecode.RefreshFix(os.Getenv, home)}))
+		[]doctor.Fix{
+			claudecode.RefreshFix(os.Getenv, home),
+			doctor.CombineLegacyPluginsFix(claudecode.LegacyPluginsFix(os.Getenv, home), func() agyplugins.Runner { return agyDoctorRunner() }),
+		}))
 }
 
 // hasWrappedStatusline reports whether the spindle user config stores a

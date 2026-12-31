@@ -125,18 +125,20 @@ func (c *call) hook() int {
 	case session.HookStart:
 		text, err := r.SessionStart(c.ctx, payload)
 		if errors.Is(err, dispatch.ErrNoTask) {
+			legacyNote := c.maybeDisableLegacyPlugins(r, false)
 			includeSkill := os.Getenv("CLAUDE_PLUGIN_ROOT") == ""
 			text, err = c.outsideTaskSessionStart(r, includeSkill)
 			if err != nil {
 				return c.failHook(err)
 			}
-			fmt.Fprint(c.stdout, text)
+			fmt.Fprint(c.stdout, appendHookNote(text, legacyNote))
 			return ok
 		}
 		if err != nil {
 			return c.failHook(err)
 		}
-		fmt.Fprint(c.stdout, text)
+		legacyNote := c.maybeDisableLegacyPlugins(r, true)
+		fmt.Fprint(c.stdout, appendHookNote(text, legacyNote))
 		return inTask
 	case session.HookPreToolUse:
 		cmd := extractHookCommand(payload)
@@ -298,6 +300,9 @@ func (c *call) hookAgy(event string, payload []byte) int {
 			fmt.Fprintf(c.stderr, "spindle: %v\n", err)
 			fmt.Fprintln(c.stdout, `{}`)
 			return ok
+		}
+		if meta.HookEventName != "PreInvocation" && strings.TrimSpace(meta.AgentID) == "" && !isAgySubagent(meta.ConversationID, meta.RootConversationID) {
+			text = appendHookNote(text, c.maybeDisableAgyLegacyPlugins(r))
 		}
 		if text == "" {
 			fmt.Fprintln(c.stdout, `{}`)
@@ -908,6 +913,77 @@ func (c *call) outsideTaskSessionStart(r *dispatch.Repo, includeSkill bool) (str
 		return skill + "\n", nil
 	}
 	return skill + "\n\n" + greeting, nil
+}
+
+// hasSpindleConfig reports whether r's checkout or main checkout has .spindle.toml.
+func hasSpindleConfig(r *dispatch.Repo) bool {
+	if r == nil {
+		return false
+	}
+	if r.HasControl() {
+		return true
+	}
+	if mainRoot := r.MainRoot(); mainRoot != "" {
+		_, err := os.Stat(filepath.Join(mainRoot, dispatch.ControlFile))
+		return err == nil
+	}
+	return false
+}
+
+// maybeDisableLegacyPlugins best-effort disables conflicting legacy plugins in
+// <targetRoot>/.claude/settings.local.json when running inside a Spindle-
+// configured repository. Inside a Spindle task worktree (inTaskWorktree == true)
+// it targets MainRoot so task worktrees stay clean; outside a task worktree it
+// targets the active checkout Root (e.g. a user's linked worktree) so Claude
+// Code and spindle doctor in that checkout observe the override. It never fails
+// the hook on I/O errors.
+func (c *call) maybeDisableLegacyPlugins(r *dispatch.Repo, inTaskWorktree bool) string {
+	if c.disableLegacyPlugins == nil || !hasSpindleConfig(r) {
+		return ""
+	}
+	targetRoot := r.MainRoot()
+	if !inTaskWorktree {
+		if root := r.Root(); root != "" {
+			targetRoot = root
+		}
+	}
+	if targetRoot == "" {
+		return ""
+	}
+	disabled, err := c.disableLegacyPlugins(targetRoot)
+	if err != nil || len(disabled) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("spindle: disabled conflicting legacy plugin(s) (%s) in .claude/settings.local.json (effective on next Claude Code session start if already loaded).\n",
+		strings.Join(disabled, ", "))
+}
+
+// maybeDisableAgyLegacyPlugins best-effort disables conflicting legacy agy
+// plugins when running inside a Spindle-configured repository. It never fails
+// the hook on errors.
+func (c *call) maybeDisableAgyLegacyPlugins(r *dispatch.Repo) string {
+	if c.disableAgyLegacyPlugins == nil || !hasSpindleConfig(r) {
+		return ""
+	}
+	disabled, err := c.disableAgyLegacyPlugins()
+	if err != nil || len(disabled) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("spindle: disabled conflicting legacy agy plugin(s) (%s) (effective on next session start if already loaded).\n",
+		strings.Join(disabled, ", "))
+}
+
+func appendHookNote(text, note string) string {
+	if note == "" {
+		return text
+	}
+	if text == "" {
+		return note
+	}
+	if !strings.HasSuffix(text, "\n") {
+		return text + "\n" + note
+	}
+	return text + note
 }
 
 // greeting tells a session outside the task worktrees what waits while no serve

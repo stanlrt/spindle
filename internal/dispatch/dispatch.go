@@ -139,7 +139,7 @@ type cachedTrunkGates struct {
 }
 
 type reviewKeyLookup struct {
-	base, commit, taskID string
+	base, commit, taskID, policyKey string
 }
 
 type cachedReviewKey struct {
@@ -309,10 +309,11 @@ func (r *Repo) loadTrunkGates(ctx context.Context, t *trunk.Trunk, commit string
 }
 
 // cachedReviewKey returns the immutable (ReviewKey, DiffStat) pair for
-// (base, commit, taskID), caching results so idle passes spawn zero extra git
-// processes per MergeReady task.
-func (r *Repo) cachedReviewKey(ctx context.Context, t *trunk.Trunk, base, commit, taskID string) (string, []trunk.DiffStat, error) {
-	k := reviewKeyLookup{base: base, commit: commit, taskID: taskID}
+// (base, commit, taskID, sharedPolicy(v)), caching results so idle passes spawn
+// zero extra git processes per MergeReady task.
+func (r *Repo) cachedReviewKey(ctx context.Context, t *trunk.Trunk, v *view, base, commit, taskID string) (string, []trunk.DiffStat, error) {
+	policyKey, usePatchHash := sharedPatchHashPolicy(v)
+	k := reviewKeyLookup{base: base, commit: commit, taskID: taskID, policyKey: policyKey}
 	if base != "" && commit != "" && r.reviewKeyCache != nil {
 		r.reviewKeyCache.mu.Lock()
 		if c, ok := r.reviewKeyCache.byKey[k]; ok {
@@ -321,7 +322,7 @@ func (r *Repo) cachedReviewKey(ctx context.Context, t *trunk.Trunk, base, commit
 		}
 		r.reviewKeyCache.mu.Unlock()
 	}
-	key, stats, err := t.ReviewKey(ctx, base, commit, taskID)
+	key, stats, err := t.ReviewKeyWithPatchHash(ctx, base, commit, taskID, usePatchHash)
 	if err != nil {
 		return "", nil, err
 	}
@@ -550,6 +551,12 @@ func (r *Repo) HasControl() bool {
 	_, err := os.Stat(filepath.Join(r.here, ControlFile))
 	return err == nil
 }
+
+// Root returns the absolute path of the working tree in which the command runs.
+func (r *Repo) Root() string { return r.here }
+
+// MainRoot returns the absolute path of the repository's main git checkout.
+func (r *Repo) MainRoot() string { return r.main }
 
 func (r *Repo) openTrunk(ctx context.Context) (*trunk.Trunk, error) {
 	return trunk.Open(ctx, r.git())

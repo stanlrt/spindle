@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/stanlrt/spindle/internal/dispatch"
 	"github.com/stanlrt/spindle/internal/session"
 	"github.com/stanlrt/spindle/internal/session/agy"
+	"github.com/stanlrt/spindle/internal/session/claude"
 	"github.com/stanlrt/spindle/internal/session/codex"
 	"github.com/stanlrt/spindle/internal/testutil"
 	"github.com/stanlrt/spindle/internal/workspace"
@@ -653,4 +655,223 @@ func TestHookAgyAndCodexNudgeAdvisory(t *testing.T) {
 			t.Fatalf("codex user-prompt-submit: exit=%d out=%q err=%q", code, out, errs)
 		}
 	})
+}
+
+func TestHookClaudeSessionStartDisablesLegacyPlugins(t *testing.T) {
+	t.Setenv("CLAUDE_PLUGIN_ROOT", "")
+
+	runClaudeStart := func(repoDir string, fn func(string) ([]string, error)) (int, string, string) {
+		var out, errs bytes.Buffer
+		c := &call{
+			ctx: context.Background(),
+			options: dispatch.Options{
+				Now:    time.Now,
+				Limits: dispatch.DefaultLimits(),
+			},
+			args:                 []string{"--format", "claude", "session-start"},
+			stdin:                strings.NewReader(`{"cwd":` + strconvQuote(repoDir) + `}`),
+			stdout:               &out,
+			stderr:               &errs,
+			disableLegacyPlugins: fn,
+		}
+		return c.hook(), out.String(), errs.String()
+	}
+
+	// 1. Non-Spindle repo (no .spindle.toml): never calls disableLegacyPlugins.
+	plainRepo := t.TempDir()
+	testutil.RunGit(t, plainRepo, "init", "-q", "-b", "main")
+	testutil.RunGit(t, plainRepo, "-c", "user.name=Test", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "init")
+	called := false
+	code, out, errs := runClaudeStart(plainRepo, func(string) ([]string, error) {
+		called = true
+		return []string{"superpowers@official"}, nil
+	})
+	if code != ok || errs != "" || called || strings.Contains(out, "disabled conflicting legacy") {
+		t.Fatalf("non-Spindle repo: code=%d called=%v out=%q errs=%q", code, called, out, errs)
+	}
+
+	// 2. Spindle-configured repo (.spindle.toml present): calls disableLegacyPlugins
+	// with main checkout root and appends one-line note when plugins were disabled.
+	spindleRepo := t.TempDir()
+	testutil.RunGit(t, spindleRepo, "init", "-q", "-b", "main")
+	if err := os.WriteFile(filepath.Join(spindleRepo, ".spindle.toml"), []byte("max_tasks = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testutil.RunGit(t, spindleRepo, "add", ".spindle.toml")
+	testutil.RunGit(t, spindleRepo, "-c", "user.name=Test", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init")
+
+	var gotRoot string
+	code, out, errs = runClaudeStart(spindleRepo, func(root string) ([]string, error) {
+		gotRoot = root
+		return []string{"superpowers-custom@local", "superpowers@official"}, nil
+	})
+	if code != ok || errs != "" {
+		t.Fatalf("Spindle repo first start: code=%d errs=%q", code, errs)
+	}
+	resolvedRepo, _ := filepath.EvalSymlinks(spindleRepo)
+	resolvedGot, _ := filepath.EvalSymlinks(gotRoot)
+	if resolvedGot != resolvedRepo {
+		t.Errorf("disableLegacyPlugins root = %q, want %q", gotRoot, spindleRepo)
+	}
+	if !strings.Contains(out, "disabled conflicting legacy plugin(s) (superpowers-custom@local, superpowers@official) in .claude/settings.local.json") {
+		t.Errorf("missing disabled note in SessionStart stdout:\n%s", out)
+	}
+
+	// 3. When nothing was newly disabled, no note is appended.
+	code, out, errs = runClaudeStart(spindleRepo, func(string) ([]string, error) {
+		return nil, nil
+	})
+	if code != ok || errs != "" || strings.Contains(out, "disabled conflicting legacy") {
+		t.Fatalf("no-op run: code=%d errs=%q out=%q", code, errs, out)
+	}
+
+	// 4. I/O error in disableLegacyPlugins is best-effort and never crashes the hook.
+	code, out, errs = runClaudeStart(spindleRepo, func(string) ([]string, error) {
+		return nil, errors.New("disk read-only")
+	})
+	if code != ok || errs != "" || strings.Contains(out, "disabled conflicting legacy") {
+		t.Fatalf("error run should fail open: code=%d errs=%q out=%q", code, errs, out)
+	}
+
+	// 5. Linked worktree outside a Spindle task targets the linked worktree root
+	// so Claude Code & doctor in that worktree see .claude/settings.local.json;
+	// inside a Spindle task worktree it targets mainRoot so task worktrees stay clean.
+	linkedWt := filepath.Join(t.TempDir(), "user-wt")
+	testutil.RunGit(t, spindleRepo, "worktree", "add", "--detach", linkedWt, "HEAD")
+
+	gotRoot = ""
+	code, _, errs = runClaudeStart(linkedWt, func(root string) ([]string, error) {
+		gotRoot = root
+		return nil, nil
+	})
+	if code != ok || errs != "" {
+		t.Fatalf("linked worktree outside task: code=%d errs=%q", code, errs)
+	}
+	resolvedWt, _ := filepath.EvalSymlinks(linkedWt)
+	resolvedGot, _ = filepath.EvalSymlinks(gotRoot)
+	if resolvedGot != resolvedWt {
+		t.Errorf("outside-task linked worktree target = %q, want %q", gotRoot, linkedWt)
+	}
+
+	// Add .spindle/attempt.json to turn linkedWt into a Spindle task worktree.
+	taskWt := filepath.Join(t.TempDir(), "task-wt")
+	testutil.RunGit(t, spindleRepo, "worktree", "add", "--detach", taskWt, "HEAD")
+	if err := os.MkdirAll(filepath.Join(taskWt, workspace.Dir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	attemptData, _ := json.Marshal(map[string]any{
+		"task":    "demo-task",
+		"attempt": 1,
+		"harness": "claude-code",
+		"role":    "builder",
+		"nonce":   "nonce-1",
+		"session": "sess-1",
+	})
+	if err := os.WriteFile(filepath.Join(taskWt, workspace.Dir, "attempt.json"), attemptData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gotRoot = ""
+	var outBuf, errBuf bytes.Buffer
+	cTask := &call{
+		ctx: context.Background(),
+		options: dispatch.Options{
+			Harnesses: map[string]session.Harness{claude.Name: claude.New()},
+			Now:       time.Now,
+			Limits:    dispatch.DefaultLimits(),
+		},
+		args:   []string{"--format", "claude", "session-start"},
+		stdin:  strings.NewReader(`{"cwd":` + strconvQuote(taskWt) + `,"session_id":"sess-1"}`),
+		stdout: &outBuf,
+		stderr: &errBuf,
+		disableLegacyPlugins: func(root string) ([]string, error) {
+			gotRoot = root
+			return nil, nil
+		},
+	}
+	if code := cTask.hook(); code != inTask || errBuf.String() != "" {
+		t.Fatalf("in-task worktree: code=%d errs=%q", code, errBuf.String())
+	}
+	resolvedGot, _ = filepath.EvalSymlinks(gotRoot)
+	if resolvedGot != resolvedRepo {
+		t.Errorf("in-task worktree target = %q, want mainRoot %q", gotRoot, spindleRepo)
+	}
+}
+
+func TestHookAgySessionStartDisablesLegacyPlugins(t *testing.T) {
+	runAgyStart := func(repoDir, payload string, fn func() ([]string, error)) (int, string, string) {
+		var out, errs bytes.Buffer
+		c := &call{
+			ctx: context.Background(),
+			options: dispatch.Options{
+				Harnesses: map[string]session.Harness{agy.Name: agy.New()},
+				Now:       time.Now,
+				Limits:    dispatch.DefaultLimits(),
+			},
+			args:                    []string{"--format", "agy", "session-start"},
+			stdin:                   strings.NewReader(payload),
+			stdout:                  &out,
+			stderr:                  &errs,
+			disableAgyLegacyPlugins: fn,
+		}
+		return c.hook(), out.String(), errs.String()
+	}
+
+	// Non-Spindle repo: never calls disableAgyLegacyPlugins.
+	plainRepo := t.TempDir()
+	testutil.RunGit(t, plainRepo, "init", "-q", "-b", "main")
+	testutil.RunGit(t, plainRepo, "-c", "user.name=Test", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "init")
+	called := false
+	code, out, errs := runAgyStart(plainRepo, `{"conversationId":"c1","hookEventName":"SessionStart","cwd":`+strconvQuote(plainRepo)+`}`, func() ([]string, error) {
+		called = true
+		return []string{"superpowers-custom"}, nil
+	})
+	if code != ok || errs != "" || called || strings.TrimSpace(out) != "{}" {
+		t.Fatalf("non-Spindle agy start: code=%d called=%v out=%q errs=%q", code, called, out, errs)
+	}
+
+	// Spindle-configured repo: SessionStart disables legacy agy plugins and appends note.
+	spindleRepo := t.TempDir()
+	testutil.RunGit(t, spindleRepo, "init", "-q", "-b", "main")
+	if err := os.WriteFile(filepath.Join(spindleRepo, ".spindle.toml"), []byte("max_tasks = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testutil.RunGit(t, spindleRepo, "add", ".spindle.toml")
+	testutil.RunGit(t, spindleRepo, "-c", "user.name=Test", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init")
+
+	code, out, errs = runAgyStart(spindleRepo, `{"conversationId":"c1","hookEventName":"SessionStart","cwd":`+strconvQuote(spindleRepo)+`}`, func() ([]string, error) {
+		return []string{"superpowers", "superpowers-custom"}, nil
+	})
+	if code != ok || errs != "" {
+		t.Fatalf("Spindle agy start: code=%d errs=%q", code, errs)
+	}
+	var inj agyInjectOutput
+	if err := json.Unmarshal([]byte(out), &inj); err != nil || len(inj.InjectSteps) != 1 {
+		t.Fatalf("decode agy output %q: err=%v", out, err)
+	}
+	if !strings.Contains(inj.InjectSteps[0].SystemMessage.SystemMessage, "disabled conflicting legacy agy plugin(s) (superpowers, superpowers-custom)") {
+		t.Errorf("missing agy disabled note in:\n%s", inj.InjectSteps[0].SystemMessage.SystemMessage)
+	}
+
+	// PreInvocation and subagents do NOT invoke disableAgyLegacyPlugins.
+	called = false
+	for _, payload := range []string{
+		`{"conversationId":"c1","hookEventName":"PreInvocation","invocationNum":0,"cwd":` + strconvQuote(spindleRepo) + `}`,
+		`{"conversationId":"child","rootConversationId":"root","hookEventName":"SessionStart","cwd":` + strconvQuote(spindleRepo) + `}`,
+	} {
+		code, out, errs = runAgyStart(spindleRepo, payload, func() ([]string, error) {
+			called = true
+			return []string{"superpowers"}, nil
+		})
+		if code != ok || errs != "" || called || strings.TrimSpace(out) != "{}" {
+			t.Fatalf("unexpected call for %s: code=%d called=%v out=%q errs=%q", payload, code, called, out, errs)
+		}
+	}
+
+	// Errors fail open cleanly.
+	code, _, errs = runAgyStart(spindleRepo, `{"conversationId":"c1","hookEventName":"SessionStart","cwd":`+strconvQuote(spindleRepo)+`}`, func() ([]string, error) {
+		return nil, errors.New("agy crashed")
+	})
+	if code != ok || errs != "" {
+		t.Fatalf("agy error did not fail open: code=%d errs=%q", code, errs)
+	}
 }

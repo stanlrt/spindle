@@ -113,6 +113,18 @@ func InstallArgs() []string { return []string{"plugin", "install", PluginKey} }
 // EnableArgs are the claude arguments that enable the installed spindle plugin.
 func EnableArgs() []string { return []string{"plugin", "enable", PluginKey} }
 
+// IsLegacyPluginKey reports whether key names a legacy plugin (whose part
+// before '@' is in LegacyPlugins), regardless of marketplace suffix.
+func IsLegacyPluginKey(key string) bool {
+	name, _, _ := strings.Cut(key, "@")
+	for _, l := range LegacyPlugins {
+		if name == l {
+			return true
+		}
+	}
+	return false
+}
+
 // LegacyKeys lists the enabled keys whose part before '@' is in LegacyPlugins, sorted.
 func LegacyKeys(enabled map[string]bool) []string {
 	var out []string
@@ -120,16 +132,20 @@ func LegacyKeys(enabled map[string]bool) []string {
 		if !on {
 			continue
 		}
-		name, _, _ := strings.Cut(key, "@")
-		for _, l := range LegacyPlugins {
-			if name == l {
-				out = append(out, key)
-				break
-			}
+		if IsLegacyPluginKey(key) {
+			out = append(out, key)
 		}
 	}
 	sort.Strings(out)
 	return out
+}
+
+// LegacyFinding describes a legacy plugin that is effectively enabled after
+// applying Claude Code's settings precedence (repo settings.local.json >
+// repo settings.json > user settings.json).
+type LegacyFinding struct {
+	Key  string
+	Path string
 }
 
 type member struct {
@@ -490,6 +506,228 @@ func (s *Settings) EnabledPlugins() map[string]bool {
 		}
 	}
 	return out
+}
+
+// LegacyEnabled returns the sorted legacy plugin keys currently set to true in
+// this settings file.
+func (s *Settings) LegacyEnabled() []string {
+	return LegacyKeys(s.EnabledPlugins())
+}
+
+// SetEnabledPlugin sets enabledPlugins[key] = enabled while preserving all
+// other top-level and enabledPlugins members and their order.
+func (s *Settings) SetEnabledPlugin(key string, enabled bool) {
+	o, ok := s.sub("enabledPlugins")
+	if !ok {
+		o = object{}
+	}
+	o.set(key, mustJSON(enabled))
+	s.setSub("enabledPlugins", o)
+}
+
+// HasRepoSpindleHooks reports whether the settings file explicitly wires
+// repo-level Spindle hooks ("spindle-hook" or "spindle hook", including quoted
+// binary paths such as "'/usr/local/bin/spindle' hook ...") under "hooks".
+func (s *Settings) HasRepoSpindleHooks() bool {
+	raw, ok := s.root.get("hooks")
+	if !ok || isNull(raw) {
+		return false
+	}
+	var events map[string][]struct {
+		Hooks []struct {
+			Command string `json:"command"`
+		} `json:"hooks"`
+	}
+	if err := json.Unmarshal(raw, &events); err != nil {
+		return false
+	}
+	for _, entries := range events {
+		for _, entry := range entries {
+			for _, h := range entry.Hooks {
+				if isSpindleHookCommand(h.Command) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isSpindleHookCommand(cmd string) bool {
+	if isBoundaryMatch(cmd, "spindle-hook") {
+		return true
+	}
+	for _, pattern := range []string{
+		"spindle hook",
+		"spindle' hook",
+		`spindle" hook`,
+		"spindle.exe hook",
+		"spindle.exe' hook",
+		`spindle.exe" hook`,
+	} {
+		if isBoundaryMatch(cmd, pattern) {
+			return true
+		}
+	}
+	return false
+}
+
+func isBoundaryMatch(s, needle string) bool {
+	for start := 0; start < len(s); {
+		idx := strings.Index(s[start:], needle)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		if pos == 0 {
+			return true
+		}
+		prev := s[pos-1]
+		if prev == '/' || prev == '\\' || prev == '\'' || prev == '"' || prev == ' ' || prev == '\t' || prev == ';' || prev == '&' || prev == '|' {
+			return true
+		}
+		start = pos + 1
+	}
+	return false
+}
+
+// DisableLegacyPlugins sets every enabled legacy plugin in settingsPath to
+// false and saves atomically. When settingsPath does not exist or has no
+// enabled legacy plugins, it performs no disk write and returns nil, nil.
+func DisableLegacyPlugins(settingsPath string) (disabled []string, err error) {
+	if settingsPath == "" {
+		return nil, nil
+	}
+	if _, err := os.Stat(settingsPath); errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	s, err := Load(settingsPath)
+	if err != nil {
+		return nil, err
+	}
+	keys := s.LegacyEnabled()
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	for _, key := range keys {
+		s.SetEnabledPlugin(key, false)
+	}
+	if err := s.Save(); err != nil {
+		return nil, err
+	}
+	return keys, nil
+}
+
+// effectiveLegacyEnabledFrom computes the effectively enabled legacy plugins
+// across settings loaded in lowest-to-highest precedence order.
+func effectiveLegacyEnabledFrom(loaded []*Settings) []LegacyFinding {
+	effective := map[string]string{}
+	for _, s := range loaded {
+		if s == nil {
+			continue
+		}
+		for key, on := range s.EnabledPlugins() {
+			if !IsLegacyPluginKey(key) {
+				continue
+			}
+			if on {
+				effective[key] = s.Path
+			} else {
+				delete(effective, key)
+			}
+		}
+	}
+	if len(effective) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(effective))
+	for k := range effective {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]LegacyFinding, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, LegacyFinding{Key: k, Path: effective[k]})
+	}
+	return out
+}
+
+// EffectiveLegacyEnabled returns the legacy plugins that are effectively
+// enabled for repoRoot under Claude Code's settings precedence:
+// <repoRoot>/.claude/settings.local.json > <repoRoot>/.claude/settings.json >
+// userSettingsPath.
+func EffectiveLegacyEnabled(repoRoot, userSettingsPath string) []LegacyFinding {
+	var userSettings *Settings
+	if userSettingsPath != "" {
+		if us, err := Load(userSettingsPath); err == nil {
+			userSettings = us
+		}
+	}
+	return EffectiveLegacyEnabledWithUser(repoRoot, userSettings)
+}
+
+// EffectiveLegacyEnabledWithUser is EffectiveLegacyEnabled using an already
+// loaded (and possibly modified in-memory) user Settings object instead of
+// re-reading userSettingsPath from disk.
+func EffectiveLegacyEnabledWithUser(repoRoot string, userSettings *Settings) []LegacyFinding {
+	var loaded []*Settings
+	if userSettings != nil {
+		loaded = append(loaded, userSettings)
+	}
+	if repoRoot != "" {
+		for _, p := range []string{
+			filepath.Join(repoRoot, ".claude", "settings.json"),
+			filepath.Join(repoRoot, ".claude", "settings.local.json"),
+		} {
+			if s, err := Load(p); err == nil {
+				loaded = append(loaded, s)
+			}
+		}
+	}
+	return effectiveLegacyEnabledFrom(loaded)
+}
+
+// DisableLegacyPluginsForRepo ensures no legacy plugin enabled in
+// userSettingsPath, <repoRoot>/.claude/settings.json, or
+// <repoRoot>/.claude/settings.local.json remains effectively enabled in
+// repoRoot. It inspects userSettingsPath and <repoRoot>/.claude/settings.json
+// read-only and writes explicit false overrides only to
+// <repoRoot>/.claude/settings.local.json (atomically, preserving all existing
+// fields). When nothing is effectively enabled, it performs zero disk writes.
+func DisableLegacyPluginsForRepo(repoRoot, userSettingsPath string) (disabled []string, err error) {
+	if repoRoot == "" {
+		return nil, nil
+	}
+	localPath := filepath.Join(repoRoot, ".claude", "settings.local.json")
+	localSettings, err := Load(localPath)
+	if err != nil {
+		return nil, err
+	}
+	var loaded []*Settings
+	if userSettingsPath != "" {
+		if us, uerr := Load(userSettingsPath); uerr == nil {
+			loaded = append(loaded, us)
+		}
+	}
+	repoPath := filepath.Join(repoRoot, ".claude", "settings.json")
+	if rs, rerr := Load(repoPath); rerr == nil {
+		loaded = append(loaded, rs)
+	}
+	loaded = append(loaded, localSettings)
+
+	findings := effectiveLegacyEnabledFrom(loaded)
+	if len(findings) == 0 {
+		return nil, nil
+	}
+	disabled = make([]string, 0, len(findings))
+	for _, f := range findings {
+		localSettings.SetEnabledPlugin(f.Key, false)
+		disabled = append(disabled, f.Key)
+	}
+	if err := localSettings.Save(); err != nil {
+		return nil, err
+	}
+	return disabled, nil
 }
 
 // HasEnv reports whether env.<key> is present and not null (even if not a JSON

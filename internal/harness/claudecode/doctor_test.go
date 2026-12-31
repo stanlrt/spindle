@@ -28,6 +28,8 @@ func texts(fs []doctor.Finding) string {
 	for _, f := range fs {
 		if f.Warn {
 			b.WriteString("warn: ")
+		} else if f.Info {
+			b.WriteString("info: ")
 		} else {
 			b.WriteString("ok: ")
 		}
@@ -48,7 +50,7 @@ func TestDoctorLegacyHonoursConfigDir(t *testing.T) {
 	}
 	s := texts(DoctorChecks(getenv, home, "/opt/spindle", nil, nil)(""))
 	want := "warn: superpowers-custom@superpowers-custom is enabled in " + filepath.Join(alt, "settings.json") +
-		"; spindle replaces it. Disable it: " + DisableHint("superpowers-custom@superpowers-custom")
+		"; spindle replaces it. Disable it: spindle doctor --fix legacy-plugins (or " + DisableHint("superpowers-custom@superpowers-custom") + ")"
 	if !strings.Contains(s, want) {
 		t.Fatalf("missing %q in\n%s", want, s)
 	}
@@ -543,5 +545,147 @@ func TestDoctorFolderTrustLinkedWorktreeAndHomeExclusion(t *testing.T) {
 	s = texts(DoctorChecks(getenv, home, exe, nil, nil)(homeSubRepo))
 	if !strings.Contains(s, "warn: Claude Code does not trust "+homeSubRepo) {
 		t.Fatalf("$HOME trust should not cover child repos:\n%s", s)
+	}
+}
+
+func TestDoctorRepoLocalLegacyOverrideSuppressesWarning(t *testing.T) {
+	exe := fakeExe(t)
+	home := t.TempDir()
+	repo := t.TempDir()
+	writeFile(t, filepath.Join(home, ".claude", "settings.json"),
+		`{"enabledPlugins":{"spindle@spindle":true,"superpowers@official":true,"superpowers-custom@local":true},"statusLine":{"type":"command","command":"'`+exe+`' statusline"},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"5000"}}`)
+	writeFile(t, filepath.Join(repo, ".claude", "settings.local.json"),
+		`{"enabledPlugins":{"superpowers@official":false,"superpowers-custom@local":false}}`)
+	trustDoc, _ := json.Marshal(map[string]any{
+		"projects": map[string]any{resolvePath(repo): map[string]bool{"hasTrustDialogAccepted": true}},
+	})
+	writeFile(t, filepath.Join(home, ".claude.json"), string(trustDoc))
+
+	s := texts(DoctorChecks(func(string) string { return "" }, home, exe, nil, nil)(repo))
+	if strings.Contains(s, "superpowers") || strings.Contains(s, "warn:") {
+		t.Fatalf("repo-level false override did not suppress warning:\n%s", s)
+	}
+}
+
+func TestDoctorLegacyPluginsFix(t *testing.T) {
+	// 1. User-only legacy plugins: disabling in user settings does NOT create
+	// a redundant .claude/settings.local.json in the repo.
+	homeOnly := t.TempDir()
+	repoOnly := t.TempDir()
+	testutil.RunGit(t, repoOnly, "init", "-q", "-b", "main")
+	userOnlyPath := filepath.Join(homeOnly, ".claude", "settings.json")
+	writeFile(t, userOnlyPath, `{"enabledPlugins":{"spindle@spindle":true,"superpowers@official":true,"superpowers-custom@local":true}}`)
+	t.Chdir(repoOnly)
+	getenv := func(string) string { return "" }
+	var out bytes.Buffer
+	if err := LegacyPluginsFix(getenv, homeOnly).Run(&out); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(repoOnly, ".claude", "settings.local.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected no redundant settings.local.json when only user settings had legacy plugins, stat err=%v", err)
+	}
+	usOnly, _ := Load(userOnlyPath)
+	if len(usOnly.LegacyEnabled()) != 0 {
+		t.Fatalf("user settings still has legacy plugins: %v", usOnly.LegacyEnabled())
+	}
+
+	// 2. Both user and repo settings have legacy plugins: disables in user
+	// settings AND writes repo override only for the repo-enabled key.
+	home := t.TempDir()
+	repo := t.TempDir()
+	testutil.RunGit(t, repo, "init", "-q", "-b", "main")
+	userPath := filepath.Join(home, ".claude", "settings.json")
+	writeFile(t, userPath, `{"enabledPlugins":{"spindle@spindle":true,"superpowers@official":true,"superpowers-custom@local":true}}`)
+	writeFile(t, filepath.Join(repo, ".claude", "settings.json"), `{"enabledPlugins":{"superpowers-custom@repo":true}}`)
+
+	t.Chdir(repo)
+	fix := LegacyPluginsFix(getenv, home)
+	if fix.Name != "legacy-plugins" {
+		t.Fatalf("fix.Name = %q, want legacy-plugins", fix.Name)
+	}
+	out.Reset()
+	if err := fix.Run(&out); err != nil {
+		t.Fatal(err)
+	}
+	us, _ := Load(userPath)
+	if len(us.LegacyEnabled()) != 0 {
+		t.Fatalf("user settings still has legacy plugins: %v", us.LegacyEnabled())
+	}
+	if !us.EnabledPlugins()[PluginKey] {
+		t.Fatalf("spindle plugin was disturbed")
+	}
+	if eff := EffectiveLegacyEnabled(repo, userPath); len(eff) != 0 {
+		t.Fatalf("effective legacy plugins remain: %+v", eff)
+	}
+	ls, _ := Load(filepath.Join(repo, ".claude", "settings.local.json"))
+	lep := ls.EnabledPlugins()
+	if lep["superpowers-custom@repo"] {
+		t.Fatalf("repo-enabled legacy plugin not disabled in settings.local.json: %+v", lep)
+	}
+	if _, has := lep["superpowers-custom@repo"]; !has {
+		t.Fatalf("expected explicit false override for superpowers-custom@repo in settings.local.json: %+v", lep)
+	}
+
+	// Second run is a clean no-op.
+	out.Reset()
+	if err := fix.Run(&out); err != nil || !strings.Contains(out.String(), "no legacy plugins enabled") {
+		t.Fatalf("second run: err=%v out=%q", err, out.String())
+	}
+
+	// Refuses relative settings path when HOME is unset.
+	out.Reset()
+	if err := LegacyPluginsFix(getenv, "").Run(&out); err == nil {
+		t.Fatal("expected error for unset HOME")
+	}
+}
+
+func TestDoctorRepoSpindleHooksDowngradeGlobalPluginWarnings(t *testing.T) {
+	exe := fakeExe(t)
+	home := t.TempDir()
+	repo := t.TempDir()
+	writeFile(t, filepath.Join(home, ".claude", "settings.json"),
+		`{"statusLine":{"type":"command","command":"'`+exe+`' statusline"},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"5000"}}`)
+	writeFile(t, filepath.Join(repo, ".claude", "settings.json"),
+		`{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"./scripts/spindle-hook session-start"}]}]}}`)
+	trustDoc, _ := json.Marshal(map[string]any{
+		"projects": map[string]any{resolvePath(repo): map[string]bool{"hasTrustDialogAccepted": true}},
+	})
+	writeFile(t, filepath.Join(home, ".claude.json"), string(trustDoc))
+
+	// 1. Global spindle@spindle NOT enabled -> info instead of warn!
+	s := texts(DoctorChecks(func(string) string { return "" }, home, exe, nil, nil)(repo))
+	if strings.Contains(s, "warn:") {
+		t.Fatalf("expected no warnings when repo hooks configured:\n%s", s)
+	}
+	if !strings.Contains(s, "info: repo-level spindle hooks configured") {
+		t.Fatalf("expected info finding for repo-level hooks:\n%s", s)
+	}
+
+	// 2. Global spindle@spindle enabled with outdated cache (missing SubagentStop) -> downgraded to info!
+	installPlugin(t, home, `{"hooks":{"Stop":[]}}`)
+	writeFile(t, filepath.Join(home, ".claude", "settings.json"),
+		`{"enabledPlugins":{"`+PluginKey+`":true},"statusLine":{"type":"command","command":"'`+exe+`' statusline"},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"5000"}}`)
+	s2 := texts(DoctorChecks(func(string) string { return "" }, home, exe, nil, nil)(repo))
+	if strings.Contains(s2, "warn:") {
+		t.Fatalf("expected outdated global cache warning downgraded to info when repo hooks configured:\n%s", s2)
+	}
+	if !strings.Contains(s2, "info: the installed plugin "+PluginKey) {
+		t.Fatalf("expected downgraded info line for outdated cache:\n%s", s2)
+	}
+
+	// 3. Repo-level hooks in .claude/settings.local.json using a quoted binary path also downgrade warnings.
+	home3 := t.TempDir()
+	repo3 := t.TempDir()
+	writeFile(t, filepath.Join(home3, ".claude", "settings.json"),
+		`{"statusLine":{"type":"command","command":"'`+exe+`' statusline"},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"5000"}}`)
+	writeFile(t, filepath.Join(repo3, ".claude", "settings.local.json"),
+		`{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"'/usr/local/bin/spindle' hook --format claude session-start"}]}]}}`)
+	trustDoc3, _ := json.Marshal(map[string]any{
+		"projects": map[string]any{resolvePath(repo3): map[string]bool{"hasTrustDialogAccepted": true}},
+	})
+	writeFile(t, filepath.Join(home3, ".claude.json"), string(trustDoc3))
+	s3 := texts(DoctorChecks(func(string) string { return "" }, home3, exe, nil, nil)(repo3))
+	if strings.Contains(s3, "warn:") || !strings.Contains(s3, "info: repo-level spindle hooks configured in "+filepath.Join(repo3, ".claude", "settings.local.json")) {
+		t.Fatalf("expected settings.local.json quoted hook to downgrade global plugin warning:\n%s", s3)
 	}
 }

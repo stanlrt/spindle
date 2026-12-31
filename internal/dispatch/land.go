@@ -122,7 +122,7 @@ func (s *server) candidateReviewInfo(r lifecycle.Record) (reviewKey string, stat
 	if r.Candidate == nil || r.Candidate.Commit == "" || r.Candidate.Base == "" {
 		return "", nil, nil, nil, false
 	}
-	reviewKey, stats, err := s.cachedReviewKey(s.ctx, s.trunk, r.Candidate.Base, r.Candidate.Commit, r.Task)
+	reviewKey, stats, err := s.cachedReviewKey(s.ctx, s.trunk, s.view, r.Candidate.Base, r.Candidate.Commit, r.Task)
 	if err != nil || reviewKey == "" {
 		return "", nil, nil, nil, false
 	}

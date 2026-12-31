@@ -262,7 +262,8 @@ func (r *Repo) Approve(ctx context.Context, rawID string) (lifecycle.Result, err
 		reviewKey = rec.Candidate.ReviewKey
 		if reviewKey == "" && rec.Candidate.Commit != "" && rec.Candidate.Base != "" {
 			if t, terr := r.openTrunk(ctx); terr == nil {
-				if rk, _, rerr := t.ReviewKey(ctx, rec.Candidate.Base, rec.Candidate.Commit, id); rerr == nil {
+				v, _ := r.readView(ctx, t, nil)
+				if rk, _, rerr := r.cachedReviewKey(ctx, t, v, rec.Candidate.Base, rec.Candidate.Commit, id); rerr == nil {
 					reviewKey = rk
 				}
 			}
