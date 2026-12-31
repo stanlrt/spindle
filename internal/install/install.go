@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"github.com/stanlrt/spindle/internal/gitx"
 	agyplugins "github.com/stanlrt/spindle/internal/harness/agy"
 	"github.com/stanlrt/spindle/internal/harness/claudecode"
+	codexharness "github.com/stanlrt/spindle/internal/harness/codex"
 )
 
 // Env is everything Run reads from the outside world.
@@ -34,8 +36,9 @@ type Env struct {
 	StatuslineEmbedded bool
 	In                 io.Reader
 	Out                io.Writer
-	Claude             func(args ...string) error // runs the harness CLI; nil when it is not on PATH
-	Agy                agyplugins.Runner          // runs the agy CLI; nil when it is not on PATH
+	Claude             func(args ...string) error   // runs the harness CLI; nil when it is not on PATH
+	Agy                agyplugins.Runner            // runs the agy CLI; nil when it is not on PATH
+	LookPath           func(string) (string, error) // optional binary lookup for agy/codex statuslines; nil skips PATH lookup
 }
 
 // Options are the install flags.
@@ -95,6 +98,8 @@ func Run(e Env, o Options) error {
 		wrapOld       *string // old statusline command to record in the user file
 		runClaude     [][]string
 		disableAgy    []string
+		agyStatus     *agyplugins.StatuslinePlan
+		codexStatus   *codexharness.StatuslinePlan
 	)
 
 	var allow []string
@@ -223,6 +228,46 @@ func Run(e Env, o Options) error {
 		}
 	}
 
+	agyLookPath := func(name string) (string, error) {
+		if e.LookPath != nil {
+			return e.LookPath(name)
+		}
+		if e.Agy != nil && name == agyplugins.CLI {
+			return agyplugins.CLI, nil
+		}
+		return "", exec.ErrNotFound
+	}
+	codexLookPath := func(name string) (string, error) {
+		if e.LookPath != nil {
+			return e.LookPath(name)
+		}
+		return "", exec.ErrNotFound
+	}
+
+	agyStatus, err = agyplugins.PlanStatusline(agyplugins.StatuslineOptions{
+		Getenv:   e.Getenv,
+		Home:     e.Home,
+		LookPath: agyLookPath,
+	})
+	if err != nil {
+		return err
+	}
+	if agyStatus.NeedsChange {
+		changes = append(changes, agyStatus.Summary...)
+	}
+
+	codexStatus, err = codexharness.PlanStatusline(codexharness.StatuslineOptions{
+		Getenv:   e.Getenv,
+		Home:     e.Home,
+		LookPath: codexLookPath,
+	})
+	if err != nil {
+		return err
+	}
+	if codexStatus.NeedsChange {
+		changes = append(changes, codexStatus.Summary...)
+	}
+
 	for _, c := range changes {
 		fmt.Fprintln(e.Out, "+ "+c)
 	}
@@ -283,6 +328,16 @@ func Run(e Env, o Options) error {
 			if aerr != nil {
 				return fmt.Errorf("install: %s plugin disable %s: %w", agyplugins.CLI, name, aerr)
 			}
+		}
+	}
+	if agyStatus != nil && agyStatus.NeedsChange {
+		if err := agyStatus.Apply(); err != nil {
+			return fmt.Errorf("install: %w", err)
+		}
+	}
+	if codexStatus != nil && codexStatus.NeedsChange {
+		if err := codexStatus.Apply(); err != nil {
+			return fmt.Errorf("install: %w", err)
 		}
 	}
 	fmt.Fprintln(e.Out, "spindle install: done")
@@ -407,7 +462,7 @@ func InstallCommand(claude func(ctx context.Context, stdout, stderr io.Writer) f
 			if repo, err := gitx.Open("."); err == nil {
 				repoRoot = repo.Root
 			}
-			env := Env{Getenv: os.Getenv, Home: home, Exe: exe, RepoRoot: repoRoot, StatuslineEmbedded: embedded, In: os.Stdin, Out: stdout, Agy: agyplugins.DefaultRunner(nil)}
+			env := Env{Getenv: os.Getenv, Home: home, Exe: exe, RepoRoot: repoRoot, StatuslineEmbedded: embedded, In: os.Stdin, Out: stdout, Agy: agyplugins.DefaultRunner(nil), LookPath: exec.LookPath}
 			if fi, err := os.Stdin.Stat(); err == nil {
 				env.TTY = fi.Mode()&os.ModeCharDevice != 0
 			}

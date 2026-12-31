@@ -7,12 +7,15 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/stanlrt/spindle/internal/config"
+	agyharness "github.com/stanlrt/spindle/internal/harness/agy"
 	"github.com/stanlrt/spindle/internal/harness/claudecode"
+	codexharness "github.com/stanlrt/spindle/internal/harness/codex"
 )
 
 type fixture struct {
@@ -692,5 +695,66 @@ func TestInstallDisablesAgyLegacyPlugins(t *testing.T) {
 	}
 	if !strings.Contains(f.out.String(), "nothing to do") {
 		t.Fatalf("reinstall after agy disable not a no-op:\n%s", f.out.String())
+	}
+}
+
+func TestInstallWiresAgyAndCodexStatuslines(t *testing.T) {
+	f := newFixture(t, `{"permissions":{"allow":`+allAllowed+`},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"5000"},"enabledPlugins":{"spindle@spindle":true}}`)
+	agyDir := filepath.Join(t.TempDir(), "agy-app-data")
+	codexDir := filepath.Join(t.TempDir(), "codex-home")
+
+	e := f.env("")
+	e.Getenv = func(k string) string {
+		switch k {
+		case agyharness.AppDataDirEnv:
+			return agyDir
+		case codexharness.CodexHomeEnv:
+			return codexDir
+		default:
+			return ""
+		}
+	}
+	e.LookPath = func(name string) (string, error) {
+		switch name {
+		case agyharness.CLI, codexharness.CLI:
+			return "/usr/local/bin/" + name, nil
+		default:
+			return "", exec.ErrNotFound
+		}
+	}
+
+	// Dry-run plans both without touching disk.
+	if err := Run(e, Options{DryRun: true, Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(f.out.String(), "agy statusline") || !strings.Contains(f.out.String(), "codex statusline") {
+		t.Fatalf("dry-run missing agy/codex statusline lines:\n%s", f.out.String())
+	}
+	if _, err := os.Stat(agyDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dry-run created agyDir: %v", err)
+	}
+	if _, err := os.Stat(codexDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dry-run created codexDir: %v", err)
+	}
+
+	// Apply writes both cleanly.
+	f.out.Reset()
+	if err := Run(e, Options{Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	if st := agyharness.CheckStatusline(agyharness.StatuslineOptions{Getenv: e.Getenv, Home: e.Home, LookPath: e.LookPath}); !st.Configured {
+		t.Fatalf("agy statusline not configured: %+v", st)
+	}
+	if st := codexharness.CheckStatusline(codexharness.StatuslineOptions{Getenv: e.Getenv, Home: e.Home, LookPath: e.LookPath}); !st.Configured {
+		t.Fatalf("codex statusline not configured: %+v", st)
+	}
+
+	// Reinstall is a complete no-op.
+	f.out.Reset()
+	if err := Run(e, Options{Yes: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(f.out.String(), "nothing to do") {
+		t.Fatalf("reinstall not a no-op:\n%s", f.out.String())
 	}
 }
