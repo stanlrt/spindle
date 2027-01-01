@@ -3,8 +3,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# Go load rule: one heavy Go command at a time, two procs max.
-go_heavy() { GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go "$@"; }
+# Go load rule: on dedicated CI runners use full parallelism; on shared local
+# machines keep one heavy Go command at a time, two procs max.
+go_heavy() {
+  if [ "${CI:-}" = "true" ]; then
+    go "$@"
+  else
+    GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go "$@"
+  fi
+}
 
 unformatted=$(gofmt -l .)
 if [ -n "$unformatted" ]; then
