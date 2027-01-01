@@ -3,13 +3,25 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# Go load rule: on dedicated CI runners use full parallelism; on shared local
-# machines keep one heavy Go command at a time, two procs max.
+# Go load rule: on dedicated CI runners use full parallelism; on local machines
+# serialize full suites under /tmp/go-heavy.lock while sizing procs/packages to
+# the host's CPU count (instead of leaving cores idle at -p=1 GOMAXPROCS=2).
+local_go_limits() {
+  local ncpu
+  ncpu=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)
+  local procs=$(( ncpu > 2 ? ncpu - 1 : 2 ))
+  if [ "$procs" -gt 4 ]; then procs=4; fi
+  local pkg_par=$(( procs > 2 ? 2 : 1 ))
+  printf '%s %s\n' "$pkg_par" "$procs"
+}
+
 go_heavy() {
   if [ "${CI:-}" = "true" ]; then
     go "$@"
   else
-    GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go "$@"
+    local pkg_par procs
+    read -r pkg_par procs < <(local_go_limits)
+    GOFLAGS="-p=${pkg_par}" GOMAXPROCS="${procs}" flock "${GO_HEAVY_LOCK:-/tmp/go-heavy.lock}" go "$@"
   fi
 }
 

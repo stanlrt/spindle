@@ -233,6 +233,11 @@ func isTransientWorktreeListErr(err error) bool {
 		strings.Contains(msg, "No such file or directory") {
 		return true
 	}
+	if strings.Contains(msg, "could not create directory of") &&
+		hasWorktreeMeta(msg) &&
+		strings.Contains(msg, "No such file or directory") {
+		return true
+	}
 	if strings.Contains(msg, "bad object worktrees/") {
 		return true
 	}

@@ -854,11 +854,11 @@ func TestSessionThatStillShutsDown(t *testing.T) {
 	t.Run("for ever", func(t *testing.T) {
 		t.Setenv(closingEnv, "9999")
 		s := newScene(t)
-		s.harness.attach = 100 * time.Millisecond
 		r := s.start(session.Launch{Prompt: "work"})
 		if err := s.harness.Stop(t.Context(), r); err != nil {
 			t.Fatal(err)
 		}
+		s.harness.attach = 100 * time.Millisecond
 		if _, err := s.harness.Send(t.Context(), r, "work"); err == nil || !strings.Contains(err.Error(), "still shutting down") {
 			t.Errorf("Send returned %v", err)
 		}
