@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH="$HOME/.local/go/bin:$HOME/go/bin:$PATH"
+test -f cmd/spindle/cmd_brief.go
+test -f internal/taskstatus/brief.go
+test -f internal/taskcli/brief.go
+GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test -race -count=1 -run 'TestBrief' ./internal/taskstatus ./internal/taskcli
+GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run ./cmd/spindle brief --help | grep -q -- '--since'

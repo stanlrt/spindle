@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH="$HOME/.local/go/bin:$HOME/go/bin:$PATH"
+test -f cmd/spindle/cmd_ledger.go
+test -f internal/metrics/metrics.go
+test -f internal/taskcli/ledger.go
+grep -q 'UsageReporter' internal/session/session.go
+GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test -race -count=1 ./internal/metrics
+GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test -race -count=1 -run 'TestLedger|TestStatusline.*Cost' ./internal/taskcli
+GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test -race -count=1 -run 'TestParseControl.*Price|TestMetrics' ./internal/dispatch
+GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go run ./cmd/spindle ledger --help | grep -q -- '--json'
