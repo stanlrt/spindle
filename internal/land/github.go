@@ -214,7 +214,7 @@ var (
 	// pushed, or knows a pull request that it did not list.
 	passing = regexp.MustCompile(`(?i)HTTP 408|HTTP 429|rate limit|too quickly|something went wrong|timed? ?out|` +
 		`Head ref must be a branch|pull request .*already exists`)
-	branchName = regexp.MustCompile(regexp.QuoteMeta(trunk.CandidateBranch("")) + `\S*`)
+	branchName = regexp.MustCompile(`(?:` + regexp.QuoteMeta(trunk.CandidateBranch("")) + `|` + regexp.QuoteMeta(trunk.GroupCandidateBranch("")) + `)\S*`)
 )
 
 // answered tells from the words of gh whether the server said no for good. gh

@@ -585,3 +585,119 @@ files = ["p2/**"]
 		t.Errorf("CloseMissing did not preserve prior lines + append cancelled:\n%s", gotData)
 	}
 }
+
+func TestCombineCandidates(t *testing.T) {
+	ctx := context.Background()
+	s := newServer(t)
+	c := s.clone()
+	base := c.add(draft("a"), draft("b"))
+	workA := c.builder("a", map[string]string{"a.txt": "from a\n"})
+	workB := c.builder("b", map[string]string{"b.txt": "from b\n"})
+	head := c.git("status", "--porcelain=v2", "--branch")
+
+	state := c.state()
+	commit, err := c.CombineCandidates(ctx, state, []Claim{
+		{ID: "a", Commit: workA, Date: day, Message: "a"},
+		{ID: "b", Commit: workB, Date: day, Message: "b"},
+	}, "Group auth: a; b\n\nTask: a\nTask: b\n")
+	if err != nil {
+		t.Fatalf("CombineCandidates: %v", err)
+	}
+	if got := c.git("rev-parse", commit+"^@"); got != base {
+		t.Errorf("parents = %s, want only trunk %s", got, base)
+	}
+	if got := c.git("show", commit+":a.txt"); got != "from a" {
+		t.Errorf("a.txt = %q, want %q", got, "from a")
+	}
+	if got := c.git("show", commit+":b.txt"); got != "from b" {
+		t.Errorf("b.txt = %q, want %q", got, "from b")
+	}
+	after, err := c.Read(ctx, commit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after.Folders) != 0 || len(after.Closed) != 2 {
+		t.Fatalf("after CombineCandidates: folders=%d closed=%d, want 0 and 2", len(after.Folders), len(after.Closed))
+	}
+	ids, err := c.GroupCommitTasks(ctx, commit)
+	if err != nil {
+		t.Fatalf("GroupCommitTasks: %v", err)
+	}
+	if !slices.Equal(ids, []string{"a", "b"}) {
+		t.Errorf("GroupCommitTasks = %v, want [a b]", ids)
+	}
+	if c.git("status", "--porcelain=v2", "--branch") != head {
+		t.Error("checkout changed during CombineCandidates")
+	}
+
+	// Conflicting candidates in the same group return *ConflictError cleanly.
+	s2 := newServer(t)
+	c2 := s2.clone()
+	c2.add(draft("x"), draft("y"))
+	workX := c2.builder("x", map[string]string{"app.txt": "from x\ntwo\nthree\n"})
+	workY := c2.builder("y", map[string]string{"app.txt": "from y\ntwo\nthree\n"})
+	_, err = c2.CombineCandidates(ctx, c2.state(), []Claim{
+		{ID: "x", Commit: workX, Date: day, Message: "x"},
+		{ID: "y", Commit: workY, Date: day, Message: "y"},
+	}, "combined")
+	var conflict *ConflictError
+	if !errors.As(err, &conflict) || !slices.Equal(conflict.Files, []string{"app.txt"}) {
+		t.Fatalf("conflict err = %v, want *ConflictError in app.txt", err)
+	}
+}
+
+func TestGroupBranchPushDeleteLookup(t *testing.T) {
+	ctx := context.Background()
+	if got := GroupCandidateBranch("auth-v2"); got != "spindle-group/auth-v2" {
+		t.Fatalf("GroupCandidateBranch = %q", got)
+	}
+	if g, ok := GroupCandidateID("spindle-group/auth-v2"); !ok || g != "auth-v2" {
+		t.Fatalf("GroupCandidateID = (%q, %v)", g, ok)
+	}
+	if _, ok := GroupCandidateID("spindle-ready/auth-v2"); ok {
+		t.Fatal("GroupCandidateID matched spindle-ready/")
+	}
+
+	s := newServer(t)
+	c := s.clone()
+	c.add(draft("a"), draft("b"))
+	workA := c.builder("a", map[string]string{"a.txt": "a\n"})
+	workB := c.builder("b", map[string]string{"b.txt": "b\n"})
+	gCommit, err := c.CombineCandidates(ctx, c.state(), []Claim{
+		{ID: "a", Commit: workA, Date: day},
+		{ID: "b", Commit: workB, Date: day},
+	}, "group commit")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	branch := GroupCandidateBranch("auth-v2")
+	if err := c.PushBranch(ctx, branch, gCommit); err != nil {
+		t.Fatalf("PushBranch(%s): %v", branch, err)
+	}
+	groups, err := c.GroupCandidates(ctx)
+	if err != nil {
+		t.Fatalf("GroupCandidates: %v", err)
+	}
+	if groups["auth-v2"] != gCommit {
+		t.Fatalf("GroupCandidates = %+v, want auth-v2 -> %s", groups, gCommit)
+	}
+	if err := c.DeleteBranch(ctx, branch); err != nil {
+		t.Fatalf("DeleteBranch(%s): %v", branch, err)
+	}
+	groups, err = c.GroupCandidates(ctx)
+	if err != nil {
+		t.Fatalf("GroupCandidates after delete: %v", err)
+	}
+	if len(groups) != 0 {
+		t.Fatalf("GroupCandidates after delete = %+v, want empty", groups)
+	}
+
+	// IsAncestor on an unfetched/nonexistent commit SHA must return (false, nil),
+	// never git exit 128.
+	missingSHA := strings.Repeat("f", 40)
+	anc, err := c.IsAncestor(ctx, missingSHA, c.state().Commit)
+	if err != nil || anc {
+		t.Fatalf("IsAncestor(missing) = (%v, %v), want (false, nil)", anc, err)
+	}
+}

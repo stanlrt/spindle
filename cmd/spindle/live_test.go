@@ -103,7 +103,7 @@ Then:
 3. Run `+"`spindle task finish --report .spindle/report.toml`"+`.
 `)
 
-	s.spindle("task", "add", firstDir, secondDir)
+	s.spindle("task", "add", "--allow-serial", firstDir, secondDir)
 	v := s.serve()
 	waitLiveMerge(t, s, "first", 5*time.Minute)
 	waitLiveMerge(t, s, "second", 5*time.Minute)

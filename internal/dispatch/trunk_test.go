@@ -266,7 +266,7 @@ func TestCancel(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
 	w.play("a", w.script(commit("1.txt"), []fake.Step{fake.HangForever()}))
-	w.add(plan{id: "a"}, plan{id: "b", needs: []string{"a"}})
+	w.addSerial(plan{id: "a"}, plan{id: "b", needs: []string{"a"}})
 	w.serve()
 	w.when("a", "has a commit", func(r lifecycle.Record) bool { return r.State == lifecycle.Building && len(w.runs("a")[0].Log) > 1 })
 	ctx := context.Background()
@@ -401,7 +401,7 @@ func TestAHeldSweep(t *testing.T) {
 	w.add(plan{id: "a"})
 	w.serve()
 	w.reaches("a", lifecycle.Building)
-	w.add(plan{id: "sweep", touches: "**"}, plan{id: "z"})
+	w.addSerial(plan{id: "sweep", touches: "**"}, plan{id: "z"})
 	time.Sleep(5 * w.Limits.Pass)
 	if n := len(w.runs("z")); n != 0 {
 		t.Error("z started before the sweep")

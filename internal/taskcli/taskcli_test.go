@@ -722,6 +722,8 @@ func TestStatusShowsPluginWarningsOnIdleRepo(t *testing.T) {
 	testutil.RunGit(t, remote, "init", "-q", "--bare", "-b", "main")
 
 	repo := initNudgeRepo(t)
+	testutil.RunGit(t, repo, "config", "user.name", "Test User")
+	testutil.RunGit(t, repo, "config", "user.email", "test@example.com")
 	testutil.RunGit(t, repo, "remote", "add", "origin", remote)
 
 	plugDir := t.TempDir()
@@ -788,5 +790,56 @@ func TestStatusEmptySpindleRepoPrintsHelpfulHint(t *testing.T) {
 	code = cmd.Run(context.Background(), nil, &out, &errs)
 	if code != ok || out.Len() != 0 || errs.Len() != 0 {
 		t.Fatalf("plain repo status: code=%d out=%q err=%q, want silent exit 0", code, out.String(), errs.String())
+	}
+}
+
+func TestTaskAddAllowSerialFlag(t *testing.T) {
+	remote := t.TempDir()
+	testutil.RunGit(t, remote, "init", "-q", "--bare", "-b", "main")
+
+	repo := initNudgeRepo(t)
+	testutil.RunGit(t, repo, "config", "user.name", "Test User")
+	testutil.RunGit(t, repo, "config", "user.email", "test@example.com")
+	testutil.RunGit(t, repo, "remote", "add", "origin", remote)
+	writeTestFile(t, filepath.Join(repo, ".spindle.toml"), "max_tasks = 2\n")
+	testutil.RunGit(t, repo, "add", ".spindle.toml")
+	testutil.RunGit(t, repo, "commit", "-q", "-m", "add control")
+	testutil.RunGit(t, repo, "push", "-q", "-u", "origin", "main")
+	testutil.RunGit(t, repo, "remote", "set-head", "origin", "--auto")
+
+	draftA := filepath.Join(t.TempDir(), "alpha")
+	writeTestFile(t, filepath.Join(draftA, "task.toml"), "title = \"Alpha\"\ntouches = [\"a.txt\"]\n\n[[accept]]\nrule = \"works\"\nquestion = \"did it work?\"\ndeliverable = true\n")
+	writeTestFile(t, filepath.Join(draftA, "spec.md"), "# Alpha\n")
+
+	draftB := filepath.Join(t.TempDir(), "beta")
+	writeTestFile(t, filepath.Join(draftB, "task.toml"), "title = \"Beta\"\nneeds = [\"alpha\"]\ntouches = [\"b.txt\"]\n\n[[accept]]\nrule = \"works\"\nquestion = \"did it work?\"\ndeliverable = true\n")
+	writeTestFile(t, filepath.Join(draftB, "spec.md"), "# Beta\n")
+
+	t.Chdir(repo)
+
+	// Refused by default on both --check and normal add.
+	for _, args := range [][]string{
+		{"task", "add", "--check", draftA, draftB},
+		{"task", "add", draftA, draftB},
+	} {
+		code, stdout, stderr := runHere(t, args...)
+		if code != refused {
+			t.Fatalf("args=%v: exit=%d, want %d; stdout=%q stderr=%q", args, code, refused, stdout, stderr)
+		}
+		if !strings.Contains(stderr, "parallel width = 1") || !strings.Contains(stderr, "--allow-serial") {
+			t.Errorf("args=%v: stderr = %q", args, stderr)
+		}
+	}
+
+	// Accepted with --allow-serial on --check and normal add.
+	if code, stdout, stderr := runHere(t, "task", "add", "--check", "--allow-serial", draftA, draftB); code != ok {
+		t.Fatalf("add --check --allow-serial: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	code, stdout, stderr := runHere(t, "task", "add", "--allow-serial", draftA, draftB)
+	if code != ok {
+		t.Fatalf("add --allow-serial: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "on trunk since commit ") {
+		t.Errorf("unexpected stdout: %q", stdout)
 	}
 }

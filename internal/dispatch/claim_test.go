@@ -209,7 +209,7 @@ func TestASessionWithoutAHookProofCannotFinish(t *testing.T) {
 func TestChecksOfAFinish(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t)
-	w.add(plan{id: "a", touches: "**"}, plan{id: "other"})
+	w.addSerial(plan{id: "a", touches: "**"}, plan{id: "other"})
 	w.git("worktree", "add", "-q", "-b", "spindle/a", w.worktree("a"), "origin/main")
 	dir := w.worktree("a")
 	at := func(args ...string) string { return testutil.RunGit(t, dir, args...) }

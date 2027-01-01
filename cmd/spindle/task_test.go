@@ -368,7 +368,7 @@ func TestAChainOfTasksCompletes(t *testing.T) {
 	for _, id := range ids {
 		s.builds(id)
 	}
-	added := s.spindle("task", "add", s.draft("model"), s.draft("export", "model"), s.draft("page", "export"))
+	added := s.spindle("task", "add", "--allow-serial", s.draft("model"), s.draft("export", "model"), s.draft("page", "export"))
 	if !strings.Contains(added, ": model, export, page\n") || !strings.Contains(added, "spindle serve is not running") {
 		t.Errorf("task add said:\n%s", added)
 	}
@@ -476,7 +476,7 @@ func TestEachCommandCanRefuse(t *testing.T) {
 	s := newSite(t)
 	s.builds("busy", fake.Await(".spindle/go"))
 	cycle, other := s.draft("cycle-a", "cycle-b"), s.draft("cycle-b", "cycle-a")
-	s.refuses(s.dir, []string{"task", "add", cycle, other}, "docs/spindle/tasks/cycle-a/task.toml", "spindle task add [--check] [--now] <dir>...")
+	s.refuses(s.dir, []string{"task", "add", cycle, other}, "docs/spindle/tasks/cycle-a/task.toml", "spindle task add [--check] [--now] [--allow-serial] <dir>...")
 	s.refuses(s.dir, []string{"task", "add", "--check", s.draft("lost", "nobody")}, "nobody")
 	s.refuses(s.dir, []string{"task", "add", "no-such-folder"}, "no-such-folder")
 	s.refuses(s.dir, []string{"task", "reply", "lost", "go on"}, `there is no task "lost"`)
@@ -486,7 +486,7 @@ func TestEachCommandCanRefuse(t *testing.T) {
 	if out := s.spindle("task", "add", "--check", s.draft("busy")); !strings.Contains(out, "nothing was written: busy") {
 		t.Errorf("task add --check:\n%s", out)
 	}
-	s.spindle("task", "add", s.draft("busy"), s.draft("later", "busy"))
+	s.spindle("task", "add", "--allow-serial", s.draft("busy"), s.draft("later", "busy"))
 	s.refuses(s.dir, []string{"status", "lost"}, `there is no task "lost"`)
 	s.refuses(s.dir, []string{"task", "cancel", "busy"}, "busy is planned; needed by later", "spindle status busy")
 	s.refuses(s.dir, []string{"task", "reply", "later", "go on"}, "later is planned; reply is not possible now", "spindle task cancel later")

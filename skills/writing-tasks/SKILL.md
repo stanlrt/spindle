@@ -9,9 +9,9 @@ Start from a settled spec. Another session, which has not seen this conversation
 
 ## Size
 
-One task is one coherent, bounded feature one session can hold and verify end to end. Never split by file, layer or step, and avoid packing unrelated features together. Split only when each part can land and be used alone, by a user or another task.
+One task is one bounded feature one session can build and verify end to end. Never split by file, layer or step, and avoid packing unrelated features together. Split only when parts can run in parallel and land alone. Do not split serial-coupled work: `spindle task add` refuses serial-only batches unless `--allow-serial` is passed for oversized (>3k-line) chains.
 
-Leave a stub when the spec still needs the user or the result of another task. A stub has a `task.toml` with a `title`, but no `spec.md`. It never starts.
+Leave a stub (`task.toml` with `title`, no `spec.md`) when the spec still needs the user or another task's result. It never starts.
 
 ## Files
 
@@ -20,9 +20,10 @@ Write each task in `.spindle/drafts/<id>/`, never in `docs/spindle/tasks/`. The 
 - `spec.md`: all the builder must know, with exact interfaces and `## Decisions`.
 - `checks/`: the check scripts.
 - `task.toml`:
-  - `needs`: ids of tasks that must land first because this one uses their result. Shared files are no need: spindle holds a task that collides with a running one.
-  - `touches`: globs of all files the task will change or create. A glob that starts with a wildcard collides with every task. Use `**` only for a sweep.
-  - `accept`: one entry per rule that must hold, in the order the work reaches them.
+  - `needs`: tasks that must land first because this one uses their result. Shared files are no need; spindle holds colliding tasks.
+  - `touches`: globs of files changed or created. A leading wildcard collides with every task; use `**` only for a sweep.
+  - `group`: optional kebab-case slug to combine parallel tasks into one PR.
+  - `accept`: one entry per rule, in order.
 
 Example, `export-csv`:
 

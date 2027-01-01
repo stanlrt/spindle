@@ -430,8 +430,9 @@ func (c Built) apply(s *step) error {
 
 // Published reports where people see the candidate.
 type Published struct {
-	Run int    `json:"run"`
-	Ref string `json:"ref"`
+	Run   int    `json:"run"`
+	Ref   string `json:"ref"`
+	Group string `json:"group,omitempty"`
 }
 
 func (c Published) apply(s *step) error {
@@ -442,6 +443,7 @@ func (c Published) apply(s *step) error {
 		return drop("run %d has not named its candidate", c.Run)
 	}
 	s.r.Candidate.Ref = c.Ref
+	s.r.Candidate.Group = c.Group
 	s.r.Candidate.PublishedAt = s.f.Now
 	s.r.drop(Publish)
 	return nil

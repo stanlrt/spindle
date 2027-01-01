@@ -13,7 +13,7 @@ func TestAChainCompletesWhenTheUserMerges(t *testing.T) {
 	for _, id := range ids {
 		w.play(id, w.builds(id))
 	}
-	w.add(plan{id: "model"}, plan{id: "export", needs: []string{"model"}}, plan{id: "page", needs: []string{"export"}})
+	w.addSerial(plan{id: "model"}, plan{id: "export", needs: []string{"model"}}, plan{id: "page", needs: []string{"export"}})
 	w.serve()
 	for _, id := range ids {
 		w.merge(id)

@@ -781,7 +781,7 @@ func (w *world) effect(t *simTask, e Effect) {
 		default:
 			t.pr = commit
 			if !w.trouble(8) {
-				w.apply(t, Published{run, "pr/" + commit})
+				w.apply(t, Published{Run: run, Ref: "pr/" + commit})
 			}
 		}
 	case Withdraw:

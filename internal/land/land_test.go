@@ -596,3 +596,161 @@ func TestClosingMessageIsFoundBehindAMerge(t *testing.T) {
 		t.Errorf("after packing delete: closing message of a = %q, %v; want %q", got, err, "a")
 	}
 }
+
+func TestGroupPublishUpdateLookupWithdraw(t *testing.T) {
+	ctx := context.Background()
+	s := newSite(t, "a", "b")
+
+	// Build two disjoint builder commits (a.txt and b.txt).
+	work := func(id, content string) string {
+		st := s.state()
+		wt := filepath.Join(t.TempDir(), "wt-"+id)
+		testutil.RunGit(t, s.dir, "worktree", "add", "-q", "--detach", wt, st.Commit)
+		if err := os.WriteFile(filepath.Join(wt, id+".txt"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		testutil.RunGit(t, wt, "add", "-A")
+		testutil.RunGit(t, wt, "commit", "-q", "-m", "work "+id)
+		return testutil.RunGit(t, wt, "rev-parse", "HEAD")
+	}
+	workA, workB := work("a", "a\n"), work("b", "b\n")
+	candA := land.Candidate{ID: "a", Title: "Add A", Body: "Task: a\nBuilt from: " + workA + "\n\nSummary A"}
+	candB := land.Candidate{ID: "b", Title: "Add B", Body: "Task: b\nBuilt from: " + workB + "\n\nSummary B"}
+
+	// 1. Publish task A alone in group "auth-v2" -> opens 1 PR.
+	st := s.state()
+	titleA, bodyA := land.DescribeGroup("auth-v2", []land.Candidate{candA})
+	commitA, err := s.trunk.CombineCandidates(ctx, st, []trunk.Claim{
+		{ID: "a", Commit: workA, Date: time.Now(), Message: titleA + "\n\n" + bodyA},
+	}, titleA+"\n\n"+bodyA)
+	if err != nil {
+		t.Fatalf("CombineCandidates(a): %v", err)
+	}
+	ref1, err := s.PublishGroup(ctx, land.GroupCandidate{Group: "auth-v2", Commit: commitA, Tasks: []land.Candidate{candA}})
+	if err != nil {
+		t.Fatalf("PublishGroup(a): %v", err)
+	}
+	pulls, err := s.server.Pulls()
+	if err != nil || len(pulls) != 1 {
+		t.Fatalf("pulls after A = %d (%v), want 1", len(pulls), err)
+	}
+	if pulls[0].Branch != "spindle-group/auth-v2" || !strings.Contains(pulls[0].Body, "Summary A") {
+		t.Fatalf("PR after A = %+v", pulls[0])
+	}
+
+	// Simulate human note outside Spindle markers; must be preserved on update!
+	humanBody := "Reviewer note: looks promising!\n\n" + pulls[0].Body
+	if _, err := s.server.Edit(ctx, ref1, pulls[0].Title, humanBody); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Publish A + B into the same group -> updates the SAME PR (still 1 PR).
+	titleAB, bodyAB := land.DescribeGroup("auth-v2", []land.Candidate{candA, candB})
+	commitAB, err := s.trunk.CombineCandidates(ctx, st, []trunk.Claim{
+		{ID: "a", Commit: workA, Date: time.Now()},
+		{ID: "b", Commit: workB, Date: time.Now()},
+	}, titleAB+"\n\n"+bodyAB)
+	if err != nil {
+		t.Fatalf("CombineCandidates(a, b): %v", err)
+	}
+	ref2, err := s.PublishGroup(ctx, land.GroupCandidate{Group: "auth-v2", Commit: commitAB, Tasks: []land.Candidate{candA, candB}})
+	if err != nil {
+		t.Fatalf("PublishGroup(a, b): %v", err)
+	}
+	if ref2 != ref1 {
+		t.Fatalf("PublishGroup(a, b) opened new PR %s, want update to %s", ref2, ref1)
+	}
+	pulls, _ = s.server.Pulls()
+	if len(pulls) != 1 {
+		t.Fatalf("pulls after A+B = %d, want 1", len(pulls))
+	}
+	if !strings.Contains(pulls[0].Body, "Reviewer note: looks promising!") {
+		t.Errorf("human note lost on group PR update:\n%s", pulls[0].Body)
+	}
+	if !strings.Contains(pulls[0].Body, "Summary A") || !strings.Contains(pulls[0].Body, "Summary B") {
+		t.Errorf("group PR body missing A or B:\n%s", pulls[0].Body)
+	}
+
+	// 3. Lookup & LookupGroups see both tasks mapped to the shared PR.
+	pub := s.lookup()
+	if pub["a"] != (land.Published{Commit: commitAB, Ref: ref1}) || pub["b"] != (land.Published{Commit: commitAB, Ref: ref1}) {
+		t.Errorf("Lookup = %+v, want both a and b -> (%s, %s)", pub, commitAB, ref1)
+	}
+	groups, err := s.LookupGroups(ctx)
+	if err != nil {
+		t.Fatalf("LookupGroups: %v", err)
+	}
+	if gp := groups["auth-v2"]; gp.Ref != ref1 || gp.Commit != commitAB || !slices.Equal(gp.Tasks, []string{"a", "b"}) {
+		t.Errorf("LookupGroups = %+v", groups)
+	}
+
+	// 4. Withdraw A by republishing only B -> PR stays open with only B.
+	titleB, bodyB := land.DescribeGroup("auth-v2", []land.Candidate{candB})
+	commitB, err := s.trunk.CombineCandidates(ctx, st, []trunk.Claim{
+		{ID: "b", Commit: workB, Date: time.Now()},
+	}, titleB+"\n\n"+bodyB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref3, err := s.PublishGroup(ctx, land.GroupCandidate{Group: "auth-v2", Commit: commitB, Tasks: []land.Candidate{candB}})
+	if err != nil || ref3 != ref1 {
+		t.Fatalf("republish B = %s, %v; want %s", ref3, err, ref1)
+	}
+	pub = s.lookup()
+	if _, hasA := pub["a"]; hasA || pub["b"].Ref != ref1 {
+		t.Errorf("Lookup after removing A = %+v, want only b", pub)
+	}
+
+	// 5. Withdraw last task -> closes PR and deletes spindle-group/auth-v2.
+	if err := s.WithdrawGroup(ctx, "auth-v2"); err != nil {
+		t.Fatalf("WithdrawGroup: %v", err)
+	}
+	if s.states() != "closed" {
+		t.Errorf("states after WithdrawGroup = %q, want closed", s.states())
+	}
+	if got := s.lookup(); len(got) != 0 {
+		t.Errorf("Lookup after WithdrawGroup = %+v, want empty", got)
+	}
+}
+
+func TestGroupLookupBodyFallbackIgnoresOutsideMarkers(t *testing.T) {
+	ctx := context.Background()
+	s := newSite(t, "a")
+
+	// Push a commit to spindle-group/ext from a separate clone so the commit is
+	// absent from s.dir's local object store, forcing Lookup to use the PR body
+	// fallback.
+	other := filepath.Join(t.TempDir(), "other")
+	testutil.RunGit(t, t.TempDir(), "clone", "-q", s.server.Repo, other)
+	if err := os.WriteFile(filepath.Join(other, "ext.txt"), []byte("ext\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testutil.RunGit(t, other, "add", "ext.txt")
+	testutil.RunGit(t, other, "commit", "-q", "-m", "ext commit")
+	testutil.RunGit(t, other, "push", "-q", "origin", "HEAD:refs/heads/spindle-group/ext")
+
+	// Open a PR whose body has a human "Task: spoofed" line OUTSIDE Spindle
+	// markers and only "Task: a" INSIDE Spindle markers.
+	body := "Task: spoofed-above\n\n" +
+		"<!-- spindle:begin 000000000000, replaced by spindle down to the end mark; write above or below -->\n" +
+		"Task: a\n" +
+		"<!-- spindle:end -->\n\n" +
+		"Task: spoofed-below\n"
+	url, err := s.server.Open(ctx, land.NewPullRequest{
+		Branch: "spindle-group/ext", Base: "main", Title: "[ext] Add A", Body: body,
+	})
+	if err != nil {
+		t.Fatalf("open PR: %v", err)
+	}
+
+	pub := s.lookup()
+	if pub["a"].Ref != url {
+		t.Fatalf("Lookup missing real task a: %+v", pub)
+	}
+	if _, ok := pub["spoofed-above"]; ok {
+		t.Errorf("Lookup matched human line above markers: %+v", pub)
+	}
+	if _, ok := pub["spoofed-below"]; ok {
+		t.Errorf("Lookup matched human line below markers: %+v", pub)
+	}
+}

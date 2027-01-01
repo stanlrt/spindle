@@ -222,6 +222,8 @@ type Repo struct {
 	gateOutcomes      *gateOutcomeCache
 	metricsMu         *sync.Mutex
 	upkeepMu          *sync.Mutex
+	groupMu           *sync.Mutex
+	groupLocks        map[string]*sync.Mutex
 }
 
 // Open finds the repository around a folder. It creates nothing.
@@ -264,7 +266,28 @@ func Open(ctx context.Context, dir string, o Options) (*Repo, error) {
 		gateOutcomes:      newGateOutcomeCache(),
 		metricsMu:         &sync.Mutex{},
 		upkeepMu:          &sync.Mutex{},
+		groupMu:           &sync.Mutex{},
+		groupLocks:        map[string]*sync.Mutex{},
 	}, nil
+}
+
+// lockGroup serializes concurrent grouped PR operations for the same group.
+func (r *Repo) lockGroup(group string) func() {
+	if r.groupMu == nil {
+		return func() {}
+	}
+	r.groupMu.Lock()
+	if r.groupLocks == nil {
+		r.groupLocks = map[string]*sync.Mutex{}
+	}
+	m := r.groupLocks[group]
+	if m == nil {
+		m = &sync.Mutex{}
+		r.groupLocks[group] = m
+	}
+	r.groupMu.Unlock()
+	m.Lock()
+	return m.Unlock
 }
 
 // loadTrunkGates reads trunk gates and entries for commit, caching results by

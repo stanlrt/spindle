@@ -112,7 +112,7 @@ func (c *call) openAt(dir string) (*dispatch.Repo, error) {
 // The usage of each command.
 const (
 	serveUsage   = "spindle serve [--once] [--max-tasks N]"
-	addUsage     = "spindle task add [--check] [--now] <dir>..."
+	addUsage     = "spindle task add [--check] [--now] [--allow-serial] <dir>..."
 	finishUsage  = "spindle task finish --report <file>"
 	blockUsage   = `spindle task block "<reason or question>"`
 	replyUsage   = `spindle task reply <id> ["<text>"] [--fresh] [--now]`

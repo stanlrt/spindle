@@ -33,7 +33,10 @@ type Task struct {
 	Needs   []string
 	Touches []string
 	Profile string
-	Accept  []Accept
+	// Group optionally groups parallel tasks so they publish together into one
+	// shared pull request (branch spindle-group/<group>).
+	Group  string
+	Accept []Accept
 	// TrunkRepair is true for upkeep tasks that repair trunk. They go first
 	// in Graph.Views and are never held by footprint collisions.
 	TrunkRepair bool
@@ -200,8 +203,8 @@ func checkSpec(f Folder) []Problem {
 
 // read reads task.toml into t and checks its content.
 func (t *Task) read(top tomlread.Table) {
-	top.Only([]string{"title", "needs", "touches", "profile", "accept"})
-	t.Title, t.Profile = top.Line("title"), top.Text("profile")
+	top.Only([]string{"title", "needs", "touches", "profile", "group", "accept"})
+	t.Title, t.Profile, t.Group = top.Line("title"), top.Text("profile"), top.Text("group")
 	t.Needs, t.Touches = top.Texts("needs"), top.Texts("touches")
 	// Checked even beside a wrong type, because the footprint of a running task
 	// depends on whether its touches can be trusted.
@@ -217,6 +220,14 @@ func (t *Task) read(top tomlread.Table) {
 	}
 
 	top.Need("title", t.Title, "write one line that names the result")
+	if t.Group != "" {
+		switch {
+		case !idPattern.MatchString(t.Group):
+			top.Refuse("group", fmt.Sprintf("%q is not kebab-case with at most five words", t.Group), `name the group in kebab-case, for example "auth-v2"`)
+		case len(t.Group) > maxIDLength:
+			top.Refuse("group", fmt.Sprintf("has %d characters, but at most %d are allowed", len(t.Group), maxIDLength), "shorten the group name")
+		}
+	}
 	for _, need := range t.Needs {
 		if id, cond, ok := strings.Cut(need, "/"); ok {
 			if id == "" || cond == "" || strings.Contains(cond, "/") {

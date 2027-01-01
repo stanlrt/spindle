@@ -128,7 +128,7 @@ budget = "60s\u0000"`), []string{"accept[1].rule: holds ", "accept[1].check: hol
 		{"unknown key", title + "status = \"done\"", []string{"task.toml:2: status: is not a known key; "}},
 		{"unknown key in an entry", entry("rule = \"r\"\ncheck = \"c\"\ntitle = \"x\""), []string{"task.toml: accept[1].title: is not a known key; remove it, or use one of rule, check, gate, question, human, files, budget, deliverable"}},
 		{"unknown key in an inline entry", title + `accept = [{rule = "r", check = "c", nope = 1}]`, []string{"accept[1].nope: is not a known key"}},
-		{"unknown table", title + "[metrics]\nx = 1", []string{"task.toml:2: metrics: is not a known key; remove it, or use one of title, needs, touches, profile, accept"}},
+		{"unknown table", title + "[metrics]\nx = 1", []string{"task.toml:2: metrics: is not a known key; remove it, or use one of title, needs, touches, profile, group, accept"}},
 		{"unknown table inside a table", title + "[a.b]\nx = 1", []string{"a: is not a known key"}},
 		{"unknown keys in two entries", entry("rule = \"r\"\ncheck = \"c\"\nnope = 1\n[[accept]]\nrule = \"s\"\ncheck = \"c\"\nnope = 2"),
 			[]string{"task.toml: accept[1].nope: ", "task.toml: accept[2].nope: "}},
@@ -253,5 +253,34 @@ func TestProblemText(t *testing.T) {
 	}
 	if got := (Problem{File: "f", Key: "k", Rule: "r", Fix: "x"}).Error(); strings.Contains(got, ":0") {
 		t.Errorf("Error() = %q shows a line that is not known", got)
+	}
+}
+
+func TestParseGroup(t *testing.T) {
+	long := strings.Repeat("a", 61)
+	for _, tc := range []struct {
+		name, toml string
+		wantGroup  string
+		wantProbs  []string
+	}{
+		{"omitted", "title = \"T\"\n", "", nil},
+		{"empty", "title = \"T\"\ngroup = \"\"\n", "", nil},
+		{"valid kebab", "title = \"T\"\ngroup = \"auth-v2\"\n", "auth-v2", nil},
+		{"five words", "title = \"T\"\ngroup = \"a-b-c-d-e\"\n", "a-b-c-d-e", nil},
+		{"six words", "title = \"T\"\ngroup = \"a-b-c-d-e-f\"\n", "a-b-c-d-e-f", []string{`group: "a-b-c-d-e-f" is not kebab-case with at most five words`}},
+		{"contains slash", "title = \"T\"\ngroup = \"auth/v2\"\n", "auth/v2", []string{`group: "auth/v2" is not kebab-case`}},
+		{"path traversal", "title = \"T\"\ngroup = \"../escape\"\n", "../escape", []string{`group: "../escape" is not kebab-case`}},
+		{"uppercase", "title = \"T\"\ngroup = \"Auth\"\n", "Auth", []string{`group: "Auth" is not kebab-case`}},
+		{"whitespace", "title = \"T\"\ngroup = \"   \"\n", "   ", []string{`group: "   " is not kebab-case`}},
+		{"too long", "title = \"T\"\ngroup = \"" + long + "\"\n", long, []string{"group: has 61 characters, but at most 60 are allowed"}},
+		{"wrong type", "title = \"T\"\ngroup = 42\n", "", []string{"group: is not a string; write it in quotes"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, probs := Parse(stubFolder("x", tc.toml))
+			if got.Group != tc.wantGroup {
+				t.Errorf("Group = %q, want %q", got.Group, tc.wantGroup)
+			}
+			wantProblems(t, probs, tc.wantProbs...)
+		})
 	}
 }

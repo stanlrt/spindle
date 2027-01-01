@@ -475,6 +475,18 @@ func (w *world) add(plans ...plan) {
 	}
 }
 
+// addSerial puts an intentionally serialized batch of tasks on trunk with AllowSerial.
+func (w *world) addSerial(plans ...plan) {
+	w.t.Helper()
+	q := AddRequest{AllowSerial: true, SkipCheckVerify: true}
+	for _, p := range plans {
+		q.Dirs = append(q.Dirs, p.write(w.t))
+	}
+	if _, err := w.open().Add(context.Background(), q); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
 func (w *world) reply(id string, reply lifecycle.Reply) {
 	w.t.Helper()
 	if _, err := w.open().Reply(context.Background(), id, reply); err != nil {

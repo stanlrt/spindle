@@ -32,6 +32,8 @@ type Effect struct {
 	NotBefore time.Time `json:"not_before,omitzero"`
 	// Ref is the published candidate that Withdraw and Cleanup take back.
 	Ref string `json:"ref,omitempty"`
+	// Group is the shared PR group when the published candidate was grouped.
+	Group string `json:"group,omitempty"`
 	// Reason is why the last try failed.
 	Reason string `json:"reason,omitempty"`
 }
@@ -117,7 +119,7 @@ func (s *step) withdraw() {
 		return
 	}
 	if (r.Candidate.Ref != "" || hadPublish) && r.effect(Withdraw) < 0 {
-		s.ask(Effect{Kind: Withdraw, Ref: r.Candidate.Ref})
+		s.ask(Effect{Kind: Withdraw, Ref: r.Candidate.Ref, Group: r.Candidate.Group})
 	}
 	r.Candidate = nil
 }
