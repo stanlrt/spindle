@@ -9,12 +9,12 @@ import (
 )
 
 func TestV2CommandsAreRegistered(t *testing.T) {
-	for _, name := range []string{"serve", "task", "hook", "status", "statusline", "init", "install", "doctor", "session", "gate", "preview", "__supervise"} {
+	for _, name := range []string{"serve", "task", "hook", "status", "brief", "statusline", "init", "install", "doctor", "session", "gate", "preview", "__supervise"} {
 		if _, ok := cli.Lookup(name); !ok {
 			t.Errorf("command %s is not registered", name)
 		}
 	}
-	for _, retired := range []string{"start", "next", "done", "check", "new", "plan", "ask", "check-ask", "check-shell", "wait", "run", "jobs", "batches", "brief", "ledger", "models", "snapshot", "template", "bench", "review-package", "instruction-files"} {
+	for _, retired := range []string{"start", "next", "done", "check", "new", "plan", "ask", "check-ask", "check-shell", "wait", "run", "jobs", "batches", "ledger", "models", "snapshot", "template", "bench", "review-package", "instruction-files"} {
 		if _, ok := cli.Lookup(retired); ok {
 			t.Errorf("retired V1 command %s is still registered", retired)
 		}
