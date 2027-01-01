@@ -130,6 +130,7 @@ func TestRecordValidate(t *testing.T) {
 		{"negative review_shards", func(r *Record) { r.ReviewShards = -1 }, "review_shards"},
 		{"negative review_rounds", func(r *Record) { r.ReviewRounds = -1 }, "review_rounds"},
 		{"negative gate_runs", func(r *Record) { r.GateRuns = -1 }, "gate_runs"},
+		{"negative gate_flakes", func(r *Record) { r.GateFlakes = -1 }, "gate_flakes"},
 		{"negative local_misses", func(r *Record) { r.LocalMisses = -1 }, "local_misses"},
 		{"negative blocking_checks", func(r *Record) { r.BlockingChecks = -1 }, "blocking_checks"},
 		{"negative swings", func(r *Record) { r.Swings = -1 }, "swings"},
@@ -276,6 +277,31 @@ func TestEventMarshalUnmarshalPreservesNilVsZero(t *testing.T) {
 	if gotEsc.Escape.Kind != EscapeFix || gotEsc.Escape.Reason != esc.Reason ||
 		!gotEsc.Escape.RecordedAt.Equal(esc.RecordedAt.UTC()) {
 		t.Fatalf("escape round-trip mismatch: got %+v", gotEsc.Escape)
+	}
+
+	// Zero GateFlakes is omitted from JSON; positive GateFlakes round-trips.
+	rFlake := validRecord()
+	lineNoFlake, err := marshalEventLine(Event{Kind: KindRecord, Record: &rFlake})
+	if err != nil {
+		t.Fatalf("marshal zero gate_flakes: %v", err)
+	}
+	if strings.Contains(string(lineNoFlake), `"gate_flakes"`) {
+		t.Fatalf("expected zero gate_flakes omitted from JSON, got %s", string(lineNoFlake))
+	}
+	rFlake.GateFlakes = 2
+	lineFlake, err := marshalEventLine(Event{Kind: KindRecord, Record: &rFlake})
+	if err != nil {
+		t.Fatalf("marshal positive gate_flakes: %v", err)
+	}
+	if !strings.Contains(string(lineFlake), `"gate_flakes":2`) {
+		t.Fatalf("expected gate_flakes:2 in JSON, got %s", string(lineFlake))
+	}
+	gotFlake, err := unmarshalEventLine(lineFlake)
+	if err != nil {
+		t.Fatalf("unmarshal positive gate_flakes: %v", err)
+	}
+	if gotFlake.Record.GateFlakes != 2 {
+		t.Fatalf("GateFlakes = %d, want 2", gotFlake.Record.GateFlakes)
 	}
 
 	// Reject unknown fields, trailing data, and explicit null payloads.
