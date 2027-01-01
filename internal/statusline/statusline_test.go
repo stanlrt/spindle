@@ -83,7 +83,7 @@ func TestWrappedAppendsSegmentLastEntryWins(t *testing.T) {
 	var out bytes.Buffer
 	code := RunWithFallback(context.Background(), []string{"--wrapped", "--settings", settings}, strings.NewReader("{}"), &out, &bytes.Buffer{},
 		lookupOf(map[string]string{"COLUMNS": "40", "NO_COLOR": "1"}), root, fakeSessionDir, render)
-	if code != 0 || out.String() != "model x\x1b[0m spindle: 1 building\n" {
+	if code != 0 || out.String() != "model x\x1b[0m\nspindle: 1 building\n" {
 		t.Fatalf("code %d out %q", code, out.String())
 	}
 }
@@ -203,7 +203,7 @@ func TestWrapCommand(t *testing.T) {
 	var out bytes.Buffer
 	code := RunWithFallback(context.Background(), []string{"--wrap-command", "printf 'user line\\n'"},
 		strings.NewReader("{}"), &out, &bytes.Buffer{}, lookupOf(nil), t.TempDir(), nil, fb)
-	if code != 0 || out.String() != "user line\x1b[0m spindle: ready\n" {
+	if code != 0 || out.String() != "user line\x1b[0m\nspindle: ready\n" {
 		t.Fatalf("wrap-command with segment: code=%d out=%q", code, out.String())
 	}
 
