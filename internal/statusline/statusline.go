@@ -117,7 +117,7 @@ func RunWithFallback(ctx context.Context, args []string, stdin io.Reader, stdout
 	}
 	switch {
 	case len(out) > 0 && seg != "":
-		fmt.Fprint(stdout, strings.TrimSuffix(string(out), "\n")+"\x1b[0m "+seg+"\n")
+		fmt.Fprint(stdout, strings.TrimSuffix(string(out), "\n")+"\x1b[0m\n"+seg+"\n")
 	case len(out) > 0:
 		stdout.Write(out)
 	case seg != "":
