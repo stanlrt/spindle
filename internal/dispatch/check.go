@@ -18,6 +18,7 @@ import (
 	"github.com/stanlrt/spindle/internal/atomicfile"
 	"github.com/stanlrt/spindle/internal/gate"
 	"github.com/stanlrt/spindle/internal/gitx"
+	"github.com/stanlrt/spindle/internal/jobs"
 	"github.com/stanlrt/spindle/internal/land"
 	"github.com/stanlrt/spindle/internal/lifecycle"
 	"github.com/stanlrt/spindle/internal/rounds"
@@ -25,6 +26,26 @@ import (
 	"github.com/stanlrt/spindle/internal/task"
 	"github.com/stanlrt/spindle/internal/trunk"
 )
+
+// acquireHeavyGateSlot acquires a host-scoped heavy-gate slot before starting
+// the execution timeout for full-tier gates. Tests may override it.
+var acquireHeavyGateSlot = jobs.AcquireGateSlot
+
+// budgetGateRunner wraps a gate.Runner so every gate subprocess receives
+// SPINDLE_TASK_PRIORITY and SPINDLE_WORKERS from budget.
+type budgetGateRunner struct {
+	inner  gate.Runner
+	budget jobs.Budget
+}
+
+func (b budgetGateRunner) Run(ctx context.Context, c gate.Command) (gate.Exit, error) {
+	c.Env = jobs.ApplyEnv(c.Env, b.budget)
+	return b.inner.Run(ctx, c)
+}
+
+func withGateBudget(r gate.Runner, b jobs.Budget) gate.Runner {
+	return budgetGateRunner{inner: r, budget: b.Normalize()}
+}
 
 func (r *Repo) gateRunner() gate.Runner {
 	if r.GateRunner != nil {
@@ -650,7 +671,8 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 	if err := os.MkdirAll(logsDir, 0o700); err != nil {
 		return []lifecycle.Change{lifecycle.Input{Event: lifecycle.EventGateError, Run: j.effect.Run, Text: err.Error()}}
 	}
-	runner := j.gateRunner()
+	taskBudget := jobs.DefaultBudget(jobs.NormalizePriority(string(t.Priority)))
+	runner := withGateBudget(j.gateRunner(), taskBudget)
 
 	var (
 		milestoneResults  []gate.MilestoneResult
@@ -1230,7 +1252,7 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 		}
 	}
 	if len(failedTrunkGates) > 0 || checkTierFailed {
-		trunkStatus, err := j.checkGatesOnTrunk(ctx, v.Commit, v.control.Setup, failedTrunkGates, passedTrunkGates, tierName, checkTierCmd, checkTierChanged, checkTierFailed, tierPassed, filepath.Join(logsDir, "trunk"))
+		trunkStatus, err := j.checkGatesOnTrunk(ctx, v.Commit, v.control.Setup, taskBudget, failedTrunkGates, passedTrunkGates, tierName, checkTierCmd, checkTierChanged, checkTierFailed, tierPassed, filepath.Join(logsDir, "trunk"))
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -1485,6 +1507,16 @@ func runTierGateCmd(ctx context.Context, r gate.Runner, c gate.Checkout, tier ga
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
 		return gate.Result{}, err
 	}
+	// Acquire the Spindle-owned heavy-gate slot BEFORE starting the per-gate
+	// execution timer/timeout for full-tier gates so queue wait time never
+	// burns the gate's execution budget. Fast edited/affected tiers bypass it.
+	if tier == gate.TierFull {
+		release, err := acquireHeavyGateSlot(ctx, "full", 0)
+		if err != nil {
+			return gate.Result{}, fmt.Errorf("gate %s: acquire slot: %w", tier, err)
+		}
+		defer release()
+	}
 	const limit = 30 * time.Minute
 	env := []string{
 		"SPINDLE_COMMIT=" + c.Commit,
@@ -1492,6 +1524,12 @@ func runTierGateCmd(ctx context.Context, r gate.Runner, c gate.Checkout, tier ga
 	}
 	if len(changed) > 0 {
 		env = append(env, "SPINDLE_CHANGED="+strings.Join(changed, "\n"))
+	}
+	// Ensure SPINDLE_TASK_PRIORITY and SPINDLE_WORKERS are present when
+	// runTierGateCmd is invoked directly with an unwrapped gate.Runner,
+	// without overriding a task budget already attached via withGateBudget.
+	if _, wrapped := r.(budgetGateRunner); !wrapped {
+		env = jobs.ApplyEnv(env, jobs.DefaultBudget(jobs.NormalizePriority(os.Getenv(jobs.EnvTaskPriority))))
 	}
 	start := time.Now()
 	exit, err := r.Run(ctx, gate.Command{
@@ -1560,12 +1598,12 @@ type trunkGateStatus struct {
 	couldNotRun      []string
 }
 
-func (j *job) checkGatesOnTrunk(ctx context.Context, trunkCommit, setup string, failedGates, passedGates []gate.Gate, tierName gate.Tier, tierCmd string, tierChanged []string, tierFailed, tierPassed bool, logsDir string) (trunkGateStatus, error) {
+func (j *job) checkGatesOnTrunk(ctx context.Context, trunkCommit, setup string, budget jobs.Budget, failedGates, passedGates []gate.Gate, tierName gate.Tier, tierCmd string, tierChanged []string, tierFailed, tierPassed bool, logsDir string) (trunkGateStatus, error) {
 	st := trunkGateStatus{failedOnTrunk: map[string]bool{}, allFailedOnTrunk: true}
 	if err := os.MkdirAll(logsDir, 0o700); err != nil {
 		return st, err
 	}
-	runner := j.gateRunner()
+	runner := withGateBudget(j.gateRunner(), budget)
 	err := j.inCleanCheckout(ctx, trunkCommit, setup, filepath.Join(logsDir, "setup-trunk.log"), func(c gate.Checkout) error {
 		for _, g := range failedGates {
 			res, err := gate.Run(ctx, runner, c, g, filepath.Join(logsDir, "fail-"+g.Name+".log"))
@@ -2213,7 +2251,15 @@ func (r *Repo) GateRun(ctx context.Context, tier gate.Tier) (gate.TierReport, []
 		}
 	}
 
-	rep, err := gate.RunTier(ctx, r.gateRunner(), r.here, head, runnable, effectiveTier, effectiveChanged, effectiveCfg, logsDir)
+	if effectiveTier == gate.TierFull {
+		release, err := acquireHeavyGateSlot(ctx, "full", 0)
+		if err != nil {
+			return gate.TierReport{}, nil, mergeHints, fmt.Errorf("gate %s: acquire slot: %w", effectiveTier, err)
+		}
+		defer release()
+	}
+	budget := jobs.DefaultBudget(jobs.NormalizePriority(os.Getenv(jobs.EnvTaskPriority)))
+	rep, err := gate.RunTier(ctx, withGateBudget(r.gateRunner(), budget), r.here, head, runnable, effectiveTier, effectiveChanged, effectiveCfg, logsDir)
 	if err != nil {
 		return rep, nil, mergeHints, err
 	}

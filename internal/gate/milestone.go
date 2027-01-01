@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/stanlrt/spindle/internal/jobs"
 	"github.com/stanlrt/spindle/internal/task"
 	"github.com/stanlrt/spindle/internal/trunk"
 )
@@ -214,7 +215,19 @@ func RunMilestonesWithTiers(ctx context.Context, r Runner, c Checkout, tk task.T
 	return results, nil
 }
 
+// acquireMilestoneHeavyGateSlot acquires a host-scoped heavy-gate slot before
+// starting the execution timer for full-tier acceptance milestones. Tests may
+// override it.
+var acquireMilestoneHeavyGateSlot = jobs.AcquireGateSlot
+
 func runMilestoneTier(ctx context.Context, r Runner, c Checkout, tier Tier, cmd string, changed []string, logPath string) (Result, error) {
+	if tier == TierFull {
+		release, err := acquireMilestoneHeavyGateSlot(ctx, "full", 0)
+		if err != nil {
+			return Result{}, fmt.Errorf("milestone gate %s: acquire slot: %w", tier, err)
+		}
+		defer release()
+	}
 	const limit = 30 * time.Minute
 	env := []string{
 		"SPINDLE_COMMIT=" + c.Commit,
