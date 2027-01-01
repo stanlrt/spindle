@@ -389,6 +389,9 @@ type AddRequest struct {
 	Check bool
 	// Now does not wait for the next claim of an agent that works on the task.
 	Now bool
+	// AllowSerial allows adding 2+ non-stub tasks that cannot run in parallel
+	// (parallel width = 1 due to needs dependencies or overlapping touches).
+	AllowSerial bool
 	// SkipCheckVerify skips running milestone checks on trunk (for tests that
 	// use placeholder checks).
 	SkipCheckVerify bool
@@ -441,7 +444,7 @@ func (r *Repo) Add(ctx context.Context, q AddRequest) (Added, error) {
 		}
 		after = r.newView(state)
 		after.Commit = s.Commit // to join the branches with
-		if err := r.checkDrafts(r.newView(s), after, ids, q.Now); err != nil {
+		if err := r.checkDrafts(r.newView(s), after, ids, q.Now, q.AllowSerial); err != nil {
 			return err
 		}
 		if !q.SkipCheckVerify {
@@ -519,7 +522,7 @@ func readDrafts(dirs []string) ([]trunk.Draft, error) {
 }
 
 // checkDrafts refuses what must not get to trunk.
-func (r *Repo) checkDrafts(before, after *view, ids []string, now bool) error {
+func (r *Repo) checkDrafts(before, after *view, ids []string, now, allowSerial bool) error {
 	invalid := &InvalidError{}
 	for _, id := range ids {
 		invalid.Problems = append(invalid.Problems, after.graph.Problems(id)...)
@@ -540,6 +543,9 @@ func (r *Repo) checkDrafts(before, after *view, ids []string, now bool) error {
 	if len(invalid.Problems) > 0 {
 		return invalid
 	}
+	if err := checkSerialSplit(after, ids, allowSerial); err != nil {
+		return err
+	}
 	for _, id := range ids {
 		if !before.open(id) || before.Blobs[id] == after.Blobs[id] {
 			continue
@@ -553,6 +559,47 @@ func (r *Repo) checkDrafts(before, after *view, ids []string, now bool) error {
 		}
 	}
 	return nil
+}
+
+// checkSerialSplit refuses a batch of 2+ non-stub drafts whose parallel width
+// is 1 (every pair is serialized by transitive needs or overlapping touches
+// globs) unless allowSerial is set.
+func checkSerialSplit(after *view, ids []string, allowSerial bool) error {
+	if allowSerial {
+		return nil
+	}
+	var nonStubs []task.Task
+	for _, id := range ids {
+		if t, ok := after.graph.Task(id); ok && !t.Stub {
+			nonStubs = append(nonStubs, t)
+		}
+	}
+	if len(nonStubs) < 2 {
+		return nil
+	}
+	var reasons []string
+	for i := 0; i < len(nonStubs); i++ {
+		for j := i + 1; j < len(nonStubs); j++ {
+			a, b := nonStubs[i], nonStubs[j]
+			switch {
+			case after.graph.TransitivelyNeeds(a.ID, b.ID):
+				reasons = append(reasons, fmt.Sprintf("%s needs %s", a.ID, b.ID))
+			case after.graph.TransitivelyNeeds(b.ID, a.ID):
+				reasons = append(reasons, fmt.Sprintf("%s needs %s", b.ID, a.ID))
+			default:
+				if on := after.graph.TouchesOverlap(a.ID, b.ID, after.control.Shared); on != "" {
+					reasons = append(reasons, fmt.Sprintf("%s and %s collide on touches (%s)", a.ID, b.ID, on))
+				} else {
+					// At least two non-stub tasks can run concurrently (parallel width >= 2).
+					return nil
+				}
+			}
+		}
+	}
+	return &DraftError{Err: fmt.Errorf(
+		"these %d tasks cannot run in parallel (parallel width = 1): %s; fold them into one task to avoid serial cold starts and extra PR/CI runs, or pass --allow-serial if the combined change is too large for one session (~3k lines)",
+		len(nonStubs), strings.Join(reasons, "; "),
+	)}
 }
 
 // collisions joins trunk with the branches of the tasks in progress, and asks

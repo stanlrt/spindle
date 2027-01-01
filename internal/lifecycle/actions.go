@@ -259,9 +259,11 @@ var (
 		e := Effect{Kind: Cleanup}
 		if old, ok := s.r.Effect(Withdraw); ok {
 			e.Ref = old.Ref
+			e.Group = old.Group
 		}
 		if s.r.Candidate != nil {
 			e.Ref = s.r.Candidate.Ref
+			e.Group = s.r.Candidate.Group
 		}
 		s.r.Candidate = nil
 		s.r.LandingPart = ""

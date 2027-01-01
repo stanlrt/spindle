@@ -217,6 +217,21 @@ func (g *Graph) touches(id string, shared []string) footprint {
 	return newFootprint(t.Touches, nil, shared)
 }
 
+// TouchesOverlap returns what open tasks a and b collide on in their touches
+// globs (ignoring shared globs), matching Serve's hold-back collision check,
+// or "" when they are disjoint.
+func (g *Graph) TouchesOverlap(a, b string, shared []string) string {
+	if _, ok := g.index[a]; !ok {
+		return ""
+	}
+	if _, ok := g.index[b]; !ok {
+		return ""
+	}
+	fa := g.touches(a, shared)
+	fb := g.touches(b, shared)
+	return fb.collide(fa.globs)
+}
+
 // runningFootprint is the footprint of a task in progress. The folder may
 // already be gone from trunk; the changed files still count then. A task whose
 // touches are damaged on trunk covers everything, because it started with

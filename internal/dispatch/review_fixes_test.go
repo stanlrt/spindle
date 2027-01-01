@@ -750,7 +750,7 @@ func TestSlotPriorityAndSweepAndNoPrompt(t *testing.T) {
 		w.add(plan{id: "a"})
 		w.serve()
 		w.reaches("a", lifecycle.Building)
-		w.add(plan{id: "sweep", touches: "**"}, plan{id: "z"})
+		w.addSerial(plan{id: "sweep", touches: "**"}, plan{id: "z"})
 		time.Sleep(4 * w.Limits.Pass)
 		if len(w.runs("z")) != 0 {
 			t.Fatal("z started while sweep was reserved")

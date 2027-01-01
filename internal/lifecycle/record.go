@@ -191,6 +191,9 @@ type Candidate struct {
 	BrokenMainRepair bool `json:"broken_main_repair,omitempty"`
 	// Ref is what a person opens to see it. Empty: not known to be published.
 	Ref string `json:"ref,omitempty"`
+	// Group is non-empty when the candidate was published into a shared group
+	// pull request (spindle-group/<group>) rather than an individual PR.
+	Group string `json:"group,omitempty"`
 	// PublishedAt is when Publish returned and Ref was recorded.
 	PublishedAt time.Time `json:"published_at,omitzero"`
 }

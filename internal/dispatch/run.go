@@ -153,6 +153,9 @@ type job struct {
 	// retrySoon asks the loop to retry an unreported run on the next pass
 	// without waiting Limits.Retry (e.g. when a spec change raced with Launch).
 	retrySoon bool
+	// published is set when tryPublishGroup already persisted
+	// lifecycle.Published while holding the group lock.
+	published bool
 }
 
 // do does the effect and applies its report. reported is false when there is
@@ -186,6 +189,9 @@ func (j *job) do(ctx context.Context) (reported, published, retrySoon bool) {
 			_, isPub := c.(lifecycle.Published)
 			return true, isPub, false
 		}
+	}
+	if j.published {
+		return true, true, false
 	}
 	return false, false, j.retrySoon
 }

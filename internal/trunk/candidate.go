@@ -209,6 +209,94 @@ func (t *Trunk) Candidate(ctx context.Context, s State, c Claim) (string, error)
 	return t.commitOn(ctx, s.Commit, merges[0].Tree, change)
 }
 
+var scratchGroupEnv = []string{
+	"GIT_AUTHOR_NAME=spindle",
+	"GIT_AUTHOR_EMAIL=spindle@localhost",
+	"GIT_AUTHOR_DATE=1970-01-01T00:00:00Z",
+	"GIT_COMMITTER_NAME=spindle",
+	"GIT_COMMITTER_EMAIL=spindle@localhost",
+	"GIT_COMMITTER_DATE=1970-01-01T00:00:00Z",
+}
+
+// CombineCandidates joins 1..N claimed commits with trunk (as read into s) and
+// closes all included tasks in docs/spindle/closed/<id>.tsv, producing one
+// commit on top of trunk without touching any checkout. The commit message is
+// message (or claims[0].Message when message is empty). If any claim conflicts
+// with trunk or with another claim in the batch, it returns *ConflictError.
+func (t *Trunk) CombineCandidates(ctx context.Context, s State, claims []Claim, message string) (string, error) {
+	if len(claims) == 0 {
+		return "", errors.New("trunk: CombineCandidates requires at least one claim")
+	}
+	seen := make(map[string]bool, len(claims))
+	combined := Change{Message: cmp.Or(message, claims[0].Message)}
+	for _, c := range claims {
+		if seen[c.ID] {
+			return "", fmt.Errorf("trunk: duplicate task %q in CombineCandidates", c.ID)
+		}
+		seen[c.ID] = true
+		ch, err := s.Close(c.ID, task.Done, c.Date)
+		if err != nil {
+			return "", err
+		}
+		combined.Remove = append(combined.Remove, ch.Remove...)
+		combined.Put = append(combined.Put, ch.Put...)
+	}
+
+	accCommit := s.Commit
+	var accTree string
+	for i, c := range claims {
+		merges, err := t.Merges(ctx, accCommit, []string{c.Commit})
+		if err != nil {
+			return "", err
+		}
+		if err := merges[0].Err(); err != nil {
+			return "", err
+		}
+		accTree = merges[0].Tree
+		if i+1 < len(claims) {
+			out, err := t.repo.RunInput(ctx, scratchGroupEnv, []byte("spindle group intermediate\n"), "commit-tree", accTree, "-p", s.Commit, "-F", "-")
+			if err != nil {
+				return "", err
+			}
+			accCommit = strings.TrimSpace(string(out))
+		}
+	}
+	return t.commitOn(ctx, s.Commit, accTree, combined)
+}
+
+// GroupCommitTasks returns the sorted task IDs whose closing files under
+// docs/spindle/closed/<id>.tsv were added or modified by commit. When commit is
+// not present in the local object store, it returns nil, nil.
+func (t *Trunk) GroupCommitTasks(ctx context.Context, commit string) ([]string, error) {
+	if strings.TrimSpace(commit) == "" || strings.HasPrefix(commit, "-") {
+		return nil, nil
+	}
+	if _, err := t.repo.Git(ctx, "cat-file", "-e", commit+"^{commit}"); err != nil {
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+	out, err := t.repo.Git(ctx, "diff-tree", "--no-commit-id", "--name-only", "-r", "--diff-filter=AM", commit, "--", closedDir)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	prefix := closedDir + "/"
+	for line := range strings.Lines(out) {
+		p := strings.TrimSpace(line)
+		rest, ok := strings.CutPrefix(p, prefix)
+		if !ok || strings.Contains(rest, "/") {
+			continue
+		}
+		if id, ok := strings.CutSuffix(rest, ".tsv"); ok && id != "" {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids), nil
+}
+
 // PartCandidate builds a commit on top of trunk (as read into s) containing
 // ONLY the file changes belonging to part (matching part.Files) from c.Commit
 // plus the approved closing line for <id>/<part.Human> in

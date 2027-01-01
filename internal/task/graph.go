@@ -110,6 +110,18 @@ func (g *Graph) Task(id string) (Task, bool) {
 	return Task{}, false
 }
 
+// TransitivelyNeeds reports whether open task id directly or indirectly
+// depends on open task target (including via unapproved condition needs).
+func (g *Graph) TransitivelyNeeds(id, target string) bool {
+	i, okA := g.index[id]
+	j, okB := g.index[target]
+	if !okA || !okB || i == j {
+		return false
+	}
+	reached, _ := g.walk(j)
+	return slices.Contains(reached, i)
+}
+
 // link checks the id and the needs of node i against the other tasks, and
 // adds node i to the dependents of each open task that it needs.
 func (g *Graph) link(i int, closed map[string]ClosedFile) {

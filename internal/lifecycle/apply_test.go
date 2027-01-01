@@ -92,7 +92,7 @@ func TestLife(t *testing.T) {
 	wantState(t, r, MergeReady)
 	r = steps(t, r, f, Begin{Publish}).Record
 	publish, _ := r.Effect(Publish)
-	r = steps(t, r, f, Built{Run: publish.Run, Commit: "m1", Base: "b1"}, Published{publish.Run, "pr/1"}).Record
+	r = steps(t, r, f, Built{Run: publish.Run, Commit: "m1", Base: "b1"}, Published{Run: publish.Run, Ref: "pr/1"}).Record
 	if w := r.Waiting(f); w.For != ForPerson || w.Text != "merge pr/1" {
 		t.Errorf("waits for %+v", w)
 	}

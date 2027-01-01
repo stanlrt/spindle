@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+
+	"github.com/stanlrt/spindle/internal/task"
 )
 
 // rejection is a push that did not change the ref on the server.
@@ -126,18 +128,30 @@ func (e *TakenError) Error() string {
 // ref exists before its push starts and stays until the task is closed. So git
 // keeps the commit for later merges, and spindle knows its own commits on the
 // remote, also when an interrupted push arrives late.
-const keptPrefix = "refs/spindle/candidate/"
+const (
+	keptPrefix      = "refs/spindle/candidate/"
+	keptGroupPrefix = "refs/spindle/group/"
+)
 
 // kept returns the commits that spindle pushed as candidates of the task.
 func (t *Trunk) kept(ctx context.Context, id string) ([]string, error) {
-	out, err := t.repo.Git(ctx, "for-each-ref", "--format=%(objectname)", keptPrefix+id+"/")
+	return t.keptUnder(ctx, keptPrefix, id)
+}
+
+func (t *Trunk) keptUnder(ctx context.Context, prefix, id string) ([]string, error) {
+	out, err := t.repo.Git(ctx, "for-each-ref", "--format=%(objectname)", prefix+id+"/")
 	return strings.Fields(out), err
 }
 
-// keep records commit under refs/spindle/candidate/<id>/<commit>. Concurrent
-// ref mutations serialize per Trunk instance and retry transient git lock races.
+// keep records commit under refs/spindle/candidate/<id>/<commit>.
 func (t *Trunk) keep(ctx context.Context, id, commit string) error {
-	ref := keptPrefix + id + "/" + commit
+	return t.keepUnder(ctx, keptPrefix, id, commit)
+}
+
+// keepUnder records commit under prefix+id+"/"+commit. Concurrent
+// ref mutations serialize per Trunk instance and retry transient git lock races.
+func (t *Trunk) keepUnder(ctx context.Context, prefix, id, commit string) error {
+	ref := prefix + id + "/" + commit
 	for try := 1; ; try++ {
 		t.refMu.Lock()
 		_, err := t.repo.Run(ctx, []string{"LC_ALL=C"}, "update-ref", ref, commit)
@@ -156,13 +170,18 @@ func (t *Trunk) keep(ctx context.Context, id, commit string) error {
 
 // forget drops the refs of all candidates of the task.
 func (t *Trunk) forget(ctx context.Context, id string) error {
+	return t.forgetUnder(ctx, keptPrefix, id)
+}
+
+// forgetUnder drops the refs of all candidates under prefix+id.
+func (t *Trunk) forgetUnder(ctx context.Context, prefix, id string) error {
 	for try := 1; ; try++ {
 		t.refMu.Lock()
-		commits, err := t.kept(ctx, id)
+		commits, err := t.keptUnder(ctx, prefix, id)
 		if err == nil && len(commits) > 0 {
 			var input strings.Builder
 			for _, c := range commits {
-				fmt.Fprintf(&input, "delete %s%s/%s\n", keptPrefix, id, c)
+				fmt.Fprintf(&input, "delete %s%s/%s\n", prefix, id, c)
 			}
 			_, err = t.repo.RunInput(ctx, []string{"LC_ALL=C"}, []byte(input.String()), "update-ref", "--stdin")
 		}
@@ -179,52 +198,67 @@ func (t *Trunk) forget(ctx context.Context, id string) error {
 	}
 }
 
-// PushBranch makes the candidate branch of a task on the remote point to the
-// commit, in place of an earlier candidate. It may be repeated. It never
+// PushBranch makes the candidate branch of a task or group on the remote point
+// to the commit, in place of an earlier candidate. It may be repeated. It never
 // overwrites work of anybody else: the error is then a *TakenError. Other errors
 // are a *RefusedError, *HookError, *SetupError or ErrNoAnswer.
 func (t *Trunk) PushBranch(ctx context.Context, branch, commit string) error {
-	id, err := candidateOf(branch)
+	prefix, id, _, err := candidateOf(branch)
 	if err != nil {
 		return err
 	}
-	if err := t.keep(ctx, id, commit); err != nil {
+	if err := t.keepUnder(ctx, prefix, id, commit); err != nil {
 		return err
 	}
-	return t.setBranch(ctx, branch, commit, t.mayGo(ctx, id, branch, false))
+	return t.setBranch(ctx, branch, commit, t.mayGo(ctx, prefix, id, branch, false))
 }
 
-// DeleteBranch removes the candidate branch of a task from the remote. It may
-// be repeated. Its errors are those of PushBranch. Once the task is closed on
-// the local copy of trunk, it also drops the refs of the candidates.
+// DeleteBranch removes the candidate branch of a task or group from the remote.
+// It may be repeated. Its errors are those of PushBranch. Once the task (or all
+// tasks in the group) is closed on the local copy of trunk, it also drops the
+// refs of the candidates.
 func (t *Trunk) DeleteBranch(ctx context.Context, branch string) error {
-	id, err := candidateOf(branch)
+	prefix, id, isGroup, err := candidateOf(branch)
 	if err != nil {
 		return err
 	}
-	if err := t.setBranch(ctx, branch, "", t.mayGo(ctx, id, branch, true)); err != nil {
+	if err := t.setBranch(ctx, branch, "", t.mayGo(ctx, prefix, id, branch, true)); err != nil {
 		return err
+	}
+	if isGroup {
+		state, err := t.Read(ctx, t.ref())
+		if err != nil {
+			return err
+		}
+		for _, f := range state.Folders {
+			if tk, _ := task.Parse(f); tk.Group == id {
+				return nil
+			}
+		}
+		return t.forgetUnder(ctx, prefix, id)
 	}
 	// An old copy of trunk still has the folder, and the refs then stay.
 	if folder, err := t.list(ctx, t.ref(), tasksDir+"/"+id); err != nil || len(folder) > 0 {
 		return err
 	}
-	return t.forget(ctx, id)
+	return t.forgetUnder(ctx, prefix, id)
 }
 
-func candidateOf(branch string) (string, error) {
-	id, ok := CandidateID(branch)
-	if !ok {
-		return "", fmt.Errorf("trunk: %q is no branch that spindle may overwrite", branch)
+func candidateOf(branch string) (prefix, id string, isGroup bool, err error) {
+	if id, ok := CandidateID(branch); ok && id != "" {
+		return keptPrefix, id, false, nil
 	}
-	return id, nil
+	if group, ok := GroupCandidateID(branch); ok && group != "" {
+		return keptGroupPrefix, group, true, nil
+	}
+	return "", "", false, fmt.Errorf("trunk: %q is no branch that spindle may overwrite", branch)
 }
 
 // mayGo is the only rule for what spindle may remove from a candidate branch: a
 // commit that it pushed itself, or one that is on trunk already.
-func (t *Trunk) mayGo(ctx context.Context, id, branch string, deleting bool) func(string) (bool, error) {
+func (t *Trunk) mayGo(ctx context.Context, prefix, id, branch string, deleting bool) func(string) (bool, error) {
 	return func(tip string) (bool, error) {
-		commits, err := t.kept(ctx, id)
+		commits, err := t.keptUnder(ctx, prefix, id)
 		if err != nil || slices.Contains(commits, tip) {
 			return false, err
 		}
@@ -312,6 +346,22 @@ func (t *Trunk) Candidates(ctx context.Context) (map[string]string, error) {
 	return out, nil
 }
 
+// GroupCandidates asks the remote for the grouped candidate branches and
+// returns the commit of each group that has one.
+func (t *Trunk) GroupCandidates(ctx context.Context) (map[string]string, error) {
+	refs, err := t.remoteRefs(ctx, "refs/heads/"+groupCandidatePrefix+"*")
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for ref, commit := range refs {
+		if group, ok := GroupCandidateID(strings.TrimPrefix(ref, "refs/heads/")); ok {
+			out[group] = commit
+		}
+	}
+	return out, nil
+}
+
 // remoteRefs asks the remote for the refs that match a pattern and returns the
 // commit of each.
 func (t *Trunk) remoteRefs(ctx context.Context, pattern string) (map[string]string, error) {
@@ -361,13 +411,19 @@ func (t *Trunk) IsOnTrunk(ctx context.Context, commit string) (bool, error) {
 }
 
 // IsAncestor reports whether commit is an ancestor of ref without fetching.
+// When commit is not present in the local object store, it returns false, nil.
 func (t *Trunk) IsAncestor(ctx context.Context, commit, ref string) (bool, error) {
-	_, err := t.repo.Git(ctx, "merge-base", "--is-ancestor", commit, ref)
+	if strings.TrimSpace(commit) == "" || strings.HasPrefix(commit, "-") {
+		return false, nil
+	}
+	_, err := t.repo.Run(ctx, []string{"LC_ALL=C"}, "merge-base", "--is-ancestor", commit, ref)
 	if err == nil {
 		return true, nil
 	}
 	var exit *exec.ExitError
-	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+	if errors.As(err, &exit) && (exit.ExitCode() == 1 ||
+		strings.Contains(err.Error(), "Not a valid commit name "+commit) ||
+		strings.Contains(err.Error(), "Not a valid object name "+commit)) {
 		return false, nil
 	}
 	return false, err

@@ -25,10 +25,12 @@ import (
 )
 
 // The branches of a task. A builder works on the first one. The second one
-// carries its candidate on the remote.
+// carries its candidate on the remote. The third carries a combined candidate
+// for tasks sharing a group.
 const (
-	builderPrefix   = "spindle/"
-	candidatePrefix = "spindle-ready/"
+	builderPrefix        = "spindle/"
+	candidatePrefix      = "spindle-ready/"
+	groupCandidatePrefix = "spindle-group/"
 )
 
 // BuilderBranch is the branch on which a builder works on the task.
@@ -40,6 +42,15 @@ func CandidateBranch(id string) string { return candidatePrefix + id }
 // CandidateID returns the task whose candidate the branch carries.
 func CandidateID(branch string) (id string, ok bool) {
 	return strings.CutPrefix(branch, candidatePrefix)
+}
+
+// GroupCandidateBranch is the branch on the remote that carries the combined
+// candidate for a group of tasks.
+func GroupCandidateBranch(group string) string { return groupCandidatePrefix + group }
+
+// GroupCandidateID returns the group name whose combined candidate the branch carries.
+func GroupCandidateID(branch string) (group string, ok bool) {
+	return strings.CutPrefix(branch, groupCandidatePrefix)
 }
 
 // ErrMoved means that others changed trunk each time before the push arrived.

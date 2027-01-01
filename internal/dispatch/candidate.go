@@ -1,6 +1,7 @@
 package dispatch
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -45,6 +46,26 @@ func noAnswer(ctx context.Context, err error) bool {
 	return late(ctx) || errors.Is(err, trunk.ErrNoAnswer) && !errors.As(err, &taken)
 }
 
+func (j *job) candidateBody(t task.Task, rec lifecycle.Record) (string, error) {
+	kept, err := j.keptClaim(rec)
+	if err != nil {
+		return "", err
+	}
+	// Its problems were asked for before the claim was accepted.
+	report, _ := task.ParseReport("report", []byte(kept.Report), rules(t))
+	body := land.Describe(t, rec.Accepted, report)
+	if rec.Review != nil && rec.Review.SameVendorNote {
+		body += "\n\n## Review note\n\nReviewed by a fresh session of the same vendor because only one vendor is configured (`review.cross_vendor = \"prefer\"`).\n"
+	}
+	if rec.Candidate != nil && len(rec.Candidate.GateDualNotes) > 0 {
+		body += "\n\n## Changed gate results\n\n"
+		for _, note := range rec.Candidate.GateDualNotes {
+			body += "- " + note + "\n"
+		}
+	}
+	return body, nil
+}
+
 func (j *job) tryPublish(ctx context.Context) (lifecycle.Change, error) {
 	if j.publisher == nil {
 		return nil, errNoReport
@@ -65,21 +86,9 @@ func (j *job) tryPublish(ctx context.Context) (lifecycle.Change, error) {
 		}
 		return lifecycle.Input{Event: lifecycle.EventFolderGone, Text: missingFolderHelp(id)}, nil
 	}
-	kept, err := j.keptClaim(j.record)
+	body, err := j.candidateBody(t, j.record)
 	if err != nil {
 		return nil, err
-	}
-	// Its problems were asked for before the claim was accepted.
-	report, _ := task.ParseReport("report", []byte(kept.Report), rules(t))
-	body := land.Describe(t, j.record.Accepted, report)
-	if j.record.Review != nil && j.record.Review.SameVendorNote {
-		body += "\n\n## Review note\n\nReviewed by a fresh session of the same vendor because only one vendor is configured (`review.cross_vendor = \"prefer\"`).\n"
-	}
-	if j.record.Candidate != nil && len(j.record.Candidate.GateDualNotes) > 0 {
-		body += "\n\n## Changed gate results\n\n"
-		for _, note := range j.record.Candidate.GateDualNotes {
-			body += "- " + note + "\n"
-		}
 	}
 	if j.record.Candidate == nil {
 		commit, err := j.trunk.Candidate(ctx, v.State, trunk.Claim{
@@ -107,12 +116,159 @@ func (j *job) tryPublish(ctx context.Context) (lifecycle.Change, error) {
 			return nil, err
 		}
 	}
+	if t.Group != "" {
+		if gp, ok := j.publisher.(land.GroupPublisher); ok {
+			return j.tryPublishGroup(ctx, gp, t, body)
+		}
+	}
 	var ref string
 	err = j.outside("publish the candidate", func() (err error) {
 		ref, err = j.publisher.Publish(ctx, land.Candidate{ID: id, Commit: j.record.Candidate.Commit, Title: t.Title, Body: body})
 		return err
 	})
 	return lifecycle.Published{Run: j.effect.Run, Ref: ref}, err
+}
+
+type groupMember struct {
+	task   task.Task
+	record lifecycle.Record
+	body   string
+}
+
+func (j *job) collectGroupMembers(v *view, group, selfID string, selfRec *lifecycle.Record, selfBody string) ([]groupMember, error) {
+	records, err := j.store.Records()
+	if err != nil {
+		return nil, err
+	}
+	var members []groupMember
+	if selfRec != nil {
+		if st, open := v.graph.Task(selfID); open && st.Group == group {
+			members = append(members, groupMember{task: st, record: *selfRec, body: selfBody})
+		}
+	}
+	for _, rec := range records {
+		if rec.Task == selfID {
+			continue
+		}
+		ot, open := v.graph.Task(rec.Task)
+		if !open || ot.Group != group {
+			continue
+		}
+		if rec.State != lifecycle.MergeReady || rec.Accepted == "" || len(rec.Undelivered()) > 0 {
+			continue
+		}
+		if _, withdrawing := rec.Effect(lifecycle.Withdraw); withdrawing {
+			continue
+		}
+		// Only include siblings already published into this group PR so we
+		// never steal auto-landable tasks or individual-PR fallbacks.
+		if rec.Candidate == nil || rec.Candidate.Ref == "" || rec.Candidate.Group != group {
+			continue
+		}
+		b, err := j.candidateBody(ot, rec)
+		if err != nil {
+			continue
+		}
+		members = append(members, groupMember{task: ot, record: rec, body: b})
+	}
+	slices.SortFunc(members, func(a, b groupMember) int { return cmp.Compare(a.task.ID, b.task.ID) })
+	return members, nil
+}
+
+func (j *job) groupClaimsAndCandidates(members []groupMember) ([]trunk.Claim, []land.Candidate) {
+	now := j.Now()
+	claims := make([]trunk.Claim, 0, len(members))
+	candidates := make([]land.Candidate, 0, len(members))
+	for _, m := range members {
+		claims = append(claims, trunk.Claim{
+			ID:      m.task.ID,
+			Commit:  m.record.Accepted,
+			Date:    now,
+			Message: m.task.Title + "\n\n" + m.body,
+		})
+		candidates = append(candidates, land.Candidate{
+			ID:    m.task.ID,
+			Title: m.task.Title,
+			Body:  m.body,
+		})
+	}
+	return claims, candidates
+}
+
+func (j *job) tryPublishGroup(ctx context.Context, gp land.GroupPublisher, t task.Task, body string) (lifecycle.Change, error) {
+	group := t.Group
+	id := j.record.Task
+	unlock := j.lockGroup(group)
+	defer unlock()
+
+	if err := j.outside("fetch trunk", func() error { return j.trunk.Fetch(ctx) }); err != nil {
+		return nil, err
+	}
+	v, err := j.readView(ctx, j.trunk, j.view)
+	if err != nil {
+		return nil, err
+	}
+	t, open := v.graph.Task(id)
+	if !open {
+		if v.closed[id] != "" {
+			return nil, errNoReport
+		}
+		return lifecycle.Input{Event: lifecycle.EventFolderGone, Text: missingFolderHelp(id)}, nil
+	}
+	if t.Group != group {
+		return nil, errNoReport
+	}
+	members, err := j.collectGroupMembers(v, group, id, &j.record, body)
+	if err != nil {
+		return nil, err
+	}
+	claims, candidates := j.groupClaimsAndCandidates(members)
+	title, groupBody := land.DescribeGroup(group, candidates)
+	groupCommit, err := j.trunk.CombineCandidates(ctx, v.State, claims, title+"\n\n"+groupBody)
+	if err != nil {
+		var conflict *trunk.ConflictError
+		if errors.As(err, &conflict) && len(members) > 1 {
+			// Distinguish a real conflict with trunk from a conflict between
+			// siblings in the same group.
+			merges, merr := j.trunk.Merges(ctx, v.Commit, []string{j.record.Accepted})
+			if merr != nil {
+				return nil, merr
+			}
+			if merges[0].Conflict {
+				return nil, &trunk.ConflictError{Files: merges[0].ConflictFiles}
+			}
+			j.Log(fmt.Sprintf("group %s: candidate for %s conflicts with sibling task(s) (%v); falling back to individual pull request", group, id, conflict))
+			var ref string
+			err = j.outside("publish the candidate", func() (err error) {
+				ref, err = j.publisher.Publish(ctx, land.Candidate{ID: id, Commit: j.record.Candidate.Commit, Title: t.Title, Body: body})
+				return err
+			})
+			if err != nil {
+				return nil, err
+			}
+			if _, ok := j.apply(lifecycle.Published{Run: j.effect.Run, Ref: ref}); ok {
+				j.published = true
+			}
+			return nil, errNoReport
+		}
+		return nil, err
+	}
+	var ref string
+	err = j.outside("publish the candidate", func() (err error) {
+		ref, err = gp.PublishGroup(ctx, land.GroupCandidate{
+			Group:  group,
+			Commit: groupCommit,
+			Tasks:  candidates,
+		})
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := j.apply(lifecycle.Published{Run: j.effect.Run, Ref: ref, Group: group}); ok {
+		j.published = true
+	}
+	return nil, errNoReport
 }
 
 func rules(t task.Task) []string {
@@ -128,7 +284,133 @@ func (j *job) takeBack(ctx context.Context) error {
 	if j.publisher == nil {
 		return nil
 	}
+	if gp, ok := j.publisher.(land.GroupPublisher); ok {
+		group := j.effect.Group
+		inferred := false
+		if group == "" && j.effect.Ref == "" && j.view != nil {
+			if t, open := j.view.graph.Task(j.record.Task); open && t.Group != "" {
+				group, inferred = t.Group, true
+			} else if j.record.State.Final() {
+				if g := j.closedTaskGroup(ctx, j.view.State, j.record.Task); g != "" {
+					group, inferred = g, true
+				}
+			}
+		}
+		if group != "" {
+			err := j.takeBackGroup(ctx, gp, group)
+			if inferred {
+				// Also clean up any individual fallback branch pushed before a crash.
+				fallbackErr := j.outside("withdraw the candidate", func() error {
+					return j.publisher.Withdraw(ctx, j.record.Task)
+				})
+				err = errors.Join(err, fallbackErr)
+			}
+			return err
+		}
+	}
 	return j.outside("withdraw the candidate", func() error { return j.publisher.Withdraw(ctx, j.record.Task) })
+}
+
+func (j *job) closedTaskGroup(ctx context.Context, st trunk.State, id string) string {
+	for _, f := range st.Closed {
+		if f.ID != id {
+			continue
+		}
+		lines, err := f.Closings()
+		if err != nil {
+			return ""
+		}
+		last, ok := task.LastFor(lines, id)
+		if !ok || last.TaskBlob == "" || last.TaskBlob == task.NoBlob {
+			return ""
+		}
+		out, err := j.git().Run(ctx, nil, "cat-file", "blob", last.TaskBlob)
+		if err != nil {
+			return ""
+		}
+		tk, _ := task.Parse(task.Folder{Dir: tasksDir + id, TOML: out})
+		return tk.Group
+	}
+	return ""
+}
+
+func (j *job) takeBackGroup(ctx context.Context, gp land.GroupPublisher, group string) error {
+	unlock := j.lockGroup(group)
+	defer unlock()
+
+	id := j.record.Task
+	if err := j.outside("fetch trunk", func() error { return j.trunk.Fetch(ctx) }); err != nil {
+		return err
+	}
+	v, err := j.readView(ctx, j.trunk, j.view)
+	if err != nil {
+		return err
+	}
+	if !j.record.State.Final() && !v.open(id) && v.closed[id] == task.Done {
+		return land.ErrMerged
+	}
+	var openGroups map[string]land.GroupPublished
+	if err := j.outside("lookup group candidates", func() (err error) {
+		openGroups, err = gp.LookupGroups(ctx)
+		return err
+	}); err != nil {
+		return err
+	}
+	pub, hasOpenPR := openGroups[group]
+	if hasOpenPR {
+		if !slices.Contains(pub.Tasks, id) && (len(pub.Tasks) > 0 || (j.effect.Ref != "" && pub.Ref != j.effect.Ref)) {
+			// The open PR belongs to newer/other tasks in this group.
+			return nil
+		}
+		remaining, err := j.collectGroupMembers(v, group, id, nil, "")
+		if err != nil {
+			return err
+		}
+		if len(remaining) > 0 {
+			claims, candidates := j.groupClaimsAndCandidates(remaining)
+			title, groupBody := land.DescribeGroup(group, candidates)
+			groupCommit, cerr := j.trunk.CombineCandidates(ctx, v.State, claims, title+"\n\n"+groupBody)
+			if cerr == nil {
+				return j.outside("withdraw the candidate", func() error {
+					_, err := gp.PublishGroup(ctx, land.GroupCandidate{
+						Group:  group,
+						Commit: groupCommit,
+						Tasks:  candidates,
+					})
+					return err
+				})
+			}
+			j.Log(fmt.Sprintf("group %s: republish without %s failed (%v); withdrawing group pull request", group, id, cerr))
+		}
+		return j.outside("withdraw the candidate", func() error {
+			return gp.WithdrawGroup(ctx, group)
+		})
+	}
+
+	var remoteGroups map[string]string
+	if err := j.outside("list group branches", func() (err error) {
+		remoteGroups, err = j.trunk.GroupCandidates(ctx)
+		return err
+	}); err != nil {
+		return err
+	}
+	tip, exists := remoteGroups[group]
+	if !exists {
+		return nil
+	}
+	onTrunk, err := j.trunk.IsAncestor(ctx, tip, v.Commit)
+	if err != nil {
+		return err
+	}
+	if !onTrunk {
+		ids, _ := j.trunk.GroupCommitTasks(ctx, tip)
+		if !slices.Contains(ids, id) {
+			return nil
+		}
+	}
+	return j.outside("withdraw the candidate", func() error {
+		return gp.WithdrawGroup(ctx, group)
+	})
 }
 
 func (j *job) withdraw(ctx context.Context) []lifecycle.Change {

@@ -1,8 +1,10 @@
 package land
 
 import (
+	"cmp"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/stanlrt/spindle/internal/task"
@@ -90,6 +92,80 @@ func taskSection(id, message string) (section string, found bool) {
 		}
 	}
 	return "", false
+}
+
+// DescribeGroup formats the title and body for a grouped pull request (and
+// combined commit message) summarizing 1..N tasks sharing group. Tasks are
+// ordered by ID for deterministic output.
+func DescribeGroup(group string, tasks []Candidate) (title, body string) {
+	sorted := slices.Clone(tasks)
+	slices.SortFunc(sorted, func(a, b Candidate) int { return cmp.Compare(a.ID, b.ID) })
+
+	titles := make([]string, 0, len(sorted))
+	for _, c := range sorted {
+		t := strings.TrimSpace(c.Title)
+		if t == "" {
+			t = c.ID
+		}
+		titles = append(titles, t)
+	}
+	title = fmt.Sprintf("[%s] %s", group, strings.Join(titles, "; "))
+
+	var b strings.Builder
+	noun := "tasks"
+	if len(sorted) == 1 {
+		noun = "task"
+	}
+	fmt.Fprintf(&b, "Group: `%s` (%d %s)\n\n### Included tasks\n\n", group, len(sorted), noun)
+	for i, c := range sorted {
+		fmt.Fprintf(&b, "- `%s`: %s\n", c.ID, titles[i])
+	}
+	for i, c := range sorted {
+		fmt.Fprintf(&b, "\n---\n\n### `%s` — %s\n\n", c.ID, titles[i])
+		tb := strings.TrimSpace(c.Body)
+		if !hasTaskHeader(c.ID, tb) {
+			fmt.Fprintf(&b, "Task: %s\n\n", c.ID)
+		}
+		if tb != "" {
+			b.WriteString(tb)
+			b.WriteByte('\n')
+		}
+	}
+	return title, b.String()
+}
+
+func hasTaskHeader(id, body string) bool {
+	for _, m := range taskLine.FindAllStringSubmatch(body, -1) {
+		if m[1] == id {
+			return true
+		}
+	}
+	return false
+}
+
+// taskIDsInBody extracts the sorted unique task IDs named by "Task: <id>" lines.
+// When Spindle markers are present, only lines inside the last marker block are
+// scanned so human comments outside the markers are ignored.
+func taskIDsInBody(body string) []string {
+	body = strings.ReplaceAll(body, "\r\n", "\n")
+	if all := beginning.FindAllStringSubmatchIndex(body, -1); len(all) > 0 {
+		at := all[len(all)-1]
+		if inside, _, ok := strings.Cut(body[at[1]:], endMark); ok {
+			body = inside
+		}
+	}
+	matches := taskLine.FindAllStringSubmatch(body, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(matches))
+	for _, m := range matches {
+		if m[1] != "" {
+			ids = append(ids, m[1])
+		}
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
 }
 
 // judge says who decides on a condition. Nothing runs a check or a gate yet,
