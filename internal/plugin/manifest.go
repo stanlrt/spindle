@@ -53,6 +53,34 @@ const (
 	CommandProposeFastTiers CommandKind = "propose_fast_tiers"
 )
 
+// WorkflowStage names one Spindle workflow stage where a declared plugin skill applies.
+type WorkflowStage string
+
+const (
+	StageBrainstorming WorkflowStage = "brainstorming"
+	StagePlanning      WorkflowStage = "planning"
+	StageBuilding      WorkflowStage = "building"
+	StageReviewing     WorkflowStage = "reviewing"
+)
+
+// ValidWorkflowStage reports whether stage is one of the supported workflow stages.
+func ValidWorkflowStage(stage WorkflowStage) bool {
+	switch stage {
+	case StageBrainstorming, StagePlanning, StageBuilding, StageReviewing:
+		return true
+	}
+	return false
+}
+
+// DeclaredSkill declares one local skill file shipped by a plugin and the
+// workflow stages during which Spindle should surface it.
+type DeclaredSkill struct {
+	Name        string
+	Path        string
+	Description string
+	When        []WorkflowStage
+}
+
 // Manifest is the parsed, validated contents of plugin.toml.
 type Manifest struct {
 	Name        string
@@ -62,6 +90,31 @@ type Manifest struct {
 	Matches     []string
 	Requires    []string
 	Commands    Commands
+	Skills      []DeclaredSkill
+}
+
+// SkillsForStage returns declared skills whose When list includes at least one
+// of stages, preserving declaration order and deduplicating by skill name.
+func (m Manifest) SkillsForStage(stages ...WorkflowStage) []DeclaredSkill {
+	if len(m.Skills) == 0 || len(stages) == 0 {
+		return nil
+	}
+	want := make(map[WorkflowStage]bool, len(stages))
+	for _, st := range stages {
+		want[st] = true
+	}
+	var out []DeclaredSkill
+	seen := map[string]bool{}
+	for _, sk := range m.Skills {
+		if seen[sk.Name] {
+			continue
+		}
+		if slices.ContainsFunc(sk.When, func(st WorkflowStage) bool { return want[st] }) {
+			seen[sk.Name] = true
+			out = append(out, sk)
+		}
+	}
+	return out
 }
 
 // Commands holds optional relative executable paths within a plugin folder.
@@ -119,7 +172,7 @@ func ParseManifestForFolder(folderName, file string, data []byte) (Manifest, []P
 		return Manifest{}, c.Problems
 	}
 
-	knownTop := []string{"name", "version", "api_version", "description", "matches", "requires", "commands"}
+	knownTop := []string{"name", "version", "api_version", "description", "matches", "requires", "commands", "skills"}
 	for _, key := range slices.Sorted(maps.Keys(values)) {
 		if !slices.Contains(knownTop, key) {
 			c.RefuseAt(primitiveLine(&md, values[key]), formatTOMLKey("", key), "is not a known key", "remove it, or use one of "+strings.Join(knownTop, ", "))
@@ -255,7 +308,125 @@ func ParseManifestForFolder(folderName, file string, data []byte) (Manifest, []P
 		}
 	}
 
+	if raw, ok := values["skills"]; ok {
+		var skillMaps []map[string]toml.Primitive
+		if md.PrimitiveDecode(raw, &skillMaps) != nil {
+			c.Mistyped = true
+			c.RefuseAt(primitiveLine(&md, raw), "skills", "is not a list of tables", "write each skill under [[skills]]")
+		} else {
+			m.Skills = parseDeclaredSkills(c, &md, skillMaps)
+		}
+	}
+
 	return m, c.Problems
+}
+
+func parseDeclaredSkills(c *tomlread.File, md *toml.MetaData, skillMaps []map[string]toml.Primitive) []DeclaredSkill {
+	known := []string{"name", "path", "description", "when"}
+	seenNames := map[string]bool{}
+	out := make([]DeclaredSkill, 0, len(skillMaps))
+
+	for i, sm := range skillMaps {
+		prefix := fmt.Sprintf("skills[%d]", i)
+		for _, key := range slices.Sorted(maps.Keys(sm)) {
+			if !slices.Contains(known, key) {
+				c.RefuseAt(primitiveLine(md, sm[key]), formatTOMLKey(prefix, key), "is not a known key", "remove it, or use one of "+strings.Join(known, ", "))
+			}
+		}
+
+		var sk DeclaredSkill
+
+		nameKey := prefix + ".name"
+		nameMistyped := false
+		if raw, ok := sm["name"]; ok {
+			var s string
+			if md.PrimitiveDecode(raw, &s) != nil {
+				nameMistyped = true
+				c.Mistyped = true
+				c.RefuseAt(primitiveLine(md, raw), nameKey, "is not a string", "write a kebab-case skill name in quotes")
+			} else {
+				sk.Name = s
+				checkSingleLine(c, nameKey, s)
+				if !tomlread.Blank(s) && (!namePattern.MatchString(s) || len(s) > maxNameLength) {
+					c.RefuseAt(primitiveLine(md, raw), nameKey, fmt.Sprintf("%q is not kebab-case with at most %d characters", s, maxNameLength), `use lowercase letters, digits, and hyphens, for example "ui-brainstorming"`)
+				} else if !tomlread.Blank(s) {
+					if seenNames[s] {
+						c.RefuseAt(primitiveLine(md, raw), nameKey, fmt.Sprintf("duplicate skill %q", s), "give each [[skills]] entry a unique name")
+					}
+					seenNames[s] = true
+				}
+			}
+		}
+		if !nameMistyped {
+			c.Need(nameKey, sk.Name, `set name to a kebab-case skill identifier`)
+		}
+
+		pathKey := prefix + ".path"
+		if raw, ok := sm["path"]; ok {
+			var s string
+			if md.PrimitiveDecode(raw, &s) != nil {
+				c.Mistyped = true
+				c.RefuseAt(primitiveLine(md, raw), pathKey, "is not a string", "write a relative path inside the plugin folder")
+			} else {
+				sk.Path = s
+				checkSingleLine(c, pathKey, s)
+				checkRelativePluginPath(c, pathKey, s)
+			}
+		} else {
+			c.Refuse(pathKey, "is missing", "set path to a relative skill file inside the plugin folder")
+		}
+
+		descKey := prefix + ".description"
+		descMistyped := false
+		if raw, ok := sm["description"]; ok {
+			var s string
+			if md.PrimitiveDecode(raw, &s) != nil {
+				descMistyped = true
+				c.Mistyped = true
+				c.RefuseAt(primitiveLine(md, raw), descKey, "is not a string", "write a one-line description in quotes")
+			} else {
+				sk.Description = s
+				checkSingleLine(c, descKey, s)
+			}
+		}
+		if !descMistyped {
+			c.Need(descKey, sk.Description, "write a short one-line description of the skill")
+		}
+
+		whenKey := prefix + ".when"
+		if raw, ok := sm["when"]; ok {
+			var stages []string
+			if md.PrimitiveDecode(raw, &stages) != nil {
+				c.Mistyped = true
+				c.RefuseAt(primitiveLine(md, raw), whenKey, "is not a list of strings", `write one or more of "brainstorming", "planning", "building", "reviewing"`)
+			} else {
+				if len(stages) == 0 {
+					c.RefuseAt(primitiveLine(md, raw), whenKey, "is empty", `list at least one of "brainstorming", "planning", "building", "reviewing"`)
+				}
+				seenStages := map[WorkflowStage]bool{}
+				for _, rawStage := range stages {
+					checkSingleLine(c, whenKey, rawStage)
+					st := WorkflowStage(rawStage)
+					if !ValidWorkflowStage(st) {
+						c.RefuseAt(primitiveLine(md, raw), whenKey, fmt.Sprintf("%q is not a valid workflow stage", rawStage), `use one of "brainstorming", "planning", "building", "reviewing"`)
+						continue
+					}
+					if seenStages[st] {
+						c.RefuseAt(primitiveLine(md, raw), whenKey, fmt.Sprintf("duplicate workflow stage %q", rawStage), "list each workflow stage at most once")
+						continue
+					}
+					seenStages[st] = true
+					sk.When = append(sk.When, st)
+				}
+			}
+		} else {
+			c.Refuse(whenKey, "is missing", `list at least one of "brainstorming", "planning", "building", "reviewing"`)
+		}
+
+		out = append(out, sk)
+	}
+
+	return out
 }
 
 func parseCommands(c *tomlread.File, md *toml.MetaData, cmdMap map[string]toml.Primitive) Commands {

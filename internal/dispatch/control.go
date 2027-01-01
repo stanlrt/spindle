@@ -227,6 +227,34 @@ func ParseControl(data []byte) (Control, error) {
 	return parseControl(data)
 }
 
+// parsePluginDirs extracts [plugins].dirs from .spindle.toml bytes in a
+// fail-open manner for advisory SessionStart surfacing.
+func parsePluginDirs(data []byte) []string {
+	if len(data) == 0 {
+		return nil
+	}
+	if ctrl, err := parseControl(data); err == nil {
+		return ctrl.Plugins.Dirs
+	}
+	var doc struct {
+		Plugins struct {
+			Dirs []string `toml:"dirs"`
+		} `toml:"plugins"`
+	}
+	if _, err := toml.Decode(string(data), &doc); err != nil {
+		return nil
+	}
+	var out []string
+	for _, d := range doc.Plugins.Dirs {
+		trimmed := strings.TrimSpace(d)
+		if trimmed == "" || strings.Contains(trimmed, `\`) || hasControlChar(trimmed) || strings.ContainsRune(trimmed, '\u2028') || strings.ContainsRune(trimmed, '\u2029') {
+			continue
+		}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
 // parseControl reads the file. An empty one gives the defaults.
 func parseControl(data []byte) (Control, error) {
 	bad := func(key, rule, fix string) (Control, error) {

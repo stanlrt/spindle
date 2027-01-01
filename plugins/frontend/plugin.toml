@@ -7,3 +7,15 @@ requires = ["browser"]
 
 [commands]
 enrich = "bin/enrich"
+
+[[skills]]
+name = "frontend-browser-verify"
+path = "skills/frontend-browser-verify.md"
+description = "Verify rendered DOM, layout, console, network, and screenshots in a real browser"
+when = ["building", "reviewing"]
+
+[[skills]]
+name = "frontend-review"
+path = "skills/frontend-review.md"
+description = "Review compile-time style/bundle gates and enclosing lifecycle/reactivity invariants"
+when = ["reviewing"]

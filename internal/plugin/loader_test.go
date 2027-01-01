@@ -242,4 +242,111 @@ matches = ["**"]
 			t.Fatalf("expected missing plugin.toml problem, got %v", problems)
 		}
 	})
+
+	t.Run("declared skill file valid, missing, and symlink escape", func(t *testing.T) {
+		root := t.TempDir()
+		// Valid regular skill file (non-executable is allowed).
+		validDir := writeTempPlugin(t, root, "good-skills", `
+name = "good-skills"
+version = "0.1.0"
+api_version = 1
+description = "Plugin with valid skill"
+matches = ["**"]
+
+[[skills]]
+name = "guide"
+path = "skills/guide.md"
+description = "Brainstorming guide"
+when = ["brainstorming"]
+`, nil)
+		if err := os.MkdirAll(filepath.Join(validDir, "skills"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(validDir, "skills", "guide.md"), []byte("# Guide\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		p, problems, err := Load(validDir)
+		if err != nil || len(problems) > 0 || len(p.Manifest.Skills) != 1 {
+			t.Fatalf("valid skill Load: p=%+v problems=%v err=%v", p, problems, err)
+		}
+
+		// Missing skill file refused.
+		missingDir := writeTempPlugin(t, root, "missing-skill", `
+name = "missing-skill"
+version = "0.1.0"
+api_version = 1
+description = "Missing skill file"
+matches = ["**"]
+
+[[skills]]
+name = "missing"
+path = "skills/missing.md"
+description = "Missing"
+when = ["planning"]
+`, nil)
+		_, problems, err = Load(missingDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(problems) == 0 || !strings.Contains(joinProblems(problems), "does not exist") {
+			t.Fatalf("missing skill problems = %v, want does not exist", problems)
+		}
+
+		// Symlinked skill file pointing outside plugin folder refused.
+		outside := filepath.Join(t.TempDir(), "escape.md")
+		if err := os.WriteFile(outside, []byte("# Outside\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		symDir := writeTempPlugin(t, root, "sym-skill", `
+name = "sym-skill"
+version = "0.1.0"
+api_version = 1
+description = "Escaped skill symlink"
+matches = ["**"]
+
+[[skills]]
+name = "escaped"
+path = "skills/escaped.md"
+description = "Escaped"
+when = ["reviewing"]
+`, nil)
+		if err := os.MkdirAll(filepath.Join(symDir, "skills"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(symDir, "skills", "escaped.md")); err != nil {
+			t.Fatal(err)
+		}
+		_, problems, err = Load(symDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(problems) == 0 || !strings.Contains(joinProblems(problems), "outside the plugin folder") {
+			t.Fatalf("escaped skill symlink problems = %v, want outside the plugin folder", problems)
+		}
+
+		// Non-regular skill path (directory at skills/dir-skill.md) refused.
+		dirSkillRoot := writeTempPlugin(t, root, "dir-skill", `
+name = "dir-skill"
+version = "0.1.0"
+api_version = 1
+description = "Directory instead of regular skill file"
+matches = ["**"]
+
+[[skills]]
+name = "not-a-file"
+path = "skills/dir-skill.md"
+description = "Points to a directory"
+when = ["brainstorming"]
+`, nil)
+		if err := os.MkdirAll(filepath.Join(dirSkillRoot, "skills", "dir-skill.md"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_, problems, err = Load(dirSkillRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(problems) == 0 || !strings.Contains(joinProblems(problems), "not a regular file") {
+			t.Fatalf("non-regular skill file problems = %v, want not a regular file", problems)
+		}
+	})
 }

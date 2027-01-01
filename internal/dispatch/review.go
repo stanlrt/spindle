@@ -538,7 +538,7 @@ func (j *job) review(ctx context.Context) []lifecycle.Change {
 	}
 	rKey := reviewDiffKey(t, stats, reviewKey)
 	allFiles := candidateFiles(nonPartPaths, id)
-	pluginQs, reviewCaps := j.pluginReviewContext(ctx, v, nonPartPaths)
+	pluginQs, reviewCaps, reviewSkills := j.pluginReviewContext(ctx, v, nonPartPaths)
 	qs := append(reviewQuestions(t, v, allFiles, nonPartPaths), pluginQs...)
 	dual := requiresDualVendor(v, allFiles, nil)
 
@@ -574,7 +574,7 @@ func (j *job) review(ctx context.Context) []lifecycle.Change {
 	runVendorPass := func(passIdx int, rp Profile) (task.Review, error) {
 		var shardReviews []task.Review
 		for _, shard := range shards {
-			sr, rerr := j.runReviewerShard(ctx, rp, t, cand, shard, len(shards), passIdx, qs, reviewCaps, priorFindings, builderAnswers)
+			sr, rerr := j.runReviewerShard(ctx, rp, t, cand, shard, len(shards), passIdx, qs, reviewCaps, reviewSkills, priorFindings, builderAnswers)
 			if rerr != nil {
 				return task.Review{}, rerr
 			}
@@ -682,6 +682,7 @@ func (j *job) runReviewerShard(
 	passIdx int,
 	qs []task.Question,
 	caps []reviewCapability,
+	reviewSkills []reviewSkill,
 	priorFindings []task.Finding,
 	builderAnswers []task.FindingAnswer,
 ) (task.Review, error) {
@@ -731,7 +732,7 @@ func (j *job) runReviewerShard(
 	if err != nil {
 		return task.Review{}, fmt.Errorf("read candidate diff: %w", err)
 	}
-	prompt := buildReviewerPrompt(t, j.record, shard, totalShards, qs, caps, priorFindings, builderAnswers, diffText)
+	prompt := buildReviewerPrompt(t, j.record, shard, totalShards, qs, caps, reviewSkills, priorFindings, builderAnswers, diffText)
 	if err := atomicfile.Write(inWorkspace(dir), reviewPromptFile, []byte(prompt), 0o644); err != nil {
 		return task.Review{}, err
 	}
@@ -928,6 +929,7 @@ func buildReviewerPrompt(
 	totalShards int,
 	qs []task.Question,
 	caps []reviewCapability,
+	reviewSkills []reviewSkill,
 	priorFindings []task.Finding,
 	builderAnswers []task.FindingAnswer,
 	diffText string,
@@ -977,6 +979,13 @@ func buildReviewerPrompt(
 			} else {
 				fmt.Fprintf(&b, "- %s: unbound in %s [capabilities]%s — record what could not be verified live in not_checked if no tool is available\n", capInfo.Name, controlFile, detailText)
 			}
+		}
+	}
+	if len(reviewSkills) > 0 {
+		b.WriteString("\n## Review skills\n")
+		b.WriteString("Read and apply the following repository plugin skills declared for reviewing:\n")
+		for _, sk := range reviewSkills {
+			fmt.Fprintf(&b, "- `%s` (plugin: `%s`, path: `%s`): %s\n", sk.Name, sk.Plugin, sk.Path, strings.TrimSpace(sk.Description))
 		}
 	}
 	b.WriteString("\n## Questions to answer\n")

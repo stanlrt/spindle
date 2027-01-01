@@ -120,6 +120,9 @@ func Load(dir string) (Plugin, []Problem, error) {
 		}
 		validateCommandFile(cmdChecks, resolvedDir, formatTOMLKey("commands", string(kind)), rel)
 	}
+	for i, sk := range manifest.Skills {
+		validateSkillFile(cmdChecks, resolvedDir, fmt.Sprintf("skills[%d].path", i), sk.Path)
+	}
 	if len(cmdChecks.Problems) > 0 {
 		return Plugin{}, cmdChecks.Problems, nil
 	}

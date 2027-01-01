@@ -543,16 +543,12 @@ browser = "chrome-devtools-axi"
 		for _, want := range []string{
 			"UX Design Principles",
 			"Structured Userflows",
-			"ux-review",
-			"userflow-spec",
-			"Perceptual Clarity",
-			"[[userflows]]",
+			"Visual Mockups & Prototyping",
+			"docs/spindle/.../mocks/",
 			"Real-Browser Verification Contract",
 			"Frontend Build, Style & Lifecycle Contract",
 			"frontend-browser-verify",
-			"frontend-review",
 			"No Simulated-DOM Substitution",
-			"Enclosing Lifecycle, Remount & Reactivity Review",
 			"chrome-devtools-axi",
 			"Advisory plugin guidance",
 		} {
@@ -560,8 +556,17 @@ browser = "chrome-devtools-axi"
 				t.Errorf("builder prompt missing %q:\n%s", want, builderPrompt)
 			}
 		}
-		if strings.Contains(builderPrompt, "CI and Gate Parity") {
-			t.Errorf("UI builder prompt unexpectedly included ci-design guidance:\n%s", builderPrompt)
+		for _, unwanted := range []string{
+			"ui-brainstorming",
+			"Never edit product code",
+			"ux-review",
+			"userflow-spec",
+			"frontend-review",
+			"CI and Gate Parity",
+		} {
+			if strings.Contains(builderPrompt, unwanted) {
+				t.Errorf("UI builder prompt unexpectedly included %q:\n%s", unwanted, builderPrompt)
+			}
 		}
 
 		// Inspect the reviewer prompt: must fold all ux + frontend review questions
@@ -585,6 +590,11 @@ browser = "chrome-devtools-axi"
 			"one shared session",
 			`browser: bound to "chrome-devtools-axi"`,
 			"plugins: frontend, ux",
+			"## Review skills",
+			"frontend-browser-verify",
+			"frontend-review",
+			"userflow-spec",
+			"ux-review",
 			"plugin/frontend/1",
 			"plugin/frontend/2",
 			"plugin/frontend/3",
@@ -598,6 +608,9 @@ browser = "chrome-devtools-axi"
 			if !strings.Contains(revPrompt, want) {
 				t.Errorf("reviewer prompt missing %q:\n%s", want, revPrompt)
 			}
+		}
+		if strings.Contains(revPrompt, "ui-brainstorming") {
+			t.Errorf("UI reviewer prompt should not include brainstorming-only skill:\n%s", revPrompt)
 		}
 		if strings.Contains(revPrompt, "plugin/ci-design/") {
 			t.Errorf("UI reviewer prompt unexpectedly included ci-design question:\n%s", revPrompt)
@@ -743,6 +756,205 @@ browser = "chrome-devtools-axi"
 		}
 		if !sawRefusal {
 			t.Errorf("expected first reviewer log to show refusal for missing plugin/ux/3")
+		}
+	})
+
+	t.Run("manifest-declared skills route by stage without enrich command", func(t *testing.T) {
+		t.Parallel()
+		plugRoot := t.TempDir()
+		plugDir := filepath.Join(plugRoot, "stage-only")
+		if err := os.MkdirAll(filepath.Join(plugDir, "skills"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		manifest := `name = "stage-only"
+version = "0.1.0"
+api_version = 1
+description = "Manifest-only stage skills"
+matches = ["**/*.txt"]
+
+[[skills]]
+name = "brain-only"
+path = "skills/brain.md"
+description = "Brainstorming guidance"
+when = ["brainstorming"]
+
+[[skills]]
+name = "build-only"
+path = "skills/build.md"
+description = "Builder guidance"
+when = ["building"]
+
+[[skills]]
+name = "review-only"
+path = "skills/review.md"
+description = "Reviewer guidance"
+when = ["reviewing"]
+`
+		if err := os.WriteFile(filepath.Join(plugDir, "plugin.toml"), []byte(manifest), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for name, body := range map[string]string{
+			"brain.md":  "# Brainstorming Only\nUNIQUE_BRAIN_MARKER\n",
+			"build.md":  "# Building Only\nUNIQUE_BUILD_MARKER\n",
+			"review.md": "# Reviewing Only\nUNIQUE_REVIEW_MARKER\n",
+		} {
+			if err := os.WriteFile(filepath.Join(plugDir, "skills", name), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		stageCtrl := fmt.Sprintf(`max_tasks = 2
+merge = "by-type"
+
+[profiles.big]
+harness = "fake"
+
+[plugins]
+dirs = [%q]
+`, filepath.ToSlash(plugRoot))
+		w := newPR5World(t, stageCtrl, "notes.txt", "initial\n")
+		w.play("stage-task", w.script(
+			[]fake.Step{fake.Commit("notes.txt", "updated\n")},
+			w.finish("notes updated"),
+		))
+		w.playReviewer("stage-task", w.reviewScript(reviewTOML(
+			"pass", "full",
+			[]string{"notes.txt"},
+			nil,
+			nil,
+		)))
+		w.add(plan{id: "stage-task", touches: "notes.txt"})
+
+		stop := w.serve()
+		defer stop()
+		w.landed("stage-task")
+
+		builderRuns := w.runs("stage-task")
+		if len(builderRuns) == 0 {
+			t.Fatal("expected builder run for stage-task")
+		}
+		builderPrompt := builderRuns[0].Launch.Prompt
+		if !strings.Contains(builderPrompt, "build-only") || !strings.Contains(builderPrompt, "UNIQUE_BUILD_MARKER") {
+			t.Errorf("builder prompt missing StageBuilding declared skill:\n%s", builderPrompt)
+		}
+		if strings.Contains(builderPrompt, "brain-only") || strings.Contains(builderPrompt, "review-only") {
+			t.Errorf("builder prompt unexpectedly included non-building skills:\n%s", builderPrompt)
+		}
+
+		var revPrompt string
+		for _, r := range w.fake.Runs() {
+			if strings.Contains(r.Launch.Prompt, `You are the read-only end reviewer for task "stage-task"`) {
+				revPrompt = r.Launch.Prompt
+				break
+			}
+		}
+		if revPrompt == "" {
+			t.Fatal("expected reviewer run for stage-task")
+		}
+		if !strings.Contains(revPrompt, "## Review skills") || !strings.Contains(revPrompt, "review-only") {
+			t.Errorf("reviewer prompt missing StageReviewing declared skill:\n%s", revPrompt)
+		}
+		if strings.Contains(revPrompt, "brain-only") || strings.Contains(revPrompt, "build-only") {
+			t.Errorf("reviewer prompt unexpectedly included non-reviewing skills:\n%s", revPrompt)
+		}
+	})
+
+	t.Run("enrich-returned brainstorming-only declared skill is filtered from builder guidance", func(t *testing.T) {
+		t.Parallel()
+		plugRoot := t.TempDir()
+		plugDir := filepath.Join(plugRoot, "enrich-stage")
+		if err := os.MkdirAll(filepath.Join(plugDir, "bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(plugDir, "skills"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		manifest := `name = "enrich-stage"
+version = "0.1.0"
+api_version = 1
+description = "Enrich skill stage filtering test"
+matches = ["**/*.txt"]
+
+[commands]
+enrich = "bin/enrich"
+
+[[skills]]
+name = "brain-only"
+path = "skills/brain.md"
+description = "Brainstorming only"
+when = ["brainstorming"]
+
+[[skills]]
+name = "build-skill"
+path = "skills/build.md"
+description = "Building skill"
+when = ["building"]
+`
+		if err := os.WriteFile(filepath.Join(plugDir, "plugin.toml"), []byte(manifest), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for name, body := range map[string]string{
+			"brain.md":   "# Brainstorming Only\nNEVER_EDIT_PRODUCT_CODE_MARKER\n",
+			"build.md":   "# Building Skill\nKEEP_BUILD_SKILL_MARKER\n",
+			"dynamic.md": "# Dynamic Skill\nKEEP_DYNAMIC_SKILL_MARKER\n",
+		} {
+			if err := os.WriteFile(filepath.Join(plugDir, "skills", name), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		enrichScript := `#!/usr/bin/env python3
+import json, sys
+_ = json.load(sys.stdin)
+sys.stdout.write(json.dumps({
+  "skills": [
+    {"name": "brain-only", "path": "skills/brain.md", "description": "Should be filtered out"},
+    {"name": "build-skill", "path": "skills/build.md", "description": "Should be kept"},
+    {"name": "dynamic-extra", "path": "skills/dynamic.md", "description": "Undeclared dynamic skill passes through"}
+  ]
+}) + "\n")
+`
+		if err := os.WriteFile(filepath.Join(plugDir, "bin", "enrich"), []byte(enrichScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		stageCtrl := fmt.Sprintf(`max_tasks = 2
+merge = "by-type"
+
+[profiles.big]
+harness = "fake"
+
+[plugins]
+dirs = [%q]
+`, filepath.ToSlash(plugRoot))
+		w := newPR5World(t, stageCtrl, "notes.txt", "initial\n")
+		w.play("filter-task", w.script(
+			[]fake.Step{fake.Commit("notes.txt", "updated\n")},
+			w.finish("notes updated"),
+		))
+		w.playReviewer("filter-task", w.reviewScript(reviewTOML(
+			"pass", "full",
+			[]string{"notes.txt"},
+			nil,
+			nil,
+		)))
+		w.add(plan{id: "filter-task", touches: "notes.txt"})
+
+		stop := w.serve()
+		defer stop()
+		w.landed("filter-task")
+
+		builderRuns := w.runs("filter-task")
+		if len(builderRuns) == 0 {
+			t.Fatal("expected builder run for filter-task")
+		}
+		builderPrompt := builderRuns[0].Launch.Prompt
+		if strings.Contains(builderPrompt, "brain-only") || strings.Contains(builderPrompt, "NEVER_EDIT_PRODUCT_CODE_MARKER") {
+			t.Errorf("builder prompt must filter out brainstorming-only skill returned by enrich:\n%s", builderPrompt)
+		}
+		for _, want := range []string{"build-skill", "KEEP_BUILD_SKILL_MARKER", "dynamic-extra", "KEEP_DYNAMIC_SKILL_MARKER"} {
+			if !strings.Contains(builderPrompt, want) {
+				t.Errorf("builder prompt missing %q:\n%s", want, builderPrompt)
+			}
 		}
 	})
 }
@@ -1552,7 +1764,7 @@ database = "secret-db-tool"
 		if err != nil {
 			t.Fatal(err)
 		}
-		res, _, _ := r.enrichForPaths(ctx, v, []string{"app.txt"})
+		res, _, _, _ := r.enrichForPaths(ctx, v, []string{"app.txt"})
 		got := map[string]string{}
 		for _, s := range res.SpecSections {
 			got[s.Plugin] = s.Section.Body
@@ -1707,7 +1919,7 @@ mobile-sim = "simctl"
 		if err != nil {
 			t.Fatal(err)
 		}
-		qs, caps := r.pluginReviewContext(ctx, v, []string{"app.txt"})
+		qs, caps, _ := r.pluginReviewContext(ctx, v, []string{"app.txt"})
 		if len(qs) != 0 {
 			t.Fatalf("expected 0 questions, got %+v", qs)
 		}
@@ -1749,7 +1961,7 @@ dirs = [%q]
 			t.Fatal(err)
 		}
 
-		res, _, _ := r.enrichForPaths(ctx, v, []string{".github/workflows/ci.yml", "package.json"})
+		res, _, _, _ := r.enrichForPaths(ctx, v, []string{".github/workflows/ci.yml", "package.json"})
 		if len(res.Warnings) != 0 {
 			t.Fatalf("ci-design non-Go enrich warnings: %v", res.Warnings)
 		}
@@ -1792,7 +2004,7 @@ dirs = [%q]
 			t.Fatal(err)
 		}
 
-		res, _, _ := r.enrichForPaths(ctx, v, []string{".github/workflows/ci.yml"})
+		res, _, _, _ := r.enrichForPaths(ctx, v, []string{".github/workflows/ci.yml"})
 		if len(res.Warnings) != 0 {
 			t.Fatalf("Go repo workflow enrich warnings: %v", res.Warnings)
 		}

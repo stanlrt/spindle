@@ -44,6 +44,7 @@ type cachedPluginEnrich struct {
 	result         plugin.EnrichResult
 	pluginDirs     map[string]string
 	pluginRequires map[string][]string
+	matchedPlugins []plugin.Plugin
 	expiresAt      time.Time
 }
 
@@ -52,6 +53,13 @@ type reviewCapability struct {
 	Tool      string
 	Plugins   []string
 	Questions []string
+}
+
+type reviewSkill struct {
+	Plugin      string
+	Name        string
+	Path        string
+	Description string
 }
 
 func canonicalCapabilitiesKey(caps map[string]string) string {
@@ -240,6 +248,110 @@ func pluginDirsFingerprint(roots []string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// ActivePluginSkill describes one stage-matched skill declared by a repository
+// plugin in plugin.toml.
+type ActivePluginSkill struct {
+	Name        string
+	Path        string
+	Description string
+	When        []plugin.WorkflowStage
+}
+
+// ActivePlugin summarizes a discovered repository plugin and its declared
+// skills matching the requested workflow stages. Discovery is pure filesystem
+// I/O (zero subprocesses) and fails open on any error.
+type ActivePlugin struct {
+	Name        string
+	Description string
+	Matches     []string
+	Skills      []ActivePluginSkill
+}
+
+// ActivePluginsForStages reads [plugins].dirs from .spindle.toml (preferring
+// the active checkout root, falling back to the main checkout root), discovers
+// valid plugins, and returns those that declare at least one skill matching any
+// of stages. Skill paths inside the active repository root are formatted as
+// repo-relative slash paths; paths outside fall back to absolute slash paths.
+// Results are deterministically sorted by plugin name (skills keep declaration
+// order). Returns nil with zero subprocesses when no plugin directories are
+// configured, no skills match, or on any read/parse error.
+func (r *Repo) ActivePluginsForStages(stages ...plugin.WorkflowStage) []ActivePlugin {
+	if r == nil || len(stages) == 0 {
+		return nil
+	}
+	var data []byte
+	for _, root := range []string{r.here, r.main} {
+		if root == "" {
+			continue
+		}
+		if raw, err := os.ReadFile(filepath.Join(root, controlFile)); err == nil {
+			data = raw
+			break
+		}
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	dirs := parsePluginDirs(data)
+	if len(dirs) == 0 {
+		return nil
+	}
+	plugins, _ := r.discoverPlugins(r.here, r.main, PluginsConfig{Dirs: dirs})
+	if len(plugins) == 0 {
+		return nil
+	}
+	repoReal := realPath(cmp.Or(r.here, r.main))
+	var out []ActivePlugin
+	for _, p := range plugins {
+		matched := p.Manifest.SkillsForStage(stages...)
+		if len(matched) == 0 {
+			continue
+		}
+		var skills []ActivePluginSkill
+		for _, sk := range matched {
+			display, ok := resolveDeclaredSkillDisplayPath(p.Dir, sk.Path, repoReal)
+			if !ok {
+				continue
+			}
+			skills = append(skills, ActivePluginSkill{
+				Name:        sk.Name,
+				Path:        display,
+				Description: sk.Description,
+				When:        slices.Clone(sk.When),
+			})
+		}
+		if len(skills) == 0 {
+			continue
+		}
+		out = append(out, ActivePlugin{
+			Name:        p.Manifest.Name,
+			Description: p.Manifest.Description,
+			Matches:     slices.Clone(p.Manifest.Matches),
+			Skills:      skills,
+		})
+	}
+	return out
+}
+
+func resolveDeclaredSkillDisplayPath(pluginDir, relPath, repoReal string) (string, bool) {
+	full := filepath.Join(pluginDir, filepath.FromSlash(relPath))
+	resolved, err := filepath.EvalSymlinks(full)
+	if err != nil || !pathWithin(resolved, pluginDir) {
+		return "", false
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", false
+	}
+	display := filepath.ToSlash(resolved)
+	if repoReal != "" && pathWithin(resolved, repoReal) {
+		if rel, err := filepath.Rel(repoReal, resolved); err == nil {
+			display = filepath.ToSlash(rel)
+		}
+	}
+	return display, true
+}
+
 // discoverPlugins discovers valid plugins under cfg.Dirs per root without
 // panicking or letting one unreadable/non-directory root abort discovery for
 // remaining valid roots. Manifest and root errors are isolated into warnings.
@@ -357,17 +469,17 @@ func (r *Repo) putPluginEnrichCache(key pluginEnrichKey, entry cachedPluginEnric
 // warning outcomes are cached with a bounded backoff TTL so broken/timing-out
 // plugins never block serve's main loop on every pass. Returns immediately
 // with zero overhead when no plugin directories are configured.
-func (r *Repo) enrichForPaths(ctx context.Context, v *view, paths []string) (plugin.EnrichResult, map[string]string, map[string][]string) {
+func (r *Repo) enrichForPaths(ctx context.Context, v *view, paths []string) (plugin.EnrichResult, map[string]string, map[string][]string, []plugin.Plugin) {
 	if v == nil || len(v.control.Plugins.Dirs) == 0 {
-		return plugin.EnrichResult{}, nil, nil
+		return plugin.EnrichResult{}, nil, nil, nil
 	}
 	normPaths := normalizePluginPaths(paths)
 	if len(normPaths) == 0 {
-		return plugin.EnrichResult{}, nil, nil
+		return plugin.EnrichResult{}, nil, nil, nil
 	}
 	roots := resolvePluginDirs(r.main, "", v.control.Plugins.Dirs)
 	if len(roots) == 0 {
-		return plugin.EnrichResult{}, nil, nil
+		return plugin.EnrichResult{}, nil, nil, nil
 	}
 	now := r.Now()
 	key := pluginEnrichKey{
@@ -382,7 +494,7 @@ func (r *Repo) enrichForPaths(ctx context.Context, v *view, paths []string) (plu
 		if cached, ok := r.pluginEnrichCache.byKey[key]; ok {
 			if cached.expiresAt.IsZero() || now.Before(cached.expiresAt) {
 				r.pluginEnrichCache.mu.Unlock()
-				return cached.result, cached.pluginDirs, cached.pluginRequires
+				return cached.result, cached.pluginDirs, cached.pluginRequires, cached.matchedPlugins
 			}
 		}
 		r.pluginEnrichCache.mu.Unlock()
@@ -398,8 +510,9 @@ func (r *Repo) enrichForPaths(ctx context.Context, v *view, paths []string) (plu
 			entry.expiresAt = now.Add(r.pluginEnrichBackoff())
 		}
 		r.putPluginEnrichCache(key, entry)
-		return plugin.EnrichResult{}, nil, nil
+		return plugin.EnrichResult{}, nil, nil, nil
 	}
+	matchedPlugins := plugin.Select(plugins, normPaths)
 	pluginDirs := make(map[string]string, len(plugins))
 	pluginRequires := make(map[string][]string, len(plugins))
 	for _, p := range plugins {
@@ -419,9 +532,10 @@ func (r *Repo) enrichForPaths(ctx context.Context, v *view, paths []string) (plu
 		r.putPluginEnrichCache(key, cachedPluginEnrich{
 			pluginDirs:     pluginDirs,
 			pluginRequires: pluginRequires,
+			matchedPlugins: matchedPlugins,
 			expiresAt:      now.Add(r.pluginEnrichBackoff()),
 		})
-		return plugin.EnrichResult{}, pluginDirs, pluginRequires
+		return plugin.EnrichResult{}, pluginDirs, pluginRequires, matchedPlugins
 	}
 	for _, w := range res.Warnings {
 		r.Log(w.String())
@@ -431,12 +545,13 @@ func (r *Repo) enrichForPaths(ctx context.Context, v *view, paths []string) (plu
 		result:         res,
 		pluginDirs:     pluginDirs,
 		pluginRequires: pluginRequires,
+		matchedPlugins: matchedPlugins,
 	}
 	if len(res.Warnings) > 0 || len(warns) > 0 {
 		entry.expiresAt = now.Add(r.pluginEnrichBackoff())
 	}
 	r.putPluginEnrichCache(key, entry)
-	return res, pluginDirs, pluginRequires
+	return res, pluginDirs, pluginRequires, matchedPlugins
 }
 
 // missingPluginCapabilities inspects discovered plugin manifests (without
@@ -479,18 +594,31 @@ func (r *Repo) missingPluginCapabilities(v *view) []string {
 	return out
 }
 
-// pluginReviewContext collects path-matched review questions and any required
-// or question-tagged capabilities from configured plugins so end review can
-// fold questions sharing a capability into a single tool session.
-func (r *Repo) pluginReviewContext(ctx context.Context, v *view, changedPaths []string) ([]task.Question, []reviewCapability) {
+// pluginReviewContext collects path-matched review questions, required or
+// question-tagged capabilities, and StageReviewing declared skills from
+// configured plugins in a single enrichForPaths pass so end review can fold
+// capability checks and review skills without duplicate discovery.
+func (r *Repo) pluginReviewContext(ctx context.Context, v *view, changedPaths []string) ([]task.Question, []reviewCapability, []reviewSkill) {
 	if v == nil || len(v.control.Plugins.Dirs) == 0 || len(changedPaths) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	normPaths := normalizePluginPaths(changedPaths)
 	if len(normPaths) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
-	res, _, pluginRequires := r.enrichForPaths(ctx, v, normPaths)
+	res, _, pluginRequires, matched := r.enrichForPaths(ctx, v, normPaths)
+
+	var reviewSkills []reviewSkill
+	for _, p := range matched {
+		for _, sk := range p.Manifest.SkillsForStage(plugin.StageReviewing) {
+			reviewSkills = append(reviewSkills, reviewSkill{
+				Plugin:      p.Manifest.Name,
+				Name:        sk.Name,
+				Path:        filepath.ToSlash(filepath.Join(p.Dir, filepath.FromSlash(sk.Path))),
+				Description: sk.Description,
+			})
+		}
+	}
 
 	byCap := map[string]*reviewCapability{}
 	ensureCap := func(capName string) *reviewCapability {
@@ -535,23 +663,90 @@ func (r *Repo) pluginReviewContext(ctx context.Context, v *view, changedPaths []
 		}
 	}
 
-	if len(byCap) == 0 {
-		return out, nil
+	var caps []reviewCapability
+	if len(byCap) > 0 {
+		caps = make([]reviewCapability, 0, len(byCap))
+		for _, capName := range slices.Sorted(maps.Keys(byCap)) {
+			c := *byCap[capName]
+			slices.Sort(c.Plugins)
+			caps = append(caps, c)
+		}
 	}
-	caps := make([]reviewCapability, 0, len(byCap))
-	for _, capName := range slices.Sorted(maps.Keys(byCap)) {
-		c := *byCap[capName]
-		slices.Sort(c.Plugins)
-		caps = append(caps, c)
-	}
-	return out, caps
+	return out, caps, reviewSkills
 }
 
 // pluginReviewQuestions collects path-matched review questions from configured
 // plugins without mutating any core types or lifecycle states.
 func (r *Repo) pluginReviewQuestions(ctx context.Context, v *view, changedPaths []string) []task.Question {
-	qs, _ := r.pluginReviewContext(ctx, v, changedPaths)
+	qs, _, _ := r.pluginReviewContext(ctx, v, changedPaths)
 	return qs
+}
+
+// filterAndMergeBuildingSkills enforces manifest-declared [[skills]] stage
+// scoping for builder guidance: any enrich-returned skill that matches a
+// declared skill (by name or normalized path) whose When list does not include
+// StageBuilding is dropped; undeclared dynamic skills pass through; and any
+// StageBuilding declared skills not already present are appended.
+func filterAndMergeBuildingSkills(skills []plugin.PluginSkillRef, matched []plugin.Plugin) []plugin.PluginSkillRef {
+	if len(matched) == 0 {
+		return skills
+	}
+	type skillKey struct{ plugin, key string }
+	declaredByName := map[skillKey]bool{}
+	declaredByPath := map[skillKey]bool{}
+	for _, p := range matched {
+		for _, decl := range p.Manifest.Skills {
+			allowBuild := slices.Contains(decl.When, plugin.StageBuilding)
+			declaredByName[skillKey{p.Manifest.Name, decl.Name}] = allowBuild
+			if decl.Path != "" {
+				declaredByPath[skillKey{p.Manifest.Name, path.Clean(decl.Path)}] = allowBuild
+			}
+		}
+	}
+
+	seenName := map[skillKey]bool{}
+	seenPath := map[skillKey]bool{}
+	out := make([]plugin.PluginSkillRef, 0, len(skills))
+	for _, sk := range skills {
+		if allow, declared := declaredByName[skillKey{sk.Plugin, sk.Skill.Name}]; declared && !allow {
+			continue
+		}
+		cleanPath := ""
+		if sk.Skill.Path != "" {
+			cleanPath = path.Clean(sk.Skill.Path)
+			if allow, declared := declaredByPath[skillKey{sk.Plugin, cleanPath}]; declared && !allow {
+				continue
+			}
+		}
+		if seenName[skillKey{sk.Plugin, sk.Skill.Name}] || (cleanPath != "" && seenPath[skillKey{sk.Plugin, cleanPath}]) {
+			continue
+		}
+		seenName[skillKey{sk.Plugin, sk.Skill.Name}] = true
+		if cleanPath != "" {
+			seenPath[skillKey{sk.Plugin, cleanPath}] = true
+		}
+		out = append(out, sk)
+	}
+
+	for _, p := range matched {
+		for _, decl := range p.Manifest.SkillsForStage(plugin.StageBuilding) {
+			cleanPath := path.Clean(decl.Path)
+			if seenName[skillKey{p.Manifest.Name, decl.Name}] || seenPath[skillKey{p.Manifest.Name, cleanPath}] {
+				continue
+			}
+			seenName[skillKey{p.Manifest.Name, decl.Name}] = true
+			seenPath[skillKey{p.Manifest.Name, cleanPath}] = true
+			out = append(out, plugin.PluginSkillRef{
+				Plugin: p.Manifest.Name,
+				Skill: plugin.SkillRef{
+					Name:        decl.Name,
+					Path:        decl.Path,
+					Description: decl.Description,
+				},
+			})
+		}
+	}
+	return out
 }
 
 // pluginBuilderGuidance gathers path-matched advisory SpecSections and Skills
@@ -591,7 +786,8 @@ func (j *job) pluginBuilderGuidance(ctx context.Context, t task.Task, base, head
 			candidates = append(candidates, capRepresentativePaths(matched, maxBuilderGuidancePaths)...)
 		}
 	}
-	res, pluginDirs, _ := j.enrichForPaths(ctx, j.view, candidates)
+	res, pluginDirs, _, matched := j.enrichForPaths(ctx, j.view, candidates)
+	res.Skills = filterAndMergeBuildingSkills(res.Skills, matched)
 	return formatPluginGuidance(res, pluginDirs)
 }
 

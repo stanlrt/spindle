@@ -24,3 +24,27 @@ matches = [
 enrich = "bin/enrich"
 affected = "bin/affected"
 propose_fast_tiers = "bin/propose-fast-tiers"
+
+[[skills]]
+name = "ci-design"
+path = "skills/ci-design.md"
+description = "Design 3-tier verification, compiled helpers, shared-git-dir caching, and landing-parity CI"
+when = ["brainstorming", "planning", "building"]
+
+[[skills]]
+name = "metric-validity"
+path = "skills/metric-validity.md"
+description = "Validate any success metric with planted negative controls and re-validation triggers"
+when = ["brainstorming", "planning", "building", "reviewing"]
+
+[[skills]]
+name = "debugging"
+path = "skills/debugging.md"
+description = "Systematic root-cause debugging before proposing fixes"
+when = ["building"]
+
+[[skills]]
+name = "test-first"
+path = "skills/test-first.md"
+description = "Write failing tests and planted checks before implementation"
+when = ["building"]

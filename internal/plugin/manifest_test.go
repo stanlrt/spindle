@@ -358,3 +358,168 @@ func TestParseCommandsPreservesLineNumbers(t *testing.T) {
 		t.Fatalf("expected line 8 and line 9 on [commands] problems, got %+v", probs)
 	}
 }
+
+func TestParseManifestDeclaredSkills(t *testing.T) {
+	base := `
+name = "sample-plugin"
+version = "1.0.0"
+api_version = 1
+description = "Plugin with declared skills"
+matches = ["**/*.tsx"]
+`
+	t.Run("valid skills and SkillsForStage filtering", func(t *testing.T) {
+		raw := base + `
+[[skills]]
+name = "ui-brainstorming"
+path = "skills/ui-brainstorming.md"
+description = "Mockups during brainstorming"
+when = ["brainstorming"]
+
+[[skills]]
+name = "userflow-spec"
+path = "skills/userflow-spec.md"
+description = "Userflows across design and review"
+when = ["brainstorming", "planning", "reviewing"]
+
+[[skills]]
+name = "build-helper"
+path = "skills/build-helper.md"
+description = "Build guidance"
+when = ["building"]
+
+[[skills]]
+name = "ux-review"
+path = "skills/ux-review.md"
+description = "Review checklist"
+when = ["reviewing"]
+`
+		m, probs := ParseManifestForFolder("sample-plugin", "plugin.toml", []byte(raw))
+		if len(probs) > 0 {
+			t.Fatalf("unexpected problems: %v", probs)
+		}
+		if len(m.Skills) != 4 {
+			t.Fatalf("got %d skills, want 4", len(m.Skills))
+		}
+		bp := m.SkillsForStage(StageBrainstorming, StagePlanning)
+		if len(bp) != 2 || bp[0].Name != "ui-brainstorming" || bp[1].Name != "userflow-spec" {
+			t.Fatalf("SkillsForStage(brainstorming, planning) = %+v, want [ui-brainstorming, userflow-spec]", bp)
+		}
+		bld := m.SkillsForStage(StageBuilding)
+		if len(bld) != 1 || bld[0].Name != "build-helper" {
+			t.Fatalf("SkillsForStage(building) = %+v, want [build-helper]", bld)
+		}
+		rev := m.SkillsForStage(StageReviewing)
+		if len(rev) != 2 || rev[0].Name != "userflow-spec" || rev[1].Name != "ux-review" {
+			t.Fatalf("SkillsForStage(reviewing) = %+v, want [userflow-spec, ux-review]", rev)
+		}
+		if none := m.SkillsForStage(); len(none) != 0 {
+			t.Fatalf("SkillsForStage() = %+v, want empty", none)
+		}
+	})
+
+	cases := []struct {
+		name        string
+		extra       string
+		wantErrSubs []string
+	}{
+		{
+			name:        "invalid workflow stage",
+			extra:       "[[skills]]\nname = \"a\"\npath = \"skills/a.md\"\ndescription = \"A\"\nwhen = [\"deploying\"]\n",
+			wantErrSubs: []string{"skills[0].when", "not a valid workflow stage"},
+		},
+		{
+			name:        "empty when list",
+			extra:       "[[skills]]\nname = \"a\"\npath = \"skills/a.md\"\ndescription = \"A\"\nwhen = []\n",
+			wantErrSubs: []string{"skills[0].when", "empty"},
+		},
+		{
+			name:        "missing when list",
+			extra:       "[[skills]]\nname = \"a\"\npath = \"skills/a.md\"\ndescription = \"A\"\n",
+			wantErrSubs: []string{"skills[0].when", "missing"},
+		},
+		{
+			name:        "duplicate stage in when",
+			extra:       "[[skills]]\nname = \"a\"\npath = \"skills/a.md\"\ndescription = \"A\"\nwhen = [\"brainstorming\", \"brainstorming\"]\n",
+			wantErrSubs: []string{"skills[0].when", "duplicate workflow stage"},
+		},
+		{
+			name: "duplicate skill name",
+			extra: `
+[[skills]]
+name = "dup-skill"
+path = "skills/a.md"
+description = "First"
+when = ["brainstorming"]
+
+[[skills]]
+name = "dup-skill"
+path = "skills/b.md"
+description = "Second"
+when = ["reviewing"]
+`,
+			wantErrSubs: []string{"skills[1].name", "duplicate skill"},
+		},
+		{
+			name:        "unknown key inside skill table",
+			extra:       "[[skills]]\nname = \"a\"\npath = \"skills/a.md\"\ndescription = \"A\"\nwhen = [\"planning\"]\nextra = true\n",
+			wantErrSubs: []string{"skills[0].extra", "not a known key"},
+		},
+		{
+			name:        "invalid skill kebab name",
+			extra:       "[[skills]]\nname = \"Bad_Skill\"\npath = \"skills/a.md\"\ndescription = \"A\"\nwhen = [\"planning\"]\n",
+			wantErrSubs: []string{"skills[0].name", "kebab-case"},
+		},
+		{
+			name:        "path traversal refused",
+			extra:       "[[skills]]\nname = \"a\"\npath = \"../outside.md\"\ndescription = \"A\"\nwhen = [\"planning\"]\n",
+			wantErrSubs: []string{"skills[0].path", "escapes"},
+		},
+		{
+			name:        "absolute path refused",
+			extra:       "[[skills]]\nname = \"a\"\npath = \"/etc/passwd\"\ndescription = \"A\"\nwhen = [\"planning\"]\n",
+			wantErrSubs: []string{"skills[0].path", "must be relative"},
+		},
+		{
+			name:        "backslash path refused",
+			extra:       "[[skills]]\nname = \"a\"\npath = 'skills\\a.md'\ndescription = \"A\"\nwhen = [\"planning\"]\n",
+			wantErrSubs: []string{"skills[0].path", "backslash"},
+		},
+		{
+			name:        "missing path refused",
+			extra:       "[[skills]]\nname = \"a\"\ndescription = \"A\"\nwhen = [\"planning\"]\n",
+			wantErrSubs: []string{"skills[0].path", "is missing"},
+		},
+		{
+			name:        "blank description refused",
+			extra:       "[[skills]]\nname = \"a\"\npath = \"skills/a.md\"\ndescription = \"   \"\nwhen = [\"planning\"]\n",
+			wantErrSubs: []string{"skills[0].description", "missing"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, probs := ParseManifestForFolder("sample-plugin", "plugin.toml", []byte(base+tc.extra))
+			if len(probs) == 0 {
+				t.Fatalf("expected problems containing %v, got none", tc.wantErrSubs)
+			}
+			joined := joinProblems(probs)
+			for _, sub := range tc.wantErrSubs {
+				if !strings.Contains(joined, sub) {
+					t.Errorf("problems %q missing substring %q", joined, sub)
+				}
+			}
+		})
+	}
+
+	t.Run("empty path reports single empty problem without contradictory missing", func(t *testing.T) {
+		raw := base + "[[skills]]\nname = \"a\"\npath = \"\"\ndescription = \"A\"\nwhen = [\"planning\"]\n"
+		_, probs := ParseManifestForFolder("sample-plugin", "plugin.toml", []byte(raw))
+		if len(probs) != 1 {
+			t.Fatalf("expected exactly 1 problem for empty path, got %d: %v", len(probs), probs)
+		}
+		msg := probs[0].Error()
+		if !strings.Contains(msg, "skills[0].path") || !strings.Contains(msg, "is empty") || strings.Contains(msg, "is missing") {
+			t.Errorf("unexpected empty path problem: %q", msg)
+		}
+	})
+}
