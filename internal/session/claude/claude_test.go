@@ -30,9 +30,14 @@ func TestMain(m *testing.M) {
 	closeOnExecExtraFDs()
 	if os.Getenv(sessiontest.LaunchEnv) == "" && os.Getenv(liveEnv) != "1" {
 		// The tests must see neither the user's configuration nor the session
-		// that runs them.
+		// or outer Spindle job/run tags that run them (which would make inner
+		// stand-in jobs appear nested under the caller's SPINDLE_JOB/RUN).
 		for _, v := range os.Environ() {
-			if name, _, _ := strings.Cut(v, "="); strings.HasPrefix(name, "CLAUDE") {
+			name, _, _ := strings.Cut(v, "=")
+			if strings.HasPrefix(name, "CLAUDE") ||
+				name == "SPINDLE_JOB" || name == "SPINDLE_STEP" ||
+				name == "SPINDLE_RUN" || name == "SPINDLE_EXCLUSIVE" ||
+				name == "SPINDLE_OWNER" || strings.HasPrefix(name, "SPINDLE_RUN_") {
 				os.Unsetenv(name)
 			}
 		}
