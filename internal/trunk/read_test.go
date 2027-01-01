@@ -175,3 +175,66 @@ func TestPreviewReadsAChangeWithoutACommit(t *testing.T) {
 		t.Errorf("blobs of a after the commit = %+v, want those of the preview %+v", after.Blobs["a"], is)
 	}
 }
+
+func TestTaskMetaAndAuthorIdent(t *testing.T) {
+	ctx := context.Background()
+	s := newServer(t)
+	c := s.clone()
+
+	// Empty openIDs makes zero git calls and returns empty map.
+	empty, err := c.TaskMeta(ctx, c.state().Commit, nil)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("TaskMeta(nil) = %+v, %v", empty, err)
+	}
+
+	// Commit task "a" as Alice at t1.
+	t.Setenv("GIT_AUTHOR_NAME", "Alice Example")
+	t.Setenv("GIT_AUTHOR_EMAIL", "Alice@Example.COM")
+	t.Setenv("GIT_AUTHOR_DATE", "1700000000 +0000")
+	t.Setenv("GIT_COMMITTER_DATE", "1700000000 +0000")
+	if email, name := c.AuthorIdent(ctx); email != "alice@example.com" || name != "alice example" {
+		t.Fatalf("AuthorIdent = (%q, %q), want (alice@example.com, alice example)", email, name)
+	}
+	c.add(draft("a"))
+
+	// Commit task "b" as Bob at t2, and update task "a" as Bob at t3.
+	t.Setenv("GIT_AUTHOR_NAME", "Bob Example")
+	t.Setenv("GIT_AUTHOR_EMAIL", "bob@example.com")
+	t.Setenv("GIT_AUTHOR_DATE", "1700003600 +0000")
+	t.Setenv("GIT_COMMITTER_DATE", "1700003600 +0000")
+	c.add(draft("b"))
+
+	updatedA := draft("a")
+	updatedA.Files[0].Data = append(updatedA.Files[0].Data, []byte("\n# updated\n")...)
+	t.Setenv("GIT_AUTHOR_DATE", "1700007200 +0000")
+	t.Setenv("GIT_COMMITTER_DATE", "1700007200 +0000")
+	tip := c.add(updatedA)
+
+	meta, err := c.TaskMeta(ctx, tip, []string{"a", "b"})
+	if err != nil {
+		t.Fatalf("TaskMeta: %v", err)
+	}
+	// Task "a": latest commit author is bob@example.com, earliest QueuedAt is t1 (1700000000).
+	if got := meta["a"]; got.Author != "bob@example.com" || got.QueuedAt.Unix() != 1700000000 {
+		t.Errorf("meta[a] = %+v, want author=bob@example.com queuedAt=1700000000", got)
+	}
+	// Task "b": author is bob@example.com, QueuedAt is t2 (1700003600).
+	if got := meta["b"]; got.Author != "bob@example.com" || got.QueuedAt.Unix() != 1700003600 {
+		t.Errorf("meta[b] = %+v, want author=bob@example.com queuedAt=1700003600", got)
+	}
+
+	// Clock skew: a later commit with a skewed earlier timestamp must not be
+	// overwritten by an older commit's later timestamp when scanning backwards.
+	skewedB := draft("b")
+	skewedB.Files[0].Data = append(skewedB.Files[0].Data, []byte("\n# skew\n")...)
+	t.Setenv("GIT_AUTHOR_DATE", "1700001000 +0000")
+	t.Setenv("GIT_COMMITTER_DATE", "1700001000 +0000")
+	tipSkew := c.add(skewedB)
+	metaSkew, err := c.TaskMeta(ctx, tipSkew, []string{"b"})
+	if err != nil {
+		t.Fatalf("TaskMeta(skew): %v", err)
+	}
+	if got := metaSkew["b"]; got.QueuedAt.Unix() != 1700001000 {
+		t.Errorf("metaSkew[b].QueuedAt = %d, want minimum timestamp 1700001000", got.QueuedAt.Unix())
+	}
+}

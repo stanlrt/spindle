@@ -94,6 +94,26 @@ func DefaultLandConfig() LandConfig {
 	}
 }
 
+// ScheduleConfig holds optional scheduling and anti-abuse guardrail settings
+// from [schedule].
+type ScheduleConfig struct {
+	MaxHighPerAuthor int           // default 1; 0 disables cap
+	AgingWindow      time.Duration // default 30m; 0 disables aging
+	FairShare        bool          // default true
+	UrgentAuthors    []string      // optional allowlist (case-insensitive email or name)
+	MaxUrgentFiles   int           // default 5; 0 disables file cap
+}
+
+// DefaultScheduleConfig returns the defaults for [schedule].
+func DefaultScheduleConfig() ScheduleConfig {
+	return ScheduleConfig{
+		MaxHighPerAuthor: 1,
+		AgingWindow:      30 * time.Minute,
+		FairShare:        true,
+		MaxUrgentFiles:   5,
+	}
+}
+
 // Control is the content of .spindle.toml.
 type Control struct {
 	// MaxTasks is the number of tasks that may work at once.
@@ -126,6 +146,9 @@ type Control struct {
 	Plugins PluginsConfig
 	// Land holds optional [land] batch landing settings.
 	Land LandConfig
+	// Schedule holds optional [schedule] priority, fair-share, aging, and
+	// admission guardrail settings.
+	Schedule ScheduleConfig
 	// Capabilities holds optional repository-level capability bindings from
 	// [capabilities], mapping kebab-case capability names to tool/command names.
 	Capabilities map[string]string
@@ -218,6 +241,13 @@ type controlTOML struct {
 	Land struct {
 		BatchSize *int `toml:"batch_size"`
 	} `toml:"land"`
+	Schedule struct {
+		MaxHighPerAuthor *int     `toml:"max_high_per_author"`
+		AgingWindow      *string  `toml:"aging_window"`
+		FairShare        *bool    `toml:"fair_share"`
+		UrgentAuthors    []string `toml:"urgent_authors"`
+		MaxUrgentFiles   *int     `toml:"max_urgent_files"`
+	} `toml:"schedule"`
 	Capabilities map[string]string `toml:"capabilities"`
 }
 
@@ -365,6 +395,48 @@ func parseControl(data []byte) (Control, error) {
 		landCfg.BatchSize = *f.Land.BatchSize
 	}
 
+	schedCfg := DefaultScheduleConfig()
+	if f.Schedule.MaxHighPerAuthor != nil {
+		if *f.Schedule.MaxHighPerAuthor < 0 {
+			return bad("schedule.max_high_per_author", fmt.Sprintf("%d cannot be negative", *f.Schedule.MaxHighPerAuthor), "write 0 to disable the cap or a positive limit such as 1")
+		}
+		schedCfg.MaxHighPerAuthor = *f.Schedule.MaxHighPerAuthor
+	}
+	if f.Schedule.AgingWindow != nil {
+		rawAging := *f.Schedule.AgingWindow
+		if hasControlChar(rawAging) {
+			return bad("schedule.aging_window", fmt.Sprintf("%q has a control character", rawAging), `write "0s" to disable aging or a duration like "30m"`)
+		}
+		d, err := time.ParseDuration(rawAging)
+		if err != nil || d < 0 {
+			return bad("schedule.aging_window", fmt.Sprintf("%q is not a non-negative duration", rawAging), `write "0s" to disable aging or a duration like "30m"`)
+		}
+		schedCfg.AgingWindow = d
+	}
+	if f.Schedule.FairShare != nil {
+		schedCfg.FairShare = *f.Schedule.FairShare
+	}
+	if f.Schedule.UrgentAuthors != nil {
+		authors := make([]string, 0, len(f.Schedule.UrgentAuthors))
+		for _, a := range f.Schedule.UrgentAuthors {
+			if hasControlChar(a) || strings.ContainsRune(a, '\u2028') || strings.ContainsRune(a, '\u2029') {
+				return bad("schedule.urgent_authors", fmt.Sprintf("%q has a control character", a), "write plain author emails or names")
+			}
+			trimmed := strings.TrimSpace(a)
+			if trimmed == "" {
+				return bad("schedule.urgent_authors", "cannot contain an empty author", "remove the empty entry or name an author email or name")
+			}
+			authors = append(authors, trimmed)
+		}
+		schedCfg.UrgentAuthors = authors
+	}
+	if f.Schedule.MaxUrgentFiles != nil {
+		if *f.Schedule.MaxUrgentFiles < 0 {
+			return bad("schedule.max_urgent_files", fmt.Sprintf("%d cannot be negative", *f.Schedule.MaxUrgentFiles), "write 0 to disable the file cap or a positive limit such as 5")
+		}
+		schedCfg.MaxUrgentFiles = *f.Schedule.MaxUrgentFiles
+	}
+
 	var caps map[string]string
 	if len(f.Capabilities) > 0 {
 		caps = make(map[string]string, len(f.Capabilities))
@@ -410,6 +482,7 @@ func parseControl(data []byte) (Control, error) {
 		Review:       revCfg,
 		Plugins:      plugCfg,
 		Land:         landCfg,
+		Schedule:     schedCfg,
 		Capabilities: caps,
 	}
 	for name, cmd := range map[string]string{"gates.edited": f.Gates.Edited, "gates.affected": f.Gates.Affected, "gates.full": f.Gates.Full} {

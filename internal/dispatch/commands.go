@@ -1,6 +1,7 @@
 package dispatch
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/stanlrt/spindle/internal/gitx"
+	"github.com/stanlrt/spindle/internal/glob"
 	"github.com/stanlrt/spindle/internal/lifecycle"
 	"github.com/stanlrt/spindle/internal/markdown"
 	"github.com/stanlrt/spindle/internal/task"
@@ -567,6 +569,9 @@ func (r *Repo) checkDrafts(ctx context.Context, tr *trunk.Trunk, before, after *
 	if err := checkSerialSplit(after, ids, allowSerial); err != nil {
 		return err
 	}
+	if err := r.checkDraftSchedule(ctx, tr, before, after, ids); err != nil {
+		return err
+	}
 	for _, id := range ids {
 		if !before.open(id) || before.Blobs[id] == after.Blobs[id] {
 			continue
@@ -759,6 +764,469 @@ func checkSerialSplit(after *view, ids []string, allowSerial bool) error {
 		"these %d tasks cannot run in parallel (parallel width = 1): %s; fold them into one task to avoid serial cold starts and extra PR/CI runs, or pass --allow-serial if the combined change is too large for one session (~3k lines)",
 		len(nonStubs), strings.Join(reasons, "; "),
 	)}
+}
+
+// checkDraftSchedule enforces [schedule] anti-abuse guardrails on newly added
+// or updated task drafts:
+//  1. 1-per-author high-priority token cap (max_high_per_author, default 1).
+//  2. Gated urgent override: optional urgent_authors allowlist, bounded hotfix
+//     size (no recursive "**" sweep globs and len(touches) <= max_urgent_files),
+//     and at most 1 open urgent task per author.
+func (r *Repo) checkDraftSchedule(ctx context.Context, tr *trunk.Trunk, before, after *view, ids []string) error {
+	needsCheck := false
+	for _, id := range ids {
+		if t, ok := after.graph.Task(id); ok && (t.Priority == task.PriorityHigh || t.Priority == task.PriorityUrgent) {
+			needsCheck = true
+			break
+		}
+	}
+	if !needsCheck {
+		return nil
+	}
+
+	var callerEmail, callerName string
+	if tr != nil {
+		callerEmail, callerName = tr.AuthorIdent(ctx)
+	}
+	callerAuthor := trunk.NormalizeAuthor(callerEmail, callerName)
+
+	var existingMeta map[string]task.TaskMeta
+	if before != nil {
+		if before.taskMeta != nil {
+			existingMeta = before.taskMeta
+		} else if tr != nil && before.Commit != "" && len(before.Folders) > 0 {
+			openIDs := make([]string, len(before.Folders))
+			for i, f := range before.Folders {
+				openIDs[i] = f.ID()
+			}
+			m, err := r.loadTaskMeta(ctx, tr, before.Commit, openIDs)
+			if err != nil {
+				return fmt.Errorf("load task metadata from trunk: %w", err)
+			}
+			existingMeta = m
+		}
+	}
+	authorOf := func(id string) string {
+		if slices.Contains(ids, id) {
+			return callerAuthor
+		}
+		return existingMeta[id].Author
+	}
+
+	sched := after.control.Schedule
+
+	// 1. High-priority per-author cap.
+	if sched.MaxHighPerAuthor > 0 {
+		addsHigh := false
+		for _, id := range ids {
+			if t, ok := after.graph.Task(id); ok && !t.Stub && t.Priority == task.PriorityHigh {
+				addsHigh = true
+				break
+			}
+		}
+		if addsHigh {
+			var matching, existing []string
+			for _, f := range after.Folders {
+				t, ok := after.graph.Task(f.ID())
+				if !ok || t.Stub || t.Priority != task.PriorityHigh {
+					continue
+				}
+				if authorOf(t.ID) == callerAuthor {
+					matching = append(matching, t.ID)
+					if !slices.Contains(ids, t.ID) {
+						existing = append(existing, t.ID)
+					}
+				}
+			}
+			slices.Sort(matching)
+			slices.Sort(existing)
+			if len(matching) > sched.MaxHighPerAuthor {
+				if len(existing) > 0 {
+					return &DraftError{Err: fmt.Errorf(
+						"author %q already has %d open high-priority task(s) (%s), exceeding [schedule].max_high_per_author (%d); run \"spindle task priority %s normal\" first",
+						callerAuthor, len(existing), strings.Join(existing, ", "), sched.MaxHighPerAuthor, existing[0],
+					)}
+				}
+				limitWord := fmt.Sprintf("%d tasks", sched.MaxHighPerAuthor)
+				if sched.MaxHighPerAuthor == 1 {
+					limitWord = "1 task"
+				}
+				return &DraftError{Err: fmt.Errorf(
+					"adding %d high-priority tasks (%s) exceeds [schedule].max_high_per_author (%d) for author %q; mark at most %s high in this batch",
+					len(matching), strings.Join(matching, ", "), sched.MaxHighPerAuthor, callerAuthor, limitWord,
+				)}
+			}
+		}
+	}
+
+	// 2. Gated urgent hotfix override.
+	for _, id := range ids {
+		t, ok := after.graph.Task(id)
+		if !ok || t.Priority != task.PriorityUrgent {
+			continue
+		}
+		if len(sched.UrgentAuthors) > 0 {
+			allowed := slices.ContainsFunc(sched.UrgentAuthors, func(a string) bool {
+				la := strings.ToLower(strings.TrimSpace(a))
+				return la != "" && (la == callerEmail || la == callerName)
+			})
+			if !allowed {
+				return &DraftError{Err: fmt.Errorf(
+					"author %q is not in [schedule].urgent_authors; use priority = \"high\" or ask a maintainer",
+					callerAuthor,
+				)}
+			}
+		}
+		// Anti-sweep check always applies for urgent tasks, even if max_urgent_files == 0.
+		for _, g := range t.Touches {
+			if strings.Contains(g, "**") || strings.ContainsAny(g, "*?[") || strings.HasSuffix(g, "/") || glob.Prefix(g) == "" {
+				return &DraftError{Err: fmt.Errorf(
+					"urgent task %s touches %q: urgent tasks must name explicit bounded files (no wildcard or directory sweeps)",
+					t.ID, g,
+				)}
+			}
+		}
+		if sched.MaxUrgentFiles > 0 && len(t.Touches) > sched.MaxUrgentFiles {
+			return &DraftError{Err: fmt.Errorf(
+				"urgent task %s touches %d path(s), exceeding [schedule].max_urgent_files (%d)",
+				t.ID, len(t.Touches), sched.MaxUrgentFiles,
+			)}
+		}
+		if t.Stub {
+			continue
+		}
+		var urgentMatching, others []string
+		for _, f := range after.Folders {
+			tk, ok := after.graph.Task(f.ID())
+			if !ok || tk.Stub || tk.Priority != task.PriorityUrgent {
+				continue
+			}
+			if authorOf(tk.ID) == callerAuthor {
+				urgentMatching = append(urgentMatching, tk.ID)
+				if tk.ID != t.ID {
+					others = append(others, tk.ID)
+				}
+			}
+		}
+		slices.Sort(urgentMatching)
+		slices.Sort(others)
+		if len(urgentMatching) > 1 {
+			if len(others) == 0 {
+				others = urgentMatching
+			}
+			return &DraftError{Err: fmt.Errorf(
+				"author %q already has an open urgent task (%s); at most 1 open urgent task per author is allowed; run \"spindle task priority %s normal\" first",
+				callerAuthor, strings.Join(others, ", "), others[0],
+			)}
+		}
+	}
+	return nil
+}
+
+// SetPriority is `spindle task priority <id> <normal|high|urgent>`. It updates
+// the priority key of an open task's task.toml on trunk while enforcing
+// [schedule] admission guardrails, without disrupting running or MergeReady
+// work.
+func (r *Repo) SetPriority(ctx context.Context, id string, prio task.Priority) (commit string, changed bool, err error) {
+	if err := r.forUserNamed(ctx, os.Getenv, "spindle task priority", "only the user may change task priority"); err != nil {
+		return "", false, err
+	}
+	switch prio {
+	case task.PriorityNormal, task.PriorityHigh, task.PriorityUrgent:
+	default:
+		return "", false, &DraftError{Err: fmt.Errorf("invalid priority %q: must be \"normal\", \"high\", or \"urgent\"", string(prio))}
+	}
+	t, err := r.openTrunk(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	prioLabel := string(prio)
+	if prioLabel == "" {
+		prioLabel = "normal"
+	}
+	commit, err = t.Commit(ctx, func(s trunk.State) (trunk.Change, error) {
+		var folder task.Folder
+		found := false
+		for _, f := range s.Folders {
+			if f.ID() == id {
+				folder = f
+				found = true
+				break
+			}
+		}
+		if !found {
+			return trunk.Change{}, trunk.ErrNotOpen
+		}
+		// Short-circuit idempotently before checking caps when the task already
+		// has the requested priority (including explicit priority = "normal").
+		if curTask, curProbs := task.Parse(folder); len(curProbs) == 0 && curTask.Priority == prio {
+			changed = false
+			return trunk.Change{}, nil
+		}
+		updated := setTaskTOMLPriority(folder.TOML, prio)
+		change := trunk.Change{
+			Message: fmt.Sprintf("chore(spindle): set priority of %s to %s", id, prioLabel),
+			Put: []trunk.File{{
+				Path: tasksDir + id + "/task.toml",
+				Data: updated,
+			}},
+		}
+		state, err := t.Preview(ctx, s, change)
+		if err != nil {
+			return trunk.Change{}, err
+		}
+		before := r.newView(s)
+		after := r.newView(state)
+		after.Commit = s.Commit
+		if probs := after.graph.Problems(id); len(probs) > 0 {
+			return trunk.Change{}, &InvalidError{Problems: probs}
+		}
+		if err := r.checkDraftSchedule(ctx, t, before, after, []string{id}); err != nil {
+			return trunk.Change{}, err
+		}
+		changed = !bytes.Equal(folder.TOML, updated)
+		return change, nil
+	})
+	return commit, changed, err
+}
+
+type tomlScanState int
+
+const (
+	tomlScanNormal tomlScanState = iota
+	tomlScanBasicMulti
+	tomlScanLitMulti
+)
+
+// scanTOMLLine tracks multiline string state and bracket depth across lines
+// while ignoring # comments outside strings. It returns the updated state,
+// bracket depth, and byte index of any top-level # comment on this line (-1 if none).
+func scanTOMLLine(line string, state tomlScanState, bracketDepth int) (tomlScanState, int, int) {
+	commentStart := -1
+	for i := 0; i < len(line); {
+		switch state {
+		case tomlScanNormal:
+			c := line[i]
+			switch {
+			case c == '#':
+				return state, bracketDepth, i
+			case strings.HasPrefix(line[i:], `"""`):
+				state = tomlScanBasicMulti
+				i += 3
+			case strings.HasPrefix(line[i:], `'''`):
+				state = tomlScanLitMulti
+				i += 3
+			case c == '"':
+				i++
+				for i < len(line) {
+					if line[i] == '\\' && i+1 < len(line) {
+						i += 2
+						continue
+					}
+					if line[i] == '"' {
+						i++
+						break
+					}
+					i++
+				}
+			case c == '\'':
+				i++
+				for i < len(line) {
+					if line[i] == '\'' {
+						i++
+						break
+					}
+					i++
+				}
+			case c == '[':
+				bracketDepth++
+				i++
+			case c == ']':
+				if bracketDepth > 0 {
+					bracketDepth--
+				}
+				i++
+			default:
+				i++
+			}
+		case tomlScanBasicMulti:
+			if line[i] == '\\' && i+1 < len(line) {
+				i += 2
+				continue
+			}
+			if strings.HasPrefix(line[i:], `"""`) {
+				// Consume 3..5 consecutive quotes (up to 2 trailing quotes inside content + 3 closing quotes).
+				run := 0
+				for i+run < len(line) && line[i+run] == '"' && run < 5 {
+					run++
+				}
+				i += run
+				state = tomlScanNormal
+				continue
+			}
+			i++
+		case tomlScanLitMulti:
+			if strings.HasPrefix(line[i:], `'''`) {
+				run := 0
+				for i+run < len(line) && line[i+run] == '\'' && run < 5 {
+					run++
+				}
+				i += run
+				state = tomlScanNormal
+				continue
+			}
+			i++
+		}
+	}
+	return state, bracketDepth, commentStart
+}
+
+// setTaskTOMLPriority updates, inserts, or removes the top-level `priority`
+// key in task.toml bytes while preserving UTF-8 BOM, surrounding comments,
+// inline comments, multiline strings, formatting, and table sections.
+func setTaskTOMLPriority(data []byte, prio task.Priority) []byte {
+	bom := []byte{0xef, 0xbb, 0xbf}
+	hasBOM := bytes.HasPrefix(data, bom)
+	body := data
+	if hasBOM {
+		body = data[len(bom):]
+	}
+	finish := func(out []byte) []byte {
+		if !hasBOM {
+			return out
+		}
+		res := make([]byte, 0, len(bom)+len(out))
+		res = append(res, bom...)
+		res = append(res, out...)
+		return res
+	}
+
+	nl := "\n"
+	if bytes.Contains(body, []byte("\r\n")) {
+		nl = "\r\n"
+	}
+	lines := splitLinesPreserve(string(body))
+	priorityStart, priorityEnd := -1, -1
+	priorityCommentIdx := -1
+	lastTopKeyIdx := -1
+	sectionStart := -1
+	state := tomlScanNormal
+	bracketDepth := 0
+	inPriorityMulti := false
+
+	for i, line := range lines {
+		startState := state
+		startBracket := bracketDepth
+		trimmed := strings.TrimSpace(line)
+
+		if startState == tomlScanNormal && startBracket == 0 {
+			if strings.HasPrefix(trimmed, "[") {
+				sectionStart = i
+				break
+			}
+		}
+
+		nextState, nextBracket, commentIdx := scanTOMLLine(line, startState, startBracket)
+
+		if inPriorityMulti {
+			priorityEnd = i
+			if nextState == tomlScanNormal {
+				inPriorityMulti = false
+			}
+		} else if startState == tomlScanNormal && startBracket == 0 && isTopLevelPriorityLine(trimmed) {
+			priorityStart, priorityEnd = i, i
+			priorityCommentIdx = commentIdx
+			if nextState != tomlScanNormal {
+				inPriorityMulti = true
+			}
+		}
+
+		// Record lastTopKeyIdx only when a top-level value finishes (closing
+		// line of a multiline string or array, or a single-line non-comment key).
+		if nextState == tomlScanNormal && nextBracket == 0 {
+			if startState != tomlScanNormal || startBracket > 0 || (trimmed != "" && !strings.HasPrefix(trimmed, "#")) {
+				lastTopKeyIdx = i
+			}
+		}
+
+		state, bracketDepth = nextState, nextBracket
+	}
+
+	if priorityStart >= 0 {
+		if prio == task.PriorityNormal {
+			lines = append(lines[:priorityStart], lines[priorityEnd+1:]...)
+			return finish([]byte(strings.Join(lines, "")))
+		}
+		end := lineEndingOf(lines[priorityEnd], nl)
+		inlineComment := ""
+		if priorityStart == priorityEnd && priorityCommentIdx >= 0 {
+			rawLine := strings.TrimRight(lines[priorityStart], "\r\n")
+			wsStart := priorityCommentIdx
+			for wsStart > 0 && (rawLine[wsStart-1] == ' ' || rawLine[wsStart-1] == '\t') {
+				wsStart--
+			}
+			inlineComment = rawLine[wsStart:]
+		}
+		replacement := fmt.Sprintf("priority = %q%s%s", string(prio), inlineComment, end)
+		lines = append(lines[:priorityStart], append([]string{replacement}, lines[priorityEnd+1:]...)...)
+		return finish([]byte(strings.Join(lines, "")))
+	}
+	if prio == task.PriorityNormal {
+		return data
+	}
+
+	newLine := fmt.Sprintf("priority = %q%s", string(prio), nl)
+	insertAt := len(lines)
+	if lastTopKeyIdx >= 0 {
+		if !strings.HasSuffix(lines[lastTopKeyIdx], "\n") {
+			lines[lastTopKeyIdx] += nl
+		}
+		insertAt = lastTopKeyIdx + 1
+	} else if sectionStart >= 0 {
+		insertAt = sectionStart
+	}
+	lines = append(lines[:insertAt], append([]string{newLine}, lines[insertAt:]...)...)
+	return finish([]byte(strings.Join(lines, "")))
+}
+
+func splitLinesPreserve(s string) []string {
+	if s == "" {
+		return nil
+	}
+	var out []string
+	for len(s) > 0 {
+		idx := strings.IndexByte(s, '\n')
+		if idx < 0 {
+			out = append(out, s)
+			break
+		}
+		out = append(out, s[:idx+1])
+		s = s[idx+1:]
+	}
+	return out
+}
+
+func lineEndingOf(line, fallback string) string {
+	switch {
+	case strings.HasSuffix(line, "\r\n"):
+		return "\r\n"
+	case strings.HasSuffix(line, "\n"):
+		return "\n"
+	default:
+		return fallback
+	}
+}
+
+func isTopLevelPriorityLine(trimmed string) bool {
+	for _, prefix := range []string{"priority", `"priority"`, `'priority'`} {
+		if rest, ok := strings.CutPrefix(trimmed, prefix); ok {
+			rest = strings.TrimLeft(rest, " \t")
+			if strings.HasPrefix(rest, "=") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // collisions joins trunk with the branches of the tasks in progress, and asks

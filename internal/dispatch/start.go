@@ -273,7 +273,19 @@ func (r *Repo) recordsOf(id string, attempt int) string {
 
 // live is what the graph must know about the tasks in progress.
 func (s *server) live(records []lifecycle.Record) task.Live {
-	l := task.Live{Shared: s.view.control.Shared}
+	now := s.now
+	if now.IsZero() {
+		now = s.Now()
+	}
+	l := task.Live{
+		Shared: s.view.control.Shared,
+		Now:    now,
+		Meta:   s.view.taskMeta,
+		Schedule: task.SchedulePolicy{
+			AgingWindow: s.view.control.Schedule.AgingWindow,
+			FairShare:   s.view.control.Schedule.FairShare,
+		},
+	}
 	for _, r := range records {
 		if !r.Running() {
 			continue

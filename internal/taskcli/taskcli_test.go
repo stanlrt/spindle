@@ -880,3 +880,87 @@ func TestServeUntilDoneFlags(t *testing.T) {
 		t.Fatalf("serve --once --until-done: exit=%d stderr=%q", code, stderr)
 	}
 }
+
+func TestTaskPriorityCommand(t *testing.T) {
+	// Usage errors outside a repo.
+	t.Chdir(t.TempDir())
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"task", "priority"}, "needs <id> and <normal|high|urgent>"},
+		{[]string{"task", "priority", "alpha"}, "needs <id> and <normal|high|urgent>"},
+		{[]string{"task", "priority", "alpha", "high", "extra"}, "needs <id> and <normal|high|urgent>"},
+		{[]string{"task", "priority", "alpha", "critical"}, `must be "normal", "high", or "urgent"`},
+	} {
+		code, _, stderr := runHere(t, tc.args...)
+		if code != refused || !strings.Contains(stderr, tc.want) || !strings.Contains(stderr, "usage: spindle task priority") {
+			t.Errorf("%v: exit=%d stderr=%q, want %q", tc.args, code, stderr, tc.want)
+		}
+	}
+
+	// End-to-end CLI test against a real bare remote.
+	remote := t.TempDir()
+	testutil.RunGit(t, remote, "init", "-q", "--bare", "-b", "main")
+	repo := initNudgeRepo(t)
+	testutil.RunGit(t, repo, "config", "user.name", "Alice")
+	testutil.RunGit(t, repo, "config", "user.email", "alice@example.com")
+	testutil.RunGit(t, repo, "remote", "add", "origin", remote)
+	writeTestFile(t, filepath.Join(repo, ".spindle.toml"), "max_tasks = 2\n")
+	testutil.RunGit(t, repo, "add", ".spindle.toml")
+	testutil.RunGit(t, repo, "commit", "-q", "-m", "init")
+	testutil.RunGit(t, repo, "push", "-q", "-u", "origin", "main")
+	testutil.RunGit(t, repo, "remote", "set-head", "origin", "--auto")
+
+	draftA := filepath.Join(t.TempDir(), "alpha")
+	writeTestFile(t, filepath.Join(draftA, "task.toml"), "title = \"Alpha\"\ntouches = [\"a.txt\"]\n\n[[accept]]\nrule = \"works\"\nquestion = \"did it work?\"\ndeliverable = true\n")
+	writeTestFile(t, filepath.Join(draftA, "spec.md"), "# Alpha\n\n## Decisions\n\n- Keep it simple.\n")
+
+	draftB := filepath.Join(t.TempDir(), "beta")
+	writeTestFile(t, filepath.Join(draftB, "task.toml"), "title = \"Beta\"\ntouches = [\"b.txt\"]\n\n[[accept]]\nrule = \"works\"\nquestion = \"did it work?\"\ndeliverable = true\n")
+	writeTestFile(t, filepath.Join(draftB, "spec.md"), "# Beta\n\n## Decisions\n\n- Keep it simple.\n")
+
+	t.Chdir(repo)
+	if code, _, stderr := runHere(t, "task", "add", draftA, draftB); code != ok {
+		t.Fatalf("task add: exit=%d stderr=%q", code, stderr)
+	}
+
+	// Promote alpha to high.
+	code, stdout, stderr := runHere(t, "task", "priority", "alpha", "high")
+	if code != ok || !strings.Contains(stdout, "set priority of alpha to high (commit ") {
+		t.Fatalf("priority alpha high: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	// Idempotent second call reports already set.
+	code, stdout, stderr = runHere(t, "task", "priority", "alpha", "high")
+	if code != ok || !strings.Contains(stdout, "alpha already has priority high") {
+		t.Fatalf("priority alpha high (repeat): exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	// Promoting beta to high by same author is refused (1-per-author cap).
+	code, _, stderr = runHere(t, "task", "priority", "beta", "high")
+	if code != refused || !strings.Contains(stderr, "alpha") || !strings.Contains(stderr, `spindle task priority alpha normal`) {
+		t.Fatalf("priority beta high should be refused: exit=%d stderr=%q", code, stderr)
+	}
+
+	// Demote alpha to normal, then promote beta to high.
+	code, stdout, stderr = runHere(t, "task", "priority", "alpha", "normal")
+	if code != ok || !strings.Contains(stdout, "set priority of alpha to normal (commit ") {
+		t.Fatalf("priority alpha normal: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	alphaTOML := testutil.RunGit(t, repo, "show", "origin/main:docs/spindle/tasks/alpha/task.toml")
+	if strings.Contains(alphaTOML, "priority") {
+		t.Errorf("expected priority line removed from alpha/task.toml, got:\n%s", alphaTOML)
+	}
+
+	code, stdout, stderr = runHere(t, "task", "priority", "beta", "high")
+	if code != ok || !strings.Contains(stdout, "set priority of beta to high (commit ") {
+		t.Fatalf("priority beta high after demote: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	// Unknown task is refused cleanly.
+	code, _, stderr = runHere(t, "task", "priority", "no-such-task", "high")
+	if code != refused || !strings.Contains(stderr, `there is no task "no-such-task"`) {
+		t.Fatalf("priority missing task: exit=%d stderr=%q", code, stderr)
+	}
+}

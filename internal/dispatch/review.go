@@ -486,7 +486,7 @@ func (r *Repo) reviewNeeded(ctx context.Context, tr *trunk.Trunk, v *view, rec l
 		existingRep = &rec.Review.Report
 	}
 	dual := requiresDualVendor(v, allReviewFiles, existingRep)
-	blobs := v.blobs(t.ID)
+	blobs := r.effectiveReviewBlobs(ctx, tr, rec, v.blobs(t.ID))
 	if isReviewCurrent(rec, rKey, blobs, qs, dual) {
 		return false, reviewKey, nil
 	}

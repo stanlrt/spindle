@@ -4,11 +4,38 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/stanlrt/spindle/internal/markdown"
 	"github.com/stanlrt/spindle/internal/tomlread"
 )
+
+// Priority is the scheduling priority of a task declared in task.toml.
+type Priority string
+
+const (
+	// PriorityNormal is the default task priority (omitted or "normal" in task.toml).
+	PriorityNormal Priority = ""
+	// PriorityHigh elevates a task above fresh normal tasks (subject to per-author caps and aging).
+	PriorityHigh Priority = "high"
+	// PriorityUrgent is a gated hotfix override strictly above high and normal tasks.
+	PriorityUrgent Priority = "urgent"
+)
+
+// ParsePriority parses a CLI or config priority string ("normal", "high", or "urgent").
+func ParsePriority(raw string) (Priority, error) {
+	switch strings.TrimSpace(raw) {
+	case "normal":
+		return PriorityNormal, nil
+	case string(PriorityHigh):
+		return PriorityHigh, nil
+	case string(PriorityUrgent):
+		return PriorityUrgent, nil
+	default:
+		return "", fmt.Errorf("invalid priority %q: must be \"normal\", \"high\", or \"urgent\"", raw)
+	}
+}
 
 // Folder is the folder of one open task.
 type Folder struct {
@@ -35,11 +62,43 @@ type Task struct {
 	Profile string
 	// Group optionally groups parallel tasks so they publish together into one
 	// shared pull request (branch spindle-group/<group>).
-	Group  string
-	Accept []Accept
+	Group string
+	// Priority is the optional scheduling priority ("", "high", or "urgent").
+	Priority Priority
+	Accept   []Accept
 	// TrunkRepair is true for upkeep tasks that repair trunk. They go first
 	// in Graph.Views and are never held by footprint collisions.
 	TrunkRepair bool
+}
+
+// EqualIgnoringPriority reports whether t and other are identical apart from
+// their Priority field.
+func (t Task) EqualIgnoringPriority(other Task) bool {
+	if t.ID != other.ID ||
+		t.Stub != other.Stub ||
+		t.Title != other.Title ||
+		t.Profile != other.Profile ||
+		t.Group != other.Group ||
+		t.TrunkRepair != other.TrunkRepair ||
+		!slices.Equal(t.Needs, other.Needs) ||
+		!slices.Equal(t.Touches, other.Touches) ||
+		len(t.Accept) != len(other.Accept) {
+		return false
+	}
+	for i := range t.Accept {
+		a, b := t.Accept[i], other.Accept[i]
+		if a.Rule != b.Rule ||
+			a.Check != b.Check ||
+			a.Gate != b.Gate ||
+			a.Question != b.Question ||
+			a.Human != b.Human ||
+			a.Budget != b.Budget ||
+			a.Deliverable != b.Deliverable ||
+			!slices.Equal(a.Files, b.Files) {
+			return false
+		}
+	}
+	return true
 }
 
 // Accept is one condition of a task. Exactly one of Check, Gate, Question and
@@ -203,8 +262,9 @@ func checkSpec(f Folder) []Problem {
 
 // read reads task.toml into t and checks its content.
 func (t *Task) read(top tomlread.Table) {
-	top.Only([]string{"title", "needs", "touches", "profile", "group", "accept"})
+	top.Only([]string{"title", "needs", "touches", "profile", "group", "priority", "accept"})
 	t.Title, t.Profile, t.Group = top.Line("title"), top.Text("profile"), top.Text("group")
+	rawPriority := top.Text("priority")
 	t.Needs, t.Touches = top.Texts("needs"), top.Texts("touches")
 	// Checked even beside a wrong type, because the footprint of a running task
 	// depends on whether its touches can be trusted.
@@ -220,6 +280,18 @@ func (t *Task) read(top tomlread.Table) {
 	}
 
 	top.Need("title", t.Title, "write one line that names the result")
+	if top.Has("priority") {
+		switch rawPriority {
+		case "normal":
+			t.Priority = PriorityNormal
+		case string(PriorityHigh):
+			t.Priority = PriorityHigh
+		case string(PriorityUrgent):
+			t.Priority = PriorityUrgent
+		default:
+			top.Refuse("priority", fmt.Sprintf("%q is not a valid priority", rawPriority), `must be "normal", "high", or "urgent"`)
+		}
+	}
 	if t.Group != "" {
 		switch {
 		case !idPattern.MatchString(t.Group):

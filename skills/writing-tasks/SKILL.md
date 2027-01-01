@@ -23,6 +23,7 @@ Write each task in `.spindle/drafts/<id>/`, never in `docs/spindle/tasks/`. The 
   - `needs`: tasks that must land first because this one uses their result. Shared files are no need; spindle holds colliding tasks.
   - `touches`: globs of files changed or created. A leading wildcard collides with every task; use `**` only for a sweep.
   - `group`: optional kebab-case slug to combine parallel tasks into one PR.
+  - `priority`: optional `"normal"`, `"high"`, or `"urgent"` (bounded hotfix); change live via `spindle task priority`.
   - `accept`: one entry per rule, in order.
 
 Example, `export-csv`:

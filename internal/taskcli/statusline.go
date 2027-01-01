@@ -362,6 +362,8 @@ func stateWeight(s lifecycle.State) (int, bool) {
 		return 80, true
 	case lifecycle.MergeReady, lifecycle.Merging:
 		return 95, true
+	case lifecycle.Blocked, lifecycle.Done, lifecycle.Cancelled:
+		return 0, false
 	default:
 		return 0, false
 	}
@@ -426,6 +428,8 @@ func focusPriority(s lifecycle.State) int {
 		return 5
 	case lifecycle.Starting:
 		return 6
+	case lifecycle.Planned, lifecycle.Blocked, lifecycle.Done, lifecycle.Cancelled:
+		return 99
 	default:
 		return 99
 	}
@@ -443,6 +447,9 @@ func phaseLabel(s lifecycle.State) string {
 	switch s {
 	case lifecycle.MergeReady:
 		return "merge-ready"
+	case lifecycle.Planned, lifecycle.Starting, lifecycle.Building, lifecycle.Checking,
+		lifecycle.Reviewing, lifecycle.Merging, lifecycle.Blocked, lifecycle.Done, lifecycle.Cancelled:
+		return string(s)
 	default:
 		return string(s)
 	}
@@ -521,6 +528,7 @@ func summarizeTaskGraph(records []lifecycle.Record, openTaskIDs []string, unread
 			s.blockedRecs = append(s.blockedRecs, r)
 			weightSum += recordWeight(r)
 			weightCount++
+		case lifecycle.Done, lifecycle.Cancelled:
 		}
 	}
 

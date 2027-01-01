@@ -1072,3 +1072,64 @@ files = ["parts/p2/**"]
 		t.Errorf("completeLive did not copy LandedParts: %+v", live.Running)
 	}
 }
+
+func TestPriorityAndAgedDisplayAndOrder(t *testing.T) {
+	makeTask := func(id, title, prio string) task.Folder {
+		f := open(id, title)
+		if prio != "" {
+			f.TOML = fmt.Appendf(nil, "priority = %q\n%s", prio, string(f.TOML))
+		}
+		return f
+	}
+	g := task.NewGraph([]task.Folder{
+		makeTask("z-urgent", "Hotfix crash", "urgent"),
+		makeTask("y-aged", "Old normal task", ""),
+		makeTask("m-high", "Important feature", "high"),
+		makeTask("a-normal", "Regular task", ""),
+	}, nil)
+	in := Input{
+		Now:     now,
+		Serving: true,
+		Width:   100,
+		Graph:   g,
+		Live: task.Live{
+			Now: now,
+			Meta: map[string]task.TaskMeta{
+				"z-urgent": {Author: "alice@example.com", QueuedAt: ago(time.Minute)},
+				"y-aged":   {Author: "bob@example.com", QueuedAt: ago(65 * time.Minute)},
+				"m-high":   {Author: "alice@example.com", QueuedAt: ago(time.Minute)},
+				"a-normal": {Author: "carol@example.com", QueuedAt: ago(time.Minute)},
+			},
+			Schedule: task.SchedulePolicy{AgingWindow: 30 * time.Minute, FairShare: true},
+		},
+	}
+
+	ov := Overview(in)
+	for _, want := range []string{"[urgent] Hotfix crash", "(aged) Old normal task", "[high] Important feature"} {
+		if !strings.Contains(ov, want) {
+			t.Errorf("Overview missing %q:\n%s", want, ov)
+		}
+	}
+	// Dispatch order must be preserved in ready list: z-urgent -> y-aged (score 2) -> m-high (score 1) -> a-normal (score 0).
+	idxUrg := strings.Index(ov, "z-urgent")
+	idxAged := strings.Index(ov, "y-aged")
+	idxHigh := strings.Index(ov, "m-high")
+	idxNorm := strings.Index(ov, "a-normal")
+	if !(idxUrg < idxAged && idxAged < idxHigh && idxHigh < idxNorm) {
+		t.Errorf("ready list order wrong (urg=%d aged=%d high=%d norm=%d):\n%s", idxUrg, idxAged, idxHigh, idxNorm, ov)
+	}
+	checkLines(t, ov, 100)
+
+	detUrg, ok := Detail(in, "z-urgent", nil)
+	if !ok || !strings.Contains(detUrg, "priority:     urgent") {
+		t.Errorf("Detail(z-urgent) missing priority field:\n%s", detUrg)
+	}
+	detAged, ok := Detail(in, "y-aged", nil)
+	if !ok || !strings.Contains(detAged, "priority:     normal (aged)") {
+		t.Errorf("Detail(y-aged) missing aged priority field:\n%s", detAged)
+	}
+	detNorm, ok := Detail(in, "a-normal", nil)
+	if !ok || strings.Contains(detNorm, "priority:") {
+		t.Errorf("Detail(a-normal) should omit priority field for normal non-aged task:\n%s", detNorm)
+	}
+}
