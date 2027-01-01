@@ -901,7 +901,12 @@ func TestHookPreToolUseProductCodeGuard(t *testing.T) {
 			if code != refused || out != "" {
 				t.Fatalf("exit=%d out=%q err=%q, want exit 2", code, out, errs)
 			}
-			if !strings.Contains(errs, "Refused: "+tc.wantRel+" is product code") || !strings.Contains(errs, "spindle new --quick") || !strings.Contains(errs, "spindle serve") {
+			if !strings.Contains(errs, "Refused: "+tc.wantRel+" is product code") ||
+				!strings.Contains(errs, "spindle task add") ||
+				!strings.Contains(errs, "spindle serve") ||
+				strings.Contains(errs, "spindle new") ||
+				strings.Contains(errs, "spindle start") ||
+				strings.Contains(errs, "writing-plans") {
 				t.Errorf("unexpected claude refusal stderr:\n%s", errs)
 			}
 		})
@@ -1018,55 +1023,18 @@ func TestHookPreToolUseProductCodeGuard(t *testing.T) {
 		}
 	})
 
-	// 7. Active legacy/quick Spindle run allows edits (status.json active=true, current state.json unfinished, or activeRun callback),
-	//    and once finished denies again.
-	t.Run("allow during active run and deny after finished", func(t *testing.T) {
+	// 7. Legacy .spindle/status.json or .spindle/current files do NOT bypass
+	//    the product-edit guard (V1 engine has been removed).
+	t.Run("legacy run files do not bypass guard", func(t *testing.T) {
 		runRepo := initSpindleRepo(t, false)
-		statusPath := workspace.StatusFile(runRepo)
 		payload := `{"conversationId":"a1","hookEventName":"PreToolUse","cwd":` + strconvQuote(runRepo) + `,"toolCall":{"name":"edit_file","args":{"Path":"src/app.go"}}}`
 
-		// Active status.json -> allow.
-		writeTestFile(t, statusPath, `{"schema":1,"run":"r1","active":true}`)
-		code, out, errs := runHookWithHarnesses(t, payload, "--format", "agy", "pre-tool-use")
-		if code != ok || strings.TrimSpace(out) != `{"decision":"allow"}` || errs != "" {
-			t.Fatalf("active status.json: exit=%d out=%q err=%q", code, out, errs)
-		}
-
-		// Finished status.json -> deny.
-		writeTestFile(t, statusPath, `{"schema":1,"run":"r1","active":false}`)
-		code, out, errs = runHookWithHarnesses(t, payload, "--format", "agy", "pre-tool-use")
-		if code != ok || !strings.Contains(out, `"decision":"deny"`) || errs != "" {
-			t.Fatalf("finished status.json: exit=%d out=%q err=%q", code, out, errs)
-		}
-
-		// Unfinished .spindle/current + state.json -> allow.
+		writeTestFile(t, workspace.StatusFile(runRepo), `{"schema":1,"run":"r1","active":true}`)
 		writeTestFile(t, filepath.Join(runRepo, workspace.Dir, workspace.CurrentFile), "r2\n")
 		writeTestFile(t, filepath.Join(runRepo, workspace.Dir, "runs", "r2", "state.json"), `{"id":"r2","finished":null}`)
-		code, out, errs = runHookWithHarnesses(t, payload, "--format", "agy", "pre-tool-use")
-		if code != ok || strings.TrimSpace(out) != `{"decision":"allow"}` || errs != "" {
-			t.Fatalf("active state.json: exit=%d out=%q err=%q", code, out, errs)
-		}
-
-		// Finished state.json -> deny.
-		writeTestFile(t, filepath.Join(runRepo, workspace.Dir, "runs", "r2", "state.json"), `{"id":"r2","finished":"2026-12-31T10:00:00Z"}`)
-		code, out, errs = runHookWithHarnesses(t, payload, "--format", "agy", "pre-tool-use")
+		code, out, errs := runHookWithHarnesses(t, payload, "--format", "agy", "pre-tool-use")
 		if code != ok || !strings.Contains(out, `"decision":"deny"`) || errs != "" {
-			t.Fatalf("finished state.json: exit=%d out=%q err=%q", code, out, errs)
-		}
-
-		// activeRun callback (e.g. runbind owner binding) -> allow.
-		var outBuf, errBuf bytes.Buffer
-		c := &call{
-			ctx:       context.Background(),
-			options:   dispatch.Options{Now: time.Now, Limits: dispatch.DefaultLimits()},
-			args:      []string{"--format", "agy", "pre-tool-use"},
-			stdin:     strings.NewReader(payload),
-			stdout:    &outBuf,
-			stderr:    &errBuf,
-			activeRun: func(string) bool { return true },
-		}
-		if code := c.hook(); code != ok || strings.TrimSpace(outBuf.String()) != `{"decision":"allow"}` || errBuf.String() != "" {
-			t.Fatalf("activeRun callback: exit=%d out=%q err=%q", code, outBuf.String(), errBuf.String())
+			t.Fatalf("legacy run files bypassed guard: exit=%d out=%q err=%q", code, out, errs)
 		}
 	})
 

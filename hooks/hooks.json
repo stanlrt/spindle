@@ -7,16 +7,7 @@
     "Stop": [
       {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook\" stop", "timeout": 30}]}
     ],
-    "SubagentStop": [
-      {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook\" agent-stop", "timeout": 30}]}
-    ],
     "PreToolUse": [
-      {"matcher": "AskUserQuestion",
-       "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook\" check-ask", "timeout": 30}]},
-      {"matcher": "Bash",
-       "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook\" check-shell"}]},
-      {"matcher": "Agent",
-       "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook\" check-shell"}]},
       {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook\" pre-tool-use"}]}
     ],
     "PostToolUse": [

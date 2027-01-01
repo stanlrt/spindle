@@ -68,13 +68,33 @@ func TestBrainstormingRules(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(b)
-	for _, want := range []string{"[plugins]", "spindle ask", "builder-check", "## Decisions"} {
+	for _, want := range []string{"[plugins]", "builder-check", "## Decisions", "writing-tasks"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("brainstorming skill does not name %q", want)
 		}
 	}
 	if strings.Contains(text, "docs/specs/2026-12-13-spindle-design.md") {
 		t.Errorf("brainstorming skill references repo-internal design spec path")
+	}
+}
+
+func TestNoShippedSkillMentionsV1Commands(t *testing.T) {
+	banned := []string{"writing-plans", "spindle start", "spindle next", "spindle new", "spindle ask"}
+	all := All()
+	for _, retired := range []string{"writing-plans", "spindle"} {
+		for _, sk := range all {
+			if sk.Name == retired {
+				t.Errorf("retired skill %q is still embedded in All()", retired)
+			}
+		}
+	}
+	for _, sk := range all {
+		text := string(sk.Content)
+		for _, needle := range banned {
+			if strings.Contains(text, needle) {
+				t.Errorf("skill %q mentions retired V1 command %q", sk.Name, needle)
+			}
+		}
 	}
 }
 
@@ -327,13 +347,13 @@ func TestInstallSkillsSymlinkAndNonDirSafety(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Regular file at skillDir ("spindle") must be treated as Foreign/Skipped without ENOTDIR.
-	nonDirPath := filepath.Join(skillsDir, "spindle")
+	// 1. Regular file at skillDir ("setup-spindle") must be treated as Foreign/Skipped without ENOTDIR.
+	nonDirPath := filepath.Join(skillsDir, "setup-spindle")
 	if err := os.WriteFile(nonDirPath, []byte("not a directory\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	wantForeign := []string{"spindle"}
+	wantForeign := []string{"setup-spindle"}
 
 	if runtime.GOOS != "windows" {
 		// 2. Symlinked skillDir ("brainstorming" -> external dir) must never be written through.
@@ -356,20 +376,20 @@ func TestInstallSkillsSymlinkAndNonDirSafety(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// 4. Symlink SKILL.md pointing to an existing file ("writing-plans/SKILL.md") must not be overwritten.
-		wpDir := filepath.Join(skillsDir, "writing-plans")
-		if err := os.MkdirAll(wpDir, 0o755); err != nil {
+		// 4. Symlink SKILL.md pointing to an existing file ("writing-tasks/SKILL.md") must not be overwritten.
+		wtDir := filepath.Join(skillsDir, "writing-tasks")
+		if err := os.MkdirAll(wtDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		targetFile := filepath.Join(t.TempDir(), "real-plan.md")
-		if err := os.WriteFile(targetFile, []byte("user linked plan\n"), 0o644); err != nil {
+		targetFile := filepath.Join(t.TempDir(), "real-tasks.md")
+		if err := os.WriteFile(targetFile, []byte("user linked tasks\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Symlink(targetFile, filepath.Join(wpDir, "SKILL.md")); err != nil {
+		if err := os.Symlink(targetFile, filepath.Join(wtDir, "SKILL.md")); err != nil {
 			t.Fatal(err)
 		}
 
-		wantForeign = []string{"brainstorming", "metrics", "spindle", "writing-plans"}
+		wantForeign = []string{"brainstorming", "metrics", "setup-spindle", "writing-tasks"}
 	}
 
 	plan, err := Install(home)
@@ -407,12 +427,12 @@ func TestInstallSkillsSymlinkAndNonDirSafety(t *testing.T) {
 			t.Fatalf("dangling symlink altered: info=%v err=%v", fi, err)
 		}
 
-		// Target of writing-plans symlink untouched.
-		wpTarget, err := os.Readlink(filepath.Join(skillsDir, "writing-plans", "SKILL.md"))
+		// Target of writing-tasks symlink untouched.
+		wtTarget, err := os.Readlink(filepath.Join(skillsDir, "writing-tasks", "SKILL.md"))
 		if err != nil {
-			t.Fatalf("writing-plans symlink broken: %v", err)
+			t.Fatalf("writing-tasks symlink broken: %v", err)
 		}
-		if b, err := os.ReadFile(wpTarget); err != nil || string(b) != "user linked plan\n" {
+		if b, err := os.ReadFile(wtTarget); err != nil || string(b) != "user linked tasks\n" {
 			t.Errorf("Install overwrote symlinked SKILL.md target: %q err=%v", string(b), err)
 		}
 	}
@@ -427,5 +447,151 @@ func TestInstallSkillsSymlinkAndNonDirSafety(t *testing.T) {
 	}
 	if len(st.Installed) != len(All())-len(wantForeign) {
 		t.Fatalf("Check.Installed = %v, want %d skills installed", st.Installed, len(All())-len(wantForeign))
+	}
+}
+
+func TestInstallPrunesRetiredManagedSkills(t *testing.T) {
+	t.Run("prunes managed retired skills", func(t *testing.T) {
+		home := t.TempDir()
+		skillsDir := InstallDir(home)
+		for _, name := range []string{"writing-plans", "spindle"} {
+			dir := filepath.Join(skillsDir, name)
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("legacy\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, managedMarker), []byte(managedContent), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Check reports retired managed skills before Install prunes them.
+		stBefore := Check(home)
+		if stBefore.OK || !slices.Equal(stBefore.Retired, []string{"spindle", "writing-plans"}) {
+			t.Fatalf("Check before Install = %+v, want OK=false and Retired=[spindle writing-plans]", stBefore)
+		}
+
+		plan, err := Install(home)
+		if err != nil {
+			t.Fatalf("Install: %v", err)
+		}
+		if !slices.Equal(plan.ToRemove, []string{"spindle", "writing-plans"}) {
+			t.Fatalf("plan.ToRemove = %v, want [spindle writing-plans]", plan.ToRemove)
+		}
+		for _, name := range []string{"writing-plans", "spindle"} {
+			if _, err := os.Lstat(filepath.Join(skillsDir, name)); !os.IsNotExist(err) {
+				t.Errorf("retired managed skill %s still exists: %v", name, err)
+			}
+		}
+		// Check is OK with no retired skills after Install.
+		stAfter := Check(home)
+		if !stAfter.OK || len(stAfter.Retired) != 0 {
+			t.Fatalf("Check after Install = %+v, want OK=true and no Retired", stAfter)
+		}
+		// Second install has nothing left to remove or install.
+		plan2, err := PlanInstall(home)
+		if err != nil {
+			t.Fatalf("second PlanInstall: %v", err)
+		}
+		if plan2.NeedsChange || len(plan2.ToRemove) != 0 {
+			t.Fatalf("second PlanInstall = %+v, want no changes", plan2)
+		}
+	})
+
+	t.Run("preserves unmanaged user skills with same names", func(t *testing.T) {
+		home := t.TempDir()
+		skillsDir := InstallDir(home)
+		for _, name := range []string{"writing-plans", "spindle"} {
+			dir := filepath.Join(skillsDir, name)
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("my custom skill\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		plan, err := Install(home)
+		if err != nil {
+			t.Fatalf("Install: %v", err)
+		}
+		if len(plan.ToRemove) != 0 {
+			t.Fatalf("plan.ToRemove = %v, want empty for unmanaged skills", plan.ToRemove)
+		}
+		if st := Check(home); !st.OK || len(st.Retired) != 0 {
+			t.Fatalf("Check with unmanaged same-name dirs = %+v, want OK=true and no Retired", st)
+		}
+		for _, name := range []string{"writing-plans", "spindle"} {
+			b, err := os.ReadFile(filepath.Join(skillsDir, name, "SKILL.md"))
+			if err != nil || string(b) != "my custom skill\n" {
+				t.Errorf("unmanaged skill %s altered: %q err=%v", name, string(b), err)
+			}
+		}
+	})
+
+	if runtime.GOOS != "windows" {
+		t.Run("preserves symlinked retired skill directories", func(t *testing.T) {
+			home := t.TempDir()
+			skillsDir := InstallDir(home)
+			if err := os.MkdirAll(skillsDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			extDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(extDir, managedMarker), []byte(managedContent), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(extDir, filepath.Join(skillsDir, "spindle")); err != nil {
+				t.Fatal(err)
+			}
+			plan, err := Install(home)
+			if err != nil {
+				t.Fatalf("Install: %v", err)
+			}
+			if len(plan.ToRemove) != 0 {
+				t.Fatalf("plan.ToRemove = %v, want empty for symlinked dir", plan.ToRemove)
+			}
+			if st := Check(home); !st.OK || len(st.Retired) != 0 {
+				t.Fatalf("Check with symlinked retired dir = %+v, want OK=true and no Retired", st)
+			}
+			if _, err := os.Lstat(filepath.Join(skillsDir, "spindle")); err != nil {
+				t.Errorf("symlinked dir was removed: %v", err)
+			}
+		})
+
+		t.Run("preserves retired skill directory with symlinked managed marker", func(t *testing.T) {
+			home := t.TempDir()
+			skillsDir := InstallDir(home)
+			dir := filepath.Join(skillsDir, "writing-plans")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("user skill\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			extMarker := filepath.Join(t.TempDir(), managedMarker)
+			if err := os.WriteFile(extMarker, []byte(managedContent), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(extMarker, filepath.Join(dir, managedMarker)); err != nil {
+				t.Fatal(err)
+			}
+
+			plan, err := Install(home)
+			if err != nil {
+				t.Fatalf("Install: %v", err)
+			}
+			if len(plan.ToRemove) != 0 {
+				t.Fatalf("plan.ToRemove = %v, want empty for symlinked marker", plan.ToRemove)
+			}
+			if st := Check(home); !st.OK || len(st.Retired) != 0 {
+				t.Fatalf("Check with symlinked marker = %+v, want OK=true and no Retired", st)
+			}
+			b, err := os.ReadFile(filepath.Join(dir, "SKILL.md"))
+			if err != nil || string(b) != "user skill\n" {
+				t.Errorf("skill with symlinked marker altered or deleted: %q err=%v", string(b), err)
+			}
+		})
 	}
 }

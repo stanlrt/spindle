@@ -444,6 +444,9 @@ func parseControl(data []byte) (Control, error) {
 		if execName == "" {
 			return bad("profiles."+name+".executor", "cannot be empty", "name an executor")
 		}
+		if execName == "small" {
+			return bad("profiles."+name+".executor", `the legacy "small" executor has been removed`, `use executor = "big"`)
+		}
 		harnessName := orDefault(p.Harness, "claude-code")
 		if harnessName == "" {
 			return bad("profiles."+name+".harness", "cannot be empty", "name a harness")
@@ -467,15 +470,8 @@ func parseControl(data []byte) (Control, error) {
 			default:
 				return bad("profiles."+name+".merge", fmt.Sprintf("%q is not a known word", p.Merge), `write one of "by-type", "auto", "ask"`)
 			}
-		} else if execName == "small" {
-			mergeMode = mergepolicy.Ask
 		}
-		defaultResolve := execName != "small"
-		defaultNudge := nudge.DefaultNudgeTokens
-		if execName == "small" {
-			defaultNudge = 0
-		}
-		nudgeTokens := defaultNudge
+		nudgeTokens := nudge.DefaultNudgeTokens
 		if p.NudgeTokens != nil {
 			if *p.NudgeTokens < 0 {
 				return bad("profiles."+name+".nudge_tokens", fmt.Sprintf("%d cannot be negative", *p.NudgeTokens), "write 0 to disable nudges or a positive token limit")
@@ -486,7 +482,7 @@ func parseControl(data []byte) (Control, error) {
 			Name: name, Executor: execName, Harness: harnessName,
 			Model: p.Model, Permission: perm, Lease: lease,
 			Vendor: strings.TrimSpace(p.Vendor), Reviewer: strings.TrimSpace(p.Reviewer),
-			Merge: mergeMode, ResolveConflicts: orDefault(p.ResolveConflicts, defaultResolve),
+			Merge: mergeMode, ResolveConflicts: orDefault(p.ResolveConflicts, true),
 			NudgeTokens: nudgeTokens,
 		}
 	}

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -14,7 +13,6 @@ import (
 	"time"
 
 	"github.com/stanlrt/spindle/internal/jobs"
-	"github.com/stanlrt/spindle/internal/status"
 )
 
 func TestMain(m *testing.M) {
@@ -35,43 +33,27 @@ func lookupOf(m map[string]string) func(string) (string, bool) {
 	return func(k string) (string, bool) { v, ok := m[k]; return v, ok }
 }
 
-func runRoot(t *testing.T) string {
-	root := t.TempDir()
-	snap := status.Snapshot{Schema: status.Schema, Run: "r", Active: true, Phase: "tasks",
-		Percent: 40, Running: []string{"task-1/implement"}, Next: []string{}}
-	if err := status.Write(root, snap); err != nil {
-		t.Fatal(err)
-	}
-	return root
-}
-
 func TestPlainUsesSessionDir(t *testing.T) {
-	root := runRoot(t)
+	root := t.TempDir()
+	var seenDir string
+	render := func(_ context.Context, dir string, _ func(string) (string, bool)) string {
+		seenDir = dir
+		return "spindle: 1 building"
+	}
 	var out bytes.Buffer
 	stdin := strings.NewReader(`{"dir":"` + root + `"}`)
-	// Colour is on (a terminal, no NO_COLOR). The spinner frame follows the
-	// clock, which this package cannot set, so accept any of the four.
-	code := Run(context.Background(), nil, stdin, &out, &bytes.Buffer{}, lookupOf(map[string]string{"COLUMNS": "40"}), t.TempDir(), fakeSessionDir)
-	if code != 0 || !anySpinnerFrame(out.String(), "\x1b[36m%s\x1b[0m \x1b[36m40%%\x1b[0m \x1b[32m●1\x1b[0m\n") {
-		t.Fatalf("code %d out %q", code, out.String())
+	code := RunWithFallback(context.Background(), nil, stdin, &out, &bytes.Buffer{}, lookupOf(map[string]string{"COLUMNS": "40"}), t.TempDir(), fakeSessionDir, render)
+	if code != 0 || out.String() != "spindle: 1 building\n" || seenDir != root {
+		t.Fatalf("code %d out %q seenDir %q", code, out.String(), seenDir)
 	}
 }
 
-// anySpinnerFrame reports whether got is format with each spinner frame in
-// the %s place.
-func anySpinnerFrame(got, format string) bool {
-	for _, f := range []string{"◐", "◓", "◑", "◒"} {
-		if got == fmt.Sprintf(format, f) {
-			return true
-		}
+func TestPlainSilentWhenWrappedOrNoSegment(t *testing.T) {
+	render := func(_ context.Context, _ string, _ func(string) (string, bool)) string {
+		return "spindle: ready"
 	}
-	return false
-}
-
-func TestPlainSilentWhenWrappedOrNoRun(t *testing.T) {
-	root := runRoot(t)
 	var out bytes.Buffer
-	Run(context.Background(), nil, strings.NewReader(""), &out, &bytes.Buffer{}, lookupOf(map[string]string{WrappedEnv: "1"}), root, fakeSessionDir)
+	RunWithFallback(context.Background(), nil, strings.NewReader(""), &out, &bytes.Buffer{}, lookupOf(map[string]string{WrappedEnv: "1"}), t.TempDir(), fakeSessionDir, render)
 	Run(context.Background(), nil, strings.NewReader(""), &out, &bytes.Buffer{}, lookupOf(nil), t.TempDir(), nil)
 	if out.Len() != 0 {
 		t.Fatalf("out = %q", out.String())
@@ -82,7 +64,7 @@ func TestWrappedAppendsSegmentLastEntryWins(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("unix shell")
 	}
-	root := runRoot(t)
+	root := t.TempDir()
 	home := t.TempDir()
 	settings := filepath.Join(home, "settings.json")
 	cfg := filepath.Join(home, "spindle", "config.toml")
@@ -95,10 +77,13 @@ func TestWrappedAppendsSegmentLastEntryWins(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("XDG_CONFIG_HOME", home)
+	render := func(_ context.Context, _ string, _ func(string) (string, bool)) string {
+		return "spindle: 1 building"
+	}
 	var out bytes.Buffer
-	code := Run(context.Background(), []string{"--wrapped", "--settings", settings}, strings.NewReader("{}"), &out, &bytes.Buffer{},
-		lookupOf(map[string]string{"COLUMNS": "40", "NO_COLOR": "1"}), root, fakeSessionDir)
-	if code != 0 || !anySpinnerFrame(out.String(), "model x\x1b[0m %s 40%% ●1\n") {
+	code := RunWithFallback(context.Background(), []string{"--wrapped", "--settings", settings}, strings.NewReader("{}"), &out, &bytes.Buffer{},
+		lookupOf(map[string]string{"COLUMNS": "40", "NO_COLOR": "1"}), root, fakeSessionDir, render)
+	if code != 0 || out.String() != "model x\x1b[0m spindle: 1 building\n" {
 		t.Fatalf("code %d out %q", code, out.String())
 	}
 }
@@ -187,27 +172,13 @@ func TestFallbackSegment(t *testing.T) {
 		return "spindle: 2 building · 1 review"
 	}
 
-	// No legacy run: fallback renders using sessionDir.
+	// Renderer uses sessionDir.
 	sessionDir := t.TempDir()
 	var out bytes.Buffer
 	code := RunWithFallback(context.Background(), nil, strings.NewReader(`{"dir":"`+sessionDir+`"}`),
 		&out, &bytes.Buffer{}, lookupOf(nil), t.TempDir(), fakeSessionDir, fb)
 	if code != 0 || out.String() != "spindle: 2 building · 1 review\n" || seenDir != sessionDir {
 		t.Fatalf("fallback: code=%d out=%q seenDir=%q", code, out.String(), seenDir)
-	}
-
-	// Legacy run takes precedence over fallback.
-	legacyRoot := runRoot(t)
-	out.Reset()
-	called := false
-	code = RunWithFallback(context.Background(), nil, strings.NewReader(`{"dir":"`+legacyRoot+`"}`),
-		&out, &bytes.Buffer{}, lookupOf(map[string]string{"COLUMNS": "40", "NO_COLOR": "1"}), t.TempDir(), fakeSessionDir,
-		func(_ context.Context, _ string, _ func(string) (string, bool)) string {
-			called = true
-			return "should-not-run"
-		})
-	if code != 0 || called || !anySpinnerFrame(out.String(), "%s 40%% ●1\n") {
-		t.Fatalf("legacy precedence: code=%d called=%v out=%q", code, called, out.String())
 	}
 
 	// Empty fallback prints nothing.

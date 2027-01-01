@@ -18,6 +18,10 @@ const (
 	managedContent = "managed by spindle\n"
 )
 
+// retiredSkills lists Spindle skill directories shipped by older versions that
+// Install prunes on upgrade when they carry Spindle's .spindle-managed marker.
+var retiredSkills = []string{"spindle", "writing-plans"}
+
 // InstallDir returns <home>/.agents/skills, or "" when home is empty.
 func InstallDir(home string) string {
 	if strings.TrimSpace(home) == "" {
@@ -33,11 +37,13 @@ type InstallPlan struct {
 	NeedsChange bool
 	ToInstall   []string
 	ToUpdate    []string
+	ToRemove    []string
 	Skipped     []string
 	Summary     []string
 	Notes       []string
 
-	writes []Skill
+	writes  []Skill
+	removes []string
 }
 
 // CheckState describes the live installation state of bundled Spindle skills
@@ -47,6 +53,7 @@ type CheckState struct {
 	Installed []string
 	Missing   []string
 	Outdated  []string
+	Retired   []string
 	Foreign   []string
 	Detail    string
 	OK        bool
@@ -112,10 +119,36 @@ func inspectSkillSlot(dir string, sk Skill) (status skillSlotStatus, note string
 	}
 }
 
+// isManagedRetiredSkill reports whether <dir>/<name> is a real directory (not
+// a symlink) that contains a regular .spindle-managed marker file. Unmanaged
+// user-authored directories, symlinks, and non-directories always return false.
+func isManagedRetiredSkill(dir, name string) (bool, error) {
+	skillDir := filepath.Join(dir, name)
+	dirInfo, derr := os.Lstat(skillDir)
+	switch {
+	case errors.Is(derr, fs.ErrNotExist):
+		return false, nil
+	case derr != nil:
+		return false, fmt.Errorf("skills: stat %s: %w", skillDir, derr)
+	case dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir():
+		return false, nil
+	}
+	markerPath := filepath.Join(skillDir, managedMarker)
+	markerInfo, merr := os.Lstat(markerPath)
+	switch {
+	case merr == nil && markerInfo.Mode().IsRegular():
+		return true, nil
+	case errors.Is(merr, fs.ErrNotExist) || merr == nil:
+		return false, nil
+	default:
+		return false, fmt.Errorf("skills: stat %s: %w", markerPath, merr)
+	}
+}
+
 // PlanInstall inspects <home>/.agents/skills/ without modifying disk and returns
-// the exact set of bundled Spindle skills to install or update. Existing skills
-// that are symlinks, non-directories, or have different content without
-// Spindle's .spindle-managed marker are never overwritten.
+// the exact set of bundled Spindle skills to install, update, or prune. Existing
+// skills that are symlinks, non-directories, or have different content without
+// Spindle's .spindle-managed marker are never overwritten or deleted.
 func PlanInstall(home string) (*InstallPlan, error) {
 	dir := InstallDir(home)
 	if dir == "" {
@@ -143,18 +176,33 @@ func PlanInstall(home string) (*InstallPlan, error) {
 			plan.Notes = append(plan.Notes, note)
 		}
 	}
+	for _, name := range retiredSkills {
+		managed, err := isManagedRetiredSkill(dir, name)
+		if err != nil {
+			return nil, err
+		}
+		if managed {
+			plan.ToRemove = append(plan.ToRemove, name)
+			plan.removes = append(plan.removes, name)
+			plan.NeedsChange = true
+		}
+	}
 	if len(plan.ToInstall) > 0 {
 		plan.Summary = append(plan.Summary, fmt.Sprintf("install %d spindle skill(s) in %s (%s)", len(plan.ToInstall), dir, strings.Join(plan.ToInstall, ", ")))
 	}
 	if len(plan.ToUpdate) > 0 {
 		plan.Summary = append(plan.Summary, fmt.Sprintf("update %d spindle skill(s) in %s (%s)", len(plan.ToUpdate), dir, strings.Join(plan.ToUpdate, ", ")))
 	}
+	if len(plan.ToRemove) > 0 {
+		plan.Summary = append(plan.Summary, fmt.Sprintf("remove %d retired spindle skill(s) in %s (%s)", len(plan.ToRemove), dir, strings.Join(plan.ToRemove, ", ")))
+	}
 	return plan, nil
 }
 
-// Apply writes every planned skill and its .spindle-managed marker atomically.
+// Apply writes every planned skill and its .spindle-managed marker atomically,
+// and prunes retired managed skill directories.
 func (p *InstallPlan) Apply() error {
-	if p == nil || !p.NeedsChange || len(p.writes) == 0 {
+	if p == nil || !p.NeedsChange || (len(p.writes) == 0 && len(p.removes) == 0) {
 		return nil
 	}
 	for _, sk := range p.writes {
@@ -174,6 +222,19 @@ func (p *InstallPlan) Apply() error {
 		}
 		if err := atomicfile.Write(skillDir, managedMarker, []byte(managedContent), 0o644); err != nil {
 			return fmt.Errorf("skills: write marker for %s: %w", sk.Name, err)
+		}
+	}
+	for _, name := range p.removes {
+		managed, err := isManagedRetiredSkill(p.Dir, name)
+		if err != nil {
+			return err
+		}
+		if !managed {
+			continue
+		}
+		skillDir := filepath.Join(p.Dir, name)
+		if err := os.RemoveAll(skillDir); err != nil {
+			return fmt.Errorf("skills: remove retired skill %s: %w", name, err)
 		}
 	}
 	return nil
@@ -215,6 +276,16 @@ func Check(home string) CheckState {
 			st.Foreign = append(st.Foreign, sk.Name)
 		}
 	}
-	st.OK = len(st.Missing) == 0 && len(st.Outdated) == 0 && len(st.Foreign) == 0
+	for _, name := range retiredSkills {
+		managed, err := isManagedRetiredSkill(dir, name)
+		if err != nil {
+			st.Detail = err.Error()
+			return st
+		}
+		if managed {
+			st.Retired = append(st.Retired, name)
+		}
+	}
+	st.OK = len(st.Missing) == 0 && len(st.Outdated) == 0 && len(st.Retired) == 0 && len(st.Foreign) == 0
 	return st
 }

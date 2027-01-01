@@ -17,11 +17,11 @@ import (
 	"time"
 
 	"github.com/stanlrt/spindle/internal/cli"
-	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/gitx"
 	agyplugins "github.com/stanlrt/spindle/internal/harness/agy"
 	"github.com/stanlrt/spindle/internal/harness/claudecode"
 	codexharness "github.com/stanlrt/spindle/internal/harness/codex"
+	"github.com/stanlrt/spindle/internal/statusline"
 	"github.com/stanlrt/spindle/skills"
 )
 
@@ -364,7 +364,7 @@ func Run(e Env, o Options) error {
 // every rule and what it lets agents do, so consent is informed.
 func allowLine(rules []string, settingsPath string) string {
 	return fmt.Sprintf("allow %s in %s: agents run these spindle commands without a prompt; "+
-		"spindle run, spindle install and spindle doctor --fix still prompt", strings.Join(rules, ", "), settingsPath)
+		"spindle install and spindle doctor --fix still prompt", strings.Join(rules, ", "), settingsPath)
 }
 
 // claudeLine is the harness CLI command line for args.
@@ -421,7 +421,7 @@ func backup(path string) error {
 // appendWrapped appends a [[statusline.wrapped]] block to the user config
 // file. It never rewrites the file; readers take the last matching entry.
 func appendWrapped(settings, old string) error {
-	path, err := config.UserFile()
+	path, err := statusline.UserFile()
 	if err != nil {
 		return err
 	}
@@ -469,7 +469,7 @@ func InstallCommand(claude func(ctx context.Context, stdout, stderr io.Writer) f
 				fmt.Fprintln(stderr, "spindle install:", err)
 				return 1
 			}
-			embedded, err := config.StatuslineEmbedded()
+			embedded, err := statusline.StatuslineEmbedded()
 			if err != nil {
 				fmt.Fprintln(stderr, "spindle install:", err)
 				return 1

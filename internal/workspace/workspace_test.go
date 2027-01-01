@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stanlrt/spindle/internal/model"
 	"github.com/stanlrt/spindle/internal/testutil"
 )
 
@@ -233,124 +232,6 @@ func TestHistoryDirBareRepoIsError(t *testing.T) {
 	}
 }
 
-func TestArtifactDirNaming(t *testing.T) {
-	root := t.TempDir()
-	a := Artifacts{Mode: "commit", Dir: "docs/plans"}
-	// 23:30 in UTC-5 is 04:30 UTC the next day.
-	day := time.Date(2026, 12, 13, 23, 30, 0, 0, time.FixedZone("x", -5*3600))
-	wantDay := "2026-12-14"
-
-	first, err := ArtifactDir(root, a, day, model.ChangeFeat, "engine-core")
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantFirst := filepath.Join(root, "docs/plans", wantDay+"-feat-engine-core")
-	if first != wantFirst {
-		t.Errorf("fresh name = %q, want %q", first, wantFirst)
-	}
-	if fi, err := os.Stat(first); err != nil || !fi.IsDir() {
-		t.Errorf("artifact dir not created: %v", err)
-	}
-
-	second, err := ArtifactDir(root, a, day, model.ChangeFeat, "engine-core")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if second != wantFirst+"-2" {
-		t.Errorf("second = %q, want suffix -2", second)
-	}
-	third, err := ArtifactDir(root, a, day, model.ChangeFeat, "engine-core")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if third != wantFirst+"-3" {
-		t.Errorf("third = %q, want suffix -3", third)
-	}
-}
-
-func TestArtifactDirLocalMode(t *testing.T) {
-	root := newRepo(t)
-	a := Artifacts{Mode: "local", Dir: "ignored/for/local"}
-	day := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
-	got, err := ArtifactDir(root, a, day, model.ChangeFix, "bug")
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := filepath.Join(root, Dir, "artifacts", "2026-01-02-fix-bug")
-	if got != want {
-		t.Errorf("local mode = %q, want %q", got, want)
-	}
-}
-
-func TestArtifactDirLocalModeFromWorktreeUsesMainCheckout(t *testing.T) {
-	main := newRepo(t)
-	wt := filepath.Join(t.TempDir(), "wt")
-	testutil.RunGit(t, main, "worktree", "add", "-q", "-b", "side", wt)
-	wt, err := filepath.EvalSymlinks(wt)
-	if err != nil {
-		t.Fatal(err)
-	}
-	a := Artifacts{Mode: "local", Dir: "ignored/for/local"}
-	day := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
-	got, err := ArtifactDir(wt, a, day, model.ChangeFix, "bug")
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := filepath.Join(main, Dir, "artifacts", "2026-01-02-fix-bug")
-	if got != want {
-		t.Errorf("local mode from worktree = %q, want %q", got, want)
-	}
-	if fi, err := os.Stat(got); err != nil || !fi.IsDir() {
-		t.Errorf("artifact dir not created in main checkout: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(wt, Dir)); !os.IsNotExist(err) {
-		t.Errorf("worktree got its own %s dir: %v", Dir, err)
-	}
-}
-
-func TestArtifactDirCommitModeFromWorktreeStaysInWorktree(t *testing.T) {
-	main := newRepo(t)
-	wt := filepath.Join(t.TempDir(), "wt")
-	testutil.RunGit(t, main, "worktree", "add", "-q", "-b", "side", wt)
-	wt, err := filepath.EvalSymlinks(wt)
-	if err != nil {
-		t.Fatal(err)
-	}
-	a := Artifacts{Mode: "commit", Dir: "docs/plans"}
-	day := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
-	got, err := ArtifactDir(wt, a, day, model.ChangeFeat, "engine-core")
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := filepath.Join(wt, "docs/plans", "2026-01-02-feat-engine-core")
-	if got != want {
-		t.Errorf("commit mode from worktree = %q, want %q", got, want)
-	}
-	if _, err := os.Stat(filepath.Join(main, Dir)); !os.IsNotExist(err) {
-		t.Errorf("commit mode wrote %s in main checkout (err=%v)", Dir, err)
-	}
-}
-
-func TestArtifactDirRejectsInvalidInput(t *testing.T) {
-	root := t.TempDir()
-	a := Artifacts{Mode: "commit", Dir: "docs/plans"}
-	day := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
-	tests := []struct {
-		name string
-		typ  model.ChangeType
-		slug string
-	}{
-		{"invalid type", model.ChangeType("Style"), "ok"},
-		{"six-word slug", model.ChangeFeat, "one-two-three-four-five-six"},
-		{"empty slug", model.ChangeFeat, ""},
-	}
-	for _, tt := range tests {
-		if _, err := ArtifactDir(root, a, day, tt.typ, tt.slug); err == nil {
-			t.Errorf("%s: want error", tt.name)
-		}
-	}
-}
-
 func TestStatusFileCreatesNothing(t *testing.T) {
 	root := t.TempDir()
 	got := StatusFile(root)
@@ -421,26 +302,6 @@ func TestEnsureRepairsWrongGitignore(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(gi); string(b) != "*\n" {
 		t.Errorf(".gitignore = %q", b)
-	}
-}
-
-func TestArtifactBaseCreatesNothing(t *testing.T) {
-	repo := newRepo(t)
-	got, err := ArtifactBase(repo, Artifacts{Mode: "commit", Dir: "docs/a"})
-	if err != nil || got != filepath.Join(repo, "docs", "a") {
-		t.Errorf("commit: %q %v", got, err)
-	}
-	got, err = ArtifactBase(repo, Artifacts{Mode: "local"})
-	if err != nil || got != filepath.Join(repo, Dir, "artifacts") {
-		t.Errorf("local: %q %v", got, err)
-	}
-	for _, p := range []string{filepath.Join(repo, "docs"), filepath.Join(repo, Dir)} {
-		if _, err := os.Stat(p); err == nil {
-			t.Errorf("ArtifactBase created %s", p)
-		}
-	}
-	if _, err := ArtifactBase(repo, Artifacts{Mode: "bogus"}); err == nil {
-		t.Error("bogus mode accepted")
 	}
 }
 

@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/stanlrt/spindle/internal/cli"
-	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/gitx"
 )
 
@@ -36,7 +35,7 @@ func testOptions() *Options {
 		OnIdle:            OnIdle,
 		RunRoot:           runRoot,
 		StepGuard:         stepGuard,
-		UserMinFreeDiskMB: config.UserMinFreeDiskMB,
+		UserMinFreeDiskMB: UserMinFreeDiskMB,
 		SharedHelpers:     sharedHelpers,
 	}
 }

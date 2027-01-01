@@ -12,16 +12,12 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/stanlrt/spindle/internal/executor"
-	"github.com/stanlrt/spindle/internal/executor/big"
 	"github.com/stanlrt/spindle/internal/gate"
-	"github.com/stanlrt/spindle/internal/land"
 	"github.com/stanlrt/spindle/internal/lifecycle"
 	"github.com/stanlrt/spindle/internal/plugin"
 	"github.com/stanlrt/spindle/internal/session/fake"
 	"github.com/stanlrt/spindle/internal/task"
 	"github.com/stanlrt/spindle/internal/taskstatus"
-	"github.com/stanlrt/spindle/internal/trunk"
 )
 
 func firstPartyPluginsDir(t *testing.T) string {
@@ -1338,79 +1334,6 @@ dirs = [%q]
 		if !revRan {
 			t.Fatalf("expected fast_path NOT to skip end review when plugin emitted review questions")
 		}
-	})
-
-	t.Run("small profile without reviewer waits for human approval on plugin question", func(t *testing.T) {
-		t.Parallel()
-		ctrl := fmt.Sprintf(`max_tasks = 2
-merge = "auto"
-profile = "small"
-
-[profiles.small]
-executor = "small"
-harness = "fake"
-merge = "auto"
-
-[plugins]
-dirs = [%q]
-`, pluginsDir)
-		files := append([]string{
-			"web/dialog.css", ".dialog { display: block; }\n",
-		}, syntheticGoRepoFiles()...)
-		w := newPR5World(t, ctrl, files...)
-		w.play("small-ui", w.script(
-			[]fake.Step{
-				fake.Commit("web/dialog.css", ".dialog { max-width: 100%; }\n"),
-			},
-			w.finish("dialog styles"),
-		))
-
-		// Open Repo with "small" executor stubbed to big.Executor so serve exercises
-		// the real small-without-reviewer landing policy in land.go.
-		openWithSmall := func() *Repo {
-			o := w.options()
-			o.Backend = func(_ context.Context, tr *trunk.Trunk) (land.Backend, error) {
-				return land.Direct{Trunk: tr}, nil
-			}
-			o.Executors["small"] = func(p Profile) executor.Executor {
-				return big.Executor{Model: p.Model, Permission: p.Permission}
-			}
-			r, err := Open(context.Background(), w.Repo, o)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return r
-		}
-
-		ctx, cancel := context.WithCancel(context.Background())
-		ended := make(chan error, 1)
-		go func() { ended <- openWithSmall().Serve(ctx) }()
-		defer func() {
-			cancel()
-			if err := <-ended; err != nil {
-				t.Errorf("serve: %v", err)
-			}
-		}()
-
-		w.add(plan{id: "small-ui", touches: "web/dialog.css"})
-
-		// Task must wait in MergeReady without auto-landing because plugin/ux/3
-		// is unanswered and small has no reviewer.
-		rec := w.reaches("small-ui", lifecycle.MergeReady)
-		time.Sleep(250 * time.Millisecond)
-		rec = w.record("small-ui")
-		if rec.State != lifecycle.MergeReady {
-			t.Fatalf("small profile without reviewer should wait in MergeReady for plugin question, got %s", rec.State)
-		}
-		if rec.Lane {
-			t.Fatalf("waiting small task must not acquire landing lane before human approval")
-		}
-
-		// Human approval unblocks landing.
-		if _, err := openWithSmall().Approve(context.Background(), "small-ui"); err != nil {
-			t.Fatalf("Approve(small-ui): %v", err)
-		}
-		w.landed("small-ui")
 	})
 }
 

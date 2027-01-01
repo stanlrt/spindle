@@ -1,2 +1,0 @@
-WAIT
-task-1/code-check: job <job> running

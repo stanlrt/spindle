@@ -6,7 +6,7 @@ Use visual mockups during brainstorming to align on layout, hierarchy, states, a
 
 Before finalizing any spec that adds or modifies UI, layout, forms, sheets, modals, navigation, or user flows:
 
-- **Offer visual mockups explicitly** through `spindle ask` before proposing the final design.
+- **Offer visual mockups explicitly** in concise plain text or your native question tool before proposing the final design.
 - **Recommend mockups by default** unless the change is purely copy-only or visually trivial.
 - If the human declines mockups, record that decision in `## Decisions` and proceed with the spec and structured userflows.
 
@@ -28,4 +28,4 @@ When mockups are accepted:
 ## 4. Record Approved Artifacts & Real-Component Previews
 
 - Record all approved mockup file paths in the spec (alongside the structured userflows from `skills/userflow-spec.md`) so builders and reviewers share the exact visual target.
-- If the human wants a live preview route, sandbox page, or story built from real product components, **make that the first implementation task** in the plan or task graph rather than editing product code during brainstorming.
+- If the human wants a live preview route, sandbox page, or story built from real product components, **make that the first implementation task** in the task graph rather than editing product code during brainstorming.

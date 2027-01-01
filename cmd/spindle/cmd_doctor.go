@@ -5,11 +5,11 @@ import (
 	"os/exec"
 
 	"github.com/stanlrt/spindle/internal/cli"
-	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/doctor"
 	agyplugins "github.com/stanlrt/spindle/internal/harness/agy"
 	"github.com/stanlrt/spindle/internal/harness/claudecode"
 	"github.com/stanlrt/spindle/internal/session"
+	"github.com/stanlrt/spindle/internal/statusline"
 )
 
 // agyDoctorRunner resolves the `agy` CLI runner lazily at doctor execution
@@ -23,7 +23,7 @@ func init() {
 	exe, _ := os.Executable()
 	cli.Register(doctor.DoctorCommand(
 		[]doctor.Check{
-			claudecode.DoctorChecks(os.Getenv, home, exe, hasWrappedStatusline, config.StatuslineEmbedded),
+			claudecode.DoctorChecks(os.Getenv, home, exe, hasWrappedStatusline, statusline.StatuslineEmbedded),
 			doctor.AgyLegacyPluginChecks(func() agyplugins.Runner { return agyDoctorRunner() }),
 			doctor.AgyStatuslineChecks(os.Getenv, home, exec.LookPath),
 			doctor.CodexStatuslineChecks(os.Getenv, home, exec.LookPath),
@@ -43,6 +43,6 @@ func init() {
 // wrapped statusline for settings. An unreadable user file counts as stored,
 // so doctor does not blame a missing entry it could not read.
 func hasWrappedStatusline(settings string) bool {
-	_, ok, err := config.WrappedCommand(settings)
+	_, ok, err := statusline.WrappedCommand(settings)
 	return ok || err != nil
 }

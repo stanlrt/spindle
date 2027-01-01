@@ -10,9 +10,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"time"
-
-	"github.com/stanlrt/spindle/internal/model"
 )
 
 const (
@@ -21,14 +18,6 @@ const (
 	// CurrentFile holds the active run id, one line.
 	CurrentFile = "current"
 )
-
-// Artifacts configures where plan-mode spec and plan files are written.
-// Mode is "commit" (written under Dir in the repo) or "local" (kept in the
-// workspace only).
-type Artifacts struct {
-	Mode string
-	Dir  string
-}
 
 // Ensure creates <root>/.spindle, writes its self-ignoring .gitignore and
 // returns the absolute directory.
@@ -206,76 +195,4 @@ func gitOut(root string, args ...string) (string, error) {
 		return "", fmt.Errorf("workspace: git %s: %w: %s", args[0], err, strings.Join(strings.Fields(stderr.String()), " "))
 	}
 	return strings.TrimSpace(string(out)), nil
-}
-
-// ArtifactDir creates and returns a new artifact directory named
-// <YYYY-MM-DD>-<type>-<slug> (day in UTC). A name that already exists gets
-// the suffix -2, -3, ... (first free). Commit mode uses <root>/<a.Dir>, so
-// a linked worktree writes into its own tree. Local mode uses
-// <main checkout>/.spindle/artifacts, so every worktree shares one copy.
-func ArtifactDir(root string, a Artifacts, day time.Time, typ model.ChangeType, slug string) (string, error) {
-	if !typ.Valid() {
-		return "", fmt.Errorf("workspace: invalid change type %q", typ)
-	}
-	if !model.ValidSlug(slug) {
-		return "", fmt.Errorf("workspace: invalid slug %q (kebab-case, at most 5 words)", slug)
-	}
-	base, err := ArtifactBase(root, a)
-	if err != nil {
-		return "", err
-	}
-	if a.Mode == "local" {
-		mainDir, err := mainCheckout(root)
-		if err != nil {
-			return "", err
-		}
-		if _, err := Ensure(mainDir); err != nil {
-			return "", err
-		}
-	}
-	if err := os.MkdirAll(base, 0o755); err != nil {
-		return "", fmt.Errorf("workspace: create artifacts dir: %w", err)
-	}
-
-	stem := day.UTC().Format("2006-01-02") + "-" + string(typ) + "-" + slug
-	// os.Mkdir is atomic, so two runs cannot both claim the same name.
-	for n := 1; ; n++ {
-		name := stem
-		if n > 1 {
-			name = fmt.Sprintf("%s-%d", stem, n)
-		}
-		dir := filepath.Join(base, name)
-		err := os.Mkdir(dir, 0o755)
-		if err == nil {
-			return dir, nil
-		}
-		if !errors.Is(err, fs.ErrExist) {
-			return "", fmt.Errorf("workspace: create artifact dir: %w", err)
-		}
-	}
-}
-
-// ArtifactBase returns the directory artifact directories are created in,
-// creating nothing: <root>/<a.Dir> in commit mode, and
-// <main checkout>/.spindle/artifacts in local mode, shared by every worktree.
-func ArtifactBase(root string, a Artifacts) (string, error) {
-	abs, err := filepath.Abs(root)
-	if err != nil {
-		return "", fmt.Errorf("workspace: resolve %s: %w", root, err)
-	}
-	switch a.Mode {
-	case "commit":
-		if a.Dir == "" {
-			return "", errors.New("workspace: commit-mode artifacts need a dir")
-		}
-		return filepath.Join(abs, a.Dir), nil
-	case "local":
-		mainDir, err := mainCheckout(abs)
-		if err != nil {
-			return "", err
-		}
-		return filepath.Join(mainDir, Dir, "artifacts"), nil
-	default:
-		return "", fmt.Errorf("workspace: artifacts mode must be commit or local, got %q", a.Mode)
-	}
 }

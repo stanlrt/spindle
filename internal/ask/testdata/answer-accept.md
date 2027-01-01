@@ -1,4 +1,0 @@
-+++
-note = "ok"
-accept = true
-+++

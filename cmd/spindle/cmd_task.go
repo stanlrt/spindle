@@ -5,24 +5,20 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/stanlrt/spindle/internal/cli"
 	"github.com/stanlrt/spindle/internal/dispatch"
 	"github.com/stanlrt/spindle/internal/executor"
 	"github.com/stanlrt/spindle/internal/executor/big"
-	"github.com/stanlrt/spindle/internal/executor/small"
-	"github.com/stanlrt/spindle/internal/gitx"
 	agyplugins "github.com/stanlrt/spindle/internal/harness/agy"
 	"github.com/stanlrt/spindle/internal/harness/claudecode"
+	"github.com/stanlrt/spindle/internal/jobs"
 	"github.com/stanlrt/spindle/internal/land"
-	"github.com/stanlrt/spindle/internal/runbind"
 	"github.com/stanlrt/spindle/internal/session"
 	"github.com/stanlrt/spindle/internal/session/agy"
 	"github.com/stanlrt/spindle/internal/session/claude"
 	"github.com/stanlrt/spindle/internal/session/codex"
-	"github.com/stanlrt/spindle/internal/status"
 	"github.com/stanlrt/spindle/internal/taskcli"
 	"github.com/stanlrt/spindle/internal/trunk"
 )
@@ -38,14 +34,6 @@ var taskOptions = dispatch.Options{
 	Executors: map[string]func(dispatch.Profile) executor.Executor{
 		"big": func(p dispatch.Profile) executor.Executor {
 			return big.Executor{Model: p.Model, Permission: p.Permission}
-		},
-		"small": func(p dispatch.Profile) executor.Executor {
-			return small.New(small.Options{
-				Profile:         p.Name,
-				Model:           p.Model,
-				Permission:      p.Permission,
-				ReviewerProfile: p.Reviewer,
-			})
 		},
 	},
 	Publisher: func(ctx context.Context, t *trunk.Trunk) (land.Publisher, error) {
@@ -71,52 +59,11 @@ func init() {
 		func() dispatch.Options { return taskOptions },
 		taskcli.WithDisableLegacyPlugins(disableClaudeLegacyPlugins),
 		taskcli.WithDisableAgyLegacyPlugins(disableAgyLegacyPlugins),
-		taskcli.WithActiveRun(hasActiveRunAt),
 	) {
 		cli.Register(c)
 	}
-}
-
-func hasActiveRunAt(dir string) bool {
-	if strings.TrimSpace(dir) == "" {
-		return false
-	}
-	dirCommon := gitCommonDir(dir)
-	if dirCommon == "" {
-		return false
-	}
-	if root, ok, _ := runbind.Find(dir); ok && sameGitRepo(dirCommon, root) {
-		return true
-	}
-	root, found := status.FindRoot(dir)
-	if !found || !sameGitRepo(dirCommon, root) {
-		return false
-	}
-	snap, err := status.Read(root)
-	return err == nil && snap != nil && snap.Active
-}
-
-func gitCommonDir(dir string) string {
-	repo, err := gitx.Open(dir)
-	if err != nil {
-		return ""
-	}
-	common, err := repo.Git(context.Background(), "rev-parse", "--path-format=absolute", "--git-common-dir")
-	if err != nil || strings.TrimSpace(common) == "" {
-		return ""
-	}
-	if real, err := filepath.EvalSymlinks(common); err == nil {
-		return real
-	}
-	return filepath.Clean(common)
-}
-
-func sameGitRepo(dirCommon, root string) bool {
-	if dirCommon == "" || strings.TrimSpace(root) == "" {
-		return false
-	}
-	rootCommon := gitCommonDir(root)
-	return rootCommon != "" && rootCommon == dirCommon
+	// Hidden __supervise command used by supervised harness sessions (agy, codex).
+	cli.Register((&jobs.Options{}).SuperviseCommand())
 }
 
 func disableClaudeLegacyPlugins(repoRoot string) ([]string, error) {

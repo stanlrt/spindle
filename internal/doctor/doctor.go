@@ -11,10 +11,8 @@ import (
 	"os"
 
 	"github.com/stanlrt/spindle/internal/cli"
-	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/gitx"
 	"github.com/stanlrt/spindle/internal/jobs"
-	"github.com/stanlrt/spindle/internal/state"
 )
 
 // Finding is one doctor line: "warn: <Text>", "info: <Text>", or "ok: <Text>".
@@ -59,18 +57,6 @@ func Run(e Env, w io.Writer, checks ...Check) int {
 		emit(Finding{Text: "spindle " + e.Exe})
 	}
 	if e.RepoRoot != "" {
-		s, err := state.Active(e.RepoRoot)
-		switch {
-		case errors.Is(err, state.ErrNoRun):
-		case err != nil:
-			emit(Finding{Warn: true, Text: err.Error()})
-		default:
-			if rs, err := s.Load(); err != nil {
-				emit(Finding{Warn: true, Text: err.Error()})
-			} else {
-				emit(Finding{Text: "run " + rs.ID + " readable"})
-			}
-		}
 		emit(diskFinding(e.RepoRoot))
 	}
 	for _, check := range checks {
@@ -85,17 +71,17 @@ func Run(e Env, w io.Writer, checks ...Check) int {
 }
 
 // diskFinding reports the free disk of the file system that holds dir and
-// the floor `spindle run` checks, with the floor's source. It warns below the
+// the configured free-disk floor, with the floor's source. It warns below the
 // floor, on a config error and on a failed statfs.
 func diskFinding(dir string) Finding {
-	d, err := (&jobs.Options{UserMinFreeDiskMB: config.UserMinFreeDiskMB}).CheckDisk(dir)
+	d, err := (&jobs.Options{UserMinFreeDiskMB: jobs.UserMinFreeDiskMB}).CheckDisk(dir)
 	switch {
 	case errors.Is(err, jobs.ErrDiskUnsupported):
 		return Finding{Text: "disk check unsupported"}
 	case err != nil:
 		return Finding{Warn: true, Text: "disk: " + err.Error()}
 	case d.Below():
-		return Finding{Warn: true, Text: d.Summary() + ": below the floor, so spindle run refuses jobs"}
+		return Finding{Warn: true, Text: d.Summary() + ": below the floor"}
 	}
 	return Finding{Text: d.Summary()}
 }

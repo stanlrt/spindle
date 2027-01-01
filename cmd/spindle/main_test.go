@@ -8,17 +8,19 @@ import (
 	"github.com/stanlrt/spindle/internal/cli"
 )
 
-func TestRunCommandsAreRegistered(t *testing.T) {
-	for _, name := range []string{"start", "next", "done", "check", "new", "plan", "ask", "check-ask", "status", "wait", "serve", "task", "hook", "init", "session"} {
+func TestV2CommandsAreRegistered(t *testing.T) {
+	for _, name := range []string{"serve", "task", "hook", "status", "statusline", "init", "install", "doctor", "session", "gate", "__supervise"} {
 		if _, ok := cli.Lookup(name); !ok {
 			t.Errorf("command %s is not registered", name)
 		}
 	}
-	var out, errb bytes.Buffer
-	if code := cli.Main(context.Background(), []string{"plan"}, &out, &errb); code != 2 {
-		t.Errorf("plan without subcommand: exit %d", code)
+	for _, retired := range []string{"start", "next", "done", "check", "new", "plan", "ask", "check-ask", "check-shell", "wait", "run", "jobs", "batches", "brief", "ledger", "models", "snapshot", "template", "bench", "review-package", "instruction-files"} {
+		if _, ok := cli.Lookup(retired); ok {
+			t.Errorf("retired V1 command %s is still registered", retired)
+		}
 	}
-	if code := cli.Main(context.Background(), []string{"new", "Bad Type", "x"}, &out, &errb); code != 2 {
-		t.Errorf("new with a bad type: exit %d", code)
+	var out, errb bytes.Buffer
+	if code := cli.Main(context.Background(), []string{"task"}, &out, &errb); code != 2 {
+		t.Errorf("task without subcommand: exit %d", code)
 	}
 }

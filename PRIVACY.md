@@ -12,6 +12,4 @@ Spindle itself opens a network connection only for these cases:
 
 Commands that the user configures open their own connections. These commands are gates, the executor and merge-gate helpers, and the harness.
 
-Spindle has no telemetry. Bench data stays local, in the run ledger and the run history.
-
-A future `spindle bench export` writes a redacted file. The file holds numbers, model names and step kinds. It holds no paths, code or prompts. The user may share that file by hand.
+Spindle has no telemetry. Task history and status data stay local in your repository.

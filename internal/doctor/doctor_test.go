@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	"github.com/stanlrt/spindle/internal/jobs"
-	"github.com/stanlrt/spindle/internal/state"
 )
 
 func TestCoreAndCheckFindings(t *testing.T) {
@@ -26,24 +25,6 @@ func TestCoreAndCheckFindings(t *testing.T) {
 	out.Reset()
 	if code := Run(Env{Exe: "/opt/spindle"}, &out); code != 0 {
 		t.Fatalf("no checks: code %d", code)
-	}
-}
-
-func TestSchemaMismatchWarns(t *testing.T) {
-	repo := t.TempDir()
-	s, err := state.NewRun(repo, &state.RunState{ID: "20261214-000000-x"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(s.Dir, "state.json"), []byte(`{"schema":9,"id":"20261214-000000-x"}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	var out bytes.Buffer
-	code := Run(Env{RepoRoot: repo, Exe: "/opt/spindle"}, &out)
-	// Schema 9 is newer than this binary's, so the message names the writer's
-	// version (state.SchemaError); the test expected the older-schema text.
-	if code != 1 || !strings.Contains(out.String(), "warn: run 20261214-000000-x was last written by a newer spindle (schema 9)") {
-		t.Fatalf("code %d\n%s", code, out.String())
 	}
 }
 
@@ -73,21 +54,9 @@ func TestUnknownExeWarns(t *testing.T) {
 	}
 }
 
-func TestRunReadable(t *testing.T) {
-	repo := t.TempDir()
-	if _, err := state.NewRun(repo, &state.RunState{ID: "20261214-000000-x"}); err != nil {
-		t.Fatal(err)
-	}
-	var out bytes.Buffer
-	if code := Run(Env{RepoRoot: repo, Exe: "/opt/spindle"}, &out); code != 0 || !strings.Contains(out.String(), "ok: run 20261214-000000-x readable\n") {
-		t.Fatalf("code %d\n%s", code, out.String())
-	}
-}
-
-func TestRepoWithoutRun(t *testing.T) {
+func TestRepoDiskOnly(t *testing.T) {
 	setUserConfig(t, "")
 	var out bytes.Buffer
-	// Past the executable line, only the disk line follows: no run line.
 	want := regexp.MustCompile(`^ok: spindle /opt/spindle\nok: disk (check unsupported|/\S* has \d+ MiB free, floor 2048 MiB \(default\))\n$`)
 	if code := Run(Env{RepoRoot: t.TempDir(), Exe: "/opt/spindle"}, &out); code != 0 || !want.MatchString(out.String()) {
 		t.Fatalf("code %d\n%s", code, out.String())

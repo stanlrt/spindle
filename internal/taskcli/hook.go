@@ -1302,8 +1302,7 @@ func firstNonEmpty(values ...string) string {
 
 // checkProductEditGuard refuses direct edits/writes to product code inside a
 // Spindle-managed repository (.spindle.toml present) when the session is
-// neither a Spindle task worker (builder/reviewer worktree or SPINDLE_ROLE)
-// nor operating inside an active Spindle run.
+// not a Spindle task worker (builder/reviewer worktree or SPINDLE_ROLE).
 func (c *call) checkProductEditGuard(r *dispatch.Repo, payload []byte) string {
 	if v := strings.TrimSpace(os.Getenv(allowDirectEditEnv)); v == "1" || strings.EqualFold(v, "true") {
 		return ""
@@ -1323,9 +1322,6 @@ func (c *call) checkProductEditGuard(r *dispatch.Repo, payload []byte) string {
 		return ""
 	}
 	workDir := canonicalizePath(extractHookCwd(payload))
-	if c.hasActiveSpindleRun(repoRoot, workDir) {
-		return ""
-	}
 	canonicalRoot := canonicalizePath(repoRoot)
 	for _, target := range targets {
 		p := target
@@ -1342,7 +1338,7 @@ func (c *call) checkProductEditGuard(r *dispatch.Repo, payload []byte) string {
 			continue
 		}
 		return fmt.Sprintf(
-			"Refused: %s is product code in a Spindle-managed repository. Do not edit product code directly on a branch. Start work through Spindle: run 'spindle new --quick <type> <slug>' + 'spindle start' for a single-branch change, or create task folders under docs/spindle/tasks/ and run 'spindle serve' for parallel tasks. (Read the using-spindle / brainstorming / writing-plans / writing-tasks skills first.)",
+			"Refused: %s is product code in a Spindle-managed repository. Do not edit product code directly on a branch. Follow using-spindle: brainstorm if unspecified, write tasks with writing-tasks, run 'spindle task add <dir>...', then execute with 'spindle serve'.",
 			clean,
 		)
 	}
@@ -1408,41 +1404,9 @@ func canonicalizePath(p string) string {
 	return cur
 }
 
-func (c *call) hasActiveSpindleRun(repoRoot, workDir string) bool {
-	if c.activeRun != nil && c.activeRun(workDir) {
-		return true
-	}
-	return hasActiveRunFiles(repoRoot)
-}
-
-func hasActiveRunFiles(repoRoot string) bool {
-	if strings.TrimSpace(repoRoot) == "" {
-		return false
-	}
-	if raw, err := os.ReadFile(workspace.StatusFile(repoRoot)); err == nil {
-		var snap struct {
-			Active bool `json:"active"`
-		}
-		if json.Unmarshal(raw, &snap) == nil && snap.Active {
-			return true
-		}
-	}
-	if runDir, ok, err := workspace.CurrentRunDir(repoRoot); err == nil && ok {
-		if raw, err := os.ReadFile(filepath.Join(runDir, "state.json")); err == nil {
-			var st struct {
-				Finished *string `json:"finished"`
-			}
-			if json.Unmarshal(raw, &st) == nil && (st.Finished == nil || strings.TrimSpace(*st.Finished) == "") {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // isPlanningOrControlPath reports whether a repo-relative slash-separated path
 // is a planning, docs, task-spec, gate, or harness/Spindle control file that
-// may be edited outside a builder worktree or active Spindle run.
+// may be edited outside a builder worktree.
 func isPlanningOrControlPath(clean string) bool {
 	return isPlanningOrControlPathForOS(clean, runtime.GOOS == "darwin" || runtime.GOOS == "windows")
 }

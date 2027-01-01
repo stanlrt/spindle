@@ -9,10 +9,10 @@ import (
 	"path/filepath"
 
 	"github.com/stanlrt/spindle/internal/cli"
-	"github.com/stanlrt/spindle/internal/config"
 	agyplugins "github.com/stanlrt/spindle/internal/harness/agy"
 	"github.com/stanlrt/spindle/internal/initcmd"
 	"github.com/stanlrt/spindle/internal/install"
+	"github.com/stanlrt/spindle/internal/statusline"
 )
 
 func init() {
@@ -31,7 +31,7 @@ func runInitUserSetup(ctx context.Context, repoRoot string, dryRun, yes bool, st
 	if err != nil {
 		return fmt.Errorf("user setup: %w", err)
 	}
-	embedded, err := config.StatuslineEmbedded()
+	embedded, err := statusline.StatuslineEmbedded()
 	if err != nil {
 		return fmt.Errorf("user setup: %w", err)
 	}

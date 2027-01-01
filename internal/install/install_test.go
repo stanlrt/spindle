@@ -12,10 +12,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/stanlrt/spindle/internal/config"
 	agyharness "github.com/stanlrt/spindle/internal/harness/agy"
 	"github.com/stanlrt/spindle/internal/harness/claudecode"
 	codexharness "github.com/stanlrt/spindle/internal/harness/codex"
+	"github.com/stanlrt/spindle/internal/statusline"
 	"github.com/stanlrt/spindle/skills"
 )
 
@@ -124,12 +124,9 @@ func TestWrapAppendsAndKeepsUserFile(t *testing.T) {
 	if !strings.HasPrefix(string(b), orig) {
 		t.Errorf("user config rewritten:\n%s", b)
 	}
-	entries, err := config.UserStatusline()
+	entries, err := statusline.UserStatusline()
 	if err != nil || len(entries) != 1 || entries[0].Command != "node /h/line.js" || entries[0].Settings != f.settings {
 		t.Fatalf("entries = %+v, err %v", entries, err)
-	}
-	if _, _, err := config.Load(t.TempDir()); err != nil {
-		t.Fatalf("user config no longer loads: %v", err)
 	}
 	if ep := s.EnabledPlugins(); ep["superpowers-custom@superpowers-custom"] {
 		t.Errorf("legacy plugin was not disabled: %+v", ep)
@@ -281,7 +278,7 @@ func TestReinstallAfterPathChangeRepoints(t *testing.T) {
 	if err := Run(f.env(""), Options{Yes: true}); err != nil {
 		t.Fatal(err)
 	}
-	entries, _ := config.UserStatusline()
+	entries, _ := statusline.UserStatusline()
 	if len(entries) != 1 || entries[0].Command != "node /h/line.js" {
 		t.Fatalf("entries = %+v", entries)
 	}
@@ -309,7 +306,7 @@ func TestEmptyExeNeverMatchesArbitraryCommand(t *testing.T) {
 	e.Exe = ""
 	// The command is wrapped, not mistaken for spindle's own.
 	Run(e, Options{Yes: true})
-	entries, _ := config.UserStatusline()
+	entries, _ := statusline.UserStatusline()
 	if len(entries) != 1 {
 		t.Fatalf("entries = %+v", entries)
 	}
@@ -362,28 +359,26 @@ func TestStatuslineMissingTypeAndCommandMessage(t *testing.T) {
 func jsonStr(s string) string { b, _ := json.Marshal(s); return string(b) }
 
 // allAllowed is the permissions.allow array install writes, spelled out.
-const allAllowed = `["Bash(spindle status *)","Bash(spindle next *)","Bash(spindle done *)","Bash(spindle check *)",` +
-	`"Bash(spindle check-ask *)","Bash(spindle template *)","Bash(spindle ask *)","Bash(spindle jobs *)",` +
-	`"Bash(spindle doctor)","Bash(spindle plan check *)","Bash(spindle statusline *)",` +
-	`"Bash(spindle start *)","Bash(spindle new *)","Bash(spindle stop *)","Bash(spindle logs *)"]`
+const allAllowed = `["Bash(spindle status *)","Bash(spindle statusline *)","Bash(spindle doctor)",` +
+	`"Bash(spindle serve *)","Bash(spindle task *)","Bash(spindle gate *)",` +
+	`"Bash(spindle session *)","Bash(spindle init *)"]`
 
 func TestAllowConsentLinePinned(t *testing.T) {
 	f := newFixture(t, `{"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"enabledPlugins":{"spindle@spindle":true}}`)
 	if err := Run(f.env(""), Options{DryRun: true}); err != nil {
 		t.Fatal(err)
 	}
-	want := "+ allow Bash(spindle status *), Bash(spindle next *), Bash(spindle done *), Bash(spindle check *), " +
-		"Bash(spindle check-ask *), Bash(spindle template *), Bash(spindle ask *), Bash(spindle jobs *), " +
-		"Bash(spindle doctor), Bash(spindle plan check *), Bash(spindle statusline *), " +
-		"Bash(spindle start *), Bash(spindle new *), Bash(spindle stop *), Bash(spindle logs *) in " + f.settings +
-		": agents run these spindle commands without a prompt; spindle run, spindle install and spindle doctor --fix still prompt\n"
+	want := "+ allow Bash(spindle status *), Bash(spindle statusline *), Bash(spindle doctor), " +
+		"Bash(spindle serve *), Bash(spindle task *), Bash(spindle gate *), " +
+		"Bash(spindle session *), Bash(spindle init *) in " + f.settings +
+		": agents run these spindle commands without a prompt; spindle install and spindle doctor --fix still prompt\n"
 	if !strings.Contains(f.out.String(), want) {
 		t.Fatalf("out = %s\nwant line %s", f.out.String(), want)
 	}
 }
 
 func TestBroadRuleLeftAloneNarrowRulesAdded(t *testing.T) {
-	f := newFixture(t, `{"permissions":{"allow":["Bash(spindle *)","Bash(spindle next *)"]},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"enabledPlugins":{"spindle@spindle":true}}`)
+	f := newFixture(t, `{"permissions":{"allow":["Bash(spindle *)","Bash(spindle serve *)"]},"statusLine":{"type":"command","command":"'/opt/bin/spindle' statusline","refreshInterval":15},"enabledPlugins":{"spindle@spindle":true}}`)
 	if err := Run(f.env(""), Options{Yes: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -391,7 +386,7 @@ func TestBroadRuleLeftAloneNarrowRulesAdded(t *testing.T) {
 	if !s.HasAllow("Bash(spindle *)") {
 		t.Error("user's own rule removed")
 	}
-	if strings.Contains(f.out.String(), "Bash(spindle next *),") || !strings.Contains(f.out.String(), "+ allow Bash(spindle status *), Bash(spindle done *),") {
+	if strings.Contains(f.out.String(), "Bash(spindle serve *),") || !strings.Contains(f.out.String(), "+ allow Bash(spindle status *), Bash(spindle statusline *),") {
 		t.Errorf("consent line must list only the added rules:\n%s", f.out.String())
 	}
 }
@@ -420,12 +415,9 @@ func TestRelativeConfigDirStoresAbsolutePaths(t *testing.T) {
 	if _, cmd, _ := s.StatusLine(); cmd != "'/opt/bin/spindle' statusline --wrapped --settings '"+settings+"'" {
 		t.Errorf("cmd = %q", cmd)
 	}
-	entries, err := config.UserStatusline()
+	entries, err := statusline.UserStatusline()
 	if err != nil || len(entries) != 1 || entries[0].Settings != settings {
 		t.Fatalf("entries = %+v, err %v", entries, err)
-	}
-	if _, _, err := config.Load(t.TempDir()); err != nil {
-		t.Fatalf("user config no longer loads: %v", err)
 	}
 }
 
@@ -800,11 +792,11 @@ func TestInstallSkillsUpdateAndPreserveForeign(t *testing.T) {
 	}
 
 	// Create an outdated Spindle-managed skill (with .spindle-managed marker).
-	managedDir := filepath.Join(skills.InstallDir(f.home), "spindle")
+	managedDir := filepath.Join(skills.InstallDir(f.home), "using-spindle")
 	if err := os.MkdirAll(managedDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(managedDir, "SKILL.md"), []byte("old spindle skill\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(managedDir, "SKILL.md"), []byte("old using-spindle skill\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(managedDir, ".spindle-managed"), []byte("managed by spindle\n"), 0o644); err != nil {
@@ -827,14 +819,14 @@ func TestInstallSkillsUpdateAndPreserveForeign(t *testing.T) {
 	}
 
 	// Managed skill must now match bundled content.
-	var wantSpindle []byte
+	var wantUsing []byte
 	for _, sk := range skills.All() {
-		if sk.Name == "spindle" {
-			wantSpindle = sk.Content
+		if sk.Name == "using-spindle" {
+			wantUsing = sk.Content
 		}
 	}
 	gotManaged, err := os.ReadFile(filepath.Join(managedDir, "SKILL.md"))
-	if err != nil || !bytes.Equal(gotManaged, wantSpindle) {
+	if err != nil || !bytes.Equal(gotManaged, wantUsing) {
 		t.Fatalf("managed skill not updated: err=%v", err)
 	}
 

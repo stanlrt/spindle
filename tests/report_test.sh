@@ -271,28 +271,21 @@ if wanted imports; then
   reset
   bad() { printf 'package %s\n\nimport _ "%s"\n' "$2" "$3" | put "internal/$1/planted.go"; }
   mod=github.com/stanlrt/spindle/internal
-  bad workspace workspace $mod/model
   bad chart chart strings
   bad glob glob os
-  bad stamp stamp $mod/fuzz/oracle
-  printf 'package graph\n\nimport _ "os"\n' | put internal/graph/planted_test.go
+  printf 'package chart\n\nimport _ "os"\n' | put internal/chart/planted_test.go
   expect "imports: allowed imports are quiet" imports "imports: 0 against"
   reset
   cases=$(cat <<EOF
 workspace planted workspace $mod/glob workspace
 workspace planted_windows workspace $mod/pathclass workspace
-harness planted harness $mod/config harness-registry
-engine planted engine $mod/harness/claudecode engine
 chart planted chart os no-io
-graph planted graph os/exec no-io
+chart planted_darwin chart os/exec no-io
 glob planted glob $mod/termwidth glob-flock
 flock planted flock $mod/termwidth glob-flock
-metrics planted metrics $mod/config metrics
-metrics planted_darwin metrics $mod/plan metrics
 termwidth planted termwidth $mod/testutil testutil
-stamp planted stamp $mod/fuzz fuzz
-ask planted ask $mod/session/fake session-tests
-atomicfile planted atomicfile $mod/session/sessiontest session-tests
+atomicfile planted atomicfile $mod/session/fake session-tests
+atomicfile planted_windows atomicfile $mod/session/sessiontest session-tests
 EOF
   )
   while read -r dir file pkg path list; do
