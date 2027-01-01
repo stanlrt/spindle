@@ -1,0 +1,20 @@
+title    = "Fix flaky dispatch CI tests and group-PR auto-land race"
+priority = "high"
+touches  = [
+  "internal/dispatch/candidate.go",
+  "internal/dispatch/pass.go",
+  "internal/dispatch/upkeep.go",
+  "internal/dispatch/check_test.go",
+  "internal/dispatch/serial_group_test.go",
+  "internal/dispatch/human_parts_test.go",
+]
+
+[[accept]]
+rule        = "All three flaky dispatch tests pass 10 consecutive runs under -race without timing failures or group-PR auto-land races"
+check       = "$SPINDLE_CHECKS/no-dispatch-flakes"
+budget      = "5m"
+deliverable = true
+
+[[accept]]
+rule     = "Auto-landable by-type tasks are never pulled into a group PR, check_test uses lock-safe w.fetch(), and upkeep-recheck scheduling is race-free"
+question = "What root cause was fixed for each of the three CI failures (collectGroupMembers/tryPublishGroup, check_test fetch lock race, and TestPR9Reopen upkeep-recheck)?"
