@@ -4,6 +4,7 @@ touches = [
   "tests/install_test.sh",
   "README.md",
 ]
+priority = "urgent"
 
 [[accept]]
 rule        = "install.sh downloads and SHA-256-verifies prebuilt GitHub Release binaries without requiring Go, and README.md leads with the one-line curl installer"
