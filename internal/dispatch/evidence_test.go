@@ -1,12 +1,16 @@
 package dispatch
 
 import (
+	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/stanlrt/spindle/internal/gate"
 	"github.com/stanlrt/spindle/internal/lifecycle"
 	"github.com/stanlrt/spindle/internal/session/fake"
+	"github.com/stanlrt/spindle/internal/testutil"
 )
 
 func TestBrowserEvidenceEnforcementAndReviewerPrompt(t *testing.T) {
@@ -158,4 +162,217 @@ func findReviewerPrompt(t *testing.T, w *world, taskID string) string {
 	}
 	t.Fatalf("no reviewer run found for task %s", taskID)
 	return ""
+}
+
+func TestBrowserEvidenceAcrossTrunkRebase(t *testing.T) {
+	t.Parallel()
+	pluginsDir, err := filepath.Abs(filepath.Join("..", "..", "plugins"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeRepoFile := func(t *testing.T, dir, rel, content string) {
+		t.Helper()
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// setupScenario creates a repo at base M0 with initial files, a builder
+	// branch commit acceptedCommit (with a valid browser evidence receipt),
+	// a trunk commit M1 modifying trunkFiles, and a rebased candidate commit
+	// candCommit on top of M1 re-applying the task's edits plus a closing file.
+	setupScenario := func(t *testing.T, taskFiles, trunkFiles, candFiles map[string]string) (*job, string, string, string) {
+		t.Helper()
+		dir := t.TempDir()
+		spindleDir := filepath.Join(dir, ".git", "spindle")
+		testutil.RunGit(t, dir, "init", "-q", "-b", "main")
+		testutil.RunGit(t, dir, "config", "user.name", "Test")
+		testutil.RunGit(t, dir, "config", "user.email", "test@example.com")
+
+		writeRepoFile(t, dir, "README.md", "# Demo\n")
+		writeRepoFile(t, dir, "scripts/pin.json", "{\"version\":1}\n")
+		writeRepoFile(t, dir, "scripts/tool.txt", "line1\nline2\n")
+		writeRepoFile(t, dir, "web/Button.tsx", "export const Button = () => null\n")
+		writeRepoFile(t, dir, "web/Header.tsx", "export const Header = () => null\n")
+		testutil.RunGit(t, dir, "add", ".")
+		testutil.RunGit(t, dir, "commit", "-q", "-m", "initial")
+		baseM0 := strings.TrimSpace(testutil.RunGit(t, dir, "rev-parse", "HEAD"))
+
+		// Builder branch from M0 -> acceptedCommit with valid browser receipt.
+		testutil.RunGit(t, dir, "checkout", "-q", "-b", "spindle/ui-btn", baseM0)
+		for rel, content := range taskFiles {
+			writeRepoFile(t, dir, rel, content)
+		}
+		testutil.RunGit(t, dir, "add", ".")
+		testutil.RunGit(t, dir, "commit", "-q", "-m", "builder work")
+		acceptedCommit := strings.TrimSpace(testutil.RunGit(t, dir, "rev-parse", "HEAD"))
+
+		shotPath := filepath.Join(t.TempDir(), "button.png")
+		if err := os.WriteFile(shotPath, []byte("\x89PNG\r\n\x1a\nfake-shot"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := gate.RecordEvidence(context.Background(), dir, spindleDir, gate.EvidenceRequest{
+			Capability:    "browser",
+			URL:           "http://127.0.0.1:4173/button",
+			ConsoleErrors: 0,
+			NetworkErrors: 0,
+			Screenshots:   []string{shotPath},
+		}); err != nil {
+			t.Fatalf("RecordEvidence: %v", err)
+		}
+
+		// Trunk advances from M0 -> M1.
+		testutil.RunGit(t, dir, "checkout", "-q", "main")
+		for rel, content := range trunkFiles {
+			writeRepoFile(t, dir, rel, content)
+		}
+		testutil.RunGit(t, dir, "add", ".")
+		testutil.RunGit(t, dir, "commit", "-q", "-m", "trunk update")
+		candBase := strings.TrimSpace(testutil.RunGit(t, dir, "rev-parse", "HEAD"))
+
+		// Candidate built on top of candBase (M1) with task edits + closing file.
+		testutil.RunGit(t, dir, "checkout", "-q", "-b", "cand/ui-btn", candBase)
+		for rel, content := range candFiles {
+			writeRepoFile(t, dir, rel, content)
+		}
+		writeRepoFile(t, dir, "docs/spindle/closed/ui-btn.tsv", "ui-btn\tdone\n")
+		testutil.RunGit(t, dir, "add", ".")
+		testutil.RunGit(t, dir, "commit", "-q", "-m", "candidate on new trunk")
+		candCommit := strings.TrimSpace(testutil.RunGit(t, dir, "rev-parse", "HEAD"))
+
+		r := &Repo{main: dir, dir: spindleDir}
+		j := &job{
+			Repo: r,
+			view: &view{
+				control: Control{
+					Plugins: PluginsConfig{Dirs: []string{pluginsDir}},
+				},
+			},
+			record: lifecycle.Record{
+				Task:     "ui-btn",
+				Accepted: acceptedCommit,
+				Candidate: &lifecycle.Candidate{
+					Base:   candBase,
+					Commit: candCommit,
+				},
+			},
+		}
+		return j, candBase, candCommit, acceptedCommit
+	}
+
+	caps := []reviewCapability{{Name: "browser", Tool: "chrome-devtools-axi"}}
+
+	t.Run("unrelated trunk commit preserves VERIFIED browser receipt", func(t *testing.T) {
+		t.Parallel()
+		taskEdits := map[string]string{
+			"web/Button.tsx": "export const Button = () => '<button>Go</button>'\n",
+		}
+		trunkEdits := map[string]string{
+			"README.md":        "# Demo updated\n",
+			"scripts/pin.json": "{\"version\":2}\n",
+		}
+		j, candBase, candCommit, acceptedCommit := setupScenario(t, taskEdits, trunkEdits, taskEdits)
+
+		_, _, _, status := j.lookupCandidateEvidence(context.Background(), j.git(), candBase, candCommit, acceptedCommit, "browser", j.view.control.Plugins)
+		if status != evidenceFound {
+			t.Fatalf("expected evidenceFound across unrelated trunk rebase, got status=%v", status)
+		}
+		lines := j.formatCandidateEvidence(context.Background(), candCommit, acceptedCommit, caps)
+		if len(lines) != 1 {
+			t.Fatalf("expected 1 evidence line, got %d: %v", len(lines), lines)
+		}
+		if !strings.Contains(lines[0], "Browser evidence receipt: VERIFIED") {
+			t.Fatalf("expected VERIFIED across unrelated trunk rebase, got: %s", lines[0])
+		}
+	})
+
+	t.Run("trunk commit touching browser-plugin-matched file marks receipt STALE with merge guidance", func(t *testing.T) {
+		t.Parallel()
+		taskEdits := map[string]string{
+			"web/Button.tsx": "export const Button = () => '<button>Go</button>'\n",
+		}
+		trunkEdits := map[string]string{
+			"web/Header.tsx": "export const Header = () => '<header>New</header>'\n",
+		}
+		j, candBase, candCommit, acceptedCommit := setupScenario(t, taskEdits, trunkEdits, taskEdits)
+
+		_, _, _, status := j.lookupCandidateEvidence(context.Background(), j.git(), candBase, candCommit, acceptedCommit, "browser", j.view.control.Plugins)
+		if status != evidenceStale {
+			t.Fatalf("expected evidenceStale when trunk modified browser-matched file, got status=%v", status)
+		}
+		lines := j.formatCandidateEvidence(context.Background(), candCommit, acceptedCommit, caps)
+		if len(lines) != 1 {
+			t.Fatalf("expected 1 evidence line, got %d: %v", len(lines), lines)
+		}
+		if !strings.Contains(lines[0], "Browser evidence receipt: STALE") {
+			t.Fatalf("expected STALE when trunk modified browser-matched file, got: %s", lines[0])
+		}
+		if !strings.Contains(lines[0], "git fetch origin && git merge origin/main") {
+			t.Fatalf("expected STALE line to include merge guidance, got: %s", lines[0])
+		}
+	})
+
+	t.Run("trunk commit overlapping task own non-browser changed file marks receipt STALE with merge guidance", func(t *testing.T) {
+		t.Parallel()
+		taskEdits := map[string]string{
+			"web/Button.tsx":   "export const Button = () => '<button>Go</button>'\n",
+			"scripts/tool.txt": "line1-task\nline2\n",
+		}
+		trunkEdits := map[string]string{
+			"scripts/tool.txt": "line1\nline2-trunk\n",
+		}
+		candEdits := map[string]string{
+			"web/Button.tsx":   "export const Button = () => '<button>Go</button>'\n",
+			"scripts/tool.txt": "line1-task\nline2-trunk\n",
+		}
+		j, candBase, candCommit, acceptedCommit := setupScenario(t, taskEdits, trunkEdits, candEdits)
+
+		_, _, _, status := j.lookupCandidateEvidence(context.Background(), j.git(), candBase, candCommit, acceptedCommit, "browser", j.view.control.Plugins)
+		if status != evidenceStale {
+			t.Fatalf("expected evidenceStale when trunk modified overlapping task file, got status=%v", status)
+		}
+		lines := j.formatCandidateEvidence(context.Background(), candCommit, acceptedCommit, caps)
+		if len(lines) != 1 {
+			t.Fatalf("expected 1 evidence line, got %d: %v", len(lines), lines)
+		}
+		if !strings.Contains(lines[0], "Browser evidence receipt: STALE") {
+			t.Fatalf("expected STALE when trunk modified overlapping task file, got: %s", lines[0])
+		}
+		if !strings.Contains(lines[0], "git fetch origin && git merge origin/main") {
+			t.Fatalf("expected STALE line to include merge guidance, got: %s", lines[0])
+		}
+	})
+
+	t.Run("missing or invalid candidate base fails closed to STALE", func(t *testing.T) {
+		t.Parallel()
+		taskEdits := map[string]string{
+			"web/Button.tsx": "export const Button = () => '<button>Go</button>'\n",
+		}
+		trunkEdits := map[string]string{
+			"README.md": "# Demo updated\n",
+		}
+		j, _, candCommit, acceptedCommit := setupScenario(t, taskEdits, trunkEdits, taskEdits)
+		j.record.Candidate.Base = ""
+
+		_, _, _, status := j.lookupCandidateEvidence(context.Background(), j.git(), "", candCommit, acceptedCommit, "browser", j.view.control.Plugins)
+		if status != evidenceStale {
+			t.Fatalf("expected fail-closed evidenceStale when candBase is empty, got status=%v", status)
+		}
+		_, _, _, statusBad := j.lookupCandidateEvidence(context.Background(), j.git(), "0000000000000000000000000000000000000000", candCommit, acceptedCommit, "browser", j.view.control.Plugins)
+		if statusBad != evidenceStale {
+			t.Fatalf("expected fail-closed evidenceStale on git diff error, got status=%v", statusBad)
+		}
+		lines := j.formatCandidateEvidence(context.Background(), candCommit, acceptedCommit, caps)
+		if len(lines) != 1 {
+			t.Fatalf("expected 1 evidence line, got %d: %v", len(lines), lines)
+		}
+		if !strings.Contains(lines[0], "Browser evidence receipt: STALE") {
+			t.Fatalf("expected fail-closed STALE when candBase is empty, got: %s", lines[0])
+		}
+	})
 }
