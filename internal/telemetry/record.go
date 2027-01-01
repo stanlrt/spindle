@@ -85,6 +85,7 @@ type Record struct {
 	ReviewRounds      int      `json:"review_rounds"`
 
 	GateRuns       int     `json:"gate_runs"`
+	GateFlakes     int     `json:"gate_flakes,omitempty"`
 	LocalMisses    int     `json:"local_misses"`
 	BlockingChecks int     `json:"blocking_checks"`
 	Swings         int     `json:"swings"`
@@ -226,6 +227,9 @@ func (r Record) Validate() error {
 
 	if r.GateRuns < 0 {
 		return fmt.Errorf("telemetry: gate_runs must be >= 0, got %d", r.GateRuns)
+	}
+	if r.GateFlakes < 0 {
+		return fmt.Errorf("telemetry: gate_flakes must be >= 0, got %d", r.GateFlakes)
 	}
 	if r.LocalMisses < 0 {
 		return fmt.Errorf("telemetry: local_misses must be >= 0, got %d", r.LocalMisses)
