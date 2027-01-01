@@ -31,7 +31,6 @@ var retiredV1Packages = []string{
 	"internal/executor/small",
 	"internal/fuzz",
 	"internal/graph",
-	"internal/metrics",
 	"internal/model",
 	"internal/plan",
 	"internal/report",

@@ -60,6 +60,22 @@ type PermissionPreflighter interface {
 	PreflightPermission(ctx context.Context, dir, permission string) error
 }
 
+// Usage holds optional local token and cost usage reported by a harness for a
+// session. Pointer fields distinguish missing/unmeasured values from zero.
+type Usage struct {
+	Model        string
+	InputTokens  *int
+	OutputTokens *int
+	TotalTokens  *int
+	CostUSD      *float64 // populated only if harness directly reports cost
+}
+
+// UsageReporter is optionally implemented by harnesses that can read local
+// session transcript/log files for token counts, model names, or direct cost.
+type UsageReporter interface {
+	Usage(ctx context.Context, r Ref) (Usage, error)
+}
+
 // ErrInTerminal says that the harness does not host the session in the
 // background. A person runs it in a terminal, or a script does.
 var ErrInTerminal = errors.New("a terminal or a script runs this session, not spindle")

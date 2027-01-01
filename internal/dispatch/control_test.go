@@ -358,3 +358,54 @@ func TestWorktreesValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestParseControlPrices(t *testing.T) {
+	t.Parallel()
+	data := []byte(`
+[prices."model-a"]
+input = 3.0
+output = 15.0
+
+[prices."model-b"]
+input = 0.0
+output = 2.5
+`)
+	c, err := ParseControl(data)
+	if err != nil {
+		t.Fatalf("ParseControl: %v", err)
+	}
+	if len(c.Prices) != 2 {
+		t.Fatalf("len(Prices) = %d, want 2", len(c.Prices))
+	}
+	if got := c.Prices["model-a"]; got.Input != 3.0 || got.Output != 15.0 {
+		t.Errorf("Prices[model-a] = %+v, want {3.0, 15.0}", got)
+	}
+	if got := c.Prices["model-b"]; got.Input != 0.0 || got.Output != 2.5 {
+		t.Errorf("Prices[model-b] = %+v, want {0.0, 2.5}", got)
+	}
+
+	// Default control has nil/empty Prices (zero hardcoded model names).
+	def, err := ParseControl(nil)
+	if err != nil {
+		t.Fatalf("ParseControl(nil): %v", err)
+	}
+	if len(def.Prices) != 0 {
+		t.Errorf("default Prices = %+v, want empty", def.Prices)
+	}
+
+	// Reject negative, NaN, Inf, and unknown keys under [prices.<model>].
+	for _, bad := range []struct {
+		text string
+		want string
+	}{
+		{"[prices.\"model-a\"]\ninput = -1.0\noutput = 2.0\n", "non-negative finite number"},
+		{"[prices.\"model-a\"]\ninput = 1.0\noutput = -0.5\n", "non-negative finite number"},
+		{"[prices.\"model-a\"]\ninput = nan\noutput = 1.0\n", "non-negative finite number"},
+		{"[prices.\"model-a\"]\ninput = inf\noutput = 1.0\n", "non-negative finite number"},
+		{"[prices.\"model-a\"]\ncached = 1.0\n", "is not a known key"},
+	} {
+		if _, err := ParseControl([]byte(bad.text)); err == nil || !strings.Contains(err.Error(), bad.want) {
+			t.Errorf("%q -> %v, want %q", bad.text, err, bad.want)
+		}
+	}
+}

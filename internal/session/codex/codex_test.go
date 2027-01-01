@@ -152,7 +152,7 @@ const (
 	sampleThreadID         = "01a2bc91-e250-7512-9e9c-dc1a1c9deab7"
 	codexStartPayload      = `{"session_id":"` + sampleThreadID + `","transcript_path":"/tmp/rollout.jsonl","cwd":"/w","hook_event_name":"SessionStart","source":"startup"}`
 	codexResumePayload     = `{"session_id":"` + sampleThreadID + `","transcript_path":"/tmp/rollout.jsonl","cwd":"/w","hook_event_name":"SessionStart","source":"resume"}`
-	codexStopPayload       = `{"session_id":"` + sampleThreadID + `","turn_id":"turn_1","transcript_path":"/tmp/rollout.jsonl","cwd":"/w","hook_event_name":"Stop","model":"gpt-6-luna","permission_mode":"bypassPermissions","stop_hook_active":false,"last_assistant_message":"done"}`
+	codexStopPayload       = `{"session_id":"` + sampleThreadID + `","turn_id":"turn_1","transcript_path":"/tmp/rollout.jsonl","cwd":"/w","hook_event_name":"Stop","model":"model-a","permission_mode":"bypassPermissions","stop_hook_active":false,"last_assistant_message":"done"}`
 	codexPreToolUsePayload = `{"session_id":"` + sampleThreadID + `","cwd":"/w","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"echo hi"}}`
 )
 
@@ -161,7 +161,7 @@ func TestContract(t *testing.T) {
 		s := newScene(t)
 		return sessiontest.Subject{
 			Harness: s.harness,
-			Launch:  session.Launch{Name: "contract", Dir: s.dir, Model: "gpt-6-luna", Permission: "workspace-write"},
+			Launch:  session.Launch{Name: "contract", Dir: s.dir, Model: "model-a", Permission: "workspace-write"},
 			Works:   "work",
 			Answers: "answer",
 			WritesEnv: func(file string) string {
@@ -607,7 +607,7 @@ func TestLaunchArgsEnvAndValidation(t *testing.T) {
 	l := session.Launch{
 		Name:       "task-1",
 		Dir:        s.dir,
-		Model:      "gpt-6-luna",
+		Model:      "model-a",
 		Permission: "read-only",
 		Prompt:     "env " + envFile,
 		Env:        map[string]string{"MY_VAR": "from-launch", "CLAUDECODE": "explicit-override"},
@@ -640,7 +640,7 @@ func TestLaunchArgsEnvAndValidation(t *testing.T) {
 	if !slices.Equal(st.Calls[0], wantSandbox) {
 		t.Errorf("sandbox call = %v, want %v", st.Calls[0], wantSandbox)
 	}
-	wantExec := []string{"exec", "--json", "--trust", "--enable", "hooks", "--dangerously-bypass-hook-trust", "-m", "gpt-6-luna", "-c", `sandbox_mode="read-only"`, "-c", `approval_policy="never"`, opening + "env " + envFile}
+	wantExec := []string{"exec", "--json", "--trust", "--enable", "hooks", "--dangerously-bypass-hook-trust", "-m", "model-a", "-c", `sandbox_mode="read-only"`, "-c", `approval_policy="never"`, opening + "env " + envFile}
 	if !slices.Equal(st.Calls[1], wantExec) {
 		t.Errorf("exec call = %v, want %v", st.Calls[1], wantExec)
 	}
@@ -684,7 +684,7 @@ func TestLaunchArgsEnvAndValidation(t *testing.T) {
 		t.Fatalf("readStandInState: %v", err)
 	}
 	lastCall := st.Calls[len(st.Calls)-1]
-	wantResume := []string{"exec", "resume", "--json", "--trust", "--enable", "hooks", "--dangerously-bypass-hook-trust", "-m", "gpt-6-luna", "-c", `sandbox_mode="read-only"`, "-c", `approval_policy="never"`, r.ID, opening + "env " + envFile2}
+	wantResume := []string{"exec", "resume", "--json", "--trust", "--enable", "hooks", "--dangerously-bypass-hook-trust", "-m", "model-a", "-c", `sandbox_mode="read-only"`, "-c", `approval_policy="never"`, r.ID, opening + "env " + envFile2}
 	if !slices.Equal(lastCall, wantResume) {
 		t.Errorf("resume call = %v, want %v", lastCall, wantResume)
 	}
@@ -1224,7 +1224,7 @@ func TestSessionRecordRoundTrip(t *testing.T) {
 		JobID:      "j1abc",
 		Dir:        "/work",
 		Name:       "task",
-		Model:      "gpt-6-luna",
+		Model:      "model-a",
 		Permission: "workspace-write",
 		Env:        map[string]string{"K": "V"},
 	}

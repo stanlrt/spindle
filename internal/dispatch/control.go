@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
+	"math"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/stanlrt/spindle/internal/glob"
 	"github.com/stanlrt/spindle/internal/land"
 	"github.com/stanlrt/spindle/internal/mergepolicy"
+	"github.com/stanlrt/spindle/internal/metrics"
 	"github.com/stanlrt/spindle/internal/nudge"
 	"github.com/stanlrt/spindle/internal/plugin"
 )
@@ -152,6 +154,9 @@ type Control struct {
 	// Capabilities holds optional repository-level capability bindings from
 	// [capabilities], mapping kebab-case capability names to tool/command names.
 	Capabilities map[string]string
+	// Prices holds optional per-model USD per 1M token pricing from
+	// [prices.<model>]. Never populated with hardcoded model names.
+	Prices map[string]metrics.Price
 }
 
 // Profile holds the choices that depend on the strength of a model.
@@ -249,6 +254,10 @@ type controlTOML struct {
 		MaxUrgentFiles   *int     `toml:"max_urgent_files"`
 	} `toml:"schedule"`
 	Capabilities map[string]string `toml:"capabilities"`
+	Prices       map[string]struct {
+		Input  *float64 `toml:"input"`
+		Output *float64 `toml:"output"`
+	} `toml:"prices"`
 }
 
 // ParseControl parses .spindle.toml bytes without applying machine-local
@@ -465,6 +474,31 @@ func parseControl(data []byte) (Control, error) {
 		}
 	}
 
+	var prices map[string]metrics.Price
+	if len(f.Prices) > 0 {
+		prices = make(map[string]metrics.Price, len(f.Prices))
+		for _, model := range slices.Sorted(maps.Keys(f.Prices)) {
+			if strings.TrimSpace(model) == "" || hasControlChar(model) {
+				return bad("prices."+model, "model name cannot be empty or contain control characters", "name a model under [prices.<model>]")
+			}
+			p := f.Prices[model]
+			var in, out float64
+			if p.Input != nil {
+				if math.IsNaN(*p.Input) || math.IsInf(*p.Input, 0) || *p.Input < 0 {
+					return bad("prices."+model+".input", fmt.Sprintf("%v must be a non-negative finite number", *p.Input), "write USD per 1M input tokens such as 3.0")
+				}
+				in = *p.Input
+			}
+			if p.Output != nil {
+				if math.IsNaN(*p.Output) || math.IsInf(*p.Output, 0) || *p.Output < 0 {
+					return bad("prices."+model+".output", fmt.Sprintf("%v must be a non-negative finite number", *p.Output), "write USD per 1M output tokens such as 15.0")
+				}
+				out = *p.Output
+			}
+			prices[model] = metrics.Price{Input: in, Output: out}
+		}
+	}
+
 	c := Control{
 		MaxTasks:    orDefault(f.MaxTasks, 2),
 		MaxTasksSet: f.MaxTasks != nil,
@@ -484,6 +518,7 @@ func parseControl(data []byte) (Control, error) {
 		Land:         landCfg,
 		Schedule:     schedCfg,
 		Capabilities: caps,
+		Prices:       prices,
 	}
 	for name, cmd := range map[string]string{"gates.edited": f.Gates.Edited, "gates.affected": f.Gates.Affected, "gates.full": f.Gates.Full} {
 		if hasControlChar(cmd) {

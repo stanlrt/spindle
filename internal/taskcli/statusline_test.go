@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/stanlrt/spindle/internal/lifecycle"
+	"github.com/stanlrt/spindle/internal/metrics"
 	"github.com/stanlrt/spindle/internal/termwidth"
 	"github.com/stanlrt/spindle/internal/testutil"
 )
@@ -662,5 +663,110 @@ func TestActiveDropOrderDropsFocusThenBar(t *testing.T) {
 	got120 := renderTaskGraphStatusline(sWide, statuslineEnv{Width: 120, Color: false, Frame: 0})
 	if strings.Contains(got120, "(reviewing)") || !strings.Contains(got120, "→ "+strings.Repeat("r", 82)) {
 		t.Fatalf("120 cols should drop phase before task id, got %q", got120)
+	}
+}
+
+func TestStatuslineCostSegment(t *testing.T) {
+	withFixedStatuslineClock(t, 1000)
+	lookup := func(m map[string]string) func(string) (string, bool) {
+		return func(k string) (string, bool) { v, ok := m[k]; return v, ok }
+	}
+
+	repo := initNudgeRepo(t)
+	writeTestFile(t, filepath.Join(repo, ".spindle.toml"), "[profiles.big]\nharness = \"claude-code\"\n")
+	writeTaskRecord(t, repo, "active-1", lifecycle.Building)
+	writeTaskRecord(t, repo, "done-old", lifecycle.Done)
+
+	storeDir := filepath.Join(repo, ".git", "spindle")
+	prices := map[string]metrics.Price{
+		"model-a": {Input: 2.0, Output: 10.0},
+	}
+	inTok, outTok := 500_000, 24_000 // 1.00 + 0.24 = $1.24
+	oldCost := 99.00
+	if err := metrics.Record(storeDir, metrics.Entry{
+		Task: "active-1", Attempt: 1, Role: "builder", Harness: "claude-code", Model: "model-a",
+		InputTokens: &inTok, OutputTokens: &outTok,
+	}, prices); err != nil {
+		t.Fatalf("Record active: %v", err)
+	}
+	if err := metrics.Record(storeDir, metrics.Entry{
+		Task: "done-old", Attempt: 1, Role: "builder", Harness: "claude-code", Model: "model-a",
+		CostUSD: &oldCost,
+	}, prices); err != nil {
+		t.Fatalf("Record done: %v", err)
+	}
+
+	// Wide tier (>=120) shows magenta cost segment for active wave only (excludes done-old).
+	wide := StatuslineSegment(context.Background(), repo, lookup(map[string]string{"COLUMNS": "140"}))
+	if !strings.Contains(wide, ansiMagenta+"$1.24"+ansiReset) {
+		t.Fatalf("wide statusline missing magenta $1.24 segment: %q", wide)
+	}
+	if strings.Contains(wide, "99.00") || strings.Contains(wide, "100.24") {
+		t.Fatalf("wide statusline leaked done task cost: %q", wide)
+	}
+
+	// Medium tier (100) and narrow tier (60) omit cost segment.
+	med := StatuslineSegment(context.Background(), repo, lookup(map[string]string{"COLUMNS": "100"}))
+	if strings.Contains(med, "$1.24") || strings.Contains(med, ansiMagenta) {
+		t.Fatalf("medium statusline should not show cost segment: %q", med)
+	}
+	narrow := StatuslineSegment(context.Background(), repo, lookup(map[string]string{"COLUMNS": "60"}))
+	if strings.Contains(narrow, "$1.24") || strings.Contains(narrow, ansiMagenta) {
+		t.Fatalf("narrow statusline should not show cost segment: %q", narrow)
+	}
+
+	// Adding an unpriced entry for active-1 switches suffix to "$1.24+".
+	if err := metrics.Record(storeDir, metrics.Entry{
+		Task: "active-1", Attempt: 2, Role: "reviewer", Harness: "codex", Model: "model-unpriced",
+		InputTokens: &inTok, OutputTokens: &outTok,
+	}, prices); err != nil {
+		t.Fatalf("Record unpriced: %v", err)
+	}
+	widePartial := StatuslineSegment(context.Background(), repo, lookup(map[string]string{"COLUMNS": "140"}))
+	if !strings.Contains(widePartial, ansiMagenta+"$1.24+"+ansiReset) {
+		t.Fatalf("wide partial statusline missing magenta $1.24+: %q", widePartial)
+	}
+
+	// Estimated-only task renders "$X.XX~".
+	repoEst := initNudgeRepo(t)
+	writeTestFile(t, filepath.Join(repoEst, ".spindle.toml"), "[profiles.big]\nharness = \"claude-code\"\n")
+	writeTaskRecord(t, repoEst, "est-1", lifecycle.Reviewing)
+	tot := 620_000 // 0.62 * 2.0 = $1.24~
+	if err := metrics.Record(filepath.Join(repoEst, ".git", "spindle"), metrics.Entry{
+		Task: "est-1", Attempt: 1, Role: "builder", Harness: "agy", Model: "model-a",
+		TotalTokens: &tot,
+	}, prices); err != nil {
+		t.Fatalf("Record est: %v", err)
+	}
+	wideEst := StatuslineSegment(context.Background(), repoEst, lookup(map[string]string{"COLUMNS": "140"}))
+	if !strings.Contains(wideEst, ansiMagenta+"$1.24~"+ansiReset) {
+		t.Fatalf("wide estimated statusline missing magenta $1.24~: %q", wideEst)
+	}
+}
+
+func TestStatuslineCostDropOrder(t *testing.T) {
+	now := time.Unix(1000, 0)
+	// Construct a wide summary whose full line + focus phase fits in 120 cols,
+	// while adding " · $1.24" overflows 120 cols -> cost must be dropped first,
+	// keeping focus + "(reviewing)" intact!
+	s := summarizeTaskGraph([]lifecycle.Record{
+		{Task: strings.Repeat("r", 73), State: lifecycle.Reviewing},
+	}, nil, 0, now)
+	s.costText = "$1.24"
+	// Head+running: "◐ spindle ▰▰▰▰▰▰▰▰▱▱ 80% · ◆" = 28 cells
+	// + " · → " (5) + 73 + " (reviewing)" (12) = 118 cells <= 120
+	// + " · $1.24" (8) = 126 cells > 120 -> drops cost first!
+	got120 := renderTaskGraphStatusline(s, statuslineEnv{Width: 120, Color: false, Frame: 0})
+	if strings.Contains(got120, "$1.24") {
+		t.Fatalf("120 cols should drop cost before focus phase, got %q", got120)
+	}
+	if !strings.Contains(got120, "(reviewing)") {
+		t.Fatalf("120 cols should keep focus phase when cost is dropped, got %q", got120)
+	}
+
+	// At 130 cols, both focus phase and cost fit.
+	got130 := renderTaskGraphStatusline(s, statuslineEnv{Width: 130, Color: true, Frame: 0})
+	if !strings.Contains(got130, ansiMagenta+"$1.24"+ansiReset) || !strings.Contains(got130, "(reviewing)") {
+		t.Fatalf("130 cols should include both focus phase and magenta cost, got %q", got130)
 	}
 }

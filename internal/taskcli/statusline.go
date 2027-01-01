@@ -1,8 +1,11 @@
 package taskcli
 
 import (
+	"bufio"
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +20,7 @@ import (
 	"github.com/stanlrt/spindle/internal/dispatch"
 	"github.com/stanlrt/spindle/internal/gitx"
 	"github.com/stanlrt/spindle/internal/lifecycle"
+	"github.com/stanlrt/spindle/internal/metrics"
 	"github.com/stanlrt/spindle/internal/termwidth"
 )
 
@@ -24,6 +28,7 @@ const (
 	statuslineLocalTimeout  = 500 * time.Millisecond
 	tasksRelDir             = "docs/spindle/tasks"
 	maxLocalOpenTaskEntries = 2000
+	maxStatuslineMetricsCap = 4 << 20 // 4 MiB local read bound for statusline metrics.jsonl
 
 	// defaultAlertWidth caps alert lines when COLUMNS is unset (Width <= 0)
 	// so long blocked reasons never overflow harness statuslines.
@@ -46,6 +51,7 @@ const (
 	ansiGreen     = "\x1b[32m"
 	ansiYellow    = "\x1b[33m"
 	ansiBlue      = "\x1b[34m"
+	ansiMagenta   = "\x1b[35m"
 	ansiCyan      = "\x1b[36m"
 	ansiGrey      = "\x1b[90m"
 	ansiDim       = "\x1b[2m"
@@ -263,11 +269,15 @@ func StatuslineSegment(ctx context.Context, dir string, lookup func(string) (str
 		return renderReadyLine(tierOf(env.Width), statusGlyphSet(env.ASCII), env)
 	}
 	now := statuslineClock()
-	store := lifecycle.Open(filepath.Join(commonDir, "spindle"), lifecycle.DefaultLimits(), statuslineClock)
+	storeDir := filepath.Join(commonDir, "spindle")
+	store := lifecycle.Open(storeDir, lifecycle.DefaultLimits(), statuslineClock)
 	records, recErr := store.Records()
 	unreadable := countUnreadableErrors(recErr)
 	openTasks := localOpenTasks(localCtx, repo.Root)
 	summary := summarizeTaskGraph(records, openTasks, unreadable, now)
+	if tierOf(env.Width) == tierWide && len(summary.activeTaskIDs) > 0 {
+		summary.costText = localActiveWaveCost(localCtx, storeDir, summary.activeTaskIDs)
+	}
 	return renderTaskGraphStatusline(summary, env)
 }
 
@@ -346,6 +356,8 @@ type taskGraphSummary struct {
 	percent          int
 	blockedRecs      []lifecycle.Record
 	focus            *lifecycle.Record
+	activeTaskIDs    map[string]bool
+	costText         string
 }
 
 func stateWeight(s lifecycle.State) (int, bool) {
@@ -548,7 +560,49 @@ func summarizeTaskGraph(records []lifecycle.Record, openTaskIDs []string, unread
 	if weightCount > 0 {
 		s.percent = min(max((weightSum+weightCount/2)/weightCount, 0), 100)
 	}
+	s.activeTaskIDs = seen
 	return s
+}
+
+// localActiveWaveCost reads <storeDir>/metrics.jsonl locally (bounded and
+// fail-open, zero network or git calls) and formats the combined USD cost for
+// tasks in activeTasks. Returns "" when no priced cost is present.
+func localActiveWaveCost(ctx context.Context, storeDir string, activeTasks map[string]bool) string {
+	if (ctx != nil && ctx.Err() != nil) || storeDir == "" || len(activeTasks) == 0 {
+		return ""
+	}
+	f, err := os.Open(metrics.Path(storeDir))
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+
+	var matched []metrics.Entry
+	br := bufio.NewReader(io.LimitReader(f, maxStatuslineMetricsCap))
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
+		chunk, rerr := br.ReadBytes('\n')
+		line := bytes.TrimSpace(chunk)
+		if len(line) > 0 {
+			var e metrics.Entry
+			if json.Unmarshal(line, &e) == nil && activeTasks[e.Task] {
+				matched = append(matched, e)
+			}
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	if len(matched) == 0 {
+		return ""
+	}
+	sum := metrics.Summarize(matched)
+	if sum.CostUSD == nil {
+		return ""
+	}
+	return metrics.FormatCost(sum.CostUSD, sum.CostEstimated, sum.CostPartial)
 }
 
 func renderTaskGraphStatusline(s taskGraphSummary, env statuslineEnv) string {
@@ -671,12 +725,30 @@ func renderActiveLine(s taskGraphSummary, t statusTier, g statusGlyphs, env stat
 		}
 	}
 
+	var costSeg statusLine
+	if t == tierWide && s.costText != "" {
+		costSeg = statusLine{{s.costText, ansiMagenta}}
+	}
+
 	sep := statusLine{{" ", ""}, {g.sep, ansiGrey}, {" ", ""}}
 	if t == tierNarrow {
 		sep = statusLine{{" ", ""}}
 	}
 
-	candidates := make([]statusLine, 0, 4)
+	// Progressive width drop order:
+	// cost -> focus phase -> focus -> bar -> truncation.
+	candidates := make([]statusLine, 0, 5)
+	if costSeg != nil {
+		if focusFull != nil {
+			candidates = append(candidates, joinStatusLine([]statusLine{
+				renderHeadLine(s.percent, t, g, env.Frame, true, spinning), running, focusFull, costSeg,
+			}, sep))
+		} else {
+			candidates = append(candidates, joinStatusLine([]statusLine{
+				renderHeadLine(s.percent, t, g, env.Frame, true, spinning), running, costSeg,
+			}, sep))
+		}
+	}
 	if focusFull != nil {
 		candidates = append(candidates, joinStatusLine([]statusLine{
 			renderHeadLine(s.percent, t, g, env.Frame, true, spinning), running, focusFull,
