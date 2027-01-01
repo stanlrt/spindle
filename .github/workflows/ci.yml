@@ -10,8 +10,10 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  check:
+  scope:
     runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.scope.outputs.mode }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -64,20 +66,131 @@ jobs:
           echo "Detected CI scope: $mode"
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
 
-      - name: Skip heavy checks for docs/task-only changes
-        if: steps.scope.outputs.mode == 'docs'
-        run: echo "Only docs/task-graph files changed; skipping Go test suite."
-
+  skills:
+    needs: scope
+    if: needs.scope.outputs.mode == 'skills'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
-        if: steps.scope.outputs.mode != 'docs'
         with:
           go-version-file: go.mod
           cache: true
-
-      - name: Run skill checks only
-        if: steps.scope.outputs.mode == 'skills'
+      - name: Run skill checks
         run: go test -count=1 ./skills
 
-      - name: Run full check suite
-        if: steps.scope.outputs.mode == 'full'
-        run: bash scripts/check.sh
+  lint:
+    needs: scope
+    if: needs.scope.outputs.mode == 'full'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: gofmt, go vet, exhaustive, and shell tests
+        run: |
+          set -euo pipefail
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "gofmt: these files need formatting:" >&2
+            echo "$unformatted" >&2
+            exit 1
+          fi
+          go vet ./...
+          go run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 ./...
+          bash tests/install_test.sh
+          bash tests/scoped_check_test.sh
+
+  test-other:
+    needs: scope
+    if: needs.scope.outputs.mode == 'full'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run all non-dispatch package tests
+        run: |
+          set -euo pipefail
+          pkgs=$(go list ./... | grep -v '/internal/dispatch$')
+          go test $pkgs
+
+  test-dispatch:
+    needs: scope
+    if: needs.scope.outputs.mode == 'full'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run internal/dispatch shard ${{ matrix.shard }}/3
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: "3"
+        run: |
+          set -euo pipefail
+          mapfile -t tests < <(go test -list '^Test' ./internal/dispatch | grep '^Test' | sort)
+          selected=()
+          for i in "${!tests[@]}"; do
+            if (( i % SHARDS == SHARD )); then
+              selected+=("${tests[$i]}")
+            fi
+          done
+          echo "Running ${#selected[@]} / ${#tests[@]} dispatch tests in shard $SHARD"
+          if [ ${#selected[@]} -eq 0 ]; then
+            exit 0
+          fi
+          pattern="^($(IFS='|'; echo "${selected[*]}"))$"
+          go test -run "$pattern" ./internal/dispatch
+
+  check:
+    needs: [scope, skills, lint, test-other, test-dispatch]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify required CI results
+        env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          MODE: ${{ needs.scope.outputs.mode }}
+          SKILLS_RESULT: ${{ needs.skills.result }}
+          LINT_RESULT: ${{ needs.lint.result }}
+          TEST_OTHER_RESULT: ${{ needs.test-other.result }}
+          TEST_DISPATCH_RESULT: ${{ needs.test-dispatch.result }}
+        run: |
+          set -euo pipefail
+          if [ "$SCOPE_RESULT" != "success" ]; then
+            echo "scope job failed: $SCOPE_RESULT" >&2
+            exit 1
+          fi
+          case "$MODE" in
+            docs)
+              echo "Docs/task-only change; skipped Go suite."
+              ;;
+            skills)
+              [ "$SKILLS_RESULT" = "success" ] || { echo "skills job: $SKILLS_RESULT" >&2; exit 1; }
+              ;;
+            full)
+              for pair in "lint:$LINT_RESULT" "test-other:$TEST_OTHER_RESULT" "test-dispatch:$TEST_DISPATCH_RESULT"; do
+                name="${pair%%:*}"
+                res="${pair#*:}"
+                if [ "$res" != "success" ]; then
+                  echo "$name job failed: $res" >&2
+                  exit 1
+                fi
+              done
+              ;;
+            *)
+              echo "unexpected scope mode: $MODE" >&2
+              exit 1
+              ;;
+          esac

@@ -8,8 +8,20 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# Go load rule and linter version as in check.sh.
-go_heavy() { GOFLAGS=-p=1 GOMAXPROCS=2 flock "${GO_HEAVY_LOCK:-/tmp/go-heavy.lock}" go "$@"; }
+# Scoped checks are lightweight (vet + exhaustive over edited dirs only), so
+# locally they use /tmp/go-fast.lock instead of queuing behind a multi-minute
+# full test suite on /tmp/go-heavy.lock.
+go_fast() {
+  if [ "${CI:-}" = "true" ]; then
+    go "$@"
+  else
+    local ncpu procs
+    ncpu=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)
+    procs=$(( ncpu > 2 ? ncpu - 1 : 2 ))
+    if [ "$procs" -gt 4 ]; then procs=4; fi
+    GOFLAGS="-p=2" GOMAXPROCS="${procs}" flock "${GO_HEAVY_LOCK:-/tmp/go-fast.lock}" go "$@"
+  fi
+}
 
 go_files=()
 cand_dirs=()
@@ -44,5 +56,5 @@ for dir in "${cand_dirs[@]}"; do
 done
 [ ${#dirs[@]} -gt 0 ] || exit 0
 
-go_heavy vet "${dirs[@]}"
-go_heavy run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 "${dirs[@]}"
+go_fast vet "${dirs[@]}"
+go_fast run github.com/nishanths/exhaustive/cmd/exhaustive@v0.18.0 "${dirs[@]}"
