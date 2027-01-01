@@ -74,3 +74,77 @@ func TestFences(t *testing.T) {
 		}
 	}
 }
+
+func TestHasDecisions(t *testing.T) {
+	for _, tc := range []struct {
+		name, src string
+		want      bool
+	}{
+		{"standard", "# Spec\n\n## Decisions\n\n- Use JSON.\n", true},
+		{"lowercase", "## decisions\n- ok\n", true},
+		{"with colon", "  ## Decisions:\n- ok\n", true},
+		{"with count", "## Decisions (3)\n- ok\n", true},
+		{"missing", "# Spec\n\n## Context\n\nHello.\n", false},
+		{"level 1", "# Decisions\n", false},
+		{"level 3", "### Decisions\n", false},
+		{"inside backtick fence", "# Spec\n```markdown\n## Decisions\n```\n", false},
+		{"inside tilde fence", "# Spec\n~~~\n## Decisions\n~~~\n", false},
+		{"after fence", "```\ncode\n```\n## Decisions\n- ok\n", true},
+	} {
+		if got := HasDecisions(tc.src); got != tc.want {
+			t.Errorf("%s: HasDecisions = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestUnresolvedMarker(t *testing.T) {
+	for _, tc := range []struct {
+		name, src  string
+		wantLine   int
+		wantMarker string
+	}{
+		{"clean prose with todo word", "# Todo app\n\nManage todos and todo-list items.\n\n## Decisions\n- Keep my_todo_id stable.\n", 0, ""},
+		{"open questions heading with none", "## Open questions\n\nNone.\n\n## Decisions\n- Done.\n", 0, ""},
+		{"markers inside fenced block", "# Spec\n```\nTBD\nTODO: fix\nFIXME: broken\nOPEN QUESTION: what?\n???\n```\n## Decisions\n- Done.\n", 0, ""},
+		{"markers inside inline code", "# Spec\n\nReject `TODO:`, `FIXME:`, `TBD`, `OPEN QUESTION`, and `???` tokens.\n\n## Decisions\n- Done.\n", 0, ""},
+		{"standalone TBD", "# Spec\n\nPort is TBD.\n", 3, "TBD"},
+		{"case-insensitive tbd", "# Spec\n\n(tbd)\n", 3, "tbd"},
+		{"open question prose", "# Spec\n\nOPEN QUESTION: which schema?\n", 3, "OPEN QUESTION"},
+		{"todo colon", "# Spec\n\nTODO: pick timeout\n", 3, "TODO:"},
+		{"fixme colon", "# Spec\n\nFIXME: clarify behavior\n", 3, "FIXME:"},
+		{"triple question marks", "# Spec\n\nTimeout: ???\n", 3, "???"},
+		{"parenthesized triple question marks", "# Spec\n\nValue (???)\n", 3, "???"},
+	} {
+		line, marker := UnresolvedMarker(tc.src)
+		if line != tc.wantLine || marker != tc.wantMarker {
+			t.Errorf("%s: UnresolvedMarker = (%d, %q), want (%d, %q)", tc.name, line, marker, tc.wantLine, tc.wantMarker)
+		}
+	}
+}
+
+func TestReferencedSpindlePaths(t *testing.T) {
+	src := `# Spec
+
+See [mockup](docs/spindle/ui-redesign/mocks/home.html#top) and [design](./docs/spindle/ui-redesign/spec.md "Design").
+Also inspect ` + "`docs/spindle/ui-redesign/mocks/mobile.html`" + `, ` + "`docs\\spindle\\ui-redesign\\mocks\\v1..v2.html`" + `, and duplicate ` + "`docs/spindle/ui-redesign/mocks/home.html`" + `.
+Ignore URLs [web](https://example.com/docs/spindle/x.html), traversal ` + "`docs/spindle/../../etc/passwd`" + `, globs ` + "`docs/spindle/tasks/**`" + `,
+ellipsis ` + "`docs/spindle/.../mocks/`" + `, and directories ` + "`docs/spindle/ui-redesign/mocks/`" + `.
+
+` + "```markdown\n[ignored](docs/spindle/in-fence/mock.html)\n`docs/spindle/in-fence/other.md`\n```" + `
+`
+	got := ReferencedSpindlePaths(src)
+	want := []string{
+		"docs/spindle/ui-redesign/mocks/home.html",
+		"docs/spindle/ui-redesign/spec.md",
+		"docs/spindle/ui-redesign/mocks/mobile.html",
+		"docs/spindle/ui-redesign/mocks/v1..v2.html",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("ReferencedSpindlePaths = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("ReferencedSpindlePaths[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}

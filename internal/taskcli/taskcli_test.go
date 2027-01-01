@@ -809,11 +809,11 @@ func TestTaskAddAllowSerialFlag(t *testing.T) {
 
 	draftA := filepath.Join(t.TempDir(), "alpha")
 	writeTestFile(t, filepath.Join(draftA, "task.toml"), "title = \"Alpha\"\ntouches = [\"a.txt\"]\n\n[[accept]]\nrule = \"works\"\nquestion = \"did it work?\"\ndeliverable = true\n")
-	writeTestFile(t, filepath.Join(draftA, "spec.md"), "# Alpha\n")
+	writeTestFile(t, filepath.Join(draftA, "spec.md"), "# Alpha\n\n## Decisions\n\n- Default.\n")
 
 	draftB := filepath.Join(t.TempDir(), "beta")
 	writeTestFile(t, filepath.Join(draftB, "task.toml"), "title = \"Beta\"\nneeds = [\"alpha\"]\ntouches = [\"b.txt\"]\n\n[[accept]]\nrule = \"works\"\nquestion = \"did it work?\"\ndeliverable = true\n")
-	writeTestFile(t, filepath.Join(draftB, "spec.md"), "# Beta\n")
+	writeTestFile(t, filepath.Join(draftB, "spec.md"), "# Beta\n\n## Decisions\n\n- Default.\n")
 
 	t.Chdir(repo)
 
@@ -841,5 +841,42 @@ func TestTaskAddAllowSerialFlag(t *testing.T) {
 	}
 	if !strings.Contains(stdout, "on trunk since commit ") {
 		t.Errorf("unexpected stdout: %q", stdout)
+	}
+}
+
+func TestTaskAddAllowOpenFlag(t *testing.T) {
+	remote := t.TempDir()
+	testutil.RunGit(t, remote, "init", "-q", "--bare", "-b", "main")
+
+	repo := initNudgeRepo(t)
+	testutil.RunGit(t, repo, "remote", "add", "origin", remote)
+	writeTestFile(t, filepath.Join(repo, ".spindle.toml"), "max_tasks = 2\n")
+	testutil.RunGit(t, repo, "add", ".spindle.toml")
+	testutil.RunGit(t, repo, "commit", "-q", "-m", "add control")
+	testutil.RunGit(t, repo, "push", "-q", "-u", "origin", "main")
+	testutil.RunGit(t, repo, "remote", "set-head", "origin", "--auto")
+
+	draft := filepath.Join(t.TempDir(), "open-draft")
+	writeTestFile(t, filepath.Join(draft, "task.toml"), "title = \"Open draft\"\ntouches = [\"a.txt\"]\n\n[[accept]]\nrule = \"works\"\nquestion = \"did it work?\"\ndeliverable = true\n")
+	writeTestFile(t, filepath.Join(draft, "spec.md"), "# Open draft\n\nPort is TBD.\n")
+
+	t.Chdir(repo)
+
+	code, _, stderr := runHere(t, "task", "add", "--check", draft)
+	if code != refused || !strings.Contains(stderr, "## Decisions") || !strings.Contains(stderr, "--allow-open") {
+		t.Fatalf("without --allow-open: exit=%d stderr=%q", code, stderr)
+	}
+
+	code, stdout, stderr := runHere(t, "task", "add", "--check", "--allow-open", draft)
+	if code != ok || !strings.Contains(stdout, "valid, and nothing was written") {
+		t.Fatalf("with --allow-open: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+}
+
+func TestServeUntilDoneFlags(t *testing.T) {
+	// --once and --until-done together must be rejected as misuse (exit 2).
+	code, _, stderr := runHere(t, "serve", "--once", "--until-done")
+	if code != refused || !strings.Contains(stderr, "--once and --until-done cannot be used together") {
+		t.Fatalf("serve --once --until-done: exit=%d stderr=%q", code, stderr)
 	}
 }

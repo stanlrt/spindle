@@ -40,7 +40,7 @@ func TestACorrectionTouchesOneTask(t *testing.T) {
 	}
 	w.reply("a", lifecycle.Reply{Text: correction, Now: true})
 	w.when("a", "starts again", works(2))
-	if err := w.change(plan{id: "b", spec: "# Another spec\n"}, true); err != nil {
+	if err := w.change(plan{id: "b", spec: "# Another spec\n\n## Decisions\n\n- Default.\n"}, true); err != nil {
 		t.Fatal(err)
 	}
 	w.when("b", "starts again", works(2))
@@ -48,11 +48,11 @@ func TestACorrectionTouchesOneTask(t *testing.T) {
 	if text := b.Texts[0]; !b.Resumed || !strings.Contains(text, "changed spec.md") || !strings.Contains(text, taskDir) {
 		t.Errorf("b was told %q", text)
 	}
-	if spec, _ := os.ReadFile(inWorkspace(w.worktree("b"), taskCopy, "spec.md")); string(spec) != "# Another spec\n" {
+	if spec, _ := os.ReadFile(inWorkspace(w.worktree("b"), taskCopy, "spec.md")); string(spec) != "# Another spec\n\n## Decisions\n\n- Default.\n" {
 		t.Errorf("the worktree has the spec %q", spec)
 	}
 	// Without --now, the change waits for the claim.
-	if err := w.change(plan{id: "c", spec: "# Another spec\n"}, false); err != nil {
+	if err := w.change(plan{id: "c", spec: "# Another spec\n\n## Decisions\n\n- Default.\n"}, false); err != nil {
 		t.Fatal(err)
 	}
 	w.when("c", "keeps the change", func(r lifecycle.Record) bool { return len(r.Undelivered()) == 1 })
@@ -149,7 +149,7 @@ func TestACorrectionInMergeReady(t *testing.T) {
 	if err := w.Server.SetDown(true); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.change(plan{id: "a", spec: "# Other\n"}, false); err == nil || !strings.Contains(err.Error(), "needs --now") {
+	if err := w.change(plan{id: "a", spec: "# Other\n\n## Decisions\n\n- Other.\n"}, false); err == nil || !strings.Contains(err.Error(), "needs --now") {
 		t.Errorf("the change of a finished task gives %v", err)
 	}
 	w.reply("a", lifecycle.Reply{Text: correction})

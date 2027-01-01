@@ -7,6 +7,7 @@ requires = ["browser"]
 
 [commands]
 enrich = "bin/enrich"
+admit = "bin/admit"
 
 [[skills]]
 name = "ui-brainstorming"

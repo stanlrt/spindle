@@ -77,7 +77,7 @@ Write checks now; the builder must not.
 
 1. `spindle task add --check <dir>...` prints collisions.
 2. Run `spindle task add <dir>...` (pushes to trunk) and fix refusals.
-3. Run `spindle serve` to execute tasks (or check `spindle status` if already running).
+3. Run `spindle serve --until-done` (or `spindle serve`) to execute tasks.
 4. Report ids, needs, stubs, and collisions.
 
 To update an open task, edit its draft and re-add it.

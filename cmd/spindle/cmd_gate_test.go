@@ -49,7 +49,7 @@ func TestGateCommandRegisteredAndSmallCLISurface(t *testing.T) {
 		t.Errorf("--tier=: exit %d, stderr=%q", code, errb.String())
 	}
 	// --help on subcommands writes usage to stdout and exits 0.
-	for _, sub := range []string{"add", "prove", "approve", "withdraw"} {
+	for _, sub := range []string{"add", "prove", "approve", "withdraw", "evidence"} {
 		out.Reset()
 		errb.Reset()
 		if code := cli.Main(context.Background(), []string{"gate", sub, "--help"}, &out, &errb); code != 0 || !strings.Contains(out.String(), "usage: spindle gate "+sub) || errb.Len() != 0 {
@@ -180,5 +180,115 @@ blocks = "proposed"
 	}
 	if !strings.Contains(out.String(), "withdrew gate app-ok") {
 		t.Errorf("gate withdraw stdout = %q", out.String())
+	}
+}
+
+func TestGateEvidenceCLI(t *testing.T) {
+	testutil.GitEnv(t)
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "repo")
+	testutil.RunGit(t, tmp, "init", "-q", "-b", "main", repo)
+	if err := os.WriteFile(filepath.Join(repo, "index.html"), []byte("<h1>ok</h1>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	testutil.RunGit(t, repo, "add", "-A")
+	testutil.RunGit(t, repo, "commit", "-q", "-m", "init")
+	t.Chdir(repo)
+
+	shot := filepath.Join(tmp, "shot.png")
+	if err := os.WriteFile(shot, []byte("\x89PNG\r\n\x1a\nbody"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing required flags exit 2.
+	var out, errb bytes.Buffer
+	if code := cli.Main(ctx, []string{"gate", "evidence", "--capability", "browser"}, &out, &errb); code != 2 {
+		t.Fatalf("missing flags: exit %d, stderr=%q", code, errb.String())
+	}
+
+	// Valid clean recording exits 0 and writes receipt under .git/spindle/evidence/.
+	out.Reset()
+	errb.Reset()
+	if code := cli.Main(ctx, []string{
+		"gate", "evidence",
+		"--capability", "browser",
+		"--url", "http://127.0.0.1:4173/",
+		"--console-errors", "0",
+		"--network-errors", "0",
+		"--screenshot", shot,
+		"--note", "verified home page",
+	}, &out, &errb); code != 0 {
+		t.Fatalf("valid gate evidence: exit %d, stdout=%q stderr=%q", code, out.String(), errb.String())
+	}
+	if !strings.Contains(out.String(), "recorded browser evidence for tree ") {
+		t.Errorf("unexpected stdout: %q", out.String())
+	}
+	treeSHA := testutil.RunGit(t, repo, "rev-parse", "HEAD^{tree}")
+	receiptPath := filepath.Join(repo, ".git", "spindle", "evidence", treeSHA+"-browser.json")
+	if _, err := os.Stat(receiptPath); err != nil {
+		t.Fatalf("expected receipt at %s: %v", receiptPath, err)
+	}
+
+	// Non-zero console errors exits 1 with failure message.
+	out.Reset()
+	errb.Reset()
+	if code := cli.Main(ctx, []string{
+		"gate", "evidence",
+		"--capability", "browser",
+		"--url", "http://127.0.0.1:4173/",
+		"--console-errors", "2",
+		"--network-errors", "0",
+		"--screenshot", shot,
+	}, &out, &errb); code != 1 || !strings.Contains(errb.String(), "console_errors=2") {
+		t.Fatalf("nonzero console errors: exit %d stdout=%q stderr=%q", code, out.String(), errb.String())
+	}
+
+	// Missing --screenshot for browser capability exits 1 with clear verification problem.
+	out.Reset()
+	errb.Reset()
+	if code := cli.Main(ctx, []string{
+		"gate", "evidence",
+		"--capability", "browser",
+		"--url", "http://127.0.0.1:4173/",
+		"--console-errors", "0",
+		"--network-errors", "0",
+	}, &out, &errb); code != 1 || !strings.Contains(errb.String(), "no screenshots recorded") {
+		t.Fatalf("missing screenshot for browser: exit %d stdout=%q stderr=%q", code, out.String(), errb.String())
+	}
+
+	// Symlinked screenshot exits 2 (refused).
+	symShot := filepath.Join(tmp, "link.png")
+	if err := os.Symlink(shot, symShot); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errb.Reset()
+	if code := cli.Main(ctx, []string{
+		"gate", "evidence",
+		"--capability", "browser",
+		"--url", "http://127.0.0.1:4173/",
+		"--console-errors", "0",
+		"--network-errors", "0",
+		"--screenshot", symShot,
+	}, &out, &errb); code != 2 || !strings.Contains(errb.String(), "must not be a symlink") {
+		t.Fatalf("symlinked screenshot: exit %d stdout=%q stderr=%q", code, out.String(), errb.String())
+	}
+
+	// Dirty working tree exits 2 (refused).
+	if err := os.WriteFile(filepath.Join(repo, "index.html"), []byte("<h1>dirty</h1>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errb.Reset()
+	if code := cli.Main(ctx, []string{
+		"gate", "evidence",
+		"--capability", "browser",
+		"--url", "http://127.0.0.1:4173/",
+		"--console-errors", "0",
+		"--network-errors", "0",
+		"--screenshot", shot,
+	}, &out, &errb); code != 2 || !strings.Contains(errb.String(), "refused:") {
+		t.Fatalf("dirty tree: exit %d stdout=%q stderr=%q", code, out.String(), errb.String())
 	}
 }

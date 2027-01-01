@@ -129,6 +129,9 @@ func writeLiveTask(t *testing.T, s *site, id string, needs []string, touch, rule
 	put(t, filepath.Join(s.dir, dir, "task.toml"), fmt.Sprintf(
 		"title = %q\nneeds = [%s]\ntouches = [%q]\n\n[[accept]]\nrule = %q\ncheck = \"true\"\ndeliverable = true\n",
 		"Create "+touch, strings.Join(quoted, ", "), touch, rule))
+	if !strings.Contains(strings.ToLower(spec), "## decisions") {
+		spec = strings.TrimRight(spec, "\n") + "\n\n## Decisions\n\n- Default.\n"
+	}
 	put(t, filepath.Join(s.dir, dir, "spec.md"), spec)
 	return dir
 }

@@ -25,6 +25,7 @@ const (
 func (c *call) serve() int {
 	flags := newFlags()
 	once := flags.Bool("once", false, "")
+	untilDone := flags.Bool("until-done", false, "")
 	most := flags.Int("max-tasks", 0, "")
 	rest, code, done := c.parse(serveUsage, flags, c.args, false)
 	if done {
@@ -32,6 +33,9 @@ func (c *call) serve() int {
 	}
 	if len(rest) > 0 {
 		return c.misused(serveUsage, "serve takes no arguments")
+	}
+	if *once && *untilDone {
+		return c.misused(serveUsage, "--once and --until-done cannot be used together")
 	}
 	given := false
 	flags.Visit(func(f *flag.Flag) { given = given || f.Name == "max-tasks" })
@@ -53,9 +57,12 @@ func (c *call) serve() int {
 	)
 	c.options.Ready = func() {
 		started = true
-		if *once {
+		switch {
+		case *once:
 			out.write(c.stdout, "spindle serve makes one pass")
-		} else {
+		case *untilDone:
+			out.write(c.stdout, "spindle serve runs until all runnable tasks settle; Ctrl-C stops it, and the sessions go on")
+		default:
 			out.write(c.stdout, "spindle serve starts; Ctrl-C stops it, and the sessions go on")
 		}
 		stop = c.follow(r.Store(), from, out)
@@ -87,8 +94,11 @@ func (c *call) serve() int {
 		return c.fail(err)
 	}
 	run := r.Serve
-	if *once {
+	switch {
+	case *once:
 		run = r.Once
+	case *untilDone:
+		run = r.ServeUntilDone
 	}
 	for range lockTries {
 		if err = run(c.ctx); !errors.Is(err, dispatch.ErrServed) {
@@ -113,6 +123,18 @@ func (c *call) serve() int {
 		return c.fail(err, statusUsage)
 	case *once:
 		out.write(c.stdout, "the pass is complete")
+	case *untilDone:
+		b, berr := r.Board(c.ctx)
+		switch {
+		case berr != nil:
+			out.write(c.stdout, "settled; run spindle status for details")
+		case !b.Busy():
+			out.write(c.stdout, "done: 0 open tasks remain")
+		default:
+			out.write(c.stdout, "settled: remaining tasks wait for a person")
+			b.Input.Width = widthOf(c.stdout)
+			fmt.Fprint(c.stdout, taskstatus.Overview(b.Input))
+		}
 	}
 	return ok
 }

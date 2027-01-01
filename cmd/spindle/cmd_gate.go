@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/stanlrt/spindle/internal/cli"
@@ -28,6 +29,8 @@ func gateUsage(w io.Writer) {
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "subcommands:")
 	fmt.Fprintln(w, "  run [--tier edited|affected|full] [--all]   run gates for the requested tier (default: edited)")
+	fmt.Fprintln(w, "  evidence --capability <cap> --url <url> --console-errors <n> --network-errors <n> [--screenshot <path>...] [--note <text>]")
+	fmt.Fprintln(w, "                                              record a tree-SHA verification evidence receipt")
 	fmt.Fprintln(w, "  add <dir>                                   validate, prove, and add a proposed gate to trunk")
 	fmt.Fprintln(w, "  prove <name>                                prove a gate against its plants on trunk")
 	fmt.Fprintln(w, "  approve <name>                              re-prove and promote a proposed gate to blocking")
@@ -47,6 +50,8 @@ func runGate(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	switch sub {
 	case "run":
 		return runGateRun(ctx, rest, stdout, stderr)
+	case "evidence":
+		return runGateEvidence(ctx, rest, stdout, stderr)
 	case "add":
 		return runGateAdd(ctx, rest, stdout, stderr)
 	case "prove":
@@ -299,6 +304,7 @@ func writeGateErr(stderr io.Writer, cmd string, err error, validCmd string) int 
 		refusal         *lifecycle.Refusal
 		approvalRefusal *gate.ApprovalRefusal
 		invalidErr      *gate.InvalidError
+		evidenceRefusal *gate.EvidenceRefusal
 	)
 	switch {
 	case errors.As(err, &refusal):
@@ -310,8 +316,149 @@ func writeGateErr(stderr io.Writer, cmd string, err error, validCmd string) int 
 	case errors.As(err, &invalidErr):
 		fmt.Fprintf(stderr, "refused: %s\nvalid now:\n  %s\n", invalidErr.Error(), validCmd)
 		return 2
+	case errors.As(err, &evidenceRefusal):
+		fmt.Fprintf(stderr, "refused: %s\nvalid now:\n  %s\n", evidenceRefusal.Error(), validCmd)
+		return 2
 	default:
 		fmt.Fprintf(stderr, "%s: %v\n", cmd, err)
 		return 1
 	}
+}
+
+const gateEvidenceUsage = "usage: spindle gate evidence --capability <cap> --url <url> --console-errors <n> --network-errors <n> [--screenshot <path>...] [--note <text>]"
+
+func runGateEvidence(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	var (
+		req            gate.EvidenceRequest
+		hasConsoleErrs bool
+		hasNetworkErrs bool
+	)
+	parseIntArg := func(flagName, raw string) (int, bool) {
+		v, err := strconv.Atoi(strings.TrimSpace(raw))
+		if err != nil || v < 0 {
+			fmt.Fprintf(stderr, "spindle gate evidence: %s must be a non-negative integer (got %q)\n%s\n", flagName, raw, gateEvidenceUsage)
+			return 0, false
+		}
+		return v, true
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		takeValue := func(flagName string) (string, bool) {
+			if i+1 >= len(args) {
+				fmt.Fprintf(stderr, "spindle gate evidence: %s requires a value\n%s\n", flagName, gateEvidenceUsage)
+				return "", false
+			}
+			i++
+			return args[i], true
+		}
+		switch {
+		case arg == "-h" || arg == "--help":
+			fmt.Fprintln(stdout, gateEvidenceUsage)
+			return 0
+		case arg == "--capability":
+			v, ok := takeValue("--capability")
+			if !ok {
+				return 2
+			}
+			req.Capability = v
+		case strings.HasPrefix(arg, "--capability="):
+			req.Capability = strings.TrimPrefix(arg, "--capability=")
+		case arg == "--url":
+			v, ok := takeValue("--url")
+			if !ok {
+				return 2
+			}
+			req.URL = v
+		case strings.HasPrefix(arg, "--url="):
+			req.URL = strings.TrimPrefix(arg, "--url=")
+		case arg == "--console-errors":
+			raw, ok := takeValue("--console-errors")
+			if !ok {
+				return 2
+			}
+			v, ok := parseIntArg("--console-errors", raw)
+			if !ok {
+				return 2
+			}
+			req.ConsoleErrors = v
+			hasConsoleErrs = true
+		case strings.HasPrefix(arg, "--console-errors="):
+			v, ok := parseIntArg("--console-errors", strings.TrimPrefix(arg, "--console-errors="))
+			if !ok {
+				return 2
+			}
+			req.ConsoleErrors = v
+			hasConsoleErrs = true
+		case arg == "--network-errors":
+			raw, ok := takeValue("--network-errors")
+			if !ok {
+				return 2
+			}
+			v, ok := parseIntArg("--network-errors", raw)
+			if !ok {
+				return 2
+			}
+			req.NetworkErrors = v
+			hasNetworkErrs = true
+		case strings.HasPrefix(arg, "--network-errors="):
+			v, ok := parseIntArg("--network-errors", strings.TrimPrefix(arg, "--network-errors="))
+			if !ok {
+				return 2
+			}
+			req.NetworkErrors = v
+			hasNetworkErrs = true
+		case arg == "--screenshot":
+			v, ok := takeValue("--screenshot")
+			if !ok {
+				return 2
+			}
+			req.Screenshots = append(req.Screenshots, v)
+		case strings.HasPrefix(arg, "--screenshot="):
+			req.Screenshots = append(req.Screenshots, strings.TrimPrefix(arg, "--screenshot="))
+		case arg == "--note":
+			v, ok := takeValue("--note")
+			if !ok {
+				return 2
+			}
+			req.Note = v
+		case strings.HasPrefix(arg, "--note="):
+			req.Note = strings.TrimPrefix(arg, "--note=")
+		default:
+			fmt.Fprintf(stderr, "spindle gate evidence: unexpected argument %q\n%s\n", arg, gateEvidenceUsage)
+			return 2
+		}
+	}
+	if strings.TrimSpace(req.Capability) == "" {
+		fmt.Fprintf(stderr, "spindle gate evidence: --capability is required\n%s\n", gateEvidenceUsage)
+		return 2
+	}
+	if strings.TrimSpace(req.URL) == "" {
+		fmt.Fprintf(stderr, "spindle gate evidence: --url is required\n%s\n", gateEvidenceUsage)
+		return 2
+	}
+	if !hasConsoleErrs {
+		fmt.Fprintf(stderr, "spindle gate evidence: --console-errors is required\n%s\n", gateEvidenceUsage)
+		return 2
+	}
+	if !hasNetworkErrs {
+		fmt.Fprintf(stderr, "spindle gate evidence: --network-errors is required\n%s\n", gateEvidenceUsage)
+		return 2
+	}
+
+	r, err := openDispatchRepo(ctx)
+	if err != nil {
+		fmt.Fprintf(stderr, "spindle gate evidence: %v\n", err)
+		return 1
+	}
+	rec, err := r.GateEvidence(ctx, req)
+	if err != nil {
+		return writeGateErr(stderr, "spindle gate evidence", err, "spindle gate evidence --capability browser --url <url> --console-errors 0 --network-errors 0 --screenshot <path>")
+	}
+	fmt.Fprintf(stdout, "recorded %s evidence for tree %.12s (commit %.12s, url=%s, console_errors=%d, network_errors=%d, screenshots=%d)\n",
+		rec.Capability, rec.TreeSHA, rec.Commit, rec.URL, rec.ConsoleErrors, rec.NetworkErrors, len(rec.Screenshots))
+	if probs := rec.VerificationProblems(); len(probs) > 0 {
+		fmt.Fprintf(stderr, "spindle gate evidence: verification failed: %s\n", strings.Join(probs, ", "))
+		return 1
+	}
+	return 0
 }

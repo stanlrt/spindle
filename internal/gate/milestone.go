@@ -128,6 +128,14 @@ func VerifyMilestonesOnTrunk(ctx context.Context, p Prover, tk task.Task, checkF
 // checkout c. trunkChecks and trunkGates MUST come from trunk so a builder
 // cannot weaken or tamper with checks or gates in its branch.
 func RunMilestones(ctx context.Context, r Runner, c Checkout, tk task.Task, trunkChecks []trunk.File, trunkGates []Gate, logsDir string) ([]MilestoneResult, error) {
+	return RunMilestonesWithTiers(ctx, r, c, tk, trunkChecks, trunkGates, TierCommands{}, nil, logsDir)
+}
+
+// RunMilestonesWithTiers executes a task's accept check and gate entries in
+// order inside checkout c, resolving accept.gate names first against
+// trunkGates (docs/spindle/gates/<name>/gate.toml) and falling back to
+// configured [gates] tier commands ("edited", "affected", "full") from tiers.
+func RunMilestonesWithTiers(ctx context.Context, r Runner, c Checkout, tk task.Task, trunkChecks []trunk.File, trunkGates []Gate, tiers TierCommands, changed []string, logsDir string) ([]MilestoneResult, error) {
 	if err := os.MkdirAll(logsDir, 0o700); err != nil {
 		return nil, err
 	}
@@ -160,36 +168,75 @@ func RunMilestones(ctx context.Context, r Runner, c Checkout, tk task.Task, trun
 			})
 		case a.Gate != "":
 			logPath := filepath.Join(logsDir, fmt.Sprintf("gate-%d-%s.log", i, a.Gate))
-			g, ok := gateByName[a.Gate]
-			if !ok {
+			if g, ok := gateByName[a.Gate]; ok {
+				res, err := Run(ctx, r, c, g, logPath)
+				if err != nil {
+					return results, err
+				}
 				results = append(results, MilestoneResult{
-					Index: i,
-					Rule:  a.Rule,
-					Kind:  MilestoneGate,
-					Gate:  a.Gate,
-					Result: Result{
-						Outcome: CouldNotRun,
-						Why:     fmt.Sprintf("gate %q is not on trunk", a.Gate),
-					},
-					Log: logPath,
+					Index:  i,
+					Rule:   a.Rule,
+					Kind:   MilestoneGate,
+					Gate:   a.Gate,
+					Result: res,
+					Log:    logPath,
 				})
 				continue
 			}
-			res, err := Run(ctx, r, c, g, logPath)
-			if err != nil {
-				return results, err
+			if tier, tierCmd, ok := tiers.CommandFor(a.Gate); ok {
+				res, err := runMilestoneTier(ctx, r, c, tier, tierCmd, changed, logPath)
+				if err != nil {
+					return results, err
+				}
+				results = append(results, MilestoneResult{
+					Index:  i,
+					Rule:   a.Rule,
+					Kind:   MilestoneGate,
+					Gate:   a.Gate,
+					Result: res,
+					Log:    logPath,
+				})
+				continue
 			}
 			results = append(results, MilestoneResult{
-				Index:  i,
-				Rule:   a.Rule,
-				Kind:   MilestoneGate,
-				Gate:   a.Gate,
-				Result: res,
-				Log:    logPath,
+				Index: i,
+				Rule:  a.Rule,
+				Kind:  MilestoneGate,
+				Gate:  a.Gate,
+				Result: Result{
+					Outcome: CouldNotRun,
+					Why:     fmt.Sprintf("gate %q is not on trunk", a.Gate),
+				},
+				Log: logPath,
 			})
 		}
 	}
 	return results, nil
+}
+
+func runMilestoneTier(ctx context.Context, r Runner, c Checkout, tier Tier, cmd string, changed []string, logPath string) (Result, error) {
+	const limit = 30 * time.Minute
+	env := []string{
+		"SPINDLE_COMMIT=" + c.Commit,
+		"SPINDLE_TIER=" + string(tier),
+	}
+	if len(changed) > 0 {
+		env = append(env, "SPINDLE_CHANGED="+strings.Join(changed, "\n"))
+	}
+	start := time.Now()
+	exit, err := r.Run(ctx, Command{
+		Line:  cmd,
+		Dir:   c.Dir,
+		Env:   env,
+		Limit: limit,
+		Log:   logPath,
+	})
+	if err != nil {
+		return Result{}, fmt.Errorf("milestone gate %s: %w", tier, err)
+	}
+	res := Result{Exit: exit, Took: time.Since(start)}
+	res.Outcome, res.Why = judge(exit, limit, logPath)
+	return res, nil
 }
 
 // CompareMilestones compares an earlier milestone run against a newer one,

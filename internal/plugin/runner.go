@@ -149,6 +149,22 @@ type FastTierResult struct {
 	Warnings  []Warning
 }
 
+// PluginAdmitMessage tags a problem or warning returned by a plugin's admit
+// command with the plugin's name.
+type PluginAdmitMessage struct {
+	Plugin  string
+	Message string
+}
+
+// AdmitResult aggregates declarative problems, warnings, and isolated faults
+// returned by matching plugins' admit commands.
+type AdmitResult struct {
+	Invoked  []string
+	Problems []PluginAdmitMessage
+	Warnings []PluginAdmitMessage
+	Faults   []Warning
+}
+
 // Enrich runs the enrich command for every plugin matching req.ChangedPaths
 // (falling back to req.RepoFiles when ChangedPaths is empty). Individual plugin
 // faults are isolated into EnrichResult.Warnings.
@@ -423,6 +439,78 @@ func (r Runner) runProposeFastTiers(ctx context.Context, p Plugin, req FastTierR
 		return FastTierResponse{}, &Warning{
 			Plugin:  p.Manifest.Name,
 			Command: CommandProposeFastTiers,
+			Kind:    WarningInvalidOutput,
+			Message: joinProblems(problems),
+		}
+	}
+	return resp, nil
+}
+
+// Admit runs the admit command for every plugin matching matchPaths (falling
+// back to req.Touches when matchPaths is empty). Individual plugin faults are
+// isolated into AdmitResult.Faults.
+func (r Runner) Admit(ctx context.Context, plugins []Plugin, matchPaths []string, req AdmitRequest) (AdmitResult, error) {
+	if strings.TrimSpace(req.RepoRoot) == "" {
+		return AdmitResult{}, errors.New("repo_root is required")
+	}
+	if req.APIVersion == 0 {
+		req.APIVersion = CurrentAPIVersion
+	}
+	if len(matchPaths) == 0 {
+		matchPaths = req.Touches
+	}
+	selected := Select(plugins, matchPaths)
+
+	var out AdmitResult
+	for _, p := range selected {
+		if _, ok := p.CommandPath(CommandAdmit); !ok {
+			continue
+		}
+		out.Invoked = append(out.Invoked, p.Manifest.Name)
+		resp, fault := r.runAdmit(ctx, p, req)
+		if fault != nil {
+			out.Faults = append(out.Faults, *fault)
+			continue
+		}
+		for _, prob := range resp.Problems {
+			out.Problems = append(out.Problems, PluginAdmitMessage{Plugin: p.Manifest.Name, Message: strings.TrimSpace(prob)})
+		}
+		for _, warn := range resp.Warnings {
+			out.Warnings = append(out.Warnings, PluginAdmitMessage{Plugin: p.Manifest.Name, Message: strings.TrimSpace(warn)})
+		}
+	}
+	return out, nil
+}
+
+// AdmitOne invokes a single plugin's admit command directly and returns any
+// fault as an error.
+func (r Runner) AdmitOne(ctx context.Context, p Plugin, req AdmitRequest) (AdmitResponse, error) {
+	if strings.TrimSpace(req.RepoRoot) == "" {
+		return AdmitResponse{}, errors.New("repo_root is required")
+	}
+	if req.APIVersion == 0 {
+		req.APIVersion = CurrentAPIVersion
+	}
+	if _, ok := p.CommandPath(CommandAdmit); !ok {
+		return AdmitResponse{}, fmt.Errorf("plugin %q declares no admit command", p.Manifest.Name)
+	}
+	resp, fault := r.runAdmit(ctx, p, req)
+	if fault != nil {
+		return AdmitResponse{}, errors.New(fault.String())
+	}
+	return resp, nil
+}
+
+func (r Runner) runAdmit(ctx context.Context, p Plugin, req AdmitRequest) (AdmitResponse, *Warning) {
+	req.Capabilities = filterCapabilities(req.Capabilities, p.Manifest.Requires)
+	var resp AdmitResponse
+	if warn := r.execJSON(ctx, p, CommandAdmit, req.RepoRoot, req, &resp); warn != nil {
+		return AdmitResponse{}, warn
+	}
+	if problems := ValidateAdmitResponse(resp); len(problems) > 0 {
+		return AdmitResponse{}, &Warning{
+			Plugin:  p.Manifest.Name,
+			Command: CommandAdmit,
 			Kind:    WarningInvalidOutput,
 			Message: joinProblems(problems),
 		}

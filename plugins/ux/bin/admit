@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Admit hook for Spindle's ux plugin.
+
+Checks that UI tasks touching frontend/UX files either reference approved
+mockups (for example under docs/spindle/.../mocks/ or a local .html preview)
+or explicitly record that mockups were declined in ## Decisions.
+"""
+
+import json
+import re
+import sys
+
+FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+HEADING_L12_RE = re.compile(r"^ {0,3}#{1,2}(?:[ \t]|$)")
+DECISIONS_HEADING_RE = re.compile(r"^ {0,3}##[ \t]+decisions(?:[ \t(:]|$)", re.IGNORECASE)
+
+MOCKUP_REF_RE = re.compile(
+    r"(?:^|[\s(\[`'\"])(?!(?:https?|mailto|file):)"
+    r"(?:"
+    r"(?:\./)?docs/spindle/(?!\.\.\./)[^\s)\]`'\"]+/mocks/[^\s)\]`'\"]+"
+    r"|(?:\./)?docs/spindle/(?!\.\.\./)[^\s)\]`'\"]+\.html?\b"
+    r"|[^\s)\]`'\"]*(?:mockups?|mocks|prototypes?|wireframes?|preview)[^\s)\]`'\"]*\.html?\b"
+    r")",
+    re.IGNORECASE,
+)
+
+MOCKUP_DECLINED_RE = re.compile(
+    r"\b(?:"
+    r"mockups?\s+(?:declined|skipped|waived|not\s+needed|not\s+required|omitted)"
+    r"|no\s+mockups?"
+    r"|skip(?:ping|ped)?\s+mockups?"
+    r"|declin(?:ed|ing)\s+mockups?"
+    r"|copy[- ]only"
+    r"|no\s+visual\s+changes?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def strip_fenced_blocks(src):
+    """Yield non-fenced lines of src."""
+    fenced = False
+    marker_char = ""
+    marker_len = 0
+    for raw in src.splitlines():
+        line = raw.rstrip("\r")
+        trimmed = line.lstrip(" ")
+        indent = len(line) - len(trimmed)
+        if fenced:
+            stripped = trimmed.rstrip(" \t")
+            if (
+                indent <= 3
+                and len(stripped) >= marker_len
+                and set(stripped) == {marker_char}
+            ):
+                fenced = False
+            continue
+        if indent <= 3:
+            m = FENCE_OPEN_RE.match(line)
+            if m:
+                marker, info = m.group(1), m.group(2)
+                if not (marker[0] == "`" and "`" in info):
+                    fenced = True
+                    marker_char = marker[0]
+                    marker_len = len(marker)
+                    continue
+        yield line
+
+
+def extract_decisions_body(lines):
+    in_decisions = False
+    out = []
+    for line in lines:
+        if HEADING_L12_RE.match(line):
+            in_decisions = bool(DECISIONS_HEADING_RE.match(line))
+            continue
+        if in_decisions:
+            out.append(line)
+    return "\n".join(out)
+
+
+def main():
+    req = json.load(sys.stdin)
+    spec = req.get("spec_markdown") or ""
+    if not isinstance(spec, str):
+        spec = ""
+
+    non_fenced = list(strip_fenced_blocks(spec))
+    body = "\n".join(non_fenced)
+    decisions = extract_decisions_body(non_fenced)
+
+    has_mockup = bool(MOCKUP_REF_RE.search(body))
+    declined = bool(MOCKUP_DECLINED_RE.search(decisions))
+
+    problems = []
+    if not has_mockup and not declined:
+        problems.append(
+            "UI task touches frontend/UX files without referencing approved mockups "
+            "(e.g. docs/spindle/.../mocks/) or recording that mockups were declined in ## Decisions."
+        )
+
+    sys.stdout.write(json.dumps({"problems": problems, "warnings": []}) + "\n")
+
+
+if __name__ == "__main__":
+    main()

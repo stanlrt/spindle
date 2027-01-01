@@ -46,6 +46,7 @@ func (c *call) add(args []string) int {
 	check := flags.Bool("check", false, "")
 	now := flags.Bool("now", false, "")
 	allowSerial := flags.Bool("allow-serial", false, "")
+	allowOpen := flags.Bool("allow-open", false, "")
 	dirs, code, done := c.parse(addUsage, flags, args, false)
 	if done {
 		return code
@@ -57,9 +58,12 @@ func (c *call) add(args []string) int {
 	if err != nil {
 		return c.fail(err)
 	}
-	added, err := r.Add(c.ctx, dispatch.AddRequest{Dirs: dirs, Check: *check, Now: *now, AllowSerial: *allowSerial})
+	added, err := r.Add(c.ctx, dispatch.AddRequest{Dirs: dirs, Check: *check, Now: *now, AllowSerial: *allowSerial, AllowOpen: *allowOpen})
 	if err != nil && added.Commit == "" {
 		return c.fail(err, addUsage, statusUsage)
+	}
+	for _, w := range added.Warnings {
+		c.say("warning: %s", w)
 	}
 	var names []string
 	for _, dir := range dirs {

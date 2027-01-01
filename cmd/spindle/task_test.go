@@ -197,7 +197,7 @@ func (s *site) draft(id string, needs ...string) string {
 	put(s.t, filepath.Join(s.dir, dir, "task.toml"), fmt.Sprintf(
 		"title = \"Title of %s\"\nneeds = [%s]\ntouches = [\"%s.txt\"]\n\n[[accept]]\nrule = \"it works\"\ncheck = \"test -f %s.txt\"\ndeliverable = true\n",
 		id, strings.Join(needs, ", "), id, id))
-	put(s.t, filepath.Join(s.dir, dir, "spec.md"), "# Spec of "+id+"\n")
+	put(s.t, filepath.Join(s.dir, dir, "spec.md"), "# Spec of "+id+"\n\n## Decisions\n\n- Default.\n")
 	return dir
 }
 
@@ -476,7 +476,7 @@ func TestEachCommandCanRefuse(t *testing.T) {
 	s := newSite(t)
 	s.builds("busy", fake.Await(".spindle/go"))
 	cycle, other := s.draft("cycle-a", "cycle-b"), s.draft("cycle-b", "cycle-a")
-	s.refuses(s.dir, []string{"task", "add", cycle, other}, "docs/spindle/tasks/cycle-a/task.toml", "spindle task add [--check] [--now] [--allow-serial] <dir>...")
+	s.refuses(s.dir, []string{"task", "add", cycle, other}, "docs/spindle/tasks/cycle-a/task.toml", "spindle task add [--check] [--now] [--allow-serial] [--allow-open] <dir>...")
 	s.refuses(s.dir, []string{"task", "add", "--check", s.draft("lost", "nobody")}, "nobody")
 	s.refuses(s.dir, []string{"task", "add", "no-such-folder"}, "no-such-folder")
 	s.refuses(s.dir, []string{"task", "reply", "lost", "go on"}, `there is no task "lost"`)
@@ -908,7 +908,7 @@ func TestAddCollisionsNowUpdateHookExitAndBlankReply(t *testing.T) {
 	}
 
 	// `task add --now` updates a running task on trunk.
-	put(t, filepath.Join(s.dir, dirA, "spec.md"), "# Spec of alpha v2\n")
+	put(t, filepath.Join(s.dir, dirA, "spec.md"), "# Spec of alpha v2\n\n## Decisions\n\n- Updated.\n")
 	if out := s.spindle("task", "add", "--now", dirA); !strings.Contains(out, "on trunk since commit ") {
 		t.Errorf("task add --now:\n%s", out)
 	}
@@ -1061,5 +1061,20 @@ func TestHooksPostToolUseAndUserPromptSubmit(t *testing.T) {
 		`{"session_id":"s1","cwd":%q,"tool_name":"Edit","tool_input":{"file_path":"app.txt"}}`, s.dir))
 	if code != 0 || errs != "" || !strings.Contains(out, `"additionalContext"`) || !strings.Contains(out, "app.txt") {
 		t.Fatalf("product edit reminder: exit %d, out=%q, err=%q", code, out, errs)
+	}
+}
+
+func TestServeUntilDoneCLI(t *testing.T) {
+	t.Parallel()
+	s := newSite(t)
+	s.builds("alpha")
+	s.spindle("task", "add", s.draft("alpha"))
+
+	out := s.spindle("serve", "--until-done")
+	if !strings.Contains(out, "settled: remaining tasks wait for a person") {
+		t.Errorf("serve --until-done missing settled header:\n%s", out)
+	}
+	if !strings.Contains(out, "alpha") || !strings.Contains(out, "http") {
+		t.Errorf("serve --until-done missing task summary/PR URL:\n%s", out)
 	}
 }

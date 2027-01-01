@@ -624,7 +624,7 @@ func (r *Repo) verifyBatchCommit(ctx context.Context, tr *trunk.Trunk, batchComm
 		var matchedIndices map[int]bool
 		needCheckout := true
 		if fullCached && fullRes.Outcome == gate.Passed {
-			filtered, matched, hasRemaining := filterFullMatchingAccepts(tm.tk, v.control.Gates.Full)
+			filtered, matched, hasRemaining := filterFullMatchingAccepts(tm.tk, v.control.Gates.Full, v.gates)
 			if len(matched) > 0 {
 				runTask = filtered
 				matchedIndices = matched
@@ -635,7 +635,7 @@ func (r *Repo) verifyBatchCommit(ctx context.Context, tr *trunk.Trunk, batchComm
 		if needCheckout {
 			mErr := j.inCleanCheckout(ctx, batchCommit, v.control.Setup, filepath.Join(logsDir, "setup-milestones-"+tm.tk.ID+".log"), func(c gate.Checkout) error {
 				var runErr error
-				runRes, runErr = gate.RunMilestones(ctx, runner, c, runTask, tm.trunkChecks, v.gates, filepath.Join(logsDir, "milestones-"+tm.tk.ID))
+				runRes, runErr = gate.RunMilestonesWithTiers(ctx, runner, c, runTask, tm.trunkChecks, v.gates, v.control.Gates, nonTaskChanged, filepath.Join(logsDir, "milestones-"+tm.tk.ID))
 				return runErr
 			})
 			if mErr != nil {

@@ -1264,7 +1264,7 @@ func writeScaleTaskFolder(tb testing.TB, parent string, t scaleTask) string {
 	if err := scaleWriteFile(filepath.Join(dir, "task.toml"), tomlText); err != nil {
 		tb.Fatal(err)
 	}
-	if err := scaleWriteFile(filepath.Join(dir, "spec.md"), "# Spec "+t.ID+"\n"); err != nil {
+	if err := scaleWriteFile(filepath.Join(dir, "spec.md"), "# Spec "+t.ID+"\n\n## Decisions\n\n- Default.\n"); err != nil {
 		tb.Fatal(err)
 	}
 	return dir

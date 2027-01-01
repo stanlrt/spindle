@@ -406,7 +406,7 @@ rule = "feature delivered"
 check = "\"$SPINDLE_CHECKS/check.sh\""
 deliverable = true
 `)
-	write(t, filepath.Join(taskDir, "spec.md"), "# Spec\n")
+	write(t, filepath.Join(taskDir, "spec.md"), "# Spec\n\n## Decisions\n\n- Default.\n")
 	writeExec(t, filepath.Join(taskDir, "checks/check.sh"), fmt.Sprintf("#!/bin/sh\necho ms >> %s\ngrep -qx ready feature.txt\n", msLog))
 	if _, err := w.open().Add(context.Background(), AddRequest{Dirs: []string{taskDir}}); err != nil {
 		t.Fatalf("Add: %v", err)
@@ -1279,7 +1279,7 @@ func TestDedupAcceptCheckMatchingFullGate(t *testing.T) {
 		t.Helper()
 		dir := filepath.Join(t.TempDir(), id)
 		write(t, filepath.Join(dir, "task.toml"), fmt.Sprintf("title = \"Task %s\"\ntouches = [%q]\n%s\n", id, touches, taskTOML))
-		write(t, filepath.Join(dir, "spec.md"), "# Spec "+id+"\n")
+		write(t, filepath.Join(dir, "spec.md"), "# Spec "+id+"\n\n## Decisions\n\n- Default.\n")
 		if _, err := w.open().Add(context.Background(), AddRequest{Dirs: []string{dir}, SkipCheckVerify: true}); err != nil {
 			t.Fatalf("Add %s: %v", id, err)
 		}
