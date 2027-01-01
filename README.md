@@ -77,15 +77,15 @@ and won **3/3 pairs on every metric**:
 
 ## Quick start
 
-Requires Git 2.41+ and Go (see `go.mod`).
+Requires Git 2.41+.
 
 **1. Install once** (sets up skills, hooks, and the live statusline automatically for Claude Code, `agy`, and Codex):
 
 ```sh
-go install github.com/stanlrt/spindle/cmd/spindle@latest && spindle install
+curl -fsSL https://raw.githubusercontent.com/stanlrt/spindle/main/install.sh | bash
 ```
 
-*(Or from a local clone: `git clone https://github.com/stanlrt/spindle && cd spindle && ./install.sh`.)*
+*(Or build from source with Go: `go install github.com/stanlrt/spindle/cmd/spindle@latest && spindle install`.)*
 
 **2. Enable in a repository:**
 
