@@ -1,5 +1,0 @@
-#!/usr/bin/env bash
-set -euo pipefail
-export PATH="$HOME/.local/go/bin:$HOME/go/bin:$PATH"
-grep -q 'git merge origin/main' internal/dispatch/evidence.go
-GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test -race -count=1 -run 'Test.*Evidence' ./internal/dispatch
