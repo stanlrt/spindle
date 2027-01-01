@@ -362,18 +362,32 @@ func (s *Store) setAside(id string) (string, error) {
 }
 
 // sweep removes the leftovers of a write that was killed. The caller holds the
-// lock, so no write is under way.
+// lock, so no write is under way. Only temp files owned by Store are swept so
+// concurrent writers in s.dir under other locks (e.g. upkeep.json) are never
+// deleted mid-rename.
 func (s *Store) sweep() error {
-	for _, dir := range []string{s.dir, filepath.Join(s.dir, tasksDir)} {
-		files, err := os.ReadDir(dir)
+	for _, spec := range []struct {
+		dir    string
+		prefix string
+	}{
+		{s.dir, harnessFile + atomicfile.TempMark},
+		{filepath.Join(s.dir, tasksDir), ""},
+	} {
+		files, err := os.ReadDir(spec.dir)
 		if err != nil {
 			return err
 		}
 		for _, f := range files {
-			if strings.Contains(f.Name(), atomicfile.TempMark) {
-				if err := os.Remove(filepath.Join(dir, f.Name())); err != nil {
-					return err
+			name := f.Name()
+			if spec.prefix != "" {
+				if !strings.HasPrefix(name, spec.prefix) {
+					continue
 				}
+			} else if !strings.Contains(name, atomicfile.TempMark) {
+				continue
+			}
+			if err := os.Remove(filepath.Join(spec.dir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
 			}
 		}
 	}

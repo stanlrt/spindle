@@ -146,10 +146,11 @@ func (r *Repo) RecordGateOutcome(g gate.Gate, resKey string, outcome gate.Outcom
 	return flaky
 }
 
-// lockUpkeepChecked serializes read-modify-write updates to upkeep.json both
+// lockUpkeep serializes read-modify-write updates to upkeep.json both
 // in-process and across processes (e.g., concurrent `spindle serve` and
-// `spindle gate prove`). Callers must check ok before mutating upkeep.json.
-func (r *Repo) lockUpkeepChecked() (unlock func(), ok bool) {
+// `spindle gate prove`), returning the underlying error if the lock cannot be
+// acquired.
+func (r *Repo) lockUpkeep() (func(), error) {
 	if r.upkeepMu != nil {
 		r.upkeepMu.Lock()
 	}
@@ -160,7 +161,7 @@ func (r *Repo) lockUpkeepChecked() (unlock func(), ok bool) {
 				r.upkeepMu.Unlock()
 			}
 			r.Log(fmt.Sprintf("upkeep lock dir: %v", err))
-			return func() {}, false
+			return func() {}, fmt.Errorf("upkeep lock dir: %w", err)
 		}
 		wait := r.Limits.LockWait
 		if wait <= 0 {
@@ -172,7 +173,7 @@ func (r *Repo) lockUpkeepChecked() (unlock func(), ok bool) {
 				r.upkeepMu.Unlock()
 			}
 			r.Log(fmt.Sprintf("upkeep lock: %v", err))
-			return func() {}, false
+			return func() {}, fmt.Errorf("upkeep lock: %w", err)
 		}
 		fileUnlock = u
 	}
@@ -183,7 +184,18 @@ func (r *Repo) lockUpkeepChecked() (unlock func(), ok bool) {
 		if r.upkeepMu != nil {
 			r.upkeepMu.Unlock()
 		}
-	}, true
+	}, nil
+}
+
+// lockUpkeepChecked serializes read-modify-write updates to upkeep.json both
+// in-process and across processes. Callers must check ok before mutating
+// upkeep.json.
+func (r *Repo) lockUpkeepChecked() (unlock func(), ok bool) {
+	u, err := r.lockUpkeep()
+	if err != nil {
+		return func() {}, false
+	}
+	return u, true
 }
 
 func emptyUpkeepState() upkeepState {
@@ -229,58 +241,65 @@ func (r *Repo) loadUpkeepStateLocked() upkeepState {
 	return st
 }
 
-func (r *Repo) saveUpkeepStateLocked(st upkeepState) {
+func (r *Repo) saveUpkeepStateLockedErr(st upkeepState) error {
 	if r.dir == "" {
-		return
+		return nil
 	}
 	if err := os.MkdirAll(r.dir, 0o755); err != nil {
 		r.Log(fmt.Sprintf("upkeep state dir: %v", err))
-		return
+		return fmt.Errorf("upkeep state dir: %w", err)
 	}
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		r.Log(fmt.Sprintf("upkeep state marshal: %v", err))
-		return
+		return fmt.Errorf("upkeep state marshal: %w", err)
 	}
 	if err := atomicfile.Write(r.dir, upkeepStateFile, append(data, '\n'), 0o644); err != nil {
 		r.Log(fmt.Sprintf("upkeep state write: %v", err))
+		return fmt.Errorf("upkeep state write: %w", err)
 	}
+	return nil
 }
 
-func (r *Repo) mutateUpkeepState(fn func(*upkeepState) bool) {
+func (r *Repo) saveUpkeepStateLocked(st upkeepState) {
+	_ = r.saveUpkeepStateLockedErr(st)
+}
+
+func (r *Repo) mutateUpkeepState(fn func(*upkeepState) bool) error {
 	var (
 		unlock func()
-		ok     bool
+		err    error
 	)
 	for try := range 3 {
-		unlock, ok = r.lockUpkeepChecked()
-		if ok {
+		unlock, err = r.lockUpkeep()
+		if err == nil {
 			break
 		}
 		if try < 2 {
 			time.Sleep(time.Duration(try+1) * 50 * time.Millisecond)
 		}
 	}
-	if !ok {
-		return
+	if err != nil {
+		return err
 	}
 	defer unlock()
 	st, err := r.loadUpkeepStateStrictLocked()
 	if err != nil {
 		r.Log(fmt.Sprintf("upkeep state read: %v", err))
-		return
+		return fmt.Errorf("upkeep state read: %w", err)
 	}
 	if fn(&st) {
-		r.saveUpkeepStateLocked(st)
+		return r.saveUpkeepStateLockedErr(st)
 	}
+	return nil
 }
 
-func (r *Repo) recordUpkeepTrigger(trig upkeepTrigger) {
+func (r *Repo) recordUpkeepTrigger(trig upkeepTrigger) error {
 	if trig.Gate == "" || trig.Kind == "" {
-		return
+		return nil
 	}
 	key := trig.triggerKey()
-	r.mutateUpkeepState(func(st *upkeepState) bool {
+	return r.mutateUpkeepState(func(st *upkeepState) bool {
 		delete(st.Cleared, key)
 		st.Pending[key] = trig
 		return true
@@ -1034,13 +1053,15 @@ func (s *server) runUpkeepPass(ctx context.Context, v *view, now time.Time, dail
 		if created {
 			changed = true
 			openUpkeep[tKey] = upkeepSpecMeta{Kind: trig.Kind, Gate: trig.Gate, TrunkCommit: v.Commit}
-			s.mutateUpkeepState(func(cur *upkeepState) bool {
+			if merr := s.mutateUpkeepState(func(cur *upkeepState) bool {
 				if p, ok := cur.Pending[tKey]; ok && (p.Commit == trig.Commit || p.Commit == "") {
 					delete(cur.Pending, tKey)
 				}
 				delete(cur.Cleared, tKey)
 				return true
-			})
+			}); merr != nil {
+				return changed, merr
+			}
 		}
 	}
 
