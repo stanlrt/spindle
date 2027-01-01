@@ -31,6 +31,7 @@ type taskMetrics struct {
 	DiffDeleted         int             `json:"diff_deleted,omitempty"`
 	DiffFiles           int             `json:"diff_files,omitempty"`
 	GateRuns            int             `json:"gate_runs,omitempty"`
+	GateFlakes          int             `json:"gate_flakes,omitempty"`
 	LocalMisses         int             `json:"local_misses,omitempty"`
 	BlockingChecks      int             `json:"blocking_checks,omitempty"`
 	ReviewRounds        int             `json:"review_rounds,omitempty"`
@@ -144,6 +145,20 @@ func (r *Repo) noteCheckMetrics(id string, gateRuns, localMisses, blockingChecks
 	r.saveTaskMetricsLocked(id, m)
 }
 
+// noteTaskGateFlake records a transient gate failure that passed on retry.
+func (r *Repo) noteTaskGateFlake(id string) {
+	if id == "" {
+		return
+	}
+	defer r.lockMetrics()()
+	m := r.loadTaskMetricsLocked(id)
+	if m.StartedAt.IsZero() {
+		m.StartedAt = r.Now()
+	}
+	m.GateFlakes++
+	r.saveTaskMetricsLocked(id, m)
+}
+
 // noteReviewMetrics records a completed end-review round for id.
 func (r *Repo) noteReviewMetrics(id string, passed bool) {
 	if id == "" {
@@ -241,6 +256,7 @@ func (r *Repo) emitTelemetryIfTerminal(ctx context.Context, t *trunk.Trunk, v *v
 		DiffDeleted:    max(diffDeleted, 0),
 		WallSeconds:    wallSec,
 		GateRuns:       max(m.GateRuns, countGateRoundEntries(sliceRounds)),
+		GateFlakes:     max(m.GateFlakes, 0),
 		LocalMisses:    max(m.LocalMisses, 0),
 		BlockingChecks: max(m.BlockingChecks, 0),
 		Swings:         countSwings(sliceRounds),
@@ -281,6 +297,7 @@ func (r *Repo) emitTelemetryIfTerminal(ctx context.Context, t *trunk.Trunk, v *v
 	m.EmittedStep = after.Step
 	m.EmittedState = after.State
 	m.GateRuns = 0
+	m.GateFlakes = 0
 	m.LocalMisses = 0
 	m.ReviewRounds = 0
 	m.ReviewFailed = 0

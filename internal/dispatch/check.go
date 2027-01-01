@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -838,6 +839,18 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 					if rerr != nil {
 						return rerr
 					}
+					if g.Blocks == gate.Yes && res.Outcome == gate.Failed {
+						var flaked bool
+						res, logPath, flaked, rerr = retryFailedGate(ctx, logPath, res, func(retryLog string) (gate.Result, error) {
+							return gate.Run(ctx, runner, c, g, retryLog)
+						})
+						if rerr != nil {
+							return rerr
+						}
+						if flaked {
+							j.noteTaskGateFlake(id)
+						}
+					}
 					j.RecordGateOutcome(g, resKey, res.Outcome, v.Commit)
 					j.saveGateResult(resKey, res)
 					gateResults = append(gateResults, gate.GateRunResult{Gate: g, Result: res, Log: logPath})
@@ -851,6 +864,18 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 					res, rerr := gate.Run(ctx, runner, c, mg.branchGate, logPath)
 					if rerr != nil {
 						return rerr
+					}
+					if res.Outcome == gate.Failed {
+						var flaked bool
+						res, logPath, flaked, rerr = retryFailedGate(ctx, logPath, res, func(retryLog string) (gate.Result, error) {
+							return gate.Run(ctx, runner, c, mg.branchGate, retryLog)
+						})
+						if rerr != nil {
+							return rerr
+						}
+						if flaked {
+							j.noteTaskGateFlake(id)
+						}
 					}
 					candOutcomes[mg.branchGate.Name] = res.Outcome
 					candGate := mg.branchGate
@@ -883,6 +908,18 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 					if rerr != nil {
 						return rerr
 					}
+					if tierRes.Outcome == gate.Failed {
+						var flaked bool
+						tierRes, _, flaked, rerr = retryFailedGate(ctx, logPath, tierRes, func(retryLog string) (gate.Result, error) {
+							return runFullGateCmd(ctx, runner, c, v.control.Gates.Full, retryLog)
+						})
+						if rerr != nil {
+							return rerr
+						}
+						if flaked {
+							j.noteTaskGateFlake(id)
+						}
+					}
 					tierRan = true
 					tierName = gate.TierFull
 					tierCmd = v.control.Gates.Full
@@ -895,6 +932,18 @@ func (j *job) check(ctx context.Context) []lifecycle.Change {
 					tierRes, rerr = runTierGateCmd(ctx, runner, c, fastTierName, fastTierCmd, changed, logPath)
 					if rerr != nil {
 						return rerr
+					}
+					if tierRes.Outcome == gate.Failed {
+						var flaked bool
+						tierRes, _, flaked, rerr = retryFailedGate(ctx, logPath, tierRes, func(retryLog string) (gate.Result, error) {
+							return runTierGateCmd(ctx, runner, c, fastTierName, fastTierCmd, changed, retryLog)
+						})
+						if rerr != nil {
+							return rerr
+						}
+						if flaked {
+							j.noteTaskGateFlake(id)
+						}
 					}
 					tierRan = true
 					tierName = fastTierName
@@ -1373,6 +1422,63 @@ func mergeDedupedMilestones(tk task.Task, executed []gate.MilestoneResult, match
 
 func runFullGateCmd(ctx context.Context, r gate.Runner, c gate.Checkout, cmd, logPath string) (gate.Result, error) {
 	return runTierGateCmd(ctx, r, c, gate.TierFull, cmd, nil, logPath)
+}
+
+// gateFlakeRetries returns the automatic in-checkout retry count for failed
+// blocking trunk/tier gates from SPINDLE_GATE_FLAKE_RETRIES (default 1,
+// clamped to [0, 2]).
+func gateFlakeRetries() int {
+	raw := strings.TrimSpace(os.Getenv("SPINDLE_GATE_FLAKE_RETRIES"))
+	if raw == "" {
+		return 1
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return 1
+	}
+	return min(max(n, 0), 2)
+}
+
+func retryLogPath(logPath string, attempt int) string {
+	ext := filepath.Ext(logPath)
+	base := strings.TrimSuffix(logPath, ext)
+	if attempt <= 1 {
+		return base + "-retry" + ext
+	}
+	return fmt.Sprintf("%s-retry-%d%s", base, attempt, ext)
+}
+
+// retryFailedGate re-runs a gate.Failed command inside the same clean checkout
+// up to gateFlakeRetries() times, writing retry output to a sibling log file
+// while preserving the initial failure log. If a retry returns gate.Passed, it
+// returns the passing result with flaked=true. If all retries fail or return
+// gate.CouldNotRun, it keeps the initial failure result unchanged.
+func retryFailedGate(ctx context.Context, logPath string, initial gate.Result, run func(retryLog string) (gate.Result, error)) (gate.Result, string, bool, error) {
+	if initial.Outcome != gate.Failed {
+		return initial, logPath, false, nil
+	}
+	retries := gateFlakeRetries()
+	if retries <= 0 {
+		return initial, logPath, false, nil
+	}
+	for attempt := 1; attempt <= retries; attempt++ {
+		if ctx.Err() != nil {
+			return gate.Result{}, logPath, false, ctx.Err()
+		}
+		rLog := retryLogPath(logPath, attempt)
+		retryRes, err := run(rLog)
+		if err != nil {
+			return gate.Result{}, logPath, false, err
+		}
+		switch retryRes.Outcome {
+		case gate.Passed:
+			return retryRes, rLog, true, nil
+		case gate.CouldNotRun:
+			return initial, logPath, false, nil
+		case gate.Failed:
+		}
+	}
+	return initial, logPath, false, nil
 }
 
 func runTierGateCmd(ctx context.Context, r gate.Runner, c gate.Checkout, tier gate.Tier, cmd string, changed []string, logPath string) (gate.Result, error) {

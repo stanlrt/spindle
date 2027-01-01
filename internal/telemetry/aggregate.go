@@ -138,6 +138,8 @@ type Stats struct {
 	LocalMissRate        *float64
 	TotalSwings          int
 	MeanSwings           float64
+	GateFlakes           int
+	MeanGateFlakes       float64
 	MedianBlockingChecks *float64
 	BlockingTrend        BlockingTrend
 }
@@ -377,6 +379,7 @@ func computeStats(records []Record, escapesByTask map[string][]EscapeFollowUp, c
 
 		missNumW, missDenomW float64
 		swingsWeightedSum    float64
+		flakesWeightedSum    float64
 	)
 
 	// Track landed tasks deduplicated by TaskID. When a task re-lands on a later
@@ -474,6 +477,8 @@ func computeStats(records []Record, escapesByTask map[string][]EscapeFollowUp, c
 		}
 		st.TotalSwings += r.Swings
 		swingsWeightedSum += w * float64(r.Swings)
+		st.GateFlakes += r.GateFlakes
+		flakesWeightedSum += w * float64(r.GateFlakes)
 	}
 
 	st.MeanDiffLines = diffWeightedSum / sumW
@@ -505,6 +510,7 @@ func computeStats(records []Record, escapesByTask map[string][]EscapeFollowUp, c
 		st.LocalMissRate = floatPtr(missNumW / missDenomW)
 	}
 	st.MeanSwings = swingsWeightedSum / sumW
+	st.MeanGateFlakes = flakesWeightedSum / sumW
 
 	// Landed-task metrics: 48h post-land escape rate & blocking checks median/trend.
 	if len(landed) > 0 {
@@ -795,6 +801,9 @@ func FormatSummary(s Summary, width int) string {
 		fmt.Sprintf("miss=%s", fmtPct(s.Overall.LocalMissRate)),
 		fmt.Sprintf("swings=%d", s.Overall.TotalSwings),
 	}
+	if s.Overall.GateFlakes > 0 {
+		overallParts = append(overallParts, fmt.Sprintf("flakes=%d", s.Overall.GateFlakes))
+	}
 	if s.Overall.MedianBlockingChecks != nil {
 		bc := fmt.Sprintf("blocking=%.1f", *s.Overall.MedianBlockingChecks)
 		if s.Overall.BlockingTrend.Rising &&
@@ -830,6 +839,9 @@ func FormatSummary(s Summary, width int) string {
 				fmt.Sprintf("esc=%s", fmtPct(g.Stats.EscapeRate)),
 				fmt.Sprintf("miss=%s", fmtPct(g.Stats.LocalMissRate)),
 				fmt.Sprintf("swings=%d", g.Stats.TotalSwings),
+			}
+			if g.Stats.GateFlakes > 0 {
+				metrics = append(metrics, fmt.Sprintf("flakes=%d", g.Stats.GateFlakes))
 			}
 			if g.Stats.MedianBlockingChecks != nil {
 				metrics = append(metrics, fmt.Sprintf("block=%.1f", *g.Stats.MedianBlockingChecks))
