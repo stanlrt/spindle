@@ -292,6 +292,7 @@ func TestAllowRulesPinned(t *testing.T) {
 		"Bash(spindle gate *)",
 		"Bash(spindle session *)",
 		"Bash(spindle init *)",
+		"Bash(spindle preview *)",
 	}
 	if !reflect.DeepEqual(AllowRules, want) {
 		t.Fatalf("AllowRules = %q", AllowRules)
