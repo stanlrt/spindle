@@ -110,9 +110,49 @@ func (j *job) tryPublish(ctx context.Context) (lifecycle.Change, error) {
 			return nil, err
 		}
 		if merges[0].Conflict {
-			return nil, &trunk.ConflictError{Files: merges[0].ConflictFiles}
-		}
-		if err := merges[0].Err(); err != nil {
+			// If the only conflict is a modify/delete on this task's own
+			// task.toml caused by a priority-only change on trunk (and the
+			// builder's accepted commit merges cleanly), rebuild the candidate
+			// on v.Commit rather than firing a false EventConflict.
+			rebuilt := false
+			taskTomlPath := tasksDir + id + "/task.toml"
+			if len(merges[0].ConflictFiles) == 1 && merges[0].ConflictFiles[0] == taskTomlPath &&
+				j.record.Accepted != "" &&
+				j.onlyPriorityChanged(ctx, j.trunk, id, j.record.Told.Task, v.blobs(id).Task) {
+				accMerges, aerr := j.trunk.Merges(ctx, v.Commit, []string{j.record.Accepted})
+				if aerr != nil {
+					return nil, aerr
+				}
+				if !accMerges[0].Conflict && accMerges[0].Err() == nil {
+					commit, cerr := j.trunk.Candidate(ctx, v.State, trunk.Claim{
+						ID: id, Commit: j.record.Accepted, Date: j.Now(), Message: t.Title + "\n\n" + body,
+					})
+					if cerr != nil {
+						return nil, cerr
+					}
+					reviewKey := j.record.Candidate.ReviewKey
+					if rk, _, rerr := j.cachedReviewKey(ctx, j.trunk, v, v.Commit, commit, id); rerr == nil && rk != "" {
+						reviewKey = rk
+					}
+					res, ok := j.apply(lifecycle.Built{
+						Run:              j.effect.Run,
+						Commit:           commit,
+						Base:             v.Commit,
+						ReviewKey:        reviewKey,
+						GateDualNotes:    j.record.Candidate.GateDualNotes,
+						BrokenMainRepair: j.record.Candidate.BrokenMainRepair,
+					})
+					if !ok {
+						return nil, errNoReport
+					}
+					j.record = res.Record
+					rebuilt = true
+				}
+			}
+			if !rebuilt {
+				return nil, &trunk.ConflictError{Files: merges[0].ConflictFiles}
+			}
+		} else if err := merges[0].Err(); err != nil {
 			return nil, err
 		}
 	}

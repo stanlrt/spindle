@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -113,13 +114,30 @@ func DefaultLimits() Limits {
 }
 
 const (
-	maxTrunkGateCacheEntries  = 32
-	maxReviewKeyCacheEntries  = 256
-	maxPartKeyCacheEntries    = 256
-	maxGateProofCacheEntries  = 256
-	maxGateResultCacheEntries = 256
-	maxTaskOnlyCacheEntries   = 128
+	maxTrunkGateCacheEntries    = 32
+	maxReviewKeyCacheEntries    = 256
+	maxPartKeyCacheEntries      = 256
+	maxGateProofCacheEntries    = 256
+	maxGateResultCacheEntries   = 256
+	maxTaskOnlyCacheEntries     = 128
+	maxTaskMetaCacheEntries     = 32
+	maxPriorityDiffCacheEntries = 256
 )
+
+// taskMetaCache caches trunk.TaskMeta per immutable trunk commit SHA.
+type taskMetaCache struct {
+	mu       sync.Mutex
+	byCommit map[string]map[string]task.TaskMeta
+	order    []string
+}
+
+// priorityDiffCache caches whether two task.toml blob OIDs differ ONLY in their
+// priority field, so followSpec and review currency checks avoid re-reading git.
+type priorityDiffCache struct {
+	mu    sync.Mutex
+	byKey map[[2]string]bool
+	order [][2]string
+}
 
 // trunkGateCache caches gate.LoadFromTrunk and trunk entries per immutable
 // trunk commit SHA so idle passes and repeated lookups avoid re-reading git.
@@ -218,6 +236,8 @@ type Repo struct {
 	treeHashCache     *treeHashCache
 	gateReceiptCache  *gateReceiptCache
 	taskOnlyCache     *taskOnlyCache
+	taskMetaCache     *taskMetaCache
+	priorityDiffCache *priorityDiffCache
 	pluginEnrichCache *pluginEnrichCache
 	gateOutcomes      *gateOutcomeCache
 	metricsMu         *sync.Mutex
@@ -262,6 +282,8 @@ func Open(ctx context.Context, dir string, o Options) (*Repo, error) {
 		treeHashCache:     &treeHashCache{byCommit: map[string]string{}},
 		gateReceiptCache:  &gateReceiptCache{byKey: map[string]gateReceipt{}},
 		taskOnlyCache:     &taskOnlyCache{byKey: map[taskOnlyLookup]bool{}},
+		taskMetaCache:     &taskMetaCache{byCommit: map[string]map[string]task.TaskMeta{}},
+		priorityDiffCache: &priorityDiffCache{byKey: map[[2]string]bool{}},
 		pluginEnrichCache: newPluginEnrichCache(),
 		gateOutcomes:      newGateOutcomeCache(),
 		metricsMu:         &sync.Mutex{},
@@ -333,6 +355,110 @@ func (r *Repo) loadTrunkGates(ctx context.Context, t *trunk.Trunk, commit string
 		r.gateCache.mu.Unlock()
 	}
 	return c, nil
+}
+
+// loadTaskMeta reads git-derived author and queued timestamps for openIDs at
+// commit, caching by commit SHA so idle passes make zero git calls.
+func (r *Repo) loadTaskMeta(ctx context.Context, t *trunk.Trunk, commit string, openIDs []string) (map[string]task.TaskMeta, error) {
+	if len(openIDs) == 0 || commit == "" || t == nil {
+		return map[string]task.TaskMeta{}, nil
+	}
+	if r.taskMetaCache != nil {
+		r.taskMetaCache.mu.Lock()
+		if cached, ok := r.taskMetaCache.byCommit[commit]; ok {
+			r.taskMetaCache.mu.Unlock()
+			return maps.Clone(cached), nil
+		}
+		r.taskMetaCache.mu.Unlock()
+	}
+	meta, err := t.TaskMeta(ctx, commit, openIDs)
+	if err != nil {
+		return nil, err
+	}
+	if r.taskMetaCache != nil {
+		r.taskMetaCache.mu.Lock()
+		if _, exists := r.taskMetaCache.byCommit[commit]; !exists {
+			if len(r.taskMetaCache.order) >= maxTaskMetaCacheEntries {
+				evict := r.taskMetaCache.order[0]
+				r.taskMetaCache.order = r.taskMetaCache.order[1:]
+				delete(r.taskMetaCache.byCommit, evict)
+			}
+			r.taskMetaCache.order = append(r.taskMetaCache.order, commit)
+		}
+		r.taskMetaCache.byCommit[commit] = maps.Clone(meta)
+		r.taskMetaCache.mu.Unlock()
+	}
+	return meta, nil
+}
+
+// onlyPriorityChanged reports whether oldTaskBlob and newTaskBlob parse to
+// identical valid task.Task structs once Priority is ignored. Results are
+// cached by blob OID pair.
+func (r *Repo) onlyPriorityChanged(ctx context.Context, tr *trunk.Trunk, taskID, oldTaskBlob, newTaskBlob string) bool {
+	if oldTaskBlob == "" || newTaskBlob == "" {
+		return false
+	}
+	if oldTaskBlob == newTaskBlob {
+		return true
+	}
+	key := [2]string{oldTaskBlob, newTaskBlob}
+	if r.priorityDiffCache != nil {
+		r.priorityDiffCache.mu.Lock()
+		if res, ok := r.priorityDiffCache.byKey[key]; ok {
+			r.priorityDiffCache.mu.Unlock()
+			return res
+		}
+		r.priorityDiffCache.mu.Unlock()
+	}
+	var oldBytes, newBytes []byte
+	if tr != nil {
+		blobs, err := tr.CatBlobs(ctx, []string{oldTaskBlob, newTaskBlob})
+		if err != nil || len(blobs) != 2 {
+			return false
+		}
+		oldBytes, newBytes = blobs[0], blobs[1]
+	} else {
+		var err error
+		oldBytes, err = r.git().Run(ctx, nil, "cat-file", "blob", oldTaskBlob)
+		if err != nil {
+			return false
+		}
+		newBytes, err = r.git().Run(ctx, nil, "cat-file", "blob", newTaskBlob)
+		if err != nil {
+			return false
+		}
+	}
+	// Supply a placeholder non-empty spec so checkSpec does not add noise; we
+	// only compare task.toml semantics.
+	placeholderSpec := []byte("# spec\n")
+	oldTask, oldProbs := task.Parse(task.Folder{Dir: tasksDir + taskID, TOML: oldBytes, HasSpec: true, Spec: placeholderSpec})
+	newTask, newProbs := task.Parse(task.Folder{Dir: tasksDir + taskID, TOML: newBytes, HasSpec: true, Spec: placeholderSpec})
+	same := len(oldProbs) == 0 && len(newProbs) == 0 && oldTask.EqualIgnoringPriority(newTask)
+	if r.priorityDiffCache != nil {
+		r.priorityDiffCache.mu.Lock()
+		if _, exists := r.priorityDiffCache.byKey[key]; !exists {
+			if len(r.priorityDiffCache.order) >= maxPriorityDiffCacheEntries {
+				evict := r.priorityDiffCache.order[0]
+				r.priorityDiffCache.order = r.priorityDiffCache.order[1:]
+				delete(r.priorityDiffCache.byKey, evict)
+			}
+			r.priorityDiffCache.order = append(r.priorityDiffCache.order, key)
+		}
+		r.priorityDiffCache.byKey[key] = same
+		r.priorityDiffCache.mu.Unlock()
+	}
+	return same
+}
+
+// effectiveReviewBlobs adjusts blobs.Task when only task.toml's priority
+// changed since rec.Review was recorded, so changing priority never
+// invalidates a passing review.
+func (r *Repo) effectiveReviewBlobs(ctx context.Context, tr *trunk.Trunk, rec lifecycle.Record, blobs lifecycle.Blobs) lifecycle.Blobs {
+	if rec.Review != nil && rec.Review.TaskBlob != "" && rec.Review.TaskBlob != blobs.Task &&
+		r.onlyPriorityChanged(ctx, tr, rec.Task, rec.Review.TaskBlob, blobs.Task) {
+		blobs.Task = rec.Review.TaskBlob
+	}
+	return blobs
 }
 
 // cachedReviewKey returns the immutable (ReviewKey, DiffStat) pair for

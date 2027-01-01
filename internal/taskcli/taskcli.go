@@ -67,7 +67,7 @@ func Commands(options func() dispatch.Options, opts ...CommandOption) []cli.Comm
 	}
 	return []cli.Command{
 		{Name: "serve", Summary: "run the tasks of this repository until Ctrl-C", Run: bind((*call).serve)},
-		{Name: "task", Summary: "add, answer, approve, reopen, cancel, finish or block a task", Run: bind((*call).task)},
+		{Name: "task", Summary: "add, prioritize, answer, approve, reopen, cancel, finish or block a task", Run: bind((*call).task)},
 		{Name: "hook", Summary: "called by the hooks of a harness", Hidden: true, Run: bind((*call).hook)},
 	}
 }
@@ -111,16 +111,17 @@ func (c *call) openAt(dir string) (*dispatch.Repo, error) {
 
 // The usage of each command.
 const (
-	serveUsage   = "spindle serve [--once] [--until-done] [--max-tasks N]"
-	addUsage     = "spindle task add [--check] [--now] [--allow-serial] [--allow-open] <dir>..."
-	finishUsage  = "spindle task finish --report <file>"
-	blockUsage   = `spindle task block "<reason or question>"`
-	replyUsage   = `spindle task reply <id> ["<text>"] [--fresh] [--now]`
-	approveUsage = "spindle task approve <id>[/<name>]"
-	reopenUsage  = `spindle task reopen <id>/<name> "<reason>"`
-	cancelUsage  = "spindle task cancel <id>"
-	hookUsage    = "spindle hook [--format auto|claude|agy|codex] session-start|stop|pre-tool-use|post-tool-use|user-prompt-submit"
-	statusUsage  = "spindle status [<id>]"
+	serveUsage    = "spindle serve [--once] [--until-done] [--max-tasks N]"
+	addUsage      = "spindle task add [--check] [--now] [--allow-serial] [--allow-open] <dir>..."
+	priorityUsage = "spindle task priority <id> <normal|high|urgent>"
+	finishUsage   = "spindle task finish --report <file>"
+	blockUsage    = `spindle task block "<reason or question>"`
+	replyUsage    = `spindle task reply <id> ["<text>"] [--fresh] [--now]`
+	approveUsage  = "spindle task approve <id>[/<name>]"
+	reopenUsage   = `spindle task reopen <id>/<name> "<reason>"`
+	cancelUsage   = "spindle task cancel <id>"
+	hookUsage     = "spindle hook [--format auto|claude|agy|codex] session-start|stop|pre-tool-use|post-tool-use|user-prompt-submit"
+	statusUsage   = "spindle status [<id>]"
 )
 
 // parse reads the flags, which may stand before, between and after the other

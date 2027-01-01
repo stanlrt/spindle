@@ -14,7 +14,7 @@ import (
 )
 
 func (c *call) task() int {
-	usage := strings.Join([]string{addUsage, replyUsage, approveUsage, reopenUsage, cancelUsage, finishUsage, blockUsage}, "\n       ")
+	usage := strings.Join([]string{addUsage, priorityUsage, replyUsage, approveUsage, reopenUsage, cancelUsage, finishUsage, blockUsage}, "\n       ")
 	if len(c.args) == 0 {
 		return c.misused(usage, "task needs a command")
 	}
@@ -22,6 +22,8 @@ func (c *call) task() int {
 	switch name {
 	case "add":
 		return c.add(args)
+	case "priority":
+		return c.priority(args)
 	case "reply":
 		return c.reply(args)
 	case "approve":
@@ -89,6 +91,39 @@ func (c *call) add(args []string) int {
 	if !*check {
 		c.sayServe(r)
 	}
+	return ok
+}
+
+func (c *call) priority(args []string) int {
+	rest, code, done := c.parse(priorityUsage, newFlags(), args, false)
+	if done {
+		return code
+	}
+	if len(rest) != 2 {
+		return c.misused(priorityUsage, "task priority needs <id> and <normal|high|urgent>")
+	}
+	id := rest[0]
+	prio, err := task.ParsePriority(rest[1])
+	if err != nil {
+		return c.misused(priorityUsage, err.Error())
+	}
+	r, err := c.open()
+	if err != nil {
+		return c.fail(err)
+	}
+	commit, changed, err := r.SetPriority(c.ctx, id, prio)
+	if err != nil {
+		return c.failTask(r, id, err)
+	}
+	label := string(prio)
+	if label == "" {
+		label = "normal"
+	}
+	if !changed {
+		c.say("%s already has priority %s", id, label)
+		return ok
+	}
+	c.say("set priority of %s to %s (commit %.12s)", id, label, commit)
 	return ok
 }
 

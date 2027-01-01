@@ -182,10 +182,17 @@ func (b *board) item(id string) *item {
 // completeLive adds the running tasks that the caller left out. A task whose
 // record cannot be read may have a session, so it counts as running.
 func completeLive(in Input) task.Live {
+	liveNow := in.Live.Now
+	if liveNow.IsZero() {
+		liveNow = in.Now
+	}
 	live := task.Live{
 		Running:  slices.Clone(in.Live.Running),
 		Shared:   in.Live.Shared,
 		Priority: slices.Clone(in.Live.Priority),
+		Now:      liveNow,
+		Meta:     in.Live.Meta,
+		Schedule: in.Live.Schedule,
 	}
 	add := func(r task.Running) {
 		if !slices.ContainsFunc(live.Running, func(old task.Running) bool { return old.ID == r.ID }) {
@@ -254,14 +261,18 @@ func (b *board) refusedByHarness(it *item) bool {
 	return it.record.State == lifecycle.Starting && reason != "" && it.wait.Text == reason
 }
 
-// in returns the tasks of one place. Those that unblock the most come first,
-// then the lower id.
+// in returns the tasks of one place. Ready and held tasks keep Graph.Views
+// dispatch order; other places sort by trunk-repair priority, then unblocks
+// descending, then id ascending.
 func (b *board) in(p place) []*item {
 	var out []*item
 	for _, it := range b.items {
 		if it.place == p {
 			out = append(out, it)
 		}
+	}
+	if p == ready || p == held {
+		return out
 	}
 	slices.SortStableFunc(out, func(x, y *item) int {
 		if x.priority != y.priority {

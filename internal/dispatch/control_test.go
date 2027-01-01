@@ -19,6 +19,7 @@ func TestParseControl(t *testing.T) {
 		Review:   DefaultReviewConfig(),
 		Plugins:  DefaultPluginsConfig(),
 		Land:     DefaultLandConfig(),
+		Schedule: DefaultScheduleConfig(),
 	}
 	if got, err := parseControl(nil); err != nil || !reflect.DeepEqual(got, standard) {
 		t.Errorf("without a file: %+v, %v", got, err)
@@ -52,6 +53,7 @@ lease      = "60m"
 		Review:   DefaultReviewConfig(),
 		Plugins:  DefaultPluginsConfig(),
 		Land:     DefaultLandConfig(),
+		Schedule: DefaultScheduleConfig(),
 	}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("another profile: %+v, %v", got, err)
@@ -230,6 +232,40 @@ mobile-sim = "simctl"
 	if !reflect.DeepEqual(capCfg.Capabilities, wantCaps) {
 		t.Errorf("capabilities = %v, want %v", capCfg.Capabilities, wantCaps)
 	}
+	// Optional [schedule] priority, fair-share, aging, and admission guardrails.
+	schedCfg, err := parseControl([]byte(`
+[schedule]
+max_high_per_author = 2
+aging_window = "45m"
+fair_share = false
+urgent_authors = ["alice@example.com", "  Bob Maintainer  "]
+max_urgent_files = 3
+`))
+	if err != nil {
+		t.Fatalf("schedule control failed: %v", err)
+	}
+	wantSched := ScheduleConfig{
+		MaxHighPerAuthor: 2,
+		AgingWindow:      45 * time.Minute,
+		FairShare:        false,
+		UrgentAuthors:    []string{"alice@example.com", "Bob Maintainer"},
+		MaxUrgentFiles:   3,
+	}
+	if !reflect.DeepEqual(schedCfg.Schedule, wantSched) {
+		t.Errorf("schedule = %+v, want %+v", schedCfg.Schedule, wantSched)
+	}
+	schedZero, err := parseControl([]byte(`
+[schedule]
+max_high_per_author = 0
+aging_window = "0s"
+max_urgent_files = 0
+`))
+	if err != nil {
+		t.Fatalf("schedule zero disable failed: %v", err)
+	}
+	if schedZero.Schedule.MaxHighPerAuthor != 0 || schedZero.Schedule.AgingWindow != 0 || schedZero.Schedule.MaxUrgentFiles != 0 || !schedZero.Schedule.FairShare {
+		t.Errorf("schedule zero disable = %+v", schedZero.Schedule)
+	}
 	for text, want := range map[string]string{
 		"max_tasks = 0":                                                  "max_tasks: 0 lets no task start; write 1 or more",
 		"max_task = 1":                                                   "max_task: is not a known key; remove it, or update spindle",
@@ -252,6 +288,15 @@ mobile-sim = "simctl"
 		"[land]\nbatch_size = 0":                                         "land.batch_size: 0 must be at least 1",
 		"[land]\nbatch_size = -1":                                        "land.batch_size: -1 must be at least 1",
 		"[land]\nunknown = true":                                         "land.unknown: is not a known key",
+		"[schedule]\nmax_high_per_author = -1":                           "schedule.max_high_per_author: -1 cannot be negative",
+		"[schedule]\naging_window = \"-5m\"":                             `schedule.aging_window: "-5m" is not a non-negative duration`,
+		"[schedule]\naging_window = \"soon\"":                            `schedule.aging_window: "soon" is not a non-negative duration`,
+		"[schedule]\naging_window = \"5m\\n\"":                           "schedule.aging_window: ",
+		"[schedule]\nurgent_authors = [\"\"]":                            "schedule.urgent_authors: cannot contain an empty author",
+		"[schedule]\nurgent_authors = [\"   \"]":                         "schedule.urgent_authors: cannot contain an empty author",
+		"[schedule]\nurgent_authors = [\"a\\nb\"]":                       "schedule.urgent_authors: ",
+		"[schedule]\nmax_urgent_files = -1":                              "schedule.max_urgent_files: -1 cannot be negative",
+		"[schedule]\nunknown = true":                                     "schedule.unknown: is not a known key",
 		"[capabilities]\nBrowser = \"tool\"":                             `capabilities.Browser: "Browser" is not kebab-case`,
 		"[capabilities]\nbad_cap = \"tool\"":                             `capabilities.bad_cap: "bad_cap" is not kebab-case`,
 		"[capabilities]\nbrowser = \"\"":                                 "capabilities.browser: cannot be empty",

@@ -191,8 +191,27 @@ func unblocking(n int) string {
 	return " (unblocks " + tasks(n) + ")"
 }
 
+func priorityBadge(it *item) string {
+	var parts []string
+	switch it.entry.Priority {
+	case task.PriorityUrgent:
+		parts = append(parts, "[urgent]")
+	case task.PriorityHigh:
+		parts = append(parts, "[high]")
+	case task.PriorityNormal:
+	}
+	if it.entry.Aged && (it.place == ready || it.place == held) {
+		parts = append(parts, "(aged)")
+	}
+	return strings.Join(parts, " ")
+}
+
 func (b *board) personEntry(p *page, it *item) {
-	p.head(2, it.id, it.title, unblocking(it.entry.Unblocks))
+	tail := unblocking(it.entry.Unblocks)
+	if badge := priorityBadge(it); badge != "" {
+		tail = " " + badge + tail
+	}
+	p.head(2, it.id, it.title, tail)
 
 	r := it.record
 	switch {
@@ -318,20 +337,42 @@ func cause(u *lifecycle.UnreadableError) string {
 // lists writes the tasks that need nothing from the user now.
 func (b *board) lists(p *page) {
 	b.list(p, "in progress:", b.in(running), mostRunning, func(it *item) string {
-		if it.title == "" {
-			return b.doing(it)
+		text := b.doing(it)
+		if it.title != "" {
+			text += " · " + it.title
 		}
-		return b.doing(it) + " · " + it.title
+		if badge := priorityBadge(it); badge != "" {
+			return badge + " " + text
+		}
+		return text
 	})
 	title := func(it *item) string { return it.title }
+	readyText := func(it *item) string {
+		if badge := priorityBadge(it); badge != "" {
+			if it.title == "" {
+				return badge
+			}
+			return badge + " " + it.title
+		}
+		return it.title
+	}
 	heading := "ready, each starts when a slot is free:"
 	if why := b.holdsStarts(); why != "" {
 		heading = "ready, but " + why + ":"
 	}
-	b.list(p, heading, b.in(ready), mostOthers, title)
-	b.list(p, "held back:", b.in(held), mostOthers, b.heldBy)
+	b.list(p, heading, b.in(ready), mostOthers, readyText)
+	b.list(p, "held back:", b.in(held), mostOthers, func(it *item) string {
+		if badge := priorityBadge(it); badge != "" {
+			return badge + " " + b.heldBy(it)
+		}
+		return b.heldBy(it)
+	})
 	b.list(p, "waiting for other tasks:", b.in(waiting), mostOthers, func(it *item) string {
-		return "needs " + names(b.openNeeds(it.id))
+		text := "needs " + names(b.openNeeds(it.id))
+		if badge := priorityBadge(it); badge != "" {
+			return badge + " " + text
+		}
+		return text
 	})
 	next, _ := b.stubs()
 	b.list(p, "without a spec, could start next if they had one:", next, mostOthers, title)

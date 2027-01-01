@@ -148,7 +148,13 @@ func (j *job) tryLaunch(ctx context.Context) (lifecycle.Change, error) {
 		if _, err := j.prepare(t, p, preview); err != nil {
 			return nil, refusedError{err.Error()}
 		}
-		res, ok := j.apply(lifecycle.Launched{Run: j.effect.Run, Nonce: rand.Text(), Head: head, Lease: p.Lease, Blobs: written})
+		launchedBlobs := written
+		if j.record.Told != (lifecycle.Blobs{}) && written != j.record.Told &&
+			written.Spec == j.record.Told.Spec && written.Checks == j.record.Told.Checks &&
+			j.onlyPriorityChanged(ctx, j.trunk, id, j.record.Told.Task, written.Task) {
+			launchedBlobs = j.record.Told
+		}
+		res, ok := j.apply(lifecycle.Launched{Run: j.effect.Run, Nonce: rand.Text(), Head: head, Lease: p.Lease, Blobs: launchedBlobs})
 		if !ok {
 			if res.Record.State == lifecycle.Starting && res.Record.Told != written {
 				if res.Record.Told != j.record.Told && try == 0 {

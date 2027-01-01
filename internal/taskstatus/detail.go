@@ -57,6 +57,16 @@ func Detail(in Input, id string, events []Event) (string, bool) {
 func (b *board) state(p *page, it *item) {
 	state, reason := b.stateOf(it)
 	p.field("state", state)
+	if it.entry.Priority != task.PriorityNormal || (it.entry.Aged && (it.place == ready || it.place == held)) {
+		prioText := string(it.entry.Priority)
+		if prioText == "" {
+			prioText = "normal"
+		}
+		if it.entry.Aged && (it.place == ready || it.place == held) {
+			prioText += " (aged)"
+		}
+		p.field("priority", prioText)
+	}
 	if reason != "" {
 		p.fieldQuote("reason", reason)
 	}

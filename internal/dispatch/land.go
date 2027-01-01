@@ -265,7 +265,7 @@ func (s *server) isAllowedToLand(r lifecycle.Record) (allowed bool, landPart str
 	dual := requiresDualVendor(s.view, allReviewFiles, existingRep)
 	fastPath := len(pluginQs) == 0 && fastPathEligible(s.view, t, bp, nonPart, allReviewFiles, r, len(unproven) == 0)
 	needsReview := !s.disableReview && !(bp.Executor == "small" && bp.Reviewer == "") && len(nonPartPaths) > 0 && !fastPath
-	if needsReview && !isReviewCurrent(r, rKey, s.view.blobs(t.ID), qs, dual) {
+	if needsReview && !isReviewCurrent(r, rKey, s.effectiveReviewBlobs(s.ctx, s.trunk, r, s.view.blobs(t.ID)), qs, dual) {
 		return false, "", mergepolicy.Decision{}
 	}
 
@@ -797,7 +797,33 @@ func (s *server) runBatchLand(ctx context.Context, bs batchSubmitter, items []ba
 	}
 }
 
-// followLanes assigns landing lanes in arrival order to allowed merge_ready
+// landPriority computes the landing queue tier and Tier-2 effective score for
+// task id: Tier 0 = TrunkRepair, Tier 1 = PriorityUrgent, Tier 2 = high/normal
+// scored by base priority + wait-time aging boost.
+func (s *server) landPriority(id string) (tier int, score int) {
+	t, ok := s.view.graph.Task(id)
+	if !ok {
+		return 2, 0
+	}
+	if t.TrunkRepair {
+		return 0, 0
+	}
+	if t.Priority == task.PriorityUrgent {
+		return 1, 0
+	}
+	now := s.now
+	if now.IsZero() {
+		now = s.Now()
+	}
+	var queuedAt time.Time
+	if s.view.taskMeta != nil {
+		queuedAt = s.view.taskMeta[id].QueuedAt
+	}
+	score, _ = task.EffectiveScore(t.Priority, queuedAt, now, s.view.control.Schedule.AgingWindow)
+	return 2, score
+}
+
+// followLanes assigns landing lanes in priority + arrival order to allowed merge_ready
 // tasks, releases lanes from tasks that lost permission, and steps completion
 // transitions (merge_ready -> merging when proof & attempt are current, else
 // merge_ready -> checking). When a batch-capable backend is configured with
@@ -836,9 +862,21 @@ func (s *server) followLanes(records []lifecycle.Record) {
 		candidates = append(candidates, r)
 	}
 
-	// Phase B: sort allowed merge_ready tasks in arrival order (MergeReadyAt, then Task ID)
-	// and grant free lanes.
+	// Phase B: sort allowed merge_ready tasks by priority tier (TrunkRepair,
+	// Urgent, then effective priority score = base + aging boost), breaking
+	// ties by arrival order (MergeReadyAt asc, then Task ID asc), and grant
+	// free lanes.
 	slices.SortFunc(candidates, func(a, b lifecycle.Record) int {
+		ta, sa := s.landPriority(a.Task)
+		tb, sb := s.landPriority(b.Task)
+		if c := cmp.Compare(ta, tb); c != 0 {
+			return c
+		}
+		if ta == 2 {
+			if c := cmp.Compare(sb, sa); c != 0 {
+				return c
+			}
+		}
 		if !a.MergeReadyAt.Equal(b.MergeReadyAt) {
 			if a.MergeReadyAt.Before(b.MergeReadyAt) {
 				return -1

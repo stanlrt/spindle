@@ -5,7 +5,22 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 )
+
+// TaskMeta holds git-derived metadata for an open task.
+type TaskMeta struct {
+	Author   string    // normalized lowercase email or name; "" if unknown
+	QueuedAt time.Time // earliest time task appeared on trunk; zero if unknown
+}
+
+// SchedulePolicy configures aging and cross-author fair-share in Graph.Views.
+// A zero SchedulePolicy disables both aging and fair-share for backward
+// compatibility.
+type SchedulePolicy struct {
+	AgingWindow time.Duration // <=0 disables aging; dispatch passes ScheduleConfig.AgingWindow (default 30m)
+	FairShare   bool          // when true, interleave tasks across authors within each score band
+}
 
 // View is the place of an open task in the graph.
 type View string
@@ -30,6 +45,12 @@ type Live struct {
 	// Priority lists task IDs that repair trunk and therefore sort first and
 	// are never held by footprint collisions (in addition to Task.TrunkRepair).
 	Priority []string
+	// Now is the reference clock for aging calculations. Zero disables aging.
+	Now time.Time
+	// Meta holds optional per-task git metadata (author and earliest queued time).
+	Meta map[string]TaskMeta
+	// Schedule configures aging and fair-share ordering.
+	Schedule SchedulePolicy
 }
 
 // Running is a task in progress.
@@ -57,6 +78,49 @@ type Entry struct {
 	Holders []string
 	// Unblocks counts the open tasks that need this one, also through others.
 	Unblocks int
+	// Priority is the task's declared priority ("", "high", or "urgent").
+	Priority Priority
+	// Aged reports whether wait-time aging boosted this task's effective score.
+	Aged bool
+	// EffectiveScore is base priority (high=1, normal=0) plus any aging boost.
+	EffectiveScore int
+}
+
+// EffectiveScore computes the Tier-2 effective scheduling score (base priority
+// plus wait-time aging boost) and whether aging boosted the score.
+func EffectiveScore(prio Priority, queuedAt, now time.Time, agingWindow time.Duration) (score int, aged bool) {
+	if prio == PriorityHigh {
+		score = 1
+	}
+	if agingWindow > 0 && !now.IsZero() && !queuedAt.IsZero() {
+		if wait := now.Sub(queuedAt); wait > 0 {
+			if boost := int(wait / agingWindow); boost > 0 {
+				score += boost
+				aged = true
+			}
+		}
+	}
+	return score, aged
+}
+
+func compareQueuedAt(a, b time.Time) int {
+	az, bz := a.IsZero(), b.IsZero()
+	if az && bz {
+		return 0
+	}
+	if az != bz {
+		if !az {
+			return -1
+		}
+		return 1
+	}
+	if a.Before(b) {
+		return -1
+	}
+	if a.After(b) {
+		return 1
+	}
+	return 0
 }
 
 // Collision is another task and what the two have in common.
@@ -65,29 +129,120 @@ type Collision struct {
 	Why string
 }
 
-// Views returns every open task in the order in which they should start: the
-// one that unblocks the most open tasks first, then the lower id. Two ready
-// tasks may collide with each other. So a caller starts the first ready one,
-// adds it to live and asks again.
+// Views returns every open task in the order in which they should start:
+// Tier 0 (trunk-repair upkeep / live.Priority), Tier 1 (urgent hotfix),
+// then Tier 2 (high/normal with optional aging + cross-author fair-share),
+// breaking ties by Unblocks desc, QueuedAt asc, ID asc. Two ready tasks may
+// collide with each other, so a caller starts the first ready one, adds it to
+// live and asks again.
 func (g *Graph) Views(live Live) []Entry {
 	running := map[string]bool{}
 	for _, r := range live.Running {
 		running[r.ID] = true
 	}
-	entries := make([]Entry, len(g.nodes))
-	for i, n := range g.nodes {
-		entries[i] = n.entry(running[n.ID])
+
+	type sortItem struct {
+		entry      Entry
+		tier       int
+		author     string
+		authorRank int
+		queuedAt   time.Time
 	}
-	slices.SortStableFunc(entries, func(a, b Entry) int {
-		pa, pb := g.isPriority(a.ID, live), g.isPriority(b.ID, live)
-		if pa != pb {
-			if pa {
-				return -1
-			}
-			return 1
+
+	items := make([]sortItem, len(g.nodes))
+	for i, n := range g.nodes {
+		e := n.entry(running[n.ID])
+		e.Priority = n.Priority
+		meta := live.Meta[n.ID]
+		tier := 2
+		switch {
+		case g.isPriority(n.ID, live):
+			tier = 0
+		case n.Priority == PriorityUrgent:
+			tier = 1
+		default:
+			e.EffectiveScore, e.Aged = EffectiveScore(n.Priority, meta.QueuedAt, live.Now, live.Schedule.AgingWindow)
 		}
-		return cmp.Compare(b.Unblocks, a.Unblocks)
+		items[i] = sortItem{
+			entry:    e,
+			tier:     tier,
+			author:   meta.Author,
+			queuedAt: meta.QueuedAt,
+		}
+	}
+
+	if live.Schedule.FairShare {
+		activeByAuthor := map[string]int{}
+		for _, r := range live.Running {
+			if r.WaitsForPerson {
+				continue
+			}
+			if a := live.Meta[r.ID].Author; a != "" {
+				activeByAuthor[a]++
+			}
+		}
+
+		type bucketKey struct {
+			score  int
+			ready  bool
+			author string
+		}
+		buckets := map[bucketKey][]int{}
+		for i, it := range items {
+			if it.tier != 2 {
+				continue
+			}
+			k := bucketKey{score: it.entry.EffectiveScore, ready: it.entry.View == Ready, author: it.author}
+			buckets[k] = append(buckets[k], i)
+		}
+		for k, idxs := range buckets {
+			slices.SortFunc(idxs, func(i, j int) int {
+				a, b := items[i], items[j]
+				if c := cmp.Compare(b.entry.Unblocks, a.entry.Unblocks); c != 0 {
+					return c
+				}
+				if c := compareQueuedAt(a.queuedAt, b.queuedAt); c != 0 {
+					return c
+				}
+				return cmp.Compare(a.entry.ID, b.entry.ID)
+			})
+			base := 0
+			if k.author != "" {
+				base = activeByAuthor[k.author]
+			}
+			for pos, idx := range idxs {
+				items[idx].authorRank = base + pos
+			}
+		}
+	}
+
+	slices.SortFunc(items, func(a, b sortItem) int {
+		if c := cmp.Compare(a.tier, b.tier); c != 0 {
+			return c
+		}
+		if a.tier == 2 {
+			if c := cmp.Compare(b.entry.EffectiveScore, a.entry.EffectiveScore); c != 0 {
+				return c
+			}
+			if live.Schedule.FairShare {
+				if c := cmp.Compare(a.authorRank, b.authorRank); c != 0 {
+					return c
+				}
+			}
+		}
+		if c := cmp.Compare(b.entry.Unblocks, a.entry.Unblocks); c != 0 {
+			return c
+		}
+		if c := compareQueuedAt(a.queuedAt, b.queuedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.entry.ID, b.entry.ID)
 	})
+
+	entries := make([]Entry, len(items))
+	for i, it := range items {
+		entries[i] = it.entry
+	}
 	g.hold(entries, live)
 	return entries
 }

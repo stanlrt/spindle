@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"path"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/stanlrt/spindle/internal/task"
 )
@@ -279,4 +282,127 @@ func splitNUL(out []byte) []string {
 		return nil
 	}
 	return strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00")
+}
+
+// NormalizeAuthor normalizes a git author's email (preferred) or name to
+// lowercase trimmed form.
+func NormalizeAuthor(email, name string) string {
+	if e := strings.ToLower(strings.TrimSpace(email)); e != "" {
+		return e
+	}
+	return strings.ToLower(strings.TrimSpace(name))
+}
+
+// AuthorIdent returns the normalized lowercase author email and name that git
+// would use for a commit created now (matching git commit-tree's identity
+// resolution: GIT_AUTHOR_IDENT -> GIT_AUTHOR_EMAIL/NAME -> git config).
+func (t *Trunk) AuthorIdent(ctx context.Context) (email, name string) {
+	if out, err := t.repo.Git(ctx, "var", "GIT_AUTHOR_IDENT"); err == nil && out != "" {
+		if open := strings.LastIndex(out, "<"); open >= 0 {
+			if close := strings.Index(out[open+1:], ">"); close >= 0 {
+				name = strings.ToLower(strings.TrimSpace(out[:open]))
+				email = strings.ToLower(strings.TrimSpace(out[open+1 : open+1+close]))
+				return email, name
+			}
+		}
+	}
+	email = strings.ToLower(strings.TrimSpace(os.Getenv("GIT_AUTHOR_EMAIL")))
+	name = strings.ToLower(strings.TrimSpace(os.Getenv("GIT_AUTHOR_NAME")))
+	if email == "" {
+		if v, err := t.repo.Git(ctx, "config", "--get", "user.email"); err == nil {
+			email = strings.ToLower(strings.TrimSpace(v))
+		}
+	}
+	if name == "" {
+		if v, err := t.repo.Git(ctx, "config", "--get", "user.name"); err == nil {
+			name = strings.ToLower(strings.TrimSpace(v))
+		}
+	}
+	return email, name
+}
+
+// TaskMeta reads git-derived metadata (latest commit author and earliest
+// commit timestamp) for every open task ID in openIDs at commit, using at most
+// one git log invocation on the common path (plus a single batched fallback for
+// any open tasks older than 1000 commits under docs/spindle/tasks). When
+// openIDs is empty, it makes zero git calls.
+func (t *Trunk) TaskMeta(ctx context.Context, commit string, openIDs []string) (map[string]task.TaskMeta, error) {
+	if len(openIDs) == 0 || commit == "" {
+		return map[string]task.TaskMeta{}, nil
+	}
+	wanted := make(map[string]bool, len(openIDs))
+	for _, id := range openIDs {
+		wanted[id] = true
+	}
+	out, err := t.repo.Run(
+		ctx,
+		[]string{"LC_ALL=C"},
+		"-c", "core.quotepath=false",
+		"log", "--max-count=1000", "--format=%x1e%ae%x1f%an%x1f%ct", "--name-only", commit, "--", tasksDir,
+	)
+	if err != nil {
+		return nil, err
+	}
+	meta := make(map[string]task.TaskMeta, len(openIDs))
+	parseTaskMetaLog(out, wanted, meta)
+
+	var missingPaths []string
+	missingWanted := map[string]bool{}
+	for _, id := range openIDs {
+		if _, ok := meta[id]; !ok && !missingWanted[id] {
+			missingWanted[id] = true
+			missingPaths = append(missingPaths, tasksDir+"/"+id)
+		}
+	}
+	if len(missingPaths) > 0 {
+		args := append(
+			[]string{"-c", "core.quotepath=false", "log", "--format=%x1e%ae%x1f%an%x1f%ct", "--name-only", commit, "--"},
+			missingPaths...,
+		)
+		fbOut, fbErr := t.repo.Run(ctx, []string{"LC_ALL=C"}, args...)
+		if fbErr != nil {
+			return nil, fbErr
+		}
+		parseTaskMetaLog(fbOut, missingWanted, meta)
+	}
+	return meta, nil
+}
+
+func parseTaskMetaLog(out []byte, wanted map[string]bool, meta map[string]task.TaskMeta) {
+	for _, block := range strings.Split(string(out), "\x1e") {
+		block = strings.TrimSpace(block)
+		if block == "" {
+			continue
+		}
+		header, rest, _ := strings.Cut(block, "\n")
+		parts := strings.SplitN(header, "\x1f", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		author := NormalizeAuthor(parts[0], parts[1])
+		var commitTime time.Time
+		if ts, perr := strconv.ParseInt(strings.TrimSpace(parts[2]), 10, 64); perr == nil && ts > 0 {
+			commitTime = time.Unix(ts, 0).UTC()
+		}
+		seenInCommit := map[string]bool{}
+		for line := range strings.Lines(rest) {
+			p := strings.TrimSpace(line)
+			if p == "" {
+				continue
+			}
+			id, _, ok := taskFile(p)
+			if !ok || !wanted[id] || seenInCommit[id] {
+				continue
+			}
+			seenInCommit[id] = true
+			m := meta[id]
+			if m.Author == "" && author != "" {
+				m.Author = author
+			}
+			if !commitTime.IsZero() && (m.QueuedAt.IsZero() || commitTime.Before(m.QueuedAt)) {
+				m.QueuedAt = commitTime
+			}
+			meta[id] = m
+		}
+	}
 }

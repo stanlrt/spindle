@@ -32,6 +32,8 @@ type view struct {
 	localStamp localConfigStamp
 	// builders holds the ends of the builder branches.
 	builders map[string]string
+	// taskMeta holds git-derived author and queued time for each open task.
+	taskMeta map[string]task.TaskMeta
 	// gates holds the valid gates read from trunk, gateProblems any parse
 	// problems on trunk gates, and gateKey fingerprints all blocking gates.
 	gates                []gate.Gate
@@ -62,6 +64,15 @@ func (r *Repo) readView(ctx context.Context, t *trunk.Trunk, old *view) (*view, 
 				v.pluginProtectedGlobs = inRepoPluginGlobs(r.main, v.control.Plugins)
 			}
 		}
+		if v.taskMeta == nil && len(v.Folders) > 0 {
+			openIDs := make([]string, len(v.Folders))
+			for i, f := range v.Folders {
+				openIDs[i] = f.ID()
+			}
+			if meta, merr := r.loadTaskMeta(ctx, t, tips.Trunk, openIDs); merr == nil {
+				v.taskMeta = meta
+			}
+		}
 		return &v, nil
 	}
 	state, err := t.Read(ctx, tips.Trunk)
@@ -76,6 +87,15 @@ func (r *Repo) readView(ctx context.Context, t *trunk.Trunk, old *view) (*view, 
 	}
 	v.gates, v.gateFolders, v.gateProblems = cached.gates, cached.folders, cached.problems
 	v.gateEntries, v.gateKey = cached.entries, cached.gateKey
+	if len(state.Folders) > 0 {
+		openIDs := make([]string, len(state.Folders))
+		for i, f := range state.Folders {
+			openIDs[i] = f.ID()
+		}
+		if meta, merr := r.loadTaskMeta(ctx, t, tips.Trunk, openIDs); merr == nil {
+			v.taskMeta = meta
+		}
+	}
 	if v.controlErr != nil && old != nil {
 		v.control = old.control
 		v.pluginProtectedGlobs = old.pluginProtectedGlobs
@@ -535,6 +555,10 @@ func (s *server) followSpec(r lifecycle.Record) lifecycle.Record {
 	if !r.Running() || !s.view.open(r.Task) || now == r.Told {
 		return r
 	}
+	if now.Spec == r.Told.Spec && now.Checks == r.Told.Checks && now.Task != r.Told.Task &&
+		s.onlyPriorityChanged(s.ctx, s.trunk, r.Task, r.Told.Task, now.Task) {
+		return r
+	}
 	var changedRules []rounds.Rule
 	if r.State == lifecycle.Blocked && (r.BlockedBy == lifecycle.EventGatesFailed || r.BlockedBy == lifecycle.EventFindings) {
 		changedRules = s.changedSpecRules(r, now)
@@ -584,6 +608,9 @@ func (s *server) followCandidate(r lifecycle.Record) lifecycle.Record {
 		return r
 	}
 	if m := s.merges[c.Commit]; m.Conflict {
+		if s.isPriorityOnlyCandidateConflict(r, m) {
+			return r
+		}
 		noResolve := false
 		if _, p, err := s.plan(s.view, r.Task); err == nil {
 			noResolve = !p.ResolveConflicts
@@ -597,6 +624,25 @@ func (s *server) followCandidate(r lifecycle.Record) lifecycle.Record {
 		})
 	}
 	return r
+}
+
+// isPriorityOnlyCandidateConflict reports whether a MergeReady candidate's
+// merge conflict with trunk is solely a modify/delete conflict on its own
+// task.toml caused by a priority-only change on trunk (while the builder's
+// accepted branch commit itself merges cleanly).
+func (s *server) isPriorityOnlyCandidateConflict(r lifecycle.Record, m trunk.Merge) bool {
+	taskTomlPath := tasksDir + r.Task + "/task.toml"
+	if len(m.ConflictFiles) != 1 || m.ConflictFiles[0] != taskTomlPath {
+		return false
+	}
+	if r.Accepted == "" {
+		return false
+	}
+	am, ok := s.merges[r.Accepted]
+	if !ok || am.Conflict || am.Err() != nil {
+		return false
+	}
+	return s.onlyPriorityChanged(s.ctx, s.trunk, r.Task, r.Told.Task, s.view.blobs(r.Task).Task)
 }
 
 // askToMerge tells the agent how to get rid of a conflict.

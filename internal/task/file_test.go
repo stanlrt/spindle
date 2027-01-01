@@ -128,7 +128,7 @@ budget = "60s\u0000"`), []string{"accept[1].rule: holds ", "accept[1].check: hol
 		{"unknown key", title + "status = \"done\"", []string{"task.toml:2: status: is not a known key; "}},
 		{"unknown key in an entry", entry("rule = \"r\"\ncheck = \"c\"\ntitle = \"x\""), []string{"task.toml: accept[1].title: is not a known key; remove it, or use one of rule, check, gate, question, human, files, budget, deliverable"}},
 		{"unknown key in an inline entry", title + `accept = [{rule = "r", check = "c", nope = 1}]`, []string{"accept[1].nope: is not a known key"}},
-		{"unknown table", title + "[metrics]\nx = 1", []string{"task.toml:2: metrics: is not a known key; remove it, or use one of title, needs, touches, profile, group, accept"}},
+		{"unknown table", title + "[metrics]\nx = 1", []string{"task.toml:2: metrics: is not a known key; remove it, or use one of title, needs, touches, profile, group, priority, accept"}},
 		{"unknown table inside a table", title + "[a.b]\nx = 1", []string{"a: is not a known key"}},
 		{"unknown keys in two entries", entry("rule = \"r\"\ncheck = \"c\"\nnope = 1\n[[accept]]\nrule = \"s\"\ncheck = \"c\"\nnope = 2"),
 			[]string{"task.toml: accept[1].nope: ", "task.toml: accept[2].nope: "}},
