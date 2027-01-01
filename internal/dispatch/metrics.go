@@ -81,7 +81,7 @@ func (j *job) recordBuilderMetrics(ctx context.Context, dir string) {
 		return
 	}
 	var model string
-	if j.view != nil {
+	if j.view != nil && j.view.graph != nil {
 		if t, ok := j.view.graph.Task(r.Task); ok {
 			if p, perr := j.view.control.profile(t.Profile); perr == nil {
 				model = p.Model
