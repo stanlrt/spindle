@@ -186,3 +186,73 @@ func TestMetricsBuilderStatusMapping(t *testing.T) {
 		}
 	}
 }
+
+func TestMetricsCleanUpRecordsBuilderMetrics(t *testing.T) {
+	t.Parallel()
+	storeDir := t.TempDir()
+	now := time.Date(2027, 1, 1, 16, 0, 0, 0, time.UTC)
+	inTok, outTok := 100_000, 50_000
+
+	uh := &usageHarness{
+		Harness: stubHarness{},
+		usage: session.Usage{
+			Model:        "model-a",
+			InputTokens:  &inTok,
+			OutputTokens: &outTok,
+		},
+	}
+
+	j := &job{
+		Repo: &Repo{
+			dir: storeDir,
+			Options: Options{
+				Now:       func() time.Time { return now },
+				Log:       func(string) {},
+				Harnesses: map[string]session.Harness{"fake": uh},
+			},
+		},
+		record: lifecycle.Record{
+			Task:       "t-cleanup",
+			Attempt:    1,
+			State:      lifecycle.Done,
+			Harness:    "fake",
+			Session:    lifecycle.Session{Harness: "fake", ID: "sess-cleanup"},
+			LaunchedAt: now.Add(-15 * time.Second),
+		},
+		view: &view{
+			control: Control{
+				Prices: map[string]metrics.Price{
+					"model-a": {Input: 2.0, Output: 10.0},
+				},
+			},
+		},
+	}
+
+	// Simulate cleanUp recording builder metrics when Session is still bound.
+	j.recordBuilderMetrics(context.Background(), "")
+	entries, err := metrics.Read(storeDir)
+	if err != nil {
+		t.Fatalf("metrics.Read: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("len(entries) = %d, want 1", len(entries))
+	}
+	if entries[0].Task != "t-cleanup" || entries[0].Status != "finished" || entries[0].Role != roleBuilder {
+		t.Errorf("unexpected entry: %+v", entries[0])
+	}
+	// 100k/1M*2.0 + 50k/1M*10.0 = 0.2 + 0.5 = 0.7
+	if entries[0].CostUSD == nil || math.Abs(*entries[0].CostUSD-0.7) > 1e-9 {
+		t.Errorf("CostUSD = %v, want 0.7", entries[0].CostUSD)
+	}
+
+	// Once Session is cleared (as after Stop finishes), calling again is a no-op.
+	j.record.Session = lifecycle.Session{}
+	j.recordBuilderMetrics(context.Background(), "")
+	entries, err = metrics.Read(storeDir)
+	if err != nil {
+		t.Fatalf("metrics.Read after clear: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("len(entries) = %d after clear, want 1", len(entries))
+	}
+}

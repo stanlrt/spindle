@@ -538,6 +538,7 @@ func (j *job) cleanUp(ctx context.Context) []lifecycle.Change {
 	case err != nil:
 		return again(err)
 	default:
+		j.recordBuilderMetrics(ctx, dir)
 		why, err := j.removeWork(ctx, dir)
 		if err != nil {
 			return again(err)
