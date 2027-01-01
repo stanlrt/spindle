@@ -164,15 +164,6 @@ nudge_tokens = 15000
 [profiles.quiet]
 harness = "claude-code"
 nudge_tokens = 0
-
-[profiles.small]
-executor = "small"
-harness = "claude-code"
-
-[profiles.small-opt-in]
-executor = "small"
-harness = "claude-code"
-nudge_tokens = 5000
 `))
 	if err != nil {
 		t.Fatalf("nudge_tokens control failed: %v", err)
@@ -183,11 +174,8 @@ nudge_tokens = 5000
 	if got := nudgeCfg.Profiles["quiet"].NudgeTokens; got != 0 {
 		t.Errorf("quiet.NudgeTokens = %d, want 0", got)
 	}
-	if got := nudgeCfg.Profiles["small"].NudgeTokens; got != 0 {
-		t.Errorf("small.NudgeTokens = %d, want 0", got)
-	}
-	if got := nudgeCfg.Profiles["small-opt-in"].NudgeTokens; got != 5000 {
-		t.Errorf("small-opt-in.NudgeTokens = %d, want 5000", got)
+	if _, err := parseControl([]byte("[profiles.legacy]\nexecutor = \"small\"\nharness = \"claude-code\"\n")); err == nil || !strings.Contains(err.Error(), `legacy "small" executor`) {
+		t.Errorf("executor = small error = %v, want legacy small executor rejection", err)
 	}
 	// PR 12: optional [plugins] configuration.
 	plugCfg, err := parseControl([]byte(`

@@ -28,11 +28,6 @@ func fakeSpindle(t *testing.T, rc string) string {
 	return writeFake(t, "#!/usr/bin/env bash\necho \"fake $*\"\necho \"fake-err $*\" >&2\nexit "+rc+"\n")
 }
 
-// fakeEcho writes a spindle script that copies its stdin to stderr and exits with rc.
-func fakeEcho(t *testing.T, rc string) string {
-	return writeFake(t, "#!/usr/bin/env bash\ncat >&2\nexit "+rc+"\n")
-}
-
 // fakeArgsEcho writes a spindle script that prints its args and stdin to stderr and exits with rc.
 func fakeArgsEcho(t *testing.T, rc string) string {
 	return writeFake(t, "#!/usr/bin/env bash\necho \"args $*\" >&2\ncat >&2\nexit "+rc+"\n")
@@ -65,61 +60,6 @@ func runHookStdin(t *testing.T, pathDir, mode, stdin string) (int, string, strin
 		t.Fatal(err)
 	}
 	return code, out.String(), errb.String()
-}
-
-// R14: the idle exit of spindle check carries its own instruction, so the
-// Stop hook prints it without the steps-are-ready lead line.
-func TestStopIdleExitHasNoReadyLine(t *testing.T) {
-	idle := "no step is ready, no agent step runs and no spindle wait is armed: start spindle wait in the background, then end the turn"
-	code, _, errOut := runHook(t, writeFake(t, "#!/usr/bin/env bash\necho \""+idle+"\"\nexit 2\n"), "stop")
-	if code != 2 || errOut != idle+"\n" {
-		t.Fatalf("idle exit: code %d stderr %q, want only the idle line", code, errOut)
-	}
-	code, _, errOut = runHook(t, writeFake(t, "#!/usr/bin/env bash\necho \"run spindle next\"\nexit 2\n"), "stop")
-	if code != 2 || errOut != "spindle: steps are ready. Run spindle next and act on every step before you end the turn.\nrun spindle next\n" {
-		t.Fatalf("ready exit: code %d stderr %q, want the lead line and check's output", code, errOut)
-	}
-}
-
-func TestStopBlocksOnReadyAndFailsOpen(t *testing.T) {
-	code, _, errOut := runHook(t, fakeSpindle(t, "2"), "stop")
-	if code != 2 || !strings.Contains(errOut, "steps are ready") || !strings.Contains(errOut, "fake check") {
-		t.Fatalf("rc 2: code %d stderr %q", code, errOut)
-	}
-	for _, rc := range []string{"0", "1"} {
-		if code, _, _ := runHook(t, fakeSpindle(t, rc), "stop"); code != 0 {
-			t.Errorf("check rc %s: hook code %d, want 0", rc, code)
-		}
-	}
-	if code, _, _ := runHook(t, t.TempDir(), "stop"); code != 0 {
-		t.Errorf("missing binary: code %d, want 0", code)
-	}
-}
-
-func TestCheckAsk(t *testing.T) {
-	code, _, errOut := runHook(t, fakeSpindle(t, "2"), "check-ask")
-	if code != 2 || !strings.Contains(errOut, "fake-err check-ask") {
-		t.Fatalf("code %d stderr %q", code, errOut)
-	}
-	if code, _, _ := runHook(t, t.TempDir(), "check-ask"); code != 0 {
-		t.Fatalf("missing binary: code %d", code)
-	}
-}
-
-func TestCheckShell(t *testing.T) {
-	payload := `{"tool_name":"Bash","tool_input":{"command":"flock /tmp/x true"}}`
-	code, _, errOut := runHookStdin(t, fakeEcho(t, "2"), "check-shell", payload)
-	if code != 2 || !strings.Contains(errOut, payload) {
-		t.Fatalf("rc 2: code %d stderr %q", code, errOut)
-	}
-	for _, rc := range []string{"0", "1"} {
-		if code, _, _ := runHookStdin(t, fakeEcho(t, rc), "check-shell", payload); code != 0 {
-			t.Errorf("check rc %s: hook code %d, want 0", rc, code)
-		}
-	}
-	if code, _, _ := runHookStdin(t, t.TempDir(), "check-shell", payload); code != 0 {
-		t.Errorf("missing binary: code %d, want 0", code)
-	}
 }
 
 func TestPreToolUse(t *testing.T) {
@@ -230,29 +170,13 @@ func assertDrainsStdin(t *testing.T, pathDir, mode string) {
 	}
 }
 
-func TestAgentStop(t *testing.T) {
-	payload := `{"hook_event_name":"SubagentStop","agent_id":"a1"}`
-	code, _, errOut := runHookStdin(t, fakeArgsEcho(t, "2"), "agent-stop", payload)
-	if code != 2 || !strings.Contains(errOut, "args check --agent-stop") || !strings.Contains(errOut, payload) {
-		t.Fatalf("rc 2: code %d stderr %q", code, errOut)
-	}
-	for _, rc := range []string{"0", "1"} {
-		if code, _, _ := runHookStdin(t, fakeArgsEcho(t, rc), "agent-stop", payload); code != 0 {
-			t.Errorf("check rc %s: hook code %d, want 0", rc, code)
-		}
-	}
-	if code, _, _ := runHookStdin(t, t.TempDir(), "agent-stop", payload); code != 0 {
-		t.Errorf("missing binary: code %d, want 0", code)
-	}
-}
-
 func TestSessionStartPrintsBootstrap(t *testing.T) {
 	code, out, _ := runHook(t, fakeSpindle(t, "0"), "session-start")
-	if code != 0 || strings.HasPrefix(out, "---") || !strings.Contains(out, "spindle next") {
+	if code != 0 || strings.HasPrefix(out, "---") || !strings.Contains(out, "# Using spindle") || !strings.Contains(out, "spindle serve") {
 		t.Fatalf("code %d out %q", code, out)
 	}
-	if !strings.Contains(out, "Current spindle run:\nfake status --brief") {
-		t.Fatalf("no status digest in %q", out)
+	if !strings.Contains(out, "fake hook session-start") {
+		t.Fatalf("no hook session-start output in %q", out)
 	}
 }
 
@@ -274,22 +198,18 @@ exit 0
 	if !strings.Contains(out, "You are the builder of task alpha.") || !strings.Contains(out, "payload="+payload) {
 		t.Fatalf("missing task context or stdin payload:\n%s", out)
 	}
-	if strings.Contains(out, "Using spindle") || strings.Contains(out, "spindle next") || strings.Contains(out, "UNEXPECTED") {
-		t.Fatalf("task worktree leaked old bootstrap or called status:\n%s", out)
+	if strings.Contains(out, "Using spindle") || strings.Contains(out, "UNEXPECTED") {
+		t.Fatalf("task worktree leaked bootstrap or called unexpected command:\n%s", out)
 	}
 }
 
 func TestSessionStartOutsideWorktreePassesGreetingAndFallsBack(t *testing.T) {
-	t.Run("exit 0 greeting appended with bootstrap and status", func(t *testing.T) {
+	t.Run("exit 0 greeting appended with bootstrap", func(t *testing.T) {
 		payload := `{"hook_event_name":"SessionStart","session_id":"s1"}`
 		script := `#!/usr/bin/env bash
 if [ "$1" = "hook" ] && [ "$2" = "session-start" ]; then
   cat >/dev/null
   echo "1 open: 1 ready (spindle serve is not running)"
-  exit 0
-fi
-if [ "$1" = "status" ] && [ "$2" = "--brief" ]; then
-  echo "run-digest"
   exit 0
 fi
 exit 0
@@ -298,7 +218,7 @@ exit 0
 		if code != 0 {
 			t.Fatalf("code %d", code)
 		}
-		for _, want := range []string{"# Using spindle", "1 open: 1 ready (spindle serve is not running)", "Current spindle run:\nrun-digest"} {
+		for _, want := range []string{"# Using spindle", "1 open: 1 ready (spindle serve is not running)"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("missing %q in:\n%s", want, out)
 			}
@@ -312,21 +232,15 @@ if [ "$1" = "hook" ] && [ "$2" = "session-start" ]; then
   echo "should-not-appear"
   exit 1
 fi
-if [ "$1" = "status" ] && [ "$2" = "--brief" ]; then
-  echo "run-digest"
-  exit 0
-fi
 exit 0
 `
 		code, out, _ := runHook(t, writeFake(t, script), "session-start")
-		if code != 0 || strings.Contains(out, "should-not-appear") || !strings.Contains(out, "# Using spindle") || !strings.Contains(out, "run-digest") {
+		if code != 0 || strings.Contains(out, "should-not-appear") || !strings.Contains(out, "# Using spindle") {
 			t.Fatalf("code %d out %q", code, out)
 		}
 	})
 
 	t.Run("missing binary prints bootstrap, install hint, and drains stdin", func(t *testing.T) {
-		// Use an explicit pipe with a payload larger than the OS pipe buffer
-		// (128 KiB) so the writer completes only if run-hook drains stdin on exit 127.
 		cmd := exec.Command("bash", "run-hook", "session-start")
 		cmd.Env = []string{"PATH=" + t.TempDir() + ":/usr/bin:/bin", "HOME=" + t.TempDir()}
 		pr, pw, err := os.Pipe()
@@ -365,9 +279,6 @@ func TestStopDelegatesToTaskHook(t *testing.T) {
 
 	t.Run("task hook refuses with exit 2 and receives stdin", func(t *testing.T) {
 		script := `#!/usr/bin/env bash
-if [ "$1" = "check" ]; then
-  exit 0
-fi
 if [ "$1" = "hook" ] && [ "$2" = "stop" ]; then
   body="$(cat)"
   printf 'The task alpha has no claim yet.\npayload=%s\n' "$body" >&2
@@ -382,32 +293,17 @@ exit 0
 		if !strings.Contains(errOut, "The task alpha has no claim yet.") || !strings.Contains(errOut, "payload="+payload) {
 			t.Fatalf("stderr = %q", errOut)
 		}
-		if strings.Contains(errOut, "steps are ready") {
-			t.Fatalf("old-engine lead line leaked into task stop refusal: %q", errOut)
-		}
 	})
 
-	t.Run("task hook allows exit 0 and fails open on exit 1", func(t *testing.T) {
+	t.Run("task hook allows exit 0 and fails open on exit 1 or missing binary", func(t *testing.T) {
 		for _, rc := range []string{"0", "1"} {
-			script := "#!/usr/bin/env bash\nif [ \"$1\" = \"check\" ]; then exit 0; fi\ncat >/dev/null\nexit " + rc + "\n"
+			script := "#!/usr/bin/env bash\ncat >/dev/null\nexit " + rc + "\n"
 			if code, _, _ := runHookStdin(t, writeFake(t, script), "stop", payload); code != 0 {
 				t.Errorf("hook stop rc %s: got %d, want 0", rc, code)
 			}
 		}
-	})
-
-	t.Run("old engine exit 2 wins before hook stop runs", func(t *testing.T) {
-		script := `#!/usr/bin/env bash
-if [ "$1" = "check" ]; then
-  echo "run spindle next"
-  exit 2
-fi
-echo "HOOK_STOP_CALLED" >&2
-exit 2
-`
-		code, _, errOut := runHookStdin(t, writeFake(t, script), "stop", payload)
-		if code != 2 || !strings.Contains(errOut, "steps are ready") || strings.Contains(errOut, "HOOK_STOP_CALLED") {
-			t.Fatalf("code %d stderr %q", code, errOut)
+		if code, _, _ := runHookStdin(t, t.TempDir(), "stop", payload); code != 0 {
+			t.Errorf("missing binary: got %d, want 0", code)
 		}
 	})
 }
@@ -490,32 +386,18 @@ func TestHooksJSON(t *testing.T) {
 	want := map[string]string{
 		"SessionStart":     "session-start",
 		"Stop":             "stop",
-		"SubagentStop":     "agent-stop",
+		"PreToolUse":       "pre-tool-use",
 		"PostToolUse":      "post-tool-use",
 		"UserPromptSubmit": "user-prompt-submit",
+	}
+	if len(doc.Hooks) != len(want) {
+		t.Fatalf("hooks.json events = %d, want %d: %+v", len(doc.Hooks), len(want), doc.Hooks)
 	}
 	for event, mode := range want {
 		groups := doc.Hooks[event]
 		if len(groups) != 1 || len(groups[0].Hooks) != 1 ||
 			groups[0].Hooks[0].Command != `"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook" `+mode {
 			t.Errorf("%s: %+v", event, groups)
-		}
-	}
-	wantPre := []struct{ matcher, mode string }{
-		{"AskUserQuestion", "check-ask"},
-		{"Bash", "check-shell"},
-		{"Agent", "check-shell"},
-		{"", "pre-tool-use"},
-	}
-	pre := doc.Hooks["PreToolUse"]
-	if len(pre) != len(wantPre) {
-		t.Fatalf("PreToolUse: %d entries, want %d", len(pre), len(wantPre))
-	}
-	for i, w := range wantPre {
-		g := pre[i]
-		if g.Matcher != w.matcher || len(g.Hooks) != 1 ||
-			g.Hooks[0].Command != `"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook" `+w.mode {
-			t.Errorf("PreToolUse[%d]: %+v, want matcher %s mode %s", i, g, w.matcher, w.mode)
 		}
 	}
 	var plugin struct{ Name string }

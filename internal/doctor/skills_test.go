@@ -48,12 +48,12 @@ func TestSkillsDoctorCheckAndFix(t *testing.T) {
 	}
 
 	// 5. Outdated managed skill is reported and repaired cleanly.
-	spindlePath := filepath.Join(skills.InstallDir(home), "spindle", "SKILL.md")
-	if err := os.WriteFile(spindlePath, []byte("outdated\n"), 0o644); err != nil {
+	managedPath := filepath.Join(skills.InstallDir(home), "using-spindle", "SKILL.md")
+	if err := os.WriteFile(managedPath, []byte("outdated\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	outdated := SkillsChecks(home)("")
-	if len(outdated) != 1 || !outdated[0].Info || !strings.Contains(outdated[0].Text, "outdated spindle") {
+	if len(outdated) != 1 || !outdated[0].Info || !strings.Contains(outdated[0].Text, "outdated using-spindle") {
 		t.Fatalf("outdated findings = %+v", outdated)
 	}
 	out.Reset()
@@ -64,7 +64,36 @@ func TestSkillsDoctorCheckAndFix(t *testing.T) {
 		t.Fatalf("update fix output = %q", out.String())
 	}
 
-	// 6. Unmanaged custom skill is reported as unmanaged and NOT clobbered by fix.
+	// 6. Lingering retired managed skill is reported and pruned cleanly by fix.
+	retiredDir := filepath.Join(skills.InstallDir(home), "writing-plans")
+	if err := os.MkdirAll(retiredDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(retiredDir, "SKILL.md"), []byte("legacy\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(retiredDir, ".spindle-managed"), []byte("managed by spindle\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	retired := SkillsChecks(home)("")
+	if len(retired) != 1 || !retired[0].Info || !strings.Contains(retired[0].Text, "retired writing-plans") || !strings.Contains(retired[0].Text, "spindle doctor --fix skills") {
+		t.Fatalf("retired findings = %+v", retired)
+	}
+	out.Reset()
+	if err := fix.Run(&out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "remove 1 retired spindle skill") {
+		t.Fatalf("remove fix output = %q", out.String())
+	}
+	if _, err := os.Lstat(retiredDir); !os.IsNotExist(err) {
+		t.Fatalf("retired skill directory still exists after fix: %v", err)
+	}
+	if clean := SkillsChecks(home)(""); len(clean) != 1 || clean[0].Warn || clean[0].Info {
+		t.Fatalf("after pruning retired skill = %+v, want single ok", clean)
+	}
+
+	// 7. Unmanaged custom skill is reported as unmanaged and NOT clobbered by fix.
 	customDir := filepath.Join(skills.InstallDir(home), "metrics")
 	if err := os.Remove(filepath.Join(customDir, ".spindle-managed")); err != nil {
 		t.Fatal(err)

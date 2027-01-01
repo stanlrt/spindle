@@ -13,7 +13,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/stanlrt/spindle/internal/state"
+	"github.com/stanlrt/spindle/internal/atomicfile"
 	"github.com/stanlrt/spindle/internal/statusline"
 )
 
@@ -23,28 +23,20 @@ const PluginKey = "spindle@spindle"
 const CLI = "claude"
 
 // AllowRules are the permission rules install adds. They cover the spindle
-// subcommands that act only on spindle's own run state and jobs. `spindle
-// run` is left out because `spindle run -- <cmd>` runs any command; `spindle
-// install` and `spindle doctor --fix` are left out because they edit user
-// settings. A trailing " *" also matches the bare command; the doctor rule
-// has none, so `spindle doctor --fix` still prompts. Change the list here
-// only; install prints it as the consent line.
+// subcommands that act on spindle's task graph, status, gates, and session
+// checks. `spindle install` and `spindle doctor --fix` are left out because
+// they edit user settings. A trailing " *" also matches the bare command; the
+// doctor rule has none, so `spindle doctor --fix` still prompts. Change the
+// list here only; install prints it as the consent line.
 var AllowRules = []string{
 	"Bash(spindle status *)",
-	"Bash(spindle next *)",
-	"Bash(spindle done *)",
-	"Bash(spindle check *)",
-	"Bash(spindle check-ask *)",
-	"Bash(spindle template *)",
-	"Bash(spindle ask *)",
-	"Bash(spindle jobs *)",
-	"Bash(spindle doctor)",
-	"Bash(spindle plan check *)",
 	"Bash(spindle statusline *)",
-	"Bash(spindle start *)",
-	"Bash(spindle new *)",
-	"Bash(spindle stop *)",
-	"Bash(spindle logs *)",
+	"Bash(spindle doctor)",
+	"Bash(spindle serve *)",
+	"Bash(spindle task *)",
+	"Bash(spindle gate *)",
+	"Bash(spindle session *)",
+	"Bash(spindle init *)",
 }
 
 var LegacyPlugins = []string{"superpowers", "superpowers-custom"}
@@ -308,7 +300,7 @@ func (s *Settings) Save() error {
 	} else if err := os.MkdirAll(filepath.Dir(s.Path), 0o755); err != nil {
 		return fmt.Errorf("claudecode: %w", err)
 	}
-	if err := state.WriteFileAtomicMode(filepath.Dir(target), filepath.Base(target), out.Bytes(), perm); err != nil {
+	if err := atomicfile.Write(filepath.Dir(target), filepath.Base(target), out.Bytes(), perm); err != nil {
 		return fmt.Errorf("claudecode: %s: %w", s.Path, err)
 	}
 	return nil

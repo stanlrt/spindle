@@ -325,21 +325,21 @@ func installPlugin(t *testing.T, home, hooks string) string {
 	return inst
 }
 
-func TestDoctorPluginWithoutSubagentStopWarns(t *testing.T) {
+func TestDoctorPluginMissingRequiredHooksWarns(t *testing.T) {
 	home := t.TempDir()
 	inst := installPlugin(t, home, `{"hooks":{"Stop":[]}}`)
 	s := texts(DoctorChecks(func(string) string { return "" }, home, "/opt/spindle", nil, nil)(""))
-	want := "warn: the installed plugin " + PluginKey + " 0.1.0 (" + inst + ") has no SubagentStop hook, so agent tokens are not recorded; update it, then restart Claude Code: " + UpdateHint
+	want := "warn: the installed plugin " + PluginKey + " 0.1.0 (" + inst + ") is missing hooks (SessionStart, PreToolUse, PostToolUse, UserPromptSubmit); update it, then restart Claude Code: " + UpdateHint
 	if !strings.Contains(s, want) {
 		t.Fatalf("missing %q in\n%s", want, s)
 	}
 }
 
-func TestDoctorPluginWithSubagentStop(t *testing.T) {
+func TestDoctorPluginWithAllRequiredHooks(t *testing.T) {
 	home := t.TempDir()
-	inst := installPlugin(t, home, `{"hooks":{"SubagentStop":[]}}`)
+	inst := installPlugin(t, home, `{"hooks":{"SessionStart":[],"PreToolUse":[],"PostToolUse":[],"UserPromptSubmit":[],"Stop":[]}}`)
 	s := texts(DoctorChecks(func(string) string { return "" }, home, "/opt/spindle", nil, nil)(""))
-	if !strings.Contains(s, "ok: plugin hooks include SubagentStop ("+inst+")") || strings.Contains(s, "no SubagentStop") {
+	if !strings.Contains(s, "ok: plugin hooks configured ("+inst+")") || strings.Contains(s, "missing hooks") {
 		t.Fatalf("hook check:\n%s", s)
 	}
 }
@@ -348,7 +348,7 @@ func TestDoctorPluginNoInstallRecordSilent(t *testing.T) {
 	home := t.TempDir()
 	writeFile(t, filepath.Join(home, ".claude", "settings.json"), `{"enabledPlugins":{"`+PluginKey+`":true}}`)
 	s := texts(DoctorChecks(func(string) string { return "" }, home, "/opt/spindle", nil, nil)(""))
-	if strings.Contains(s, "SubagentStop") || strings.Contains(s, "installed plugins") {
+	if strings.Contains(s, "plugin hooks") || strings.Contains(s, "installed plugins") {
 		t.Fatalf("hook finding without an install record:\n%s", s)
 	}
 }
@@ -661,7 +661,7 @@ func TestDoctorRepoSpindleHooksDowngradeGlobalPluginWarnings(t *testing.T) {
 		t.Fatalf("expected info finding for repo-level hooks:\n%s", s)
 	}
 
-	// 2. Global spindle@spindle enabled with outdated cache (missing SubagentStop) -> downgraded to info!
+	// 2. Global spindle@spindle enabled with outdated cache (missing required hooks) -> downgraded to info!
 	installPlugin(t, home, `{"hooks":{"Stop":[]}}`)
 	writeFile(t, filepath.Join(home, ".claude", "settings.json"),
 		`{"enabledPlugins":{"`+PluginKey+`":true},"statusLine":{"type":"command","command":"'`+exe+`' statusline"},"env":{"CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS":"5000"}}`)

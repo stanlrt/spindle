@@ -10,7 +10,7 @@ import (
 
 // SkillsChecks inspects ~/.agents/skills/ for the bundled Spindle skills and
 // reports ok when all are installed and current, or info with a repair command
-// when any are missing, outdated, or shadowed by an unmanaged skill.
+// when any are missing, outdated, retired, or shadowed by an unmanaged skill.
 func SkillsChecks(home string) Check {
 	return func(string) []Finding {
 		st := skills.Check(home)
@@ -30,11 +30,14 @@ func SkillsChecks(home string) Check {
 		if len(st.Outdated) > 0 {
 			parts = append(parts, fmt.Sprintf("outdated %s", strings.Join(st.Outdated, ", ")))
 		}
+		if len(st.Retired) > 0 {
+			parts = append(parts, fmt.Sprintf("retired %s", strings.Join(st.Retired, ", ")))
+		}
 		if len(st.Foreign) > 0 {
 			parts = append(parts, fmt.Sprintf("unmanaged %s", strings.Join(st.Foreign, ", ")))
 		}
 		suffix := ""
-		if len(st.Missing) > 0 || len(st.Outdated) > 0 {
+		if len(st.Missing) > 0 || len(st.Outdated) > 0 || len(st.Retired) > 0 {
 			suffix = "; run spindle doctor --fix skills (or spindle install)"
 		}
 		return []Finding{{Info: true, Text: fmt.Sprintf("spindle skills in %s: %s%s", st.Dir, strings.Join(parts, "; "), suffix)}}

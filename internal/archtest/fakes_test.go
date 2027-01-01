@@ -11,7 +11,7 @@ var fakes = []string{"internal/land/landtest", "internal/session/fake", "interna
 // Nobody can reach a fake through the released binary.
 func TestShippedCodeNeverReachesAFake(t *testing.T) {
 	watchSources(t)
-	imports := listImports(t, nil)
+	imports := listImports(t)
 	for _, fake := range fakes {
 		if _, ok := imports[fake]; !ok {
 			t.Errorf("there is no package %s", fake)

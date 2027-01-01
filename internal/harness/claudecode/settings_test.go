@@ -285,26 +285,19 @@ const testRule = "Bash(spindle status *)"
 func TestAllowRulesPinned(t *testing.T) {
 	want := []string{
 		"Bash(spindle status *)",
-		"Bash(spindle next *)",
-		"Bash(spindle done *)",
-		"Bash(spindle check *)",
-		"Bash(spindle check-ask *)",
-		"Bash(spindle template *)",
-		"Bash(spindle ask *)",
-		"Bash(spindle jobs *)",
-		"Bash(spindle doctor)",
-		"Bash(spindle plan check *)",
 		"Bash(spindle statusline *)",
-		"Bash(spindle start *)",
-		"Bash(spindle new *)",
-		"Bash(spindle stop *)",
-		"Bash(spindle logs *)",
+		"Bash(spindle doctor)",
+		"Bash(spindle serve *)",
+		"Bash(spindle task *)",
+		"Bash(spindle gate *)",
+		"Bash(spindle session *)",
+		"Bash(spindle init *)",
 	}
 	if !reflect.DeepEqual(AllowRules, want) {
 		t.Fatalf("AllowRules = %q", AllowRules)
 	}
 	for _, r := range AllowRules {
-		for _, banned := range []string{"Bash(spindle *)", "Bash(spindle run", "Bash(spindle install", "Bash(spindle doctor *)"} {
+		for _, banned := range []string{"Bash(spindle *)", "Bash(spindle run", "Bash(spindle install", "Bash(spindle doctor *)", "Bash(spindle next", "Bash(spindle done", "Bash(spindle ask", "Bash(spindle start", "Bash(spindle new"} {
 			if strings.HasPrefix(r, banned) {
 				t.Errorf("rule %q starts with %q", r, banned)
 			}

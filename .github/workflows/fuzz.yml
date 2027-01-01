@@ -1,4 +1,4 @@
-name: fuzz
+name: nightly
 
 on:
   schedule:
@@ -9,105 +9,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: fuzz
+  group: nightly
   cancel-in-progress: false
 
 jobs:
-  fuzz:
-    runs-on: ubuntu-latest
-    timeout-minutes: 150
-    env:
-      SPINDLE_FUZZ_OUT: ${{ github.workspace }}/fuzz-out
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-      - run: mkdir -p fuzz-out
-      # The seeded property loops get most of the budget: each run starts at
-      # a seed offset taken from the run number, so every night tries seeds
-      # no earlier night ran. SPINDLE_FUZZ_BUDGET stops a loop between seeds.
-      - name: Graph property loop, 20 minutes of fresh seeds
-        run: |
-          set -o pipefail
-          export SPINDLE_FUZZ_SEED_START=$(( GITHUB_RUN_NUMBER * 1000000 ))
-          echo "graph seeds start at $SPINDLE_FUZZ_SEED_START"
-          SPINDLE_FUZZ_SEEDS=1000000 SPINDLE_FUZZ_BUDGET=20m \
-            go test ./internal/fuzz/ -run '^TestGraphProperty$' -count=1 -timeout 40m 2>&1 | tee fuzz-out/graph-property.log
-      - name: Engine property loop, 40 minutes of fresh seeds
-        if: ${{ !cancelled() }}
-        run: |
-          set -o pipefail
-          export SPINDLE_FUZZ_SEED_START=$(( GITHUB_RUN_NUMBER * 10000 ))
-          echo "engine seeds start at $SPINDLE_FUZZ_SEED_START"
-          # W1-a excuses about a quarter of random engine seeds. A share over
-          # the limit is red: a new defect would hide behind that entry.
-          export SPINDLE_FUZZ_KNOWN_MAX=35
-          SPINDLE_FUZZ_SEEDS=10000 SPINDLE_FUZZ_BUDGET=40m \
-            go test ./internal/engine/ -run '^TestEngineProperty$' -count=1 -timeout 60m 2>&1 | tee fuzz-out/engine-property.log
-      # The engine seeds that once failed a night and are too slow for every
-      # pull request.
-      - name: Replay old failing engine seeds
-        if: ${{ !cancelled() }}
-        run: |
-          set -o pipefail
-          SPINDLE_FUZZ_REPLAY=1 \
-            go test ./internal/engine/ -run '^TestEngineRegressionSeedsNightly$' -count=1 -timeout 45m 2>&1 | tee fuzz-out/engine-replay.log
-      # Coverage-guided fuzzing is secondary: nearly every mutation of a
-      # script reshapes its episode, so a short minimization time keeps the
-      # run executing new inputs instead of minimizing the first one.
-      - name: FuzzGraph, 10 minutes
-        if: ${{ !cancelled() }}
-        run: |
-          set -o pipefail
-          go test ./internal/fuzz/ -run '^$' -fuzz '^FuzzGraph$' -fuzztime=10m -fuzzminimizetime=1s -timeout 20m 2>&1 | tee fuzz-out/fuzz-graph.log
-      # cancelled() also covers a job timeout.
-      - name: Upload failing seeds and corpus
-        if: ${{ failure() || cancelled() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: fuzz-failures-${{ github.run_id }}
-          path: |
-            fuzz-out/
-            internal/fuzz/testdata/fuzz/
-          if-no-files-found: ignore
-      - name: List the failing seeds
-        id: failing
-        if: ${{ failure() || cancelled() }}
-        run: |
-          {
-            echo 'list<<END_OF_SEEDS'
-            grep -hoE -- '(--- FAIL: |testdata/fuzz/)(Test|Fuzz)[A-Za-z]+/[A-Za-z0-9=_-]+' fuzz-out/*.log | sed 's/^--- FAIL: //' | sort -u | head -n 40 || true
-            echo 'END_OF_SEEDS'
-          } >> "$GITHUB_OUTPUT"
-      # A passing go test prints no log, so each seed loop writes to a file how
-      # many seeds it ran and how many each known-failing entry excused. A green
-      # night must show it too. FuzzGraph is not counted: its workers run in
-      # processes of their own.
-      - name: Show what the known-failing list excused
-        id: known
-        if: ${{ always() }}
-        run: |
-          cat fuzz-out/*-known.txt 2>/dev/null | sed 's/^/- /' > known.md || true
-          [ -s known.md ] || echo '- no seed loop finished, so nothing was counted' > known.md
-          {
-            echo '### What the known-failing list excused'
-            echo
-            cat known.md
-          } >> "$GITHUB_STEP_SUMMARY"
-          {
-            echo 'list<<END_OF_KNOWN'
-            cat known.md
-            echo 'END_OF_KNOWN'
-          } >> "$GITHUB_OUTPUT"
-    outputs:
-      failing: ${{ steps.failing.outputs.list }}
-      known: ${{ steps.known.outputs.list }}
-
   # A gap in docs/spindle/parity.toml counts for a limited time and must then be
-  # checked again. A job of its own with its own issue title, so that an old gap
-  # neither turns the fuzz issue red nor hides a fuzz failure, and is still
-  # visible without opening the nightly run.
+  # checked again.
   parity:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -137,12 +44,11 @@ jobs:
     outputs:
       summary: ${{ steps.summary.outputs.text }}
 
-  # One open issue per check shows that the nightly run is red: the first red
+  # One open issue shows that the nightly parity check is red: the first red
   # night opens it, each later one adds a comment, and a green night closes it.
-  # Fuzz and parity each have their own issue title. This job runs no repository
-  # code, and only it may write issues.
+  # This job runs no repository code, and only it may write issues.
   report:
-    needs: [fuzz, parity]
+    needs: [parity]
     # A scheduled run is always on the default branch.
     if: ${{ always() && (github.event_name == 'schedule' || github.ref_name == github.event.repository.default_branch) }}
     runs-on: ubuntu-latest
@@ -152,10 +58,6 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      FUZZ_TITLE: Nightly fuzz is red
-      FUZZ_RESULT: ${{ needs.fuzz.result }}
-      FAILING: ${{ needs.fuzz.outputs.failing }}
-      KNOWN: ${{ needs.fuzz.outputs.known }}
       PARITY_TITLE: Nightly parity check is red
       PARITY_RESULT: ${{ needs.parity.result }}
       PARITY_SUMMARY: ${{ needs.parity.outputs.summary }}
@@ -187,19 +89,6 @@ jobs:
               gh api "repos/$GH_REPO/issues" -f title="$title" -F body=@body.md --silent
             fi
           }
-
-          fuzz_green=$(printf 'Green again: %s\n\nWhat the known-failing list excused:\n\n%s' "$RUN_URL" "$KNOWN")
-          fuzz_red=$(
-            echo "The nightly fuzz ended with: $FUZZ_RESULT"
-            echo
-            echo "Run: $RUN_URL"
-            if [ -n "$FAILING" ]; then
-              printf '\nFailing seeds (at most 40):\n\n```\n%s\n```\n' "$FAILING"
-            fi
-            printf '\nWhat the known-failing list excused:\n\n%s\n' "$KNOWN"
-            printf '\nThe artifact of the run holds the scripts and the logs. Fix the cause and add each seed to a regression list (internal/engine/testdata, internal/fuzz/testdata).'
-          )
-          sync_issue "$FUZZ_TITLE" "$FUZZ_RESULT" "$fuzz_green" "$fuzz_red"
 
           parity_green=$(printf 'Green again: %s' "$RUN_URL")
           parity_red=$(

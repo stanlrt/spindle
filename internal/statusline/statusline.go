@@ -16,9 +16,7 @@ import (
 	"time"
 
 	"github.com/stanlrt/spindle/internal/cli"
-	"github.com/stanlrt/spindle/internal/config"
 	"github.com/stanlrt/spindle/internal/jobs"
-	"github.com/stanlrt/spindle/internal/status"
 )
 
 // WrappedEnv is set to "1" in the wrapped command's environment.
@@ -34,22 +32,21 @@ const (
 // session's working directory.
 type SessionDirFunc func(stdin []byte) (string, bool)
 
-// FallbackFunc renders a one-line statusline segment when no legacy spindle
-// run is found under dir. Returning "" prints nothing.
+// FallbackFunc renders a one-line statusline segment for the repository at dir.
+// Returning "" prints nothing.
 type FallbackFunc func(ctx context.Context, dir string, lookup func(string) (string, bool)) string
 
-// StatuslineCommand returns the "statusline" command. An optional fallback
-// renders a segment when no legacy spindle run is present.
-func StatuslineCommand(sessionDir SessionDirFunc, fallback ...FallbackFunc) cli.Command {
-	var fb FallbackFunc
-	if len(fallback) > 0 {
-		fb = fallback[0]
+// StatuslineCommand returns the "statusline" command.
+func StatuslineCommand(sessionDir SessionDirFunc, renderer ...FallbackFunc) cli.Command {
+	var render FallbackFunc
+	if len(renderer) > 0 {
+		render = renderer[0]
 	}
 	return cli.Command{
 		Name:    "statusline",
 		Summary: "print the progress segment for a harness statusline (--wrapped keeps the user's own)",
 		Run: func(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-			return RunWithFallback(ctx, args, os.Stdin, stdout, stderr, os.LookupEnv, cwdOrEmpty(), sessionDir, fb)
+			return RunWithFallback(ctx, args, os.Stdin, stdout, stderr, os.LookupEnv, cwdOrEmpty(), sessionDir, render)
 		},
 	}
 }
@@ -66,8 +63,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	return RunWithFallback(ctx, args, stdin, stdout, stderr, lookup, cwd, sessionDir, nil)
 }
 
-// RunWithFallback is like Run with an optional fallback segment renderer used
-// when no legacy spindle run exists in the session directory.
+// RunWithFallback is like Run with a segment renderer for the session directory.
 func RunWithFallback(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer,
 	lookup func(string) (string, bool), cwd string, sessionDir SessionDirFunc, fallback FallbackFunc) int {
 	fl := flag.NewFlagSet("statusline", flag.ContinueOnError)
@@ -132,34 +128,24 @@ func RunWithFallback(ctx context.Context, args []string, stdin io.Reader, stdout
 	return 0
 }
 
-// segment renders the progress line for the session's run, or falls back to
-// the optional task-graph statusline renderer.
+// segment renders the progress line for the session's repository.
 func segment(ctx context.Context, in []byte, lookup func(string) (string, bool), cwd string,
-	sessionDir SessionDirFunc, fallback FallbackFunc) string {
+	sessionDir SessionDirFunc, render FallbackFunc) string {
 	dir := cwd
 	if sessionDir != nil {
 		if d, ok := sessionDir(in); ok {
 			dir = d
 		}
 	}
-	if dir == "" {
+	if dir == "" || render == nil {
 		return ""
 	}
-	if root, ok := status.FindRoot(dir); ok {
-		if snap, err := status.Read(root); err == nil && snap != nil {
-			return status.RenderLine(snap, status.LineEnvFor(lookup, true))
-		}
-	}
-	if fallback != nil {
-		return fallback(ctx, dir, lookup)
-	}
-	return ""
+	return render(ctx, dir, lookup)
 }
 
-// storedCommand returns the last user-file entry stored for settings. It
-// reads the user file only, so a broken repo config never hides it.
+// storedCommand returns the last user-file entry stored for settings.
 func storedCommand(settings string) (string, bool) {
-	cmd, ok, err := config.WrappedCommand(settings)
+	cmd, ok, err := WrappedCommand(settings)
 	return cmd, ok && err == nil
 }
 

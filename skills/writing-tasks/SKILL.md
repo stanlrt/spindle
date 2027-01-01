@@ -66,16 +66,17 @@ Set `deliverable = true` on exactly one entry. It uses the real result as its us
 
 ## Checks
 
-Write the checks now; the builder must not.
+Write checks now; the builder must not.
 
-1. Use only interfaces that the spec fixes: a command, a file, a page.
-2. Run each check on a clean checkout of trunk; `spindle task add` refuses any check that already passes there.
-3. A check that passes on trunk proves nothing. Sharpen or remove it.
+1. Use only interfaces fixed by the spec: a command, file, or page.
+2. Run each check on clean trunk; `spindle task add` refuses checks that already pass there.
+3. Sharpen or remove any check that passes on trunk.
 
 ## Add
 
-1. `spindle task add --check <dir>...` prints the collisions.
-2. Run `spindle task add <dir>...`. It pushes to trunk. Fix each refusal.
-3. Tell the user the ids, needs, stubs and collisions.
+1. `spindle task add --check <dir>...` prints collisions.
+2. Run `spindle task add <dir>...` (pushes to trunk) and fix refusals.
+3. Run `spindle serve` to execute tasks (or check `spindle status` if already running).
+4. Report ids, needs, stubs, and collisions.
 
-To correct an open task, change its draft and add it again.
+To update an open task, edit its draft and re-add it.

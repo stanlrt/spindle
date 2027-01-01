@@ -20,14 +20,14 @@ import (
 
 // DoctorChecks is the Claude Code adapter's doctor check for the repo at
 // repoRoot: legacy plugins still enabled, the spindle plugin, the installed
-// plugin's SubagentStop hook (pluginHookFindings), the statusline command and
-// the statusline refresh interval. exe is resolved through
-// filepath.EvalSymlinks, as install does, before the statusline is compared.
-// hasWrapped reports whether the user file stores a wrapped statusline for a
-// settings path; nil skips that check. embedded reports whether the user's own
-// statusline command embeds the spindle segment; nil means false. An error from
-// embedded is a warning and counts as not embedded. cmd/spindle supplies both,
-// so this package does not read spindle's config layout.
+// plugin's hooks (pluginHookFindings), the statusline command and the
+// statusline refresh interval. exe is resolved through filepath.EvalSymlinks,
+// as install does, before the statusline is compared. hasWrapped reports
+// whether the user file stores a wrapped statusline for a settings path; nil
+// skips that check. embedded reports whether the user's own statusline command
+// embeds the spindle segment; nil means false. An error from embedded is a
+// warning and counts as not embedded. cmd/spindle supplies both, so this
+// package does not read spindle's config layout.
 func DoctorChecks(getenv func(string) string, home, exe string, hasWrapped func(settings string) bool, embedded func() (bool, error)) doctor.Check {
 	return func(repoRoot string) []doctor.Finding {
 		var out []doctor.Finding
@@ -377,11 +377,20 @@ func LegacyPluginsFix(getenv func(string) string, home string) doctor.Fix {
 // its marketplace. Claude Code applies it after a restart.
 const UpdateHint = CLI + " plugin marketplace update spindle && " + CLI + " plugin update " + PluginKey
 
+// requiredPluginHooks lists the Claude Code hook events shipped in
+// hooks/hooks.json that the installed spindle plugin must define.
+var requiredPluginHooks = []string{
+	"SessionStart",
+	"PreToolUse",
+	"PostToolUse",
+	"UserPromptSubmit",
+	"Stop",
+}
+
 // pluginHookFindings checks each installed copy of the spindle plugin under
-// configDir (plugins/installed_plugins.json) for the SubagentStop hook. A copy
-// without it never records agent tokens or guards agent stops: the plugin
-// cache predates the hook. No install record gives no finding; the enabled
-// check above covers that case.
+// configDir (plugins/installed_plugins.json) for the required Spindle hooks.
+// A copy missing any of them predates the current hook set. No install record
+// gives no finding; the enabled check above covers that case.
 func pluginHookFindings(configDir string) []doctor.Finding {
 	b, err := os.ReadFile(filepath.Join(configDir, "plugins", "installed_plugins.json"))
 	if errors.Is(err, fs.ErrNotExist) {
@@ -417,12 +426,18 @@ func pluginHookFindings(configDir string) []doctor.Finding {
 			out = append(out, doctor.Finding{Warn: true, Text: "cannot parse the installed plugin hooks " + hooksPath + ": " + err.Error() + "; update the plugin: " + UpdateHint})
 			continue
 		}
-		if _, ok := hooks.Hooks["SubagentStop"]; !ok {
+		var missing []string
+		for _, event := range requiredPluginHooks {
+			if _, ok := hooks.Hooks[event]; !ok {
+				missing = append(missing, event)
+			}
+		}
+		if len(missing) > 0 {
 			out = append(out, doctor.Finding{Warn: true, Text: "the installed plugin " + PluginKey + " " + inst.Version + " (" + inst.InstallPath +
-				") has no SubagentStop hook, so agent tokens are not recorded; update it, then restart Claude Code: " + UpdateHint})
+				") is missing hooks (" + strings.Join(missing, ", ") + "); update it, then restart Claude Code: " + UpdateHint})
 			continue
 		}
-		out = append(out, doctor.Finding{Text: "plugin hooks include SubagentStop (" + inst.InstallPath + ")"})
+		out = append(out, doctor.Finding{Text: "plugin hooks configured (" + inst.InstallPath + ")"})
 	}
 	return out
 }

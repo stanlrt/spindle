@@ -1,10 +1,11 @@
 # spindle
 
-A deterministic workflow engine, task-graph dispatcher, and skill set for coding
+A deterministic task-graph dispatcher, gate runner, and skill set for coding
 agents across Claude Code, Antigravity (`agy`), and Codex. Every mechanical
-choice is made by code (`spindle serve` / `spindle next`): worktrees, task
-dependencies, deterministic gates, tree-SHA gate receipts, sharded cross-vendor
-reviews, and batched landing. Models only plan, implement, review, and decide.
+choice is made by code (`spindle serve`): worktrees, task dependencies,
+deterministic gates, tree-SHA gate receipts, sharded cross-vendor reviews, and
+batched landing. Models only brainstorm, write tasks, implement, review, and
+decide.
 
 ## Benchmarks (`Spindle` vs `Plain` multi-agent lead)
 
@@ -106,18 +107,21 @@ spindle init
 
 To show the spindle segment in your own statusline, run `spindle statusline`
 inside it. Give it the harness stdin JSON on stdin and the window width in
-`COLUMNS`. Empty output means no active or just-finished run; a finished run
-prints its done or abandoned line. Then set
-`[statusline] embedded = true` in `~/.config/spindle/config.toml`: `spindle install`
-leaves your statusline command alone and `spindle doctor` accepts it.
+`COLUMNS`. Empty output means no Spindle repository is active in that
+directory. Then set `[statusline] embedded = true` in
+`~/.config/spindle/config.toml`: `spindle install` leaves your statusline
+command alone and `spindle doctor` accepts it.
 
-## Task graph (`spindle serve`)
+## Unified workflow (`spindle serve`)
 
-Spindle runs a git-backed task graph directly from your repository. Each task is
-a folder under `docs/spindle/tasks/<id>/` on the default branch with `task.toml`
-and `spec.md`, configured by root `.spindle.toml` (`max_tasks` is derived
-automatically from machine CPU/RAM and `profile` is auto-detected from installed
-harnesses unless overridden).
+Spindle runs one unified git-backed task-graph workflow:
+
+`using-spindle` → `brainstorming` (+ active repository `[plugins]` skills) → `writing-tasks` → `spindle task add` → `spindle serve`
+
+Each task is a folder under `docs/spindle/tasks/<id>/` on the default branch
+with `task.toml` and `spec.md`, configured by root `.spindle.toml` (`max_tasks`
+is derived automatically from machine CPU/RAM and `profile` is auto-detected
+from installed harnesses unless overridden).
 
 `spindle serve` dispatches ready, non-colliding tasks into isolated git
 worktrees across Claude Code, `agy`, or Codex, enforces pre-review fast/affected
@@ -132,7 +136,7 @@ cross-vendor end reviews, and lands verified candidates directly (with
 | `spindle task add [--check] [--now] <dir>...` | validates task folders and commits them to the default branch on the remote |
 | `spindle task cancel <id>` | closes an open task on the default branch |
 | `spindle gate run [--tier edited\|affected\|full]` | runs deterministic repository gates locally and records clean `full` receipts |
-| `spindle status [<id>]` | shows the task graph (or one task) and any active run |
+| `spindle status [<id>]` | shows the task graph (or one task's detail) |
 | `spindle session check [--copy]` | verifies that Spindle hooks loaded in the current agent session |
 
 See the [spec](docs/spindle/2026-12-27-feat-repo-graph-dispatcher/spec.md) for

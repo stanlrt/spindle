@@ -5,7 +5,7 @@
     {
       "name": "spindle",
       "source": "./",
-      "description": "Deterministic workflow engine: plan review, cheap implementers, strong reviewers, one committing controller.",
+      "description": "Deterministic workflow engine, task-graph dispatcher, and skill set for coding agents.",
       "version": "0.2.0"
     }
   ]

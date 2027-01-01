@@ -19,12 +19,10 @@ import (
 	"time"
 
 	"github.com/stanlrt/spindle/internal/dispatch"
-	"github.com/stanlrt/spindle/internal/executor"
 	"github.com/stanlrt/spindle/internal/land"
 	"github.com/stanlrt/spindle/internal/land/landtest"
 	"github.com/stanlrt/spindle/internal/session"
 	"github.com/stanlrt/spindle/internal/session/fake"
-	"github.com/stanlrt/spindle/internal/task"
 	"github.com/stanlrt/spindle/internal/testutil"
 	"github.com/stanlrt/spindle/internal/trunk"
 )
@@ -410,7 +408,7 @@ func TestAChainOfTasksCompletes(t *testing.T) {
 			t.Errorf("%s had %d sessions", id, n)
 		}
 	}
-	if out := s.spindle("status"); !strings.HasPrefix(out, "0 open tasks, no active run (Spindle is active via .spindle.toml).\n") {
+	if out := s.spindle("status"); !strings.HasPrefix(out, "0 open tasks (Spindle is active via .spindle.toml).\n") {
 		t.Errorf("status after the end:\n%s", out)
 	}
 	if out := s.spindle("status", "model"); !strings.Contains(out, "model was closed as done on ") {
@@ -677,61 +675,38 @@ func TestReleasedBinaryRegistersRealHarnesses(t *testing.T) {
 	s.spindle("task", "cancel", "export")
 }
 
-func TestStatusShowsTheTasksThenTheRun(t *testing.T) {
+func TestStatusShowsTasks(t *testing.T) {
 	t.Parallel()
 	s := newRepo(t)
-	run := filepath.Join(s.dir, ".spindle", "status.json")
-	// Without tasks, everything is as it was.
+	// Without tasks (and no .spindle.toml), status is silent.
 	if code, out, errs := s.spindleIn(s.dir, "status"); code != 0 || out != "" || errs != "" {
 		t.Errorf("status without tasks: exit %d, %q, %q", code, out, errs)
 	}
-	if code, out, errs := s.spindleIn(s.dir, "status", "export"); code != 2 || out != "" || errs != "spindle: status takes no positional arguments\n" {
-		t.Errorf("status export without tasks: exit %d, %q, %q", code, out, errs)
-	}
-	put(t, run, `{"schema":1,"run":"2026-12-28-feat-old","active":true,"updated":"2026-12-28T10:00:00Z","phase":"building","percent":40,"done":2,"total":5,"running":[],"next":[]}`)
-	// The last line of the digest tells its age.
-	ageless := func(out string) string { before, _, _ := strings.Cut(out, "\nupdated: "); return before }
-	digest := ageless(s.spindle("status"))
-	if !strings.Contains(digest, "2026-12-28-feat-old") {
-		t.Fatalf("the digest of the run:\n%s", digest)
-	}
+	s.refuses(s.dir, []string{"status", "export"}, `there is no task "export"`)
 	s.spindle("task", "add", s.draft("export"))
-	graph := ageless(s.spindle("status"))
-	if !strings.HasPrefix(graph, "1 open: 1 ready") || !strings.HasSuffix(graph, "\n\n"+digest) {
-		t.Errorf("status with both:\n%s", graph)
-	}
-	if brief := ageless(s.spindle("status", "--brief")); brief != digest {
-		t.Errorf("status --brief:\n%s", brief)
-	}
-	if line := s.spindle("status", "--line"); strings.Contains(line, "export") {
-		t.Errorf("status --line: %s", line)
-	}
-	if err := os.Remove(run); err != nil {
-		t.Fatal(err)
-	}
-	if out := s.spindle("status"); !strings.HasPrefix(graph, out) {
-		t.Errorf("status without the run:\n%s", out)
+	if out := s.spindle("status"); !strings.HasPrefix(out, "1 open: 1 ready") {
+		t.Errorf("status with task:\n%s", out)
 	}
 	if out := s.spindle("status", "export"); !strings.HasPrefix(out, "export: Title of export\n") {
 		t.Errorf("status export:\n%s", out)
 	}
 }
 
-// Neither a missing repository nor a missing remote changes the old digest.
+// Outside a repository or in a repository without a remote, status behaves cleanly.
 func TestStatusWithoutATrunk(t *testing.T) {
 	t.Parallel()
 	s := newRepo(t)
 	alone := filepath.Join(filepath.Dir(s.dir), "alone")
 	testutil.RunGit(t, filepath.Dir(s.dir), "init", "-q", alone)
-	for _, dir := range []string{alone, t.TempDir()} {
-		put(t, filepath.Join(dir, ".spindle", "status.json"),
-			`{"schema":1,"run":"2026-12-28-feat-old","active":true,"updated":"2026-12-28T10:00:00Z","phase":"building","percent":40,"done":2,"total":5,"running":[],"next":[]}`)
-		if code, out, errs := s.spindleIn(dir, "status"); code != 0 || !strings.HasPrefix(out, "spindle run ") || !strings.Contains(out, "2026-12-28-feat-old") || errs != "" {
-			t.Errorf("status in %s: exit %d, %q, %q", dir, code, out, errs)
-		}
-		if code, _, errs := s.spindleIn(dir, "status", "export"); code != 2 || errs != "spindle: status takes no positional arguments\n" {
-			t.Errorf("status export in %s: exit %d, %q", dir, code, errs)
-		}
+	if code, out, errs := s.spindleIn(alone, "status"); code != 0 || out != "" || errs != "" {
+		t.Errorf("status in alone repo: exit %d, %q, %q", code, out, errs)
+	}
+	nonRepo := t.TempDir()
+	if code, out, errs := s.spindleIn(nonRepo, "status"); code != 0 || out != "" || errs != "" {
+		t.Errorf("status outside git repo: exit %d, %q, %q", code, out, errs)
+	}
+	if code, _, errs := s.spindleIn(nonRepo, "status", "export"); code != 2 || !strings.Contains(errs, "not in a git repository") {
+		t.Errorf("status export outside git repo: exit %d, %q", code, errs)
 	}
 }
 
@@ -761,22 +736,20 @@ func TestHooksOutsideATaskWorktree(t *testing.T) {
 	}
 }
 
-// Once every task is closed, `spindle status` still falls back to an active
-// old-engine run; `-h`/`--help`, extra args, and `-- <id>` all work cleanly.
-func TestStatusClosedFallbackAndArguments(t *testing.T) {
+// Once every task is closed, `spindle status` stays quiet (without .spindle.toml);
+// `-h`/`--help`, extra args, and `-- <id>` all work cleanly.
+func TestStatusClosedAndArguments(t *testing.T) {
 	t.Parallel()
 	s := newRepo(t)
 	s.spindle("task", "add", s.draft("export"))
 	s.spindle("task", "cancel", "export")
 
-	run := filepath.Join(s.dir, ".spindle", "status.json")
-	put(t, run, `{"schema":1,"run":"2026-12-28-feat-old","active":true,"updated":"2026-12-28T10:00:00Z","phase":"building","percent":40,"done":2,"total":5,"running":[],"next":[]}`)
-	if out := s.spindle("status"); !strings.Contains(out, "2026-12-28-feat-old") {
-		t.Errorf("status after all tasks closed did not show active old run:\n%s", out)
+	if code, out, errs := s.spindleIn(s.dir, "status"); code != 0 || out != "" || errs != "" {
+		t.Errorf("status after all tasks closed: exit %d, %q, %q", code, out, errs)
 	}
 	for _, flag := range []string{"-h", "--help"} {
 		code, out, errs := s.spindleIn(s.dir, "status", flag)
-		if code != 0 || errs != "" || !strings.Contains(out, "spindle status [<id>]") || !strings.Contains(out, "--line | --brief") {
+		if code != 0 || errs != "" || !strings.Contains(out, "spindle status [<id>]") {
 			t.Errorf("status %s: exit %d, %q, %q", flag, code, out, errs)
 		}
 	}
@@ -826,13 +799,11 @@ func TestTaskReplyWithoutRemoteDoesNotBreakStatus(t *testing.T) {
 	s := newRepo(t)
 	alone := filepath.Join(filepath.Dir(s.dir), "alone")
 	testutil.RunGit(t, filepath.Dir(s.dir), "init", "-q", alone)
-	put(t, filepath.Join(alone, ".spindle", "status.json"),
-		`{"schema":1,"run":"2026-12-28-feat-old","active":true,"updated":"2026-12-28T10:00:00Z","phase":"building","percent":40,"done":2,"total":5,"running":[],"next":[]}`)
 	s.refuses(alone, []string{"task", "reply", "foo", "hi"}, "git remote add origin")
 	if _, err := os.Stat(filepath.Join(alone, ".git", "spindle")); !os.IsNotExist(err) {
 		t.Errorf("refused task reply created .git/spindle: %v", err)
 	}
-	if code, out, errs := s.spindleIn(alone, "status"); code != 0 || !strings.Contains(out, "2026-12-28-feat-old") || errs != "" {
+	if code, out, errs := s.spindleIn(alone, "status"); code != 0 || out != "" || errs != "" {
 		t.Errorf("status after refused reply: exit %d, %q, %q", code, out, errs)
 	}
 }
@@ -990,69 +961,36 @@ func TestDirectLandOnLocalScratchRemote(t *testing.T) {
 	}
 }
 
-// The released binary registers both "big" and "small" executors and accepts
-// executor = "small" in .spindle.toml.
-func TestSmallExecutorRegistered(t *testing.T) {
+// The released binary registers the unified "big" executor and rejects the
+// removed "small" executor as well as unknown executors.
+func TestBigExecutorOnlyRegistered(t *testing.T) {
 	t.Parallel()
 	if taskOptions.Executors["big"] == nil {
 		t.Fatal("released taskOptions missing big executor")
 	}
-	if taskOptions.Executors["small"] == nil {
-		t.Fatal("released taskOptions missing small executor")
-	}
-	ex := taskOptions.Executors["small"](dispatch.Profile{
-		Name:       "small",
-		Model:      "example-small-model",
-		Permission: "plan",
-		Reviewer:   "big",
-	})
-	if ex == nil {
-		t.Fatal("small executor factory returned nil")
-	}
-	sample := executor.Assignment{
-		Task: task.Task{
-			ID:      "demo",
-			Title:   "Demo task",
-			Profile: "small",
-			Touches: []string{"demo.txt"},
-			Accept:  []task.Accept{{Rule: "it works", Check: "true", Deliverable: true}},
-		},
-		TaskDir:  ".spindle/task",
-		Worktree: t.TempDir(),
-		Branch:   "spindle/demo",
-		Trunk:    "main",
-		Attempt:  1,
-	}
-	launch, err := ex.Prepare(sample)
-	if err != nil {
-		t.Fatalf("small Prepare failed: %v", err)
-	}
-	if launch.Model != "example-small-model" || launch.Permission != "plan" {
-		t.Errorf("small Launch = {Model:%q Permission:%q}, want {Model:%q Permission:%q}",
-			launch.Model, launch.Permission, "example-small-model", "plan")
-	}
-	// Verify Profile and ReviewerProfile are forwarded so self-review is refused.
-	selfRev := taskOptions.Executors["small"](dispatch.Profile{
-		Name:       "small",
-		Permission: "auto",
-		Reviewer:   "small",
-	})
-	if _, err := selfRev.Prepare(sample); err == nil || !strings.Contains(err.Error(), "matches worker profile") {
-		t.Errorf("small self-review Prepare err = %v, want self-review refusal", err)
+	if taskOptions.Executors["small"] != nil {
+		t.Fatal("released taskOptions still registers removed small executor")
 	}
 
-	s := newRepo(t, ".spindle.toml", "profile = \"small\"\n\n[profiles.small]\nexecutor = \"small\"\nharness = \"claude-code\"\n")
+	s := newRepo(t)
 	s.spindle("task", "add", s.draft("export"))
-	if out := s.spindle("status"); !strings.Contains(out, "1 open: 1 ready") || strings.Contains(out, "does not support") {
+
+	// Removed "small" executor is rejected clearly.
+	testutil.RunGit(t, s.dir, "pull", "-q")
+	put(t, filepath.Join(s.dir, ".spindle.toml"), "profile = \"legacy\"\n\n[profiles.legacy]\nexecutor = \"small\"\nharness = \"claude-code\"\n")
+	testutil.RunGit(t, s.dir, "add", ".spindle.toml")
+	testutil.RunGit(t, s.dir, "commit", "-qm", "small executor")
+	testutil.RunGit(t, s.dir, "push", "-q", "origin", "main")
+	if out := s.spindle("status"); !strings.Contains(out, `legacy "small" executor`) {
 		t.Errorf("status with small executor:\n%s", out)
 	}
+	s.refuses(s.dir, []string{"serve", "--once"}, `legacy "small" executor`)
 
-	// Unknown executor names both big and small as supported.
-	testutil.RunGit(t, s.dir, "pull", "-q")
+	// Unknown executor names big as supported.
 	put(t, filepath.Join(s.dir, ".spindle.toml"), "[profiles.big]\nexecutor = \"unknown-exec\"\nharness = \"claude-code\"\n")
 	testutil.RunGit(t, s.dir, "commit", "-qam", "unknown executor")
 	testutil.RunGit(t, s.dir, "push", "-q", "origin", "main")
-	if out := s.spindle("status"); !strings.Contains(out, "does not support") || !strings.Contains(out, `"unknown-exec"`) || !strings.Contains(out, "big") || !strings.Contains(out, "small") {
+	if out := s.spindle("status"); !strings.Contains(out, "does not support") || !strings.Contains(out, `"unknown-exec"`) || !strings.Contains(out, "big") {
 		t.Errorf("status with unknown executor:\n%s", out)
 	}
 }

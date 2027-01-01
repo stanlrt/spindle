@@ -4,17 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/stanlrt/spindle/internal/cli"
-	"github.com/stanlrt/spindle/internal/jobs"
-	"github.com/stanlrt/spindle/internal/runbind"
-	"github.com/stanlrt/spindle/internal/state"
 	"github.com/stanlrt/spindle/internal/testutil"
+	"github.com/stanlrt/spindle/internal/workspace"
 )
 
 func initSimpleSpindleGitRepo(t *testing.T) string {
@@ -29,53 +26,25 @@ func initSimpleSpindleGitRepo(t *testing.T) string {
 	return dir
 }
 
-func TestHasActiveRunAtIsolatesUnrelatedReposAcrossRunbind(t *testing.T) {
+func TestPreToolUseDeniesDirectProductEditsInSpindleRepo(t *testing.T) {
 	t.Setenv("SPINDLE_ALLOW_DIRECT_EDIT", "")
 	t.Setenv("SPINDLE_ROLE", "")
 
-	bindDir := t.TempDir()
-	oldBindDir := runbind.BindDir
-	runbind.BindDir = func() (string, error) { return bindDir, nil }
-	t.Cleanup(func() { runbind.BindDir = oldBindDir })
-
-	pid := os.Getpid()
-	if start := jobs.ProcStart(pid); start != "" {
-		t.Setenv("SPINDLE_OWNER", fmt.Sprintf("%d:%s", pid, start))
-	}
-
-	repoA := initSimpleSpindleGitRepo(t)
-	repoB := initSimpleSpindleGitRepo(t)
-	wtA := filepath.Join(t.TempDir(), "wt-a")
-	testutil.RunGit(t, repoA, "worktree", "add", "-q", "-b", "feat-a", wtA)
-
-	// Start and bind an active run in repoA.
-	st, err := state.NewRun(repoA, &state.RunState{ID: "20261231-120000-feat-a"})
-	if err != nil {
+	repo := initSimpleSpindleGitRepo(t)
+	// Legacy V1 status.json files must NOT disable the product-edit guard.
+	statusPath := workspace.StatusFile(repo)
+	if err := os.MkdirAll(filepath.Dir(statusPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := runbind.Bind(repoA, st.Dir); err != nil {
+	if err := os.WriteFile(statusPath, []byte(`{"schema":1,"run":"r1","active":true}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	// Same repo (main checkout and linked worktree) sees the active run.
-	if !hasActiveRunAt(repoA) {
-		t.Fatalf("hasActiveRunAt(repoA) = false, want true")
-	}
-	if !hasActiveRunAt(wtA) {
-		t.Fatalf("hasActiveRunAt(wtA) = false, want true for linked worktree of same repo")
-	}
-
-	// Unrelated repoB must NOT inherit repoA's bound active run!
-	if hasActiveRunAt(repoB) {
-		t.Fatalf("hasActiveRunAt(repoB) = true, want false (cross-repo runbind leakage)")
-	}
-
-	// Verify end-to-end via CLI hook: PreToolUse in repoB still denies product-code edit.
 	var out, errb bytes.Buffer
 	payloadBytes, _ := json.Marshal(map[string]any{
 		"conversationId": "c1",
 		"hookEventName":  "PreToolUse",
-		"cwd":            repoB,
+		"cwd":            repo,
 		"toolCall": map[string]any{
 			"name": "edit_file",
 			"args": map[string]any{"Path": "src/app.go"},
@@ -98,7 +67,7 @@ func TestHasActiveRunAtIsolatesUnrelatedReposAcrossRunbind(t *testing.T) {
 
 	code := cli.Main(context.Background(), []string{"hook", "--format", "agy", "pre-tool-use"}, &out, &errb)
 	if code != 0 || errb.Len() != 0 {
-		t.Fatalf("hook pre-tool-use in repoB: code=%d stderr=%q stdout=%q", code, errb.String(), out.String())
+		t.Fatalf("hook pre-tool-use: code=%d stderr=%q stdout=%q", code, errb.String(), out.String())
 	}
 	var dec struct {
 		Decision string `json:"decision"`
@@ -107,7 +76,12 @@ func TestHasActiveRunAtIsolatesUnrelatedReposAcrossRunbind(t *testing.T) {
 	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &dec); err != nil {
 		t.Fatalf("decode hook stdout %q: %v", out.String(), err)
 	}
-	if dec.Decision != "deny" || !strings.Contains(dec.Reason, "src/app.go") {
-		t.Fatalf("repoB PreToolUse = %+v, want deny for src/app.go despite active run in repoA", dec)
+	if dec.Decision != "deny" || !strings.Contains(dec.Reason, "src/app.go") || !strings.Contains(dec.Reason, "spindle serve") {
+		t.Fatalf("PreToolUse = %+v, want deny for src/app.go pointing to spindle serve", dec)
+	}
+	for _, retired := range []string{"spindle new", "spindle start", "writing-plans"} {
+		if strings.Contains(dec.Reason, retired) {
+			t.Errorf("PreToolUse reason mentions retired V1 text %q: %s", retired, dec.Reason)
+		}
 	}
 }

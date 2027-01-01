@@ -1,3 +1,0 @@
-id = "branch-name"
-question = "What should the branch be called?"
-context = "The name appears in the PR title. Any name works."
