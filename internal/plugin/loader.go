@@ -113,7 +113,7 @@ func Load(dir string) (Plugin, []Problem, error) {
 	}
 
 	cmdChecks := &tomlread.File{Name: manifestPath}
-	for _, kind := range []CommandKind{CommandEnrich, CommandAffected, CommandProposeFastTiers} {
+	for _, kind := range []CommandKind{CommandEnrich, CommandAffected, CommandProposeFastTiers, CommandAdmit} {
 		rel := manifest.Commands.Path(kind)
 		if rel == "" {
 			continue

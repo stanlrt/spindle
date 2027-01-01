@@ -506,6 +506,8 @@ browser = "chrome-devtools-axi"
 			[]fake.Step{
 				fake.Commit("web/Dialog.tsx", "export function Dialog() { return <button aria-label=\"Close\">Close</button>; }\n"),
 				fake.Commit("web/dialog.css", ".dialog { max-width: 100%; }\n"),
+				fake.Write(".spindle/shots/dialog.png", "\x89PNG\r\n\x1a\nshot"),
+				fake.Exec(w.spindle("gate", "evidence", "--capability", "browser", "--url", "http://127.0.0.1:4173/dialog", "--console-errors", "0", "--network-errors", "0", "--screenshot", ".spindle/shots/dialog.png")...),
 			},
 			w.finish("Dialog component"),
 		))
@@ -522,7 +524,7 @@ browser = "chrome-devtools-axi"
 			},
 			nil,
 		)))
-		w.add(plan{id: "ui-dialog", touches: "web/**"})
+		w.add(plan{id: "ui-dialog", touches: "web/**", spec: "# Dialog\n\n## Decisions\n\n- Mockups declined: synthetic test.\n"})
 
 		stop := w.serve()
 		defer stop()
@@ -694,6 +696,8 @@ browser = "chrome-devtools-axi"
 		w.play("css-only", w.script(
 			[]fake.Step{
 				fake.Commit("web/dialog.css", ".dialog { max-width: 100%; }\n"),
+				fake.Write(".spindle/shots/css.png", "\x89PNG\r\n\x1a\nshot"),
+				fake.Exec(w.spindle("gate", "evidence", "--capability", "browser", "--url", "http://127.0.0.1:4173/css", "--console-errors", "0", "--network-errors", "0", "--screenshot", ".spindle/shots/css.png")...),
 			},
 			w.finish("dialog styles"),
 		))
@@ -715,7 +719,7 @@ browser = "chrome-devtools-axi"
 				"plugin/ux/3":       "yes",
 			}, nil)),
 		)
-		w.add(plan{id: "css-only", touches: "web/dialog.css"})
+		w.add(plan{id: "css-only", touches: "web/dialog.css", spec: "# CSS tweak\n\n## Decisions\n\n- Mockups declined: synthetic test.\n"})
 
 		stop := w.serve()
 		defer stop()
@@ -1772,7 +1776,7 @@ dirs = [%q]
 			},
 			nil,
 		)))
-		w.add(plan{id: "ui-unbound", touches: "web/**"})
+		w.add(plan{id: "ui-unbound", touches: "web/**", spec: "# UI unbound\n\n## Decisions\n\n- Mockups declined: synthetic test.\n"})
 
 		stop := w.serve()
 		defer stop()

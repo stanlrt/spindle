@@ -737,11 +737,12 @@ func (j *job) runReviewerShard(
 	if err := atomicfile.Write(inWorkspace(dir), reviewDiffFile, []byte(diffText), 0o644); err != nil {
 		return task.Review{}, err
 	}
-	prompt := buildReviewerPrompt(t, j.record, shard, totalShards, qs, caps, reviewSkills, priorFindings, builderAnswers, diffText)
+	evidenceLines := j.formatCandidateEvidence(ctx, cand.Commit, j.record.Accepted, caps)
+	prompt := buildReviewerPrompt(t, j.record, shard, totalShards, qs, caps, reviewSkills, evidenceLines, priorFindings, builderAnswers, diffText)
 	if err := atomicfile.Write(inWorkspace(dir), reviewPromptFile, []byte(prompt), 0o644); err != nil {
 		return task.Review{}, err
 	}
-	launchPrompt := reviewerLaunchPrompt(t, j.record, shard, totalShards, qs, caps, reviewSkills, priorFindings, builderAnswers, prompt)
+	launchPrompt := reviewerLaunchPrompt(t, j.record, shard, totalShards, qs, caps, reviewSkills, evidenceLines, priorFindings, builderAnswers, prompt)
 
 	nonce := rand.Text()
 	att := attempt{
@@ -936,6 +937,7 @@ func buildReviewerPrompt(
 	qs []task.Question,
 	caps []reviewCapability,
 	reviewSkills []reviewSkill,
+	evidenceLines []string,
 	priorFindings []task.Finding,
 	builderAnswers []task.FindingAnswer,
 	diffText string,
@@ -986,6 +988,9 @@ func buildReviewerPrompt(
 				fmt.Fprintf(&b, "- %s: unbound in %s [capabilities]%s — record what could not be verified live in not_checked if no tool is available\n", capInfo.Name, controlFile, detailText)
 			}
 		}
+		for _, line := range evidenceLines {
+			fmt.Fprintf(&b, "- %s\n", line)
+		}
 	}
 	if len(reviewSkills) > 0 {
 		b.WriteString("\n## Review skills\n")
@@ -1022,6 +1027,7 @@ func reviewerLaunchPrompt(
 	qs []task.Question,
 	caps []reviewCapability,
 	reviewSkills []reviewSkill,
+	evidenceLines []string,
 	priorFindings []task.Finding,
 	builderAnswers []task.FindingAnswer,
 	fullPrompt string,
@@ -1029,7 +1035,7 @@ func reviewerLaunchPrompt(
 	if len(fullPrompt) <= maxInlineLaunchPromptBytes {
 		return fullPrompt
 	}
-	compact := buildReviewerPrompt(t, rec, shard, totalShards, qs, caps, reviewSkills, priorFindings, builderAnswers, "")
+	compact := buildReviewerPrompt(t, rec, shard, totalShards, qs, caps, reviewSkills, evidenceLines, priorFindings, builderAnswers, "")
 	if len(compact) <= maxInlineLaunchPromptBytes {
 		return compact
 	}

@@ -96,6 +96,9 @@ func (r *Repo) checkFinish(ctx context.Context, t *trunk.Trunk, v *view, rec lif
 			}
 			return strings.Join(all, "\n"), nil
 		}
+		if why := r.checkBrowserEvidence(v, ctx, m.Changed, c.Commit, rep); why != "" {
+			return why, nil
+		}
 	}
 	// A profile that is gone from .spindle.toml holds back the next session, not
 	// the work of this one.

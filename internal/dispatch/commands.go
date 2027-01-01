@@ -11,6 +11,7 @@ import (
 
 	"github.com/stanlrt/spindle/internal/gitx"
 	"github.com/stanlrt/spindle/internal/lifecycle"
+	"github.com/stanlrt/spindle/internal/markdown"
 	"github.com/stanlrt/spindle/internal/task"
 	"github.com/stanlrt/spindle/internal/trunk"
 )
@@ -392,6 +393,9 @@ type AddRequest struct {
 	// AllowSerial allows adding 2+ non-stub tasks that cannot run in parallel
 	// (parallel width = 1 due to needs dependencies or overlapping touches).
 	AllowSerial bool
+	// AllowOpen skips the `## Decisions` section and unresolved-marker sanity
+	// checks on spec.md when open placeholders are intentional.
+	AllowOpen bool
 	// SkipCheckVerify skips running milestone checks on trunk (for tests that
 	// use placeholder checks).
 	SkipCheckVerify bool
@@ -403,6 +407,8 @@ type Added struct {
 	Commit string
 	// Collisions holds the other tasks that each one collides with.
 	Collisions map[string][]task.Collision
+	// Warnings holds advisory warnings emitted by plugin admission hooks.
+	Warnings []string
 }
 
 // InvalidError is a task that trunk does not take.
@@ -436,7 +442,10 @@ func (r *Repo) Add(ctx context.Context, q AddRequest) (Added, error) {
 		ids = append(ids, d.ID)
 	}
 	change := trunk.Add("docs(spindle): add "+plural(ids), drafts...)
-	var after *view
+	var (
+		after    *view
+		warnings []string
+	)
 	check := func(s trunk.State) error {
 		state, err := t.Preview(ctx, s, change)
 		if err != nil {
@@ -444,9 +453,14 @@ func (r *Repo) Add(ctx context.Context, q AddRequest) (Added, error) {
 		}
 		after = r.newView(state)
 		after.Commit = s.Commit // to join the branches with
-		if err := r.checkDrafts(r.newView(s), after, ids, q.Now, q.AllowSerial); err != nil {
+		if err := r.checkDrafts(ctx, t, r.newView(s), after, change, ids, q.Now, q.AllowSerial, q.AllowOpen); err != nil {
 			return err
 		}
+		admitWarnings, err := r.checkPluginAdmit(ctx, t, after, ids)
+		if err != nil {
+			return err
+		}
+		warnings = admitWarnings
 		if !q.SkipCheckVerify {
 			return r.verifyDraftMilestones(ctx, t, s, after, drafts)
 		}
@@ -483,6 +497,7 @@ func (r *Repo) Add(ctx context.Context, q AddRequest) (Added, error) {
 			return Added{}, err
 		}
 	}
+	added.Warnings = warnings
 	added.Collisions, err = r.collisions(ctx, t, after, ids)
 	return added, err
 }
@@ -522,7 +537,7 @@ func readDrafts(dirs []string) ([]trunk.Draft, error) {
 }
 
 // checkDrafts refuses what must not get to trunk.
-func (r *Repo) checkDrafts(before, after *view, ids []string, now, allowSerial bool) error {
+func (r *Repo) checkDrafts(ctx context.Context, tr *trunk.Trunk, before, after *view, change trunk.Change, ids []string, now, allowSerial, allowOpen bool) error {
 	invalid := &InvalidError{}
 	for _, id := range ids {
 		invalid.Problems = append(invalid.Problems, after.graph.Problems(id)...)
@@ -543,6 +558,12 @@ func (r *Repo) checkDrafts(before, after *view, ids []string, now, allowSerial b
 	if len(invalid.Problems) > 0 {
 		return invalid
 	}
+	if err := r.checkDraftSpecs(ctx, tr, after, change, ids, allowOpen); err != nil {
+		return err
+	}
+	if err := r.checkDraftAcceptGates(ctx, tr, after, ids); err != nil {
+		return err
+	}
 	if err := checkSerialSplit(after, ids, allowSerial); err != nil {
 		return err
 	}
@@ -556,6 +577,144 @@ func (r *Repo) checkDrafts(before, after *view, ids []string, now, allowSerial b
 		}
 		if err := lifecycle.Check(rec, lifecycle.Request{Command: lifecycle.CommandAdd, Now: now}, lifecycle.Situation{}); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// checkDraftSpecs verifies non-stub spec.md hygiene:
+//  1. Unless allowOpen is set, spec.md must contain a `## Decisions` section
+//     and must not contain unresolved placeholder markers (TBD, OPEN QUESTION,
+//     TODO:, FIXME:, ???) outside fenced code blocks and inline code spans.
+//  2. Any explicitly referenced local `docs/spindle/...` file that exists on
+//     local disk must already exist on trunk or be included in the task draft,
+//     so builder worktrees can read it.
+func (r *Repo) checkDraftSpecs(ctx context.Context, tr *trunk.Trunk, after *view, change trunk.Change, ids []string, allowOpen bool) error {
+	foldersByID := make(map[string]task.Folder, len(after.Folders))
+	for _, f := range after.Folders {
+		foldersByID[f.ID()] = f
+	}
+	inDrafts := make(map[string]bool, len(change.Put))
+	for _, f := range change.Put {
+		inDrafts[filepath.ToSlash(f.Path)] = true
+	}
+	var gitRepo *gitx.Repo
+	if tr != nil {
+		gitRepo = &gitx.Repo{Root: tr.Dir()}
+	}
+	for _, id := range ids {
+		t, ok := after.graph.Task(id)
+		if !ok || t.Stub {
+			continue
+		}
+		folder, ok := foldersByID[id]
+		if !ok || !folder.HasSpec {
+			continue
+		}
+		spec := string(folder.Spec)
+		if !allowOpen {
+			if !markdown.HasDecisions(spec) {
+				return &DraftError{Err: fmt.Errorf(
+					"task %s spec.md is missing a `## Decisions` section; record settled decisions under `## Decisions`, or pass --allow-open if intentional",
+					id,
+				)}
+			}
+			if line, marker := markdown.UnresolvedMarker(spec); line > 0 {
+				return &DraftError{Err: fmt.Errorf(
+					"task %s spec.md:%d contains unresolved placeholder %q; resolve it before adding, or pass --allow-open if intentional",
+					id, line, marker,
+				)}
+			}
+		}
+		for _, rel := range markdown.ReferencedSpindlePaths(spec) {
+			if inDrafts[rel] {
+				continue
+			}
+			if !r.existsLocallyAsFile(rel) {
+				continue
+			}
+			if gitRepo != nil && after.Commit != "" {
+				if _, err := gitRepo.Run(ctx, nil, "cat-file", "-e", after.Commit+":"+rel); err == nil {
+					continue
+				}
+			}
+			return &DraftError{Err: fmt.Errorf(
+				"task %s spec.md references %s, which exists locally but is not committed on trunk; commit and push it (or move it into the task draft) so builder worktrees can read it",
+				id, rel,
+			)}
+		}
+	}
+	return nil
+}
+
+func (r *Repo) existsLocallyAsFile(rel string) bool {
+	native := filepath.FromSlash(rel)
+	for _, root := range []string{r.MainRoot(), r.here} {
+		if root == "" {
+			continue
+		}
+		if info, err := os.Stat(filepath.Join(root, native)); err == nil && info.Mode().IsRegular() {
+			return true
+		}
+	}
+	return false
+}
+
+// checkDraftAcceptGates verifies that every [[accept]].gate referenced by a
+// non-stub draft exists either as a trunk gate under docs/spindle/gates/ or as
+// a configured [gates] tier ("edited", "affected", "full") in .spindle.toml.
+func (r *Repo) checkDraftAcceptGates(ctx context.Context, tr *trunk.Trunk, after *view, ids []string) error {
+	needsGateLookup := false
+	for _, id := range ids {
+		tk, ok := after.graph.Task(id)
+		if !ok || tk.Stub {
+			continue
+		}
+		for _, a := range tk.Accept {
+			if a.Gate != "" {
+				needsGateLookup = true
+				break
+			}
+		}
+		if needsGateLookup {
+			break
+		}
+	}
+	if !needsGateLookup {
+		return nil
+	}
+	trunkGateNames := map[string]bool{}
+	for _, g := range after.gates {
+		trunkGateNames[g.Name] = true
+	}
+	if len(trunkGateNames) == 0 && tr != nil && after.Commit != "" {
+		cached, err := r.loadTrunkGates(ctx, tr, after.Commit)
+		if err != nil {
+			return fmt.Errorf("load gates from trunk: %w", err)
+		}
+		for _, g := range cached.gates {
+			trunkGateNames[g.Name] = true
+		}
+	}
+	for _, id := range ids {
+		tk, ok := after.graph.Task(id)
+		if !ok || tk.Stub {
+			continue
+		}
+		for _, a := range tk.Accept {
+			if a.Gate == "" {
+				continue
+			}
+			if trunkGateNames[a.Gate] {
+				continue
+			}
+			if _, _, ok := after.control.Gates.CommandFor(a.Gate); ok {
+				continue
+			}
+			return &DraftError{Err: fmt.Errorf(
+				"task %s accept entry references unknown gate %q (not in docs/spindle/gates/ and not configured under [gates] in %s)",
+				id, a.Gate, controlFile,
+			)}
 		}
 	}
 	return nil

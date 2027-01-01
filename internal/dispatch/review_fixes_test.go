@@ -28,11 +28,11 @@ func TestStaleSpecDuringSlowSetup(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t, controlFile, "setup = \"while [ ! -e ../go ]; do sleep 0.02; done\"\n"+control)
 	w.play("a", w.builds("a"))
-	w.add(plan{id: "a", spec: "# OLD spec\n"})
+	w.add(plan{id: "a", spec: "# OLD spec\n\n## Decisions\n\n- Old.\n"})
 	w.serve()
 	w.when("a", "runs setup", func(r lifecycle.Record) bool { return r.Setup.Group != 0 })
 	// Replace spec.md while setup is still running.
-	w.add(plan{id: "a", spec: "# NEW spec\n"})
+	w.add(plan{id: "a", spec: "# NEW spec\n\n## Decisions\n\n- New.\n"})
 	w.when("a", "notes the new spec", func(r lifecycle.Record) bool { return len(r.Undelivered()) == 1 })
 	write(t, filepath.Join(filepath.Dir(w.worktree("a")), "go"), "")
 	w.openPull("a")
@@ -40,7 +40,7 @@ func TestStaleSpecDuringSlowSetup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(got) != "# NEW spec\n" {
+	if string(got) != "# NEW spec\n\n## Decisions\n\n- New.\n" {
 		t.Errorf(".spindle/task/spec.md = %q, want # NEW spec", got)
 	}
 }
@@ -320,14 +320,14 @@ func TestPassOrderingSpecBeforeClaim(t *testing.T) {
 		t.Parallel()
 		w := newWorld(t)
 		w.play("a", w.held(commit("a.txt"), w.block("stuck?")), w.builds("a"))
-		w.add(plan{id: "a", spec: "# V1\n"})
+		w.add(plan{id: "a", spec: "# V1\n\n## Decisions\n\n- V1.\n"})
 		stop := w.serve()
 		w.reaches("a", lifecycle.Building)
 		stop()
 		// Both a block claim and a spec change happen while serve is down.
 		w.release("a")
 		w.until("a claims block", func() bool { return w.claims() == 1 })
-		w.add(plan{id: "a", spec: "# V2\n"})
+		w.add(plan{id: "a", spec: "# V2\n\n## Decisions\n\n- V2.\n"})
 		w.git("fetch", "-q")
 		w.serve()
 		// followSpec must run before noteClaim, routing to block_claimed/correction

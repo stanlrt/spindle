@@ -762,6 +762,123 @@ func (r *Repo) Serve(ctx context.Context) error {
 	return nil
 }
 
+// ServeUntilDone runs passes like Serve and exits with nil once the repository
+// settles with zero runnable or active work remaining (every open task is
+// closed or waiting on a person/external action, such as Published PRs,
+// Blocked tasks, Stubs, or launch refusals).
+func (r *Repo) ServeUntilDone(ctx context.Context) error {
+	s, done, err := r.newServer(ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
+	if r.Ready != nil {
+		r.Ready()
+	}
+	tick := time.NewTicker(r.Limits.Pass)
+	defer tick.Stop()
+	for ctx.Err() == nil {
+		s.pass()
+		if s.settled() {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+		case report := <-s.mail:
+			report()
+			s.drainMail()
+		case <-tick.C:
+		}
+	}
+	return nil
+}
+
+// settled reports whether ServeUntilDone has no active runs, background looks,
+// pending effects, landing lanes, or runnable tasks left to execute.
+func (s *server) settled() bool {
+	if !s.looks.asked || s.view == nil {
+		return false
+	}
+	if s.pending > 0 || s.looking > 0 || len(s.runs) > 0 || s.batchBusy || s.packBusy || s.pruneBusy || s.upkeepBusy {
+		return false
+	}
+	records := s.records()
+	f, err := s.store.Facts()
+	if err != nil {
+		return false
+	}
+	for _, r := range records {
+		if !s.recordSettled(r, f) {
+			return false
+		}
+	}
+	if s.view.controlErr == nil {
+		entries := s.view.graph.Views(s.live(records))
+		for _, e := range entries {
+			if e.View != task.Ready {
+				continue
+			}
+			r, rerr := s.store.Record(e.ID)
+			if rerr != nil {
+				return false
+			}
+			if r.Refusal.Reason != "" {
+				continue
+			}
+			_, p, perr := s.plan(s.view, e.ID)
+			if perr != nil {
+				continue
+			}
+			h := f.Harnesses[p.Harness]
+			if h.Refusal.Reason != "" || h.Stopped() {
+				continue
+			}
+			// A ready task has no refusal and can still start.
+			return false
+		}
+	}
+	return true
+}
+
+func (s *server) recordSettled(r lifecycle.Record, f lifecycle.Facts) bool {
+	switch r.State {
+	case lifecycle.Building, lifecycle.Checking, lifecycle.Merging:
+		return false
+	case lifecycle.Done, lifecycle.Cancelled:
+		return len(r.Effects) == 0
+	case lifecycle.Blocked:
+		return len(r.Effects) == 0
+	case lifecycle.MergeReady:
+		if !r.RetryAfter.IsZero() && s.now.Before(r.RetryAfter) {
+			return false
+		}
+		if r.Lane {
+			return false
+		}
+		if s.backend != nil {
+			if allowed, _, _ := s.isAllowedToLand(r); allowed {
+				return false
+			}
+		}
+		for _, e := range r.Effects {
+			if e.Kind == lifecycle.Publish && s.publisher == nil {
+				continue
+			}
+			return false
+		}
+		return true
+	case lifecycle.Starting, lifecycle.Reviewing:
+		if len(r.Effects) > 0 {
+			return false
+		}
+		w := r.Waiting(f)
+		return w.For == lifecycle.ForPerson || w.For == lifecycle.ForHarness || w.For == lifecycle.ForNobody
+	case lifecycle.Planned:
+		return len(r.Effects) == 0
+	}
+	return false
+}
+
 func (s *server) drainMail() {
 	for {
 		select {

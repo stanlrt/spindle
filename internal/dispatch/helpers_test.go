@@ -145,6 +145,49 @@ func playRole(file string, args []string) int {
 				err = errors.New("gate run failed")
 			}
 		}
+	case "gate evidence":
+		var req gate.EvidenceRequest
+		for i := 2; i < len(args); i++ {
+			switch args[i] {
+			case "--capability":
+				i++
+				if i < len(args) {
+					req.Capability = args[i]
+				}
+			case "--url":
+				i++
+				if i < len(args) {
+					req.URL = args[i]
+				}
+			case "--console-errors":
+				i++
+				if i < len(args) {
+					req.ConsoleErrors, err = strconv.Atoi(args[i])
+				}
+			case "--network-errors":
+				i++
+				if i < len(args) {
+					req.NetworkErrors, err = strconv.Atoi(args[i])
+				}
+			case "--screenshot":
+				i++
+				if i < len(args) {
+					req.Screenshots = append(req.Screenshots, args[i])
+				}
+			case "--note":
+				i++
+				if i < len(args) {
+					req.Note = args[i]
+				}
+			}
+		}
+		if err == nil {
+			var rec gate.EvidenceReceipt
+			rec, err = r.GateEvidence(ctx, req)
+			if err == nil && (rec.ConsoleErrors > 0 || rec.NetworkErrors > 0) {
+				err = fmt.Errorf("console_errors=%d network_errors=%d", rec.ConsoleErrors, rec.NetworkErrors)
+			}
+		}
 	case "hook session-start", "hook stop":
 		payload, err := io.ReadAll(os.Stdin)
 		if err != nil {
@@ -457,7 +500,7 @@ func (p plan) write(t *testing.T) string {
 	write(t, filepath.Join(dir, "task.toml"), fmt.Sprintf("title = \"Title of %s\"\nneeds = [%s]\ntouches = [%q]\n%s\n[[accept]]\nrule = \"it works\"\ncheck = \"true\"\ndeliverable = true\n",
 		p.id, strings.Join(needs, ", "), p.touches, p.more))
 	if p.spec == "" {
-		p.spec = "# Spec of " + p.id + "\n"
+		p.spec = "# Spec of " + p.id + "\n\n## Decisions\n\n- Keep it simple.\n"
 	}
 	write(t, filepath.Join(dir, "spec.md"), p.spec)
 	return dir

@@ -82,7 +82,7 @@ human = "ui"
 files = ["a.txt"]
 deliverable = true
 `)
-		write(t, filepath.Join(a, "spec.md"), "# Alpha\n")
+		write(t, filepath.Join(a, "spec.md"), "# Alpha\n\n## Decisions\n\n- Default.\n")
 		b := plan{id: "beta", needs: []string{"alpha/ui"}, touches: "b.txt"}.write(t)
 
 		_, err := r.Add(ctx, AddRequest{Dirs: []string{a, b}, Check: true, SkipCheckVerify: true})
@@ -164,7 +164,7 @@ deliverable = true
 		}
 		// Now add updated alpha + new beta (needs middle). Even though middle is
 		// not in this add batch, beta transitively needs alpha via middle!
-		aUpdated := plan{id: "alpha", touches: "a.txt", spec: "# Updated alpha\n"}.write(t)
+		aUpdated := plan{id: "alpha", touches: "a.txt", spec: "# Updated alpha\n\n## Decisions\n\n- Updated.\n"}.write(t)
 		b := plan{id: "beta", needs: []string{"middle"}, touches: "b.txt"}.write(t)
 		_, err := r.Add(ctx, AddRequest{Dirs: []string{aUpdated, b}, Check: true, SkipCheckVerify: true})
 		var draftErr *DraftError
@@ -179,10 +179,10 @@ deliverable = true
 		r := w.open()
 		a := filepath.Join(t.TempDir(), "alpha")
 		write(t, filepath.Join(a, "task.toml"), "title = \"Alpha\"\ntouches = [\"a.txt\", \"bun.lock\"]\n\n[[accept]]\nrule = \"works\"\ncheck = \"true\"\ndeliverable = true\n")
-		write(t, filepath.Join(a, "spec.md"), "# Alpha\n")
+		write(t, filepath.Join(a, "spec.md"), "# Alpha\n\n## Decisions\n\n- Default.\n")
 		b := filepath.Join(t.TempDir(), "beta")
 		write(t, filepath.Join(b, "task.toml"), "title = \"Beta\"\ntouches = [\"b.txt\", \"bun.lock\"]\n\n[[accept]]\nrule = \"works\"\ncheck = \"true\"\ndeliverable = true\n")
-		write(t, filepath.Join(b, "spec.md"), "# Beta\n")
+		write(t, filepath.Join(b, "spec.md"), "# Beta\n\n## Decisions\n\n- Default.\n")
 
 		if _, err := r.Add(ctx, AddRequest{Dirs: []string{a, b}, Check: true, SkipCheckVerify: true}); err != nil {
 			t.Fatalf("shared-only touches overlap should be allowed: %v", err)
@@ -329,10 +329,10 @@ func TestGroupedPRConflictFallsBackToIndividualPR(t *testing.T) {
 	))
 	dirA := filepath.Join(t.TempDir(), "a")
 	write(t, filepath.Join(dirA, "task.toml"), "title = \"Title of a\"\ntouches = [\"a.txt\", \"shared.txt\"]\ngroup = \"conflict-grp\"\n\n[[accept]]\nrule = \"it works\"\ncheck = \"true\"\ndeliverable = true\n")
-	write(t, filepath.Join(dirA, "spec.md"), "# Spec of a\n")
+	write(t, filepath.Join(dirA, "spec.md"), "# Spec of a\n\n## Decisions\n\n- Default.\n")
 	dirB := filepath.Join(t.TempDir(), "b")
 	write(t, filepath.Join(dirB, "task.toml"), "title = \"Title of b\"\ntouches = [\"b.txt\", \"shared.txt\"]\ngroup = \"conflict-grp\"\n\n[[accept]]\nrule = \"it works\"\ncheck = \"true\"\ndeliverable = true\n")
-	write(t, filepath.Join(dirB, "spec.md"), "# Spec of b\n")
+	write(t, filepath.Join(dirB, "spec.md"), "# Spec of b\n\n## Decisions\n\n- Default.\n")
 	if _, err := w.open().Add(context.Background(), AddRequest{Dirs: []string{dirA, dirB}, SkipCheckVerify: true}); err != nil {
 		t.Fatalf("add conflict-grp tasks: %v", err)
 	}
@@ -490,13 +490,13 @@ func TestGroupedPRThreeTasksOnlyConflictingFallsBack(t *testing.T) {
 
 	dirA := filepath.Join(t.TempDir(), "a")
 	write(t, filepath.Join(dirA, "task.toml"), "title = \"Title of a\"\ntouches = [\"a.txt\", \"shared.txt\"]\ngroup = \"tri-grp\"\n\n[[accept]]\nrule = \"it works\"\ncheck = \"true\"\ndeliverable = true\n")
-	write(t, filepath.Join(dirA, "spec.md"), "# Spec of a\n")
+	write(t, filepath.Join(dirA, "spec.md"), "# Spec of a\n\n## Decisions\n\n- Default.\n")
 	dirB := filepath.Join(t.TempDir(), "b")
 	write(t, filepath.Join(dirB, "task.toml"), "title = \"Title of b\"\ntouches = [\"b.txt\"]\ngroup = \"tri-grp\"\n\n[[accept]]\nrule = \"it works\"\ncheck = \"true\"\ndeliverable = true\n")
-	write(t, filepath.Join(dirB, "spec.md"), "# Spec of b\n")
+	write(t, filepath.Join(dirB, "spec.md"), "# Spec of b\n\n## Decisions\n\n- Default.\n")
 	dirC := filepath.Join(t.TempDir(), "c")
 	write(t, filepath.Join(dirC, "task.toml"), "title = \"Title of c\"\ntouches = [\"c.txt\", \"shared.txt\"]\ngroup = \"tri-grp\"\n\n[[accept]]\nrule = \"it works\"\ncheck = \"true\"\ndeliverable = true\n")
-	write(t, filepath.Join(dirC, "spec.md"), "# Spec of c\n")
+	write(t, filepath.Join(dirC, "spec.md"), "# Spec of c\n\n## Decisions\n\n- Default.\n")
 	if _, err := w.open().Add(context.Background(), AddRequest{Dirs: []string{dirA, dirB, dirC}, SkipCheckVerify: true}); err != nil {
 		t.Fatalf("add tri-grp: %v", err)
 	}

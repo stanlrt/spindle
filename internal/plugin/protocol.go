@@ -138,6 +138,35 @@ type FastTierResponse struct {
 	Reason       string        `json:"reason,omitempty"`
 }
 
+// AdmitAccept is one [[accept]] entry passed to a plugin's admit command.
+type AdmitAccept struct {
+	Rule        string `json:"rule"`
+	Check       string `json:"check,omitempty"`
+	Gate        string `json:"gate,omitempty"`
+	Question    string `json:"question,omitempty"`
+	Deliverable bool   `json:"deliverable,omitempty"`
+}
+
+// AdmitRequest is sent as JSON on stdin to a plugin's admit command at
+// `spindle task add` time.
+type AdmitRequest struct {
+	APIVersion   int               `json:"api_version"`
+	RepoRoot     string            `json:"repo_root,omitempty"`
+	TaskID       string            `json:"task_id"`
+	Title        string            `json:"title"`
+	Touches      []string          `json:"touches"`
+	SpecMarkdown string            `json:"spec_markdown"`
+	Accept       []AdmitAccept     `json:"accept,omitempty"`
+	Capabilities map[string]string `json:"capabilities,omitempty"`
+}
+
+// AdmitResponse is the declarative JSON output returned on stdout by a
+// plugin's admit command.
+type AdmitResponse struct {
+	Problems []string `json:"problems,omitempty"`
+	Warnings []string `json:"warnings,omitempty"`
+}
+
 // decodeStrictJSON decodes a single JSON object into dst, rejecting non-object
 // inputs (including null), unknown fields, and trailing data.
 func decodeStrictJSON(data []byte, dst any) error {
@@ -340,6 +369,22 @@ func ValidateFastTierResponse(resp FastTierResponse) []Problem {
 			prob.Key = "proposed_task." + prob.Key
 			c.Problems = append(c.Problems, prob)
 		}
+	}
+	return c.Problems
+}
+
+// ValidateAdmitResponse validates an admit command's declarative output.
+func ValidateAdmitResponse(resp AdmitResponse) []Problem {
+	c := &tomlread.File{Name: "admit"}
+	for i, p := range resp.Problems {
+		key := fmt.Sprintf("problems[%d]", i)
+		c.Need(key, p, "remove empty problem entries")
+		checkPlainText(c, key, p)
+	}
+	for i, w := range resp.Warnings {
+		key := fmt.Sprintf("warnings[%d]", i)
+		c.Need(key, w, "remove empty warning entries")
+		checkPlainText(c, key, w)
 	}
 	return c.Problems
 }

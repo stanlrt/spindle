@@ -31,6 +31,9 @@ func (w *world) addRaw(id, tomlContent, specContent string) {
 		w.t.Fatal(err)
 	}
 	if specContent != "" {
+		if !strings.Contains(strings.ToLower(specContent), "## decisions") {
+			specContent = strings.TrimRight(specContent, "\n") + "\n\n## Decisions\n\n- Default.\n"
+		}
 		if err := os.WriteFile(filepath.Join(dir, "spec.md"), []byte(specContent), 0o644); err != nil {
 			w.t.Fatal(err)
 		}

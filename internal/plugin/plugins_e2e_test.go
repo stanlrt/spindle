@@ -543,6 +543,95 @@ func TestFirstPartyPluginsDiscoveryAndEndToEnd(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("ux admit hook enforces mockups or explicit decline only on UI paths", func(t *testing.T) {
+		// Non-UI path: ux admit does NOT run.
+		goAdmit, err := runner.Admit(ctx, plugins, []string{"pkg/core/core.go"}, plugin.AdmitRequest{
+			RepoRoot:     synthRepo,
+			TaskID:       "core-fix",
+			Title:        "Fix core",
+			Touches:      []string{"pkg/core/core.go"},
+			SpecMarkdown: "# Fix core\n\n## Decisions\n\n- Keep signature.\n",
+		})
+		if err != nil {
+			t.Fatalf("Admit(go) error: %v", err)
+		}
+		if len(goAdmit.Invoked) != 0 || len(goAdmit.Problems) != 0 || len(goAdmit.Faults) != 0 {
+			t.Fatalf("ux admit must not run for Go paths: %+v", goAdmit)
+		}
+
+		// UI path without mockup ref or decline: ux admit returns a problem.
+		missingMock, err := runner.Admit(ctx, plugins, []string{"web/components/Dialog.tsx"}, plugin.AdmitRequest{
+			RepoRoot:     synthRepo,
+			TaskID:       "dialog-ui",
+			Title:        "Build dialog",
+			Touches:      []string{"web/components/Dialog.tsx"},
+			SpecMarkdown: "# Build dialog\n\n## Decisions\n\n- Use modal overlay.\n",
+		})
+		if err != nil {
+			t.Fatalf("Admit(missing mockup) error: %v", err)
+		}
+		if !slices.Equal(missingMock.Invoked, []string{"ux"}) || len(missingMock.Faults) != 0 {
+			t.Fatalf("unexpected invoke/faults: %+v", missingMock)
+		}
+		if len(missingMock.Problems) != 1 || missingMock.Problems[0].Plugin != "ux" || !strings.Contains(missingMock.Problems[0].Message, "mockups") {
+			t.Fatalf("expected ux mockup problem, got %+v", missingMock.Problems)
+		}
+
+		// Generic index.html, test mocks/api.ts, and file:// URLs must NOT false-pass ux admit.
+		for _, tc := range []struct {
+			name string
+			spec string
+		}{
+			{"generic index.html", "# Update shell\n\nEdit `web/index.html`.\n\n## Decisions\n\n- Keep title.\n"},
+			{"test mocks dir", "# Update dialog\n\nStub API in `src/test/mocks/api.ts`.\n\n## Decisions\n\n- Keep stub.\n"},
+			{"file url", "# Update dialog\n\nSee file:///tmp/mock.html.\n\n## Decisions\n\n- Keep layout.\n"},
+		} {
+			res, err := runner.Admit(ctx, plugins, []string{"web/components/Dialog.tsx"}, plugin.AdmitRequest{
+				RepoRoot:     synthRepo,
+				TaskID:       "dialog-ui",
+				Title:        "Build dialog",
+				Touches:      []string{"web/components/Dialog.tsx"},
+				SpecMarkdown: tc.spec,
+			})
+			if err != nil {
+				t.Fatalf("Admit(%s) error: %v", tc.name, err)
+			}
+			if len(res.Problems) != 1 || res.Problems[0].Plugin != "ux" {
+				t.Errorf("%s: expected ux admit problem, got %+v", tc.name, res.Problems)
+			}
+		}
+
+		// UI path with mockup reference passes.
+		withMock, err := runner.Admit(ctx, plugins, []string{"web/components/Dialog.tsx"}, plugin.AdmitRequest{
+			RepoRoot:     synthRepo,
+			TaskID:       "dialog-ui",
+			Title:        "Build dialog",
+			Touches:      []string{"web/components/Dialog.tsx"},
+			SpecMarkdown: "# Build dialog\n\nApproved mockup: `docs/spindle/dialog-ui/mocks/dialog.html`.\n\n## Decisions\n\n- Match mockup.\n",
+		})
+		if err != nil {
+			t.Fatalf("Admit(with mockup) error: %v", err)
+		}
+		if !slices.Equal(withMock.Invoked, []string{"ux"}) || len(withMock.Problems) != 0 || len(withMock.Faults) != 0 {
+			t.Fatalf("expected clean admit with mockup, got %+v", withMock)
+		}
+
+		// UI path with explicit "mockups declined" in ## Decisions passes.
+		withDecline, err := runner.Admit(ctx, plugins, []string{"web/components/Dialog.tsx"}, plugin.AdmitRequest{
+			RepoRoot:     synthRepo,
+			TaskID:       "dialog-copy",
+			Title:        "Update copy",
+			Touches:      []string{"web/components/Dialog.tsx"},
+			SpecMarkdown: "# Update copy\n\n## Decisions\n\n- Mockups declined: copy-only label adjustment.\n",
+		})
+		if err != nil {
+			t.Fatalf("Admit(with decline) error: %v", err)
+		}
+		if !slices.Equal(withDecline.Invoked, []string{"ux"}) || len(withDecline.Problems) != 0 || len(withDecline.Faults) != 0 {
+			t.Fatalf("expected clean admit with decline, got %+v", withDecline)
+		}
+	})
 }
 
 func TestCorePurityNoHardcodedStacksOrVendors(t *testing.T) {

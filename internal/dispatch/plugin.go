@@ -786,9 +786,31 @@ func (j *job) pluginBuilderGuidance(ctx context.Context, t task.Task, base, head
 			candidates = append(candidates, capRepresentativePaths(matched, maxBuilderGuidancePaths)...)
 		}
 	}
-	res, pluginDirs, _, matched := j.enrichForPaths(ctx, j.view, candidates)
+	res, pluginDirs, pluginRequires, matched := j.enrichForPaths(ctx, j.view, candidates)
 	res.Skills = filterAndMergeBuildingSkills(res.Skills, matched)
-	return formatPluginGuidance(res, pluginDirs)
+	return formatPluginGuidance(res, pluginDirs, boundMatchedCapabilities(matched, pluginRequires, j.view.control.Capabilities))
+}
+
+func boundMatchedCapabilities(matched []plugin.Plugin, pluginRequires map[string][]string, caps map[string]string) map[string]string {
+	if len(matched) == 0 || len(caps) == 0 {
+		return nil
+	}
+	var out map[string]string
+	for _, p := range matched {
+		reqs := p.Manifest.Requires
+		if len(reqs) == 0 {
+			reqs = pluginRequires[p.Manifest.Name]
+		}
+		for _, capName := range reqs {
+			if tool := strings.TrimSpace(caps[capName]); tool != "" {
+				if out == nil {
+					out = map[string]string{}
+				}
+				out[capName] = tool
+			}
+		}
+	}
+	return out
 }
 
 // capRepresentativePaths bounds a large matched path set (e.g. from a "**"
@@ -866,8 +888,8 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 	return s[:n] + "\n..."
 }
 
-func formatPluginGuidance(res plugin.EnrichResult, pluginDirs map[string]string) string {
-	if len(res.SpecSections) == 0 && len(res.Skills) == 0 {
+func formatPluginGuidance(res plugin.EnrichResult, pluginDirs map[string]string, boundCaps map[string]string) string {
+	if len(res.SpecSections) == 0 && len(res.Skills) == 0 && len(boundCaps) == 0 {
 		return ""
 	}
 	var b strings.Builder
@@ -875,6 +897,16 @@ func formatPluginGuidance(res plugin.EnrichResult, pluginDirs map[string]string)
 	b.WriteString("The following guidance and skills come from repository plugins matching this task's files.\n")
 	for _, s := range res.SpecSections {
 		fmt.Fprintf(&b, "\n### %s (plugin: %s)\n\n%s\n", strings.TrimSpace(s.Section.Heading), s.Plugin, strings.TrimSpace(s.Section.Body))
+	}
+	if len(boundCaps) > 0 {
+		b.WriteString("\n### Verification evidence receipts\n")
+		for _, capName := range slices.Sorted(maps.Keys(boundCaps)) {
+			tool := boundCaps[capName]
+			fmt.Fprintf(&b,
+				"\n- Capability `%s` (bound to `%s`): after committing your final changes, record a machine-verified evidence receipt on the clean commit with:\n  `spindle gate evidence --capability %s --url <url> --console-errors 0 --network-errors 0 --screenshot <path>`\n  (or explain in report.toml's `not_done` why live verification could not run in this environment).\n",
+				capName, tool, capName,
+			)
+		}
 	}
 	if len(res.Skills) > 0 {
 		b.WriteString("\n### Recommended skills\n")
@@ -917,6 +949,126 @@ func (r *Repo) affectedByPlugins(ctx context.Context, workDir string, cfg Plugin
 		ChangedPaths: changed,
 	})
 	return res, warns
+}
+
+// checkPluginAdmit invokes matching plugins' optional `admit` hooks for every
+// non-stub draft in ids. Core stays domain-agnostic: plugins inspect the draft
+// metadata and spec markdown and return declarative problems/warnings.
+func (r *Repo) checkPluginAdmit(ctx context.Context, tr *trunk.Trunk, after *view, ids []string) ([]string, error) {
+	if after == nil || len(after.control.Plugins.Dirs) == 0 {
+		return nil, nil
+	}
+	plugins, warns := r.discoverPlugins(r.main, "", after.control.Plugins)
+	for _, w := range warns {
+		r.Log(w)
+	}
+	var admitPlugins []plugin.Plugin
+	for _, p := range plugins {
+		if _, ok := p.CommandPath(plugin.CommandAdmit); ok {
+			admitPlugins = append(admitPlugins, p)
+		}
+	}
+	if len(admitPlugins) == 0 {
+		return nil, nil
+	}
+	foldersByID := make(map[string]task.Folder, len(after.Folders))
+	for _, f := range after.Folders {
+		foldersByID[f.ID()] = f
+	}
+	var trunkEntries []trunk.Entry
+	if tr != nil && after.Commit != "" {
+		if entries, err := tr.Entries(ctx, after.Commit); err == nil {
+			trunkEntries = entries
+		}
+	}
+	runner := pluginRunner(after.control.Plugins)
+	var (
+		problems []string
+		warnings []string
+	)
+	for _, id := range ids {
+		tk, ok := after.graph.Task(id)
+		if !ok || tk.Stub {
+			continue
+		}
+		folder, ok := foldersByID[id]
+		if !ok || !folder.HasSpec {
+			continue
+		}
+		matchPaths := slices.Clone(tk.Touches)
+		if len(trunkEntries) > 0 && len(tk.Touches) > 0 {
+			matchedPlugin := make([]bool, len(admitPlugins))
+			remaining := 0
+			for i, p := range admitPlugins {
+				if p.MatchesAny(matchPaths) {
+					matchedPlugin[i] = true
+				} else {
+					remaining++
+				}
+			}
+			for _, e := range trunkEntries {
+				if remaining == 0 {
+					break
+				}
+				if trunk.TaskFile(e.Path) {
+					continue
+				}
+				if !slices.ContainsFunc(tk.Touches, func(g string) bool { return task.Matches(g, e.Path) }) {
+					continue
+				}
+				added := false
+				for i, p := range admitPlugins {
+					if matchedPlugin[i] {
+						continue
+					}
+					if p.MatchesPath(e.Path) {
+						matchedPlugin[i] = true
+						remaining--
+						if !added {
+							matchPaths = append(matchPaths, e.Path)
+							added = true
+						}
+					}
+				}
+			}
+		}
+		accepts := make([]plugin.AdmitAccept, 0, len(tk.Accept))
+		for _, a := range tk.Accept {
+			accepts = append(accepts, plugin.AdmitAccept{
+				Rule:        a.Rule,
+				Check:       a.Check,
+				Gate:        a.Gate,
+				Question:    a.Question,
+				Deliverable: a.Deliverable,
+			})
+		}
+		res, err := runner.Admit(ctx, admitPlugins, matchPaths, plugin.AdmitRequest{
+			RepoRoot:     r.main,
+			TaskID:       tk.ID,
+			Title:        tk.Title,
+			Touches:      slices.Clone(tk.Touches),
+			SpecMarkdown: string(folder.Spec),
+			Accept:       accepts,
+			Capabilities: after.control.Capabilities,
+		})
+		if err != nil {
+			r.Log(fmt.Sprintf("plugin admit failed for %s: %v", tk.ID, err))
+			continue
+		}
+		for _, f := range res.Faults {
+			r.Log(f.String())
+		}
+		for _, w := range res.Warnings {
+			warnings = append(warnings, fmt.Sprintf("task %s: plugin %s: %s", tk.ID, w.Plugin, w.Message))
+		}
+		for _, p := range res.Problems {
+			problems = append(problems, fmt.Sprintf("task %s: plugin %s: %s", tk.ID, p.Plugin, p.Message))
+		}
+	}
+	if len(problems) > 0 {
+		return warnings, &DraftError{Err: fmt.Errorf("%s", strings.Join(problems, "\n"))}
+	}
+	return warnings, nil
 }
 
 func joinAffectedCommands(cmds []string) string {

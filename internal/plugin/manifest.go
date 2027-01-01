@@ -51,6 +51,9 @@ const (
 	// CommandProposeFastTiers inspects measured full-suite runtime and
 	// configured fast tiers to optionally propose a DAG task.
 	CommandProposeFastTiers CommandKind = "propose_fast_tiers"
+	// CommandAdmit checks a draft task at `spindle task add` time and returns
+	// declarative problems and warnings.
+	CommandAdmit CommandKind = "admit"
 )
 
 // WorkflowStage names one Spindle workflow stage where a declared plugin skill applies.
@@ -122,6 +125,7 @@ type Commands struct {
 	Enrich           string
 	Affected         string
 	ProposeFastTiers string
+	Admit            string
 }
 
 // Path returns the configured relative command path for kind, if present.
@@ -133,6 +137,8 @@ func (c Commands) Path(kind CommandKind) string {
 		return c.Affected
 	case CommandProposeFastTiers:
 		return c.ProposeFastTiers
+	case CommandAdmit:
+		return c.Admit
 	}
 	return ""
 }
@@ -434,6 +440,7 @@ func parseCommands(c *tomlread.File, md *toml.MetaData, cmdMap map[string]toml.P
 		string(CommandEnrich),
 		string(CommandAffected),
 		string(CommandProposeFastTiers),
+		string(CommandAdmit),
 	}
 	for _, key := range slices.Sorted(maps.Keys(cmdMap)) {
 		if !slices.Contains(known, key) {
@@ -463,6 +470,7 @@ func parseCommands(c *tomlread.File, md *toml.MetaData, cmdMap map[string]toml.P
 		Enrich:           readCmd(CommandEnrich),
 		Affected:         readCmd(CommandAffected),
 		ProposeFastTiers: readCmd(CommandProposeFastTiers),
+		Admit:            readCmd(CommandAdmit),
 	}
 }
 

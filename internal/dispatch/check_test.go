@@ -167,7 +167,7 @@ rule = "app exists"
 check = "\"$SPINDLE_CHECKS/check.sh\""
 deliverable = true
 `)
-	write(t, filepath.Join(tautDir, "spec.md"), "# Spec\n")
+	write(t, filepath.Join(tautDir, "spec.md"), "# Spec\n\n## Decisions\n\n- Default.\n")
 	writeExec(t, filepath.Join(tautDir, "checks/check.sh"), "#!/bin/sh\ntest -f app.txt\n")
 	if _, err := w.open().Add(context.Background(), AddRequest{Dirs: []string{tautDir}}); err == nil || !strings.Contains(err.Error(), "already passes on trunk") {
 		t.Fatalf("expected anti-tautology refusal, got %v", err)
@@ -182,7 +182,7 @@ rule = "feature delivered"
 check = "\"$SPINDLE_CHECKS/check.sh\""
 deliverable = true
 `)
-	write(t, filepath.Join(goodDir, "spec.md"), "# Spec\n")
+	write(t, filepath.Join(goodDir, "spec.md"), "# Spec\n\n## Decisions\n\n- Default.\n")
 	writeExec(t, filepath.Join(goodDir, "checks/check.sh"), "#!/bin/sh\ngrep -qx ready feature.txt\n")
 	if _, err := w.open().Add(context.Background(), AddRequest{Dirs: []string{goodDir}}); err != nil {
 		t.Fatalf("Add valid milestone task: %v", err)

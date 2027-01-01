@@ -48,6 +48,27 @@ type TierCommands struct {
 	Full     string
 }
 
+// CommandFor returns the tier and configured shell command when name matches a
+// configured [gates] tier ("edited", "affected", or "full"), or ("", "", false)
+// otherwise.
+func (tc TierCommands) CommandFor(name string) (Tier, string, bool) {
+	switch Tier(name) {
+	case TierEdited:
+		if cmd := strings.TrimSpace(tc.Edited); cmd != "" {
+			return TierEdited, cmd, true
+		}
+	case TierAffected:
+		if cmd := strings.TrimSpace(tc.Affected); cmd != "" {
+			return TierAffected, cmd, true
+		}
+	case TierFull:
+		if cmd := strings.TrimSpace(tc.Full); cmd != "" {
+			return TierFull, cmd, true
+		}
+	}
+	return "", "", false
+}
+
 // SelectForTier selects the gates to run for a tier. Withdrawn gates (Blocks ==
 // No) are excluded.
 //
