@@ -83,6 +83,7 @@ func (j *job) tryLaunch(ctx context.Context) (lifecycle.Change, error) {
 		if err := j.endSessions(ctx, stoppedDir); err != nil {
 			return nil, err
 		}
+		j.recordBuilderMetrics(ctx, stoppedDir)
 	}
 	t, p, err := j.plan(j.view, id)
 	if err != nil {
@@ -495,9 +496,11 @@ func claimed(r lifecycle.Record) (bool, error) {
 
 func (j *job) stop(ctx context.Context) []lifecycle.Change {
 	run := j.effect.Run
-	if err := j.endSessions(ctx, j.worktreeFor(ctx)); err != nil {
+	dir := j.worktreeFor(ctx)
+	if err := j.endSessions(ctx, dir); err != nil {
 		return []lifecycle.Change{lifecycle.TryAgain{Kind: lifecycle.Stop, Run: run, Reason: err.Error()}}
 	}
+	j.recordBuilderMetrics(ctx, dir)
 	return []lifecycle.Change{lifecycle.Finished{Kind: lifecycle.Stop, Run: run}}
 }
 

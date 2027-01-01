@@ -687,7 +687,7 @@ func (j *job) runReviewerShard(
 	reviewSkills []reviewSkill,
 	priorFindings []task.Finding,
 	builderAnswers []task.FindingAnswer,
-) (task.Review, error) {
+) (retRev task.Review, retErr error) {
 	h, err := j.harness(rp.Harness)
 	if err != nil {
 		return task.Review{}, err
@@ -711,6 +711,7 @@ func (j *job) runReviewerShard(
 		return task.Review{}, fmt.Errorf("ensure reviewer workspace: %w", err)
 	}
 	var startedRef session.Ref
+	var startedAt time.Time
 	defer func() {
 		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 		defer cancel()
@@ -718,6 +719,22 @@ func (j *job) runReviewerShard(
 			_ = h.Stop(cleanCtx, startedRef)
 		}
 		_ = j.endSessions(cleanCtx, dir)
+		if startedRef.ID != "" {
+			status := "finished"
+			if retErr != nil {
+				status = "failed"
+			}
+			j.recordSessionMetrics(cleanCtx, h, startedRef, sessionMetricsInfo{
+				Task:    t.ID,
+				Attempt: j.record.Attempt,
+				Role:    roleReviewer,
+				Harness: rp.Harness,
+				Model:   rp.Model,
+				Status:  status,
+				Started: startedAt,
+				Ended:   j.Now(),
+			})
+		}
 		_ = removeAllDir(dir)
 		_, _ = repo.Git(cleanCtx, "worktree", "remove", "--force", dir)
 		_, _ = repo.Git(cleanCtx, "worktree", "prune")
@@ -780,6 +797,7 @@ func (j *job) runReviewerShard(
 		return task.Review{}, fmt.Errorf("reviewer harness %s returned an empty session id", rp.Harness)
 	}
 	startedRef = ref
+	startedAt = j.Now()
 
 	att.Session = ref.ID
 	if err := writeFile(dir, attemptFile, att); err != nil {
