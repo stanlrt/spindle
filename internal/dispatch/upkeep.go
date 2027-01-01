@@ -248,7 +248,19 @@ func (r *Repo) saveUpkeepStateLocked(st upkeepState) {
 }
 
 func (r *Repo) mutateUpkeepState(fn func(*upkeepState) bool) {
-	unlock, ok := r.lockUpkeepChecked()
+	var (
+		unlock func()
+		ok     bool
+	)
+	for try := range 3 {
+		unlock, ok = r.lockUpkeepChecked()
+		if ok {
+			break
+		}
+		if try < 2 {
+			time.Sleep(time.Duration(try+1) * 50 * time.Millisecond)
+		}
+	}
 	if !ok {
 		return
 	}
@@ -824,6 +836,11 @@ func (s *server) reconcileUpkeep(records []lifecycle.Record) {
 			}
 			s.fault("upkeep", err)
 			if err != nil {
+				if errors.Is(err, trunk.ErrMoved) {
+					s.upkeepRetryAfter = time.Time{}
+					s.looks.server.next = time.Time{}
+					return
+				}
 				s.upkeepRetryAfter = s.Now().Add(s.Limits.Retry)
 				return
 			}

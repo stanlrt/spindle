@@ -510,20 +510,22 @@ deliverable = true
 
 	// Verify upkeep recheck task for dep-closed is created on trunk with needs = ["design/p1"].
 	var recheckID string
+	var lastCheckedTip string
 	w.until("upkeep recheck task opened on trunk", func() bool {
 		w.fetch()
+		tip := strings.TrimSpace(w.git("rev-parse", "refs/remotes/origin/main"))
+		if tip == lastCheckedTip {
+			return false
+		}
 		tr, err := w.open().openTrunk(context.Background())
 		if err != nil {
 			return false
 		}
-		tips, err := tr.Tips(context.Background())
+		st, err := tr.Read(context.Background(), tip)
 		if err != nil {
 			return false
 		}
-		st, err := tr.Read(context.Background(), tips.Trunk)
-		if err != nil {
-			return false
-		}
+		lastCheckedTip = tip
 		for _, f := range st.Folders {
 			if strings.HasPrefix(f.ID(), "upkeep-recheck-") {
 				tk, _ := task.Parse(f)
