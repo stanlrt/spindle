@@ -702,6 +702,7 @@ func (r *Repo) Reopen(ctx context.Context, id, condName, reason string) (ReopenR
 	condRef := id + "/" + condName
 
 	// Notify running dependents (queuing a correction message and staling their review).
+	var queueErr error
 	openIDs := map[string]bool{}
 	for _, f := range afterState.Folders {
 		openIDs[f.ID()] = true
@@ -714,28 +715,34 @@ func (r *Repo) Reopen(ctx context.Context, id, condName, reason string) (ReopenR
 			continue
 		}
 		if depRec.State == lifecycle.Merging && depRec.LandingPart == "" {
-			r.recordUpkeepTrigger(upkeepTrigger{
+			if qerr := r.recordUpkeepTrigger(upkeepTrigger{
 				Kind:    UpkeepRecheck,
 				Gate:    depTask.ID + "@" + condRef,
 				Commit:  commit,
 				Detail:  fmt.Sprintf("Human condition %s was reopened (%s) while dependent task %s was merging; recheck %s once %s is approved again.", condRef, cleanReason, depTask.ID, depTask.ID, condRef),
 				Touches: slices.Clone(depTask.Touches),
-			})
-			res.QueuedRechecks = append(res.QueuedRechecks, depTask.ID)
+			}); qerr != nil {
+				queueErr = errors.Join(queueErr, fmt.Errorf("queue upkeep recheck for %s: %w", depTask.ID, qerr))
+			} else {
+				res.QueuedRechecks = append(res.QueuedRechecks, depTask.ID)
+			}
 			continue
 		}
 		depMsg := fmt.Sprintf("Dependency %s was reopened: %s", condRef, cleanReason)
 		if _, serr := r.store.Apply(depTask.ID, lifecycle.Reply{Text: depMsg}); serr == nil {
 			res.NotifiedRunning = append(res.NotifiedRunning, depTask.ID)
 		} else {
-			r.recordUpkeepTrigger(upkeepTrigger{
+			if qerr := r.recordUpkeepTrigger(upkeepTrigger{
 				Kind:    UpkeepRecheck,
 				Gate:    depTask.ID + "@" + condRef,
 				Commit:  commit,
 				Detail:  fmt.Sprintf("Human condition %s was reopened (%s) while dependent task %s could not accept a reply (%v); recheck %s once %s is approved again.", condRef, cleanReason, depTask.ID, serr, depTask.ID, condRef),
 				Touches: slices.Clone(depTask.Touches),
-			})
-			res.QueuedRechecks = append(res.QueuedRechecks, depTask.ID)
+			}); qerr != nil {
+				queueErr = errors.Join(queueErr, fmt.Errorf("queue upkeep recheck for %s: %w", depTask.ID, qerr))
+			} else {
+				res.QueuedRechecks = append(res.QueuedRechecks, depTask.ID)
+			}
 		}
 	}
 
@@ -743,17 +750,23 @@ func (r *Repo) Reopen(ctx context.Context, id, condName, reason string) (ReopenR
 	// recheck tasks for them.
 	closedDeps := r.findClosedDependents(ctx, t, afterState, openIDs, condRef)
 	for _, dep := range closedDeps {
-		r.recordUpkeepTrigger(upkeepTrigger{
+		if qerr := r.recordUpkeepTrigger(upkeepTrigger{
 			Kind:    UpkeepRecheck,
 			Gate:    dep.ID + "@" + condRef,
 			Commit:  commit,
 			Detail:  fmt.Sprintf("Human condition %s was reopened (%s); recheck closed task %s once %s is approved again.", condRef, cleanReason, dep.ID, condRef),
 			Touches: slices.Clone(dep.Touches),
-		})
-		res.QueuedRechecks = append(res.QueuedRechecks, dep.ID)
+		}); qerr != nil {
+			queueErr = errors.Join(queueErr, fmt.Errorf("queue upkeep recheck for %s: %w", dep.ID, qerr))
+		} else {
+			res.QueuedRechecks = append(res.QueuedRechecks, dep.ID)
+		}
 	}
 	slices.Sort(res.NotifiedRunning)
 	slices.Sort(res.QueuedRechecks)
+	if queueErr != nil {
+		return res, queueErr
+	}
 	return res, nil
 }
 
