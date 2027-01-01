@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH="$HOME/.local/go/bin:$HOME/go/bin:$PATH"
+if grep -qF 'w.git("fetch"' internal/dispatch/check_test.go; then
+  echo "check_test.go still calls raw w.git(\"fetch\") instead of w.fetch()" >&2
+  exit 1
+fi
+GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test -race -count=10 -run 'TestGroupedPRByTypeDoesNotStealAutoLandableTask|TestCheckingGatesChangedInMergeReady|TestUnrelatedGateDoesNotRestartMergeReady' ./internal/dispatch
+GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test -race -count=3 -run 'TestPR9ReopenOpenAndClosedPartsNotifiesRunningAndRechecksClosed' ./internal/dispatch
