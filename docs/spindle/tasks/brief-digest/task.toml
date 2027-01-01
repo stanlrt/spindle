@@ -1,0 +1,17 @@
+title   = "Port compact spindle brief digest command to V2"
+touches = [
+  "internal/taskstatus/brief.go",
+  "internal/taskstatus/brief_test.go",
+  "internal/taskcli/brief.go",
+  "internal/taskcli/brief_test.go",
+  "cmd/spindle/cmd_brief.go",
+]
+
+[[accept]]
+rule        = "spindle brief renders a compact <=7-line digest of wave progress, active/queued tasks, blockers/friction, and recently closed tasks with --since support"
+check       = "$SPINDLE_CHECKS/brief-digest"
+deliverable = true
+
+[[accept]]
+rule     = "spindle brief stays bounded, handles empty/idle repos cleanly, and respects --since duration and RFC3339 timestamps"
+question = "Which tests verify line-count bounds, blocker/friction reporting, and --since filtering for spindle brief?"

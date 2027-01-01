@@ -1,0 +1,20 @@
+title   = "Add automatic 1x gate flake retry and flake telemetry"
+touches = [
+  "internal/dispatch/check.go",
+  "internal/dispatch/check_test.go",
+  "internal/dispatch/flake_retry_test.go",
+  "internal/dispatch/telemetry.go",
+  "internal/telemetry/record.go",
+  "internal/telemetry/record_test.go",
+  "internal/telemetry/aggregate.go",
+  "internal/telemetry/aggregate_test.go",
+]
+
+[[accept]]
+rule        = "Transient single-run gate failures are automatically retried once in the same clean checkout, succeed without blaming the builder, and increment flake telemetry"
+check       = "$SPINDLE_CHECKS/flake-retry"
+deliverable = true
+
+[[accept]]
+rule     = "Deterministic failures (failing both initial run and retry) still fail the round, run broken-main attribution, and never silently pass"
+question = "Which test and code path proves a deterministic failure still emits EventGatesFailed or EventMainBroken after the 1x retry?"

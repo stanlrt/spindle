@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH="$HOME/.local/go/bin:$HOME/go/bin:$PATH"
+# Verify GateFlakes field exists in telemetry and flake retry tests exist and pass.
+grep -q 'GateFlakes' internal/telemetry/record.go
+grep -q 'SPINDLE_GATE_FLAKE_RETRIES' internal/dispatch/check.go
+GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test -race -count=1 ./internal/telemetry
+GOFLAGS=-p=1 GOMAXPROCS=2 flock /tmp/go-heavy.lock go test -race -count=1 -run 'Test.*Flake' ./internal/dispatch
