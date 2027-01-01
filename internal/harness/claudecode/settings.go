@@ -37,6 +37,7 @@ var AllowRules = []string{
 	"Bash(spindle gate *)",
 	"Bash(spindle session *)",
 	"Bash(spindle init *)",
+	"Bash(spindle preview *)",
 }
 
 var LegacyPlugins = []string{"superpowers", "superpowers-custom"}

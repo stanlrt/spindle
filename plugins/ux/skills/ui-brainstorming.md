@@ -22,19 +22,9 @@ When mockups are accepted:
 ## 3. Preview, Verify & Share
 
 - **Self-verify first in a real browser:** when the repository configures a `browser` capability tool (under `[capabilities]` in `.spindle.toml`), inspect the mockup files in the real browser across light/dark themes, narrow/wide viewports, and interactive/error states before sharing.
-- **Serve for the human's actual environment (never guess):**
-  - **Local desktop/laptop** (interactive GUI session, no `SSH_CONNECTION`/`SSH_TTY` and not headless): serve *only* `docs/spindle/.../mocks/` on `127.0.0.1:<ephemeral-port>` (never `0.0.0.0`), open it in the local browser when available (`open` / `xdg-open` / `start`), and give clickable `http://127.0.0.1:<port>/...` links.
-  - **Remote, headless, SSH, container, or mobile viewer** (e.g., `SSH_CONNECTION`/`SSH_TTY` set, no GUI display, container, or the human is viewing from another device): never send bare `file://`, `127.0.0.1`, or unverified private LAN/VPN IPs. Serve *only* the static `mocks/` directory on `127.0.0.1:<ephemeral-port>` and walk an ordered transport ladder, stopping at the first transport that passes verification:
-    1. A repository- or user-configured preview command/URL, if present.
-    2. A CA-trusted HTTPS quick tunnel that requires no client VPN or login — prefer `cloudflared tunnel --url http://127.0.0.1:<port>` (installed binary, or via `bunx`/`npx`), falling back to public `tailscale funnel`, `ngrok`, or another standard HTTPS tunnel.
-    3. A private LAN/VPN address *only* if the human explicitly confirms they are connected to that exact network.
-    4. If outbound tunnels are blocked or unavailable, print an exact `ssh -L <port>:127.0.0.1:<port> <host>` port-forward command and/or share rendered browser screenshots.
-- **Mandatory verify-and-retry gate before sending any URL:**
-  - **Never send an unverified link.** Test the **exact URL you intend to give the human** (not just `127.0.0.1` or `file://`):
-    1. **Strict HTTP(S) + body check:** run `curl -fsS --max-time 10` (with `--proto '=https' --tlsv1.2` for remote HTTPS URLs; never use `-k`/`--insecure`) and confirm `200 OK`, `Content-Type: text/html`, and a unique marker from the mockup HTML (not a tunnel warning, error page, or interstitial).
-    2. **Real-browser check (when a browser capability is available):** open the **exact preview URL** in headless Chromium and confirm zero TLS/certificate/network errors and non-empty rendered DOM.
-  - **Retry automatically on failure:** if any check fails, immediately tear down the broken server/tunnel and move to the next transport in the ladder rather than handing the human a broken link.
-- **Safety & lifecycle:** keep mockups strictly synthetic (never include real user data, tokens, or secrets, especially over a temporary public tunnel), iterate until the human approves the design, and **stop both the tunnel and local HTTP server** as soon as review finishes.
+- **Serve and verify with `spindle preview`:** run `spindle preview docs/spindle/.../mocks` (use `--open` on a local desktop if you want it opened in the OS browser, `--local` / `--remote` to override environment detection, or `--json` for structured output; custom publishers can be configured via `SPINDLE_PREVIEW_URL_CMD`). `spindle preview` automatically binds strictly to `127.0.0.1`, detects local vs. remote/SSH/headless/container sessions, walks the HTTPS tunnel ladder (`SPINDLE_PREVIEW_URL_CMD`, `cloudflared`, `tailscale funnel`, `ngrok`), verifies TLS 1.2+, `200 OK`, `text/html`, and mockup HTML markers with retries (falling back to an explicit `ssh -L` port-forward command if outbound tunnels are unavailable), and cleans up both the server and tunnel on exit or idle timeout.
+- **Verify the printed preview URL in a real browser (when available):** when a `browser` capability tool is configured, open the exact URL printed by `spindle preview` and confirm zero TLS/certificate/network errors and a non-empty rendered DOM before sharing it with the human.
+- **Safety & lifecycle:** keep mockups strictly synthetic (never include real user data, tokens, or secrets, especially over a temporary public tunnel), iterate until the human approves the design, and stop `spindle preview` (Ctrl-C / SIGTERM) once review finishes.
 
 ## 4. Record Approved Artifacts & Real-Component Previews
 

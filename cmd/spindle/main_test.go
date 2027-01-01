@@ -9,7 +9,7 @@ import (
 )
 
 func TestV2CommandsAreRegistered(t *testing.T) {
-	for _, name := range []string{"serve", "task", "hook", "status", "statusline", "init", "install", "doctor", "session", "gate", "__supervise"} {
+	for _, name := range []string{"serve", "task", "hook", "status", "statusline", "init", "install", "doctor", "session", "gate", "preview", "__supervise"} {
 		if _, ok := cli.Lookup(name); !ok {
 			t.Errorf("command %s is not registered", name)
 		}
