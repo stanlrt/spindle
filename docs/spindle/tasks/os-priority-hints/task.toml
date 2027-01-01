@@ -12,6 +12,7 @@ touches = [
   "internal/dispatch/check_test.go",
   "internal/dispatch/launch.go",
 ]
+priority = "high"
 
 [[accept]]
 rule        = "Spindle exposes SPINDLE_TASK_PRIORITY and machine-sized SPINDLE_WORKERS, applies OS-native priority/resource hints behind one platform-tagged helper, and queues heavy full-tier gates via a Spindle-owned slot without burning the gate execution timeout while waiting"
