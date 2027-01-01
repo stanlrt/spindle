@@ -1,0 +1,7 @@
+title = "Repair broken gate full on trunk"
+touches = ["**"]
+
+[[accept]]
+rule = "Full gate check full passes on trunk"
+question = "Does gate check full pass cleanly on trunk without weakening checks?"
+deliverable = true
