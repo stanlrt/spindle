@@ -1,0 +1,6 @@
+rule = "No personal paths, usernames, emails, private repository names, or hardcoded model names appear in code or tests"
+source = "cost-ledger spec (2027-01-01)"
+owner = "maintainers"
+question = "Do all changed code and test files contain zero personal paths, usernames, emails, private repository names, and hardcoded model names?"
+inputs = ["**"]
+blocks = "proposed"

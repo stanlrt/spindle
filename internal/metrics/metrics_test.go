@@ -3,7 +3,6 @@ package metrics
 import (
 	"math"
 	"os"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -232,27 +231,5 @@ func TestFormatCost(t *testing.T) {
 	}
 	if got := FormatCost(floatPtr(1.24), false, true); got != "$1.24+" {
 		t.Errorf("FormatCost partial = %q, want $1.24+", got)
-	}
-}
-
-func TestNoHardcodedModelNamesOrPersonalPaths(t *testing.T) {
-	data, err := os.ReadFile("metrics.go")
-	if err != nil {
-		t.Fatalf("ReadFile(metrics.go): %v", err)
-	}
-	src := strings.ToLower(string(data))
-	for _, forbidden := range []string{
-		"/users/",
-		"/home/",
-		"claude-",
-		"gpt-",
-		"gemini-",
-		"o1-",
-		"o3-",
-		"o4-",
-	} {
-		if strings.Contains(src, forbidden) {
-			t.Errorf("metrics.go contains forbidden literal %q", forbidden)
-		}
 	}
 }
