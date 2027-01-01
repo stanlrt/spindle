@@ -562,3 +562,31 @@ func TestKillBeforeRename(t *testing.T) {
 		t.Errorf("the record is at step %d, %v", r.Step, err)
 	}
 }
+
+// Sweep must only remove Store-owned temp files (harness.json.tmp-* and
+// tasks/*.tmp-*), never sibling temp files written under other locks such as
+// upkeep.json.tmp-*.
+func TestSweepPreservesForeignTempFiles(t *testing.T) {
+	s := openStore(t)
+	put(t, s, building())
+
+	foreignTmp := filepath.Join(s.dir, "upkeep.json"+atomicfile.TempMark+"12345")
+	harnessTmp := filepath.Join(s.dir, harnessFile+atomicfile.TempMark+"67890")
+	taskTmp := filepath.Join(s.dir, tasksDir, "a.json"+atomicfile.TempMark+"99999")
+	for _, p := range []string{foreignTmp, harnessTmp, taskTmp} {
+		if err := os.WriteFile(p, []byte("tmp"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustStore(t, s, "a", Reply{Text: "trigger sweep"})
+
+	if _, err := os.Stat(foreignTmp); err != nil {
+		t.Errorf("sweep deleted foreign temp file %s: %v", foreignTmp, err)
+	}
+	for _, p := range []string{harnessTmp, taskTmp} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("sweep did not remove store temp file %s (err=%v)", p, err)
+		}
+	}
+}

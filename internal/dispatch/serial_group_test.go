@@ -7,13 +7,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stanlrt/spindle/internal/land"
 	"github.com/stanlrt/spindle/internal/land/landtest"
 	"github.com/stanlrt/spindle/internal/lifecycle"
 	"github.com/stanlrt/spindle/internal/session/fake"
 	"github.com/stanlrt/spindle/internal/testutil"
-	"github.com/stanlrt/spindle/internal/trunk"
 )
 
 func writeStubDraft(t *testing.T, id string, needs ...string) string {
@@ -433,26 +433,26 @@ means = "Payment logic"
 paths = ["pay/**"]
 merge = "ask"
 `
-	w := newWorld(t, controlFile, ctrl)
-	w.backend = func(_ context.Context, tr *trunk.Trunk) (land.Backend, error) {
-		return land.Direct{Trunk: tr}, nil
-	}
-	w.save()
+	w := newPR5World(t, ctrl)
 
 	w.play("a", w.script(
 		[]fake.Step{fake.Commit("pay/charge.txt", "charge\n")},
 		w.finish("pay/charge.txt"),
 	))
+	revA := w.reviewScript(reviewTOML("pass", "full", []string{"pay/charge.txt"}, map[string]string{"type/payments": ""}, nil))
+	w.playReviewer("a", revA, revA)
 	w.play("b", w.builds("b"))
+	revB := w.reviewScript(reviewTOML("pass", "full", []string{"b.txt"}, nil, nil))
+	w.playReviewer("b", revB, revB)
 	w.add(
 		plan{id: "a", touches: "pay/**", more: "group = \"mixed-grp\"\n"},
 		plan{id: "b", touches: "b.txt", more: "group = \"mixed-grp\"\n"},
 	)
 	w.serve()
 
-	// Task B is auto-landable under merge = "by_type" and must land directly
+	// Task B is auto-landable under merge = "by-type" and must land directly
 	// on trunk without being pulled into spindle-group/mixed-grp.
-	w.gone("b")
+	w.landed("b")
 	recA := w.when("a", "a published to group PR", func(r lifecycle.Record) bool {
 		return r.State == lifecycle.MergeReady && r.Candidate != nil && r.Candidate.Ref != ""
 	})
@@ -465,6 +465,72 @@ merge = "ask"
 	}
 	if strings.Contains(pulls[0].Body, "Task: b") || !strings.Contains(pulls[0].Body, "Task: a") {
 		t.Errorf("group PR stole auto-landable task b or missed a:\n%s", pulls[0].Body)
+	}
+}
+
+func TestGroupedPRAutoLandableExcludedFromTryPublishAndCollect(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	ctrl := `max_tasks = 2
+merge = "auto"
+
+[profiles.big]
+harness = "fake"
+`
+	w := newPR5World(t, ctrl)
+	w.play("a", w.builds("a"))
+	w.playReviewer("a", w.reviewScript(reviewTOML("pass", "full", []string{"a.txt"}, nil, nil)))
+	w.add(
+		plan{id: "a", touches: "a.txt", more: "group = \"auto-grp\"\n"},
+		plan{id: "b", touches: "b.txt", more: "group = \"auto-grp\"\n"},
+	)
+
+	// Run serve until a reaches MergeReady with a verified Candidate, or build
+	// its candidate directly via Once; here we pause landing by running without
+	// backend first, then attach land.Direct to the job to test the exact
+	// tryPublish / collectGroupMembers race window (including RetryAfter set).
+	w.EnableDirectLand = false
+	w.save()
+	stop := w.serve()
+	recA := w.when("a", "a published in group without backend", func(r lifecycle.Record) bool {
+		return r.State == lifecycle.MergeReady && r.Candidate != nil && r.Candidate.Ref != "" && r.Candidate.Group == "auto-grp"
+	})
+	stop()
+
+	repo := w.open()
+	tr, err := repo.openTrunk(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := repo.readView(ctx, tr, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an auto-landable task in RetryAfter backoff when Publish runs.
+	recWithRetry := recA
+	recWithRetry.RetryAfter = time.Now().Add(time.Hour)
+	j := &job{
+		Repo:      repo,
+		trunk:     tr,
+		publisher: land.PullRequests{Trunk: tr, Server: w.Server},
+		backend:   land.Direct{Trunk: tr},
+		view:      v,
+		record:    recWithRetry,
+		effect:    lifecycle.Effect{Kind: lifecycle.Publish, Run: 99},
+	}
+	if !j.autoLandable(ctx, v, recWithRetry) {
+		t.Fatalf("expected task a to be autoLandable under merge = \"auto\" with backend")
+	}
+	if _, err := j.tryPublish(ctx); !errors.Is(err, errNoReport) {
+		t.Fatalf("tryPublish on auto-landable task = %v, want errNoReport", err)
+	}
+	members, err := j.collectGroupMembers(ctx, v, "auto-grp", "b", nil, "")
+	if err != nil {
+		t.Fatalf("collectGroupMembers: %v", err)
+	}
+	if len(members) != 0 {
+		t.Fatalf("collectGroupMembers included auto-landable sibling(s): %+v", members)
 	}
 }
 
