@@ -121,6 +121,17 @@ your disk never slowly fills up.
 | `spindle preview <dir>` | Serve and verify interactive HTML mockups locally or over a remote tunnel |
 | `spindle doctor [--fix <name>]` | Check your install, hooks, harnesses, and statusline |
 
+## And more
+
+- **Machine-aware auto-sizing & headroom guards:** Auto-derives concurrency (`max_tasks`) from host CPU/RAM, detects installed harnesses (Claude Code, `agy`, Codex), and checks disk headroom before creating worktrees.
+- **Model-agnostic cross-vendor & sharded reviews:** Pairs builders with a reviewer from a different vendor (`prefer` / `require`, optional dual-vendor), shards large diffs automatically, and offloads huge diffs to `.spindle/review-diff.patch`.
+- **Tamper-proof gate & browser evidence receipts:** Tree-SHA receipts prevent re-running identical full test suites across rebases; `spindle gate evidence` binds live browser verification screenshots and zero-error checks to exact commit trees.
+- **Abuse-proof priority & fair-share scheduling:** Per-author `high` token cap, round-robin cross-author fairness, wait-time aging (no starvation), and bounded hotfix `urgent` overrides.
+- **Batched landing & grouped PRs:** Combines disjoint `MergeReady` tasks into one verified batch commit with automatic bisection on failure, or groups parallel tasks into a single PR (`group = "<slug>"`).
+- **Automatic cleanup:** Stops finished sessions and deletes worktrees, branches, and temp checkouts once merged — flagging dirty leftovers instead of silently deleting them.
+- **Composable repo plugins:** Stage-aware skills (`brainstorming`, `planning`, `building`, `reviewing`), custom admission hooks, and built-in `ci-design`, `frontend`, and `ux` plugins (including `spindle preview` for verified local/remote HTML mockups).
+- **Rich live statusline & rolling telemetry:** Color-coded, width-adaptive progress bar out of the box, plus first-pass review rate, cross-vendor rate, wall time, and swing tracking.
+
 See the [design spec](docs/spindle/2026-12-27-feat-repo-graph-dispatcher/spec.md)
 for architecture, gates, and merge-policy details.
 

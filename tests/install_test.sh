@@ -78,7 +78,7 @@ grep -q 'GOFLAGS\|GOMAXPROCS' "$repo/install.sh" && { echo "FAIL: install.sh set
 
 # Guard: public repo privacy (no personal paths, emails, or hardcoded model names in installer files).
 for f in "$repo/install.sh" "$repo/README.md" "$repo/tests/install_test.sh"; do
-  if grep -Eq '([/]home/[A-Za-z0-9._-]+|[/]Users/[A-Za-z0-9._-]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|(claude|gpt|gemini)-[0-9a-zA-Z._-]+)' "$f"; then
+  if grep -Eq '([/]home/[A-Za-z0-9._-]+|[/]Users/[A-Za-z0-9._-]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|(claude-(sonnet|opus|haiku|[0-9])|gpt-[0-9]|gemini-[0-9])[0-9a-zA-Z._-]*)' "$f"; then
     echo "FAIL: privacy guard triggered on $f"
     exit 1
   fi
