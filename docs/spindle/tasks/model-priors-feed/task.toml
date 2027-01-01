@@ -1,0 +1,19 @@
+title   = "Add schema-validated model priors data feed, Bayesian telemetry blend, and bi-weekly refresh CI"
+touches = [
+  "internal/telemetry/priors.go",
+  "internal/telemetry/priors_test.go",
+  "internal/telemetry/aggregate.go",
+  "internal/telemetry/aggregate_test.go",
+  "internal/telemetry/data/model-priors.json",
+  "scripts/update-model-priors.sh",
+  ".github/workflows/update-model-priors.yml",
+]
+
+[[accept]]
+rule        = "Embedded schema-validated model-priors.json supplies cold-start priors that smoothly yield to local telemetry.jsonl evidence via Bayesian weighting, and .github/workflows/update-model-priors.yml schedules a bi-weekly refresh"
+check       = "$SPINDLE_CHECKS/model-priors-feed"
+deliverable = true
+
+[[accept]]
+rule     = "Go source code contains zero hardcoded model names or provider benchmarks (all model entries live exclusively in model-priors.json), and offline operation works with zero network calls"
+question = "How does internal/telemetry/priors.go keep Go code free of hardcoded model names while blending embedded/cached model-priors.json with local telemetry.jsonl?"

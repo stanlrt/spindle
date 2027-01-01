@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH="$HOME/.local/go/bin:$HOME/go/bin:$PATH"
+
+test -f internal/jobs/priority.go
+test -f internal/jobs/priority_linux.go
+test -f internal/jobs/priority_darwin.go
+test -f internal/jobs/priority_windows.go
+test -f internal/jobs/priority_other.go
+test -f internal/jobs/gateslot.go
+
+grep -q 'SPINDLE_TASK_PRIORITY' internal/jobs/priority.go internal/dispatch/check.go internal/dispatch/launch.go
+grep -q 'SPINDLE_WORKERS' internal/jobs/priority.go internal/dispatch/check.go internal/dispatch/launch.go
+
+go test -race -count=1 -run 'TestPriority|TestGateSlot|TestBudget' ./internal/jobs
+GOOS=windows GOARCH=amd64 go build ./internal/jobs
+GOOS=darwin GOARCH=arm64 go build ./internal/jobs

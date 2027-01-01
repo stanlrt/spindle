@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH="$HOME/.local/go/bin:$HOME/go/bin:$PATH"
+
+# Must have a test covering direct single-plugin-dir discovery.
+grep -qE 'func TestDiscover.*Single' internal/plugin/loader_test.go
+go test -race -count=1 ./internal/plugin
+
+# Repository .spindle.toml must silence the unused browser/merge-policy warnings.
+out=$(go run ./cmd/spindle status 2>&1)
+if printf '%s\n' "$out" | grep -q 'merge policy types without paths'; then
+  echo "spindle status still warns about merge policy types without paths" >&2
+  exit 1
+fi
+if printf '%s\n' "$out" | grep -q 'require capability "browser"'; then
+  echo "spindle status still warns about unused browser capability" >&2
+  exit 1
+fi

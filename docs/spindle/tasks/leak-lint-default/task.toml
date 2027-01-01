@@ -1,0 +1,18 @@
+title   = "Run leak-lint on task drafts by default in spindle task add and add leak-lint CI workflow"
+touches = [
+  "internal/taskcli/leaklint.go",
+  "internal/taskcli/leaklint_test.go",
+  "internal/taskcli/taskcli.go",
+  "internal/dispatch/control.go",
+  "internal/dispatch/control_test.go",
+  ".github/workflows/leak-lint.yml",
+]
+
+[[accept]]
+rule        = "spindle task add runs leak-lint scan on draft directories before pushing (blocking on leaks, honoring [leak_lint] config, gracefully skipping if binary is absent unless required = true) and .github/workflows/leak-lint.yml runs stanlrt/leak-lint@v1"
+check       = "$SPINDLE_CHECKS/leak-lint-default"
+deliverable = true
+
+[[accept]]
+rule     = "Config parsing in [leak_lint] validates enabled, required, and only fields cleanly with safe defaults"
+question = "How does [leak_lint] default when omitted in .spindle.toml, and what happens when leak-lint is missing vs finds a secret?"

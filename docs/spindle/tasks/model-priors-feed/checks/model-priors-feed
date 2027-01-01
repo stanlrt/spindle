@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH="$HOME/.local/go/bin:$HOME/go/bin:$PATH"
+
+test -f internal/telemetry/priors.go
+test -f internal/telemetry/data/model-priors.json
+test -f scripts/update-model-priors.sh
+test -f .github/workflows/update-model-priors.yml
+
+grep -q 'BlendReviewR1' internal/telemetry/priors.go
+grep -q 'cron:' .github/workflows/update-model-priors.yml
+bash scripts/update-model-priors.sh --validate-only
+
+go test -race -count=1 ./internal/telemetry

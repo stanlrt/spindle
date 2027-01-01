@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH="$HOME/.local/go/bin:$HOME/go/bin:$PATH"
+
+test -f internal/land/watch.go
+test -f internal/land/watch_test.go
+grep -q 'WatchPRCI' internal/dispatch/control.go
+grep -q 'WatchMainCI' internal/dispatch/control.go
+
+go test -race -count=1 -run 'TestWatch|TestPRChecks|TestCommitChecks' ./internal/land
+go test -race -count=1 -run 'TestParseControl' ./internal/dispatch

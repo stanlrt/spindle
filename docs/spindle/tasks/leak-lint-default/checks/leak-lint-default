@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH="$HOME/.local/go/bin:$HOME/go/bin:$PATH"
+
+test -f internal/taskcli/leaklint.go
+test -f .github/workflows/leak-lint.yml
+grep -q 'stanlrt/leak-lint@v1' .github/workflows/leak-lint.yml
+grep -q 'LeakLint' internal/dispatch/control.go
+
+go test -race -count=1 -run 'TestLeakLint' ./internal/taskcli
+go test -race -count=1 -run 'TestParseControl' ./internal/dispatch

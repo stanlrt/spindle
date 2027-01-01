@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH="$HOME/.local/go/bin:$HOME/go/bin:$PATH"
+
+# Statusline must read via Board instead of direct tasksRelDir / manual store JSON walking.
+grep -q '\.Board(' internal/taskcli/statusline.go
+if grep -q 'maxLocalOpenTaskEntries' internal/taskcli/statusline.go; then
+  echo "statusline.go still retains parallel local-store reader logic" >&2
+  exit 1
+fi
+
+go test -race -count=1 -run 'TestStatusline' ./internal/taskcli
+go test -race -count=1 -run 'TestCancel' ./internal/dispatch

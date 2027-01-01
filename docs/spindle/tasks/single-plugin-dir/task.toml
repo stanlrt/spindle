@@ -1,0 +1,15 @@
+title   = "Allow single plugin directory in plugin.Discover and silence empty merge-policy path warnings"
+touches = [
+  "internal/plugin/loader.go",
+  "internal/plugin/loader_test.go",
+  ".spindle.toml",
+]
+
+[[accept]]
+rule        = "plugin.Discover loads both parent directories of plugins and a direct single plugin directory containing plugin.toml, and spindle status emits no merge-policy path warnings in this repo"
+check       = "$SPINDLE_CHECKS/single-plugin-dir"
+deliverable = true
+
+[[accept]]
+rule     = "Existing duplicate-name, stray-directory, and symlink-containment validations in plugin.Discover remain intact"
+question = "Where do tests verify that direct single-plugin loading preserves duplicate-name detection, containment checks, and parent-dir discovery?"
