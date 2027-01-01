@@ -30,10 +30,12 @@ import (
 )
 
 const (
-	roleReviewer        = "reviewer"
-	reviewQuestionsFile = "review-questions.json"
-	reviewPromptFile    = "review-prompt.md"
-	reviewReportFile    = ".spindle/review.toml"
+	roleReviewer               = "reviewer"
+	reviewQuestionsFile        = "review-questions.json"
+	reviewPromptFile           = "review-prompt.md"
+	reviewDiffFile             = "review-diff.patch"
+	reviewReportFile           = ".spindle/review.toml"
+	maxInlineLaunchPromptBytes = 64 << 10
 )
 
 // reviewSpec is written into .spindle/review-questions.json inside the clean
@@ -732,10 +734,14 @@ func (j *job) runReviewerShard(
 	if err != nil {
 		return task.Review{}, fmt.Errorf("read candidate diff: %w", err)
 	}
+	if err := atomicfile.Write(inWorkspace(dir), reviewDiffFile, []byte(diffText), 0o644); err != nil {
+		return task.Review{}, err
+	}
 	prompt := buildReviewerPrompt(t, j.record, shard, totalShards, qs, caps, reviewSkills, priorFindings, builderAnswers, diffText)
 	if err := atomicfile.Write(inWorkspace(dir), reviewPromptFile, []byte(prompt), 0o644); err != nil {
 		return task.Review{}, err
 	}
+	launchPrompt := reviewerLaunchPrompt(t, j.record, shard, totalShards, qs, caps, reviewSkills, priorFindings, builderAnswers, prompt)
 
 	nonce := rand.Text()
 	att := attempt{
@@ -752,7 +758,7 @@ func (j *job) runReviewerShard(
 	launch := session.Launch{
 		Name:       fmt.Sprintf("%s-review-%d-p%d-s%d", t.ID, j.effect.Run, passIdx, shard.Index),
 		Dir:        dir,
-		Prompt:     prompt,
+		Prompt:     launchPrompt,
 		Model:      rp.Model,
 		Permission: reviewerPermission(rp),
 		Env:        map[string]string{"SPINDLE_ROLE": roleReviewer},
@@ -992,11 +998,52 @@ func buildReviewerPrompt(
 	for _, q := range qs {
 		fmt.Fprintf(&b, "- %s: %s\n", q.Name, q.Text)
 	}
-	b.WriteString("\n## Diff\n```diff\n")
-	b.WriteString(diffText)
-	b.WriteString("\n```\n")
+	b.WriteString("\n## Diff\n")
+	if diffText == "" {
+		fmt.Fprintf(&b, "The full unified diff for this shard is saved at `.spindle/%s` (and `.spindle/%s` holds the complete review brief). Read `.spindle/%s` in full before writing your report.\n", reviewDiffFile, reviewPromptFile, reviewDiffFile)
+	} else {
+		b.WriteString("```diff\n")
+		b.WriteString(diffText)
+		b.WriteString("\n```\n")
+	}
 	fmt.Fprintf(&b, "\nWrite your TOML report to %s using this exact schema:\n```toml\nverdict = \"pass\" # \"pass\" or \"fail\"\ncoverage = \"full\" # \"full\" or \"partial\"\nreviewed_files = [\"<every file in scope>\"]\nnot_checked = \"None\" # string: what you could not judge, or \"None\"\n\n# One [[answers]] entry for every question listed above:\n[[answers]]\nquestion = \"<question name>\"\nanswer = \"yes\" # \"yes\", \"no\", or \"unsure\"\nevidence = \"<concise evidence from the code/diff>\"\n\n# Include [[findings]] entries only when verdict = \"fail\" (required when any answer fails):\n# [[findings]]\n# rule = \"<rule name>\"\n# place = \"<file:line or path>\"\n# reason = \"<what is wrong>\"\n# questions = [\"<optional question name>\"]\n```\nThen run:\n  spindle task finish --report %s\n", reviewReportFile, reviewReportFile)
 	return b.String()
+}
+
+// reviewerLaunchPrompt keeps the CLI prompt safely below OS argv limits
+// (e.g. Linux MAX_ARG_STRLEN = 128 KiB). Small prompts stay inline; larger
+// prompts reference .spindle/review-diff.patch (or .spindle/review-prompt.md
+// when even the diff-free prompt exceeds the cap).
+func reviewerLaunchPrompt(
+	t task.Task,
+	rec lifecycle.Record,
+	shard review.Shard,
+	totalShards int,
+	qs []task.Question,
+	caps []reviewCapability,
+	reviewSkills []reviewSkill,
+	priorFindings []task.Finding,
+	builderAnswers []task.FindingAnswer,
+	fullPrompt string,
+) string {
+	if len(fullPrompt) <= maxInlineLaunchPromptBytes {
+		return fullPrompt
+	}
+	compact := buildReviewerPrompt(t, rec, shard, totalShards, qs, caps, reviewSkills, priorFindings, builderAnswers, "")
+	if len(compact) <= maxInlineLaunchPromptBytes {
+		return compact
+	}
+	return fmt.Sprintf(
+		"You are the read-only end reviewer for task %q (%s). Do not modify tracked files.\n\n"+
+			"The full review instructions, questions, files in scope, and schema are saved at `.spindle/%s`, "+
+			"and the full unified diff is saved at `.spindle/%s` (spec at `.spindle/task/spec.md`).\n\n"+
+			"Read `.spindle/%s` and `.spindle/%s` in full, write your TOML report to `%s`, and run:\n"+
+			"  spindle task finish --report %s\n",
+		t.ID, t.Title,
+		reviewPromptFile, reviewDiffFile,
+		reviewPromptFile, reviewDiffFile,
+		reviewReportFile, reviewReportFile,
+	)
 }
 
 func buildReviewRound(r task.Review, qs []task.Question) rounds.Round {
