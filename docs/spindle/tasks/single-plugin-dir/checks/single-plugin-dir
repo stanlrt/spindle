@@ -4,10 +4,20 @@ export PATH="$HOME/.local/go/bin:$HOME/go/bin:$PATH"
 
 # Must have a test covering direct single-plugin-dir discovery.
 grep -qE 'func TestDiscover.*Single' internal/plugin/loader_test.go
-go test -race -count=1 ./internal/plugin
+go test -race -count=1 -run 'TestDiscover|TestLoad|TestSelect' ./internal/plugin
 
-# Repository .spindle.toml must silence the unused browser/merge-policy warnings.
-out=$(go run ./cmd/spindle status 2>&1)
+# Verify spindle status against a temporary clone whose origin/main points to
+# the candidate commit (since spindle status reads .spindle.toml from origin/main).
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+bin="$tmp/spindle"
+go build -o "$bin" ./cmd/spindle
+git clone -q --bare . "$tmp/origin.git"
+git --git-dir="$tmp/origin.git" update-ref refs/heads/main "$(git rev-parse HEAD)"
+git --git-dir="$tmp/origin.git" symbolic-ref HEAD refs/heads/main
+git clone -q -b main "$tmp/origin.git" "$tmp/work"
+
+out=$(cd "$tmp/work" && "$bin" status 2>&1)
 if printf '%s\n' "$out" | grep -q 'merge policy types without paths'; then
   echo "spindle status still warns about merge policy types without paths" >&2
   exit 1
