@@ -53,7 +53,7 @@ func TestContract(t *testing.T) {
 		_, untrusted := s.repository(filepath.Join(filepath.Dir(s.program), "untrusted"))
 		return sessiontest.Subject{
 			Harness:        s.harness,
-			Launch:         session.Launch{Name: "contract", Dir: s.dir, Model: "haiku", Permission: "auto"},
+			Launch:         session.Launch{Name: "contract", Dir: s.dir, Model: "model-a", Permission: "auto"},
 			Works:          "work",
 			Answers:        "answer",
 			WritesEnv:      func(file string) string { return "env " + file },
@@ -153,7 +153,7 @@ func TestStandInAnswersAsObserved(t *testing.T) {
 	if err := os.WriteFile(settings, []byte(`{"env":{"SET":"by the launch"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	out, starting := s.claude([]string{"FROM=launch"}, s.dir, "--bg", "--name", "a", "--model", "haiku", "--settings", settings, says("answer"))
+	out, starting := s.claude([]string{"FROM=launch"}, s.dir, "--bg", "--name", "a", "--model", "model-a", "--settings", settings, says("answer"))
 	if starting != "Starting background service…\n" {
 		t.Errorf("the first launch wrote %q to its standard error", starting)
 	}
@@ -209,12 +209,12 @@ func TestLaunchPassesExactlyWhatWasTried(t *testing.T) {
 	t.Setenv("CLAUDE_CODE_USE_BEDROCK", "1")
 	s := newScene(t)
 	file := filepath.Join(t.TempDir(), "env")
-	l := session.Launch{Name: "a", Model: "haiku", Permission: "auto", Prompt: "env " + file,
+	l := session.Launch{Name: "a", Model: "model-a", Permission: "auto", Prompt: "env " + file,
 		Env: map[string]string{"MINE": "yes"}}
 	// This launch starts the service, so its environment would reach the session.
 	s.start(l)
 	call := s.jobs().Calls[0]
-	want := []string{"--bg", "--name", "a", "--model", "haiku", "--permission-mode", "auto", "--settings", "a file", opening + "env " + file}
+	want := []string{"--bg", "--name", "a", "--model", "model-a", "--permission-mode", "auto", "--settings", "a file", opening + "env " + file}
 	if len(call) != len(want) {
 		t.Fatalf("the launch was %q", call)
 	}
@@ -285,14 +285,14 @@ func TestPromptArrivesAsText(t *testing.T) {
 			}
 		}
 	}
-	r := s.start(session.Launch{Prompt: "--model opus\nwork"})
-	if got := last(); got != opening+"--model opus\nwork" {
+	r := s.start(session.Launch{Prompt: "--model model-b\nwork"})
+	if got := last(); got != opening+"--model model-b\nwork" {
 		t.Errorf("Start passed %q", got)
 	}
 	if err := s.harness.Stop(t.Context(), r); err != nil {
 		t.Fatal(err)
 	}
-	for _, text := range []string{"--model opus\nwork", "/clear\nwork", "!ls\nwork", "work"} {
+	for _, text := range []string{"--model model-b\nwork", "/clear\nwork", "!ls\nwork", "work"} {
 		if _, err := s.harness.Send(t.Context(), r, text); err != nil {
 			t.Fatal(err)
 		}

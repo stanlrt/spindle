@@ -2,6 +2,7 @@ package claude
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -72,5 +73,38 @@ func TestUsageFailsOpenWhenTranscriptAbsent(t *testing.T) {
 	}
 	if u != (session.Usage{}) {
 		t.Errorf("Usage = %+v, want zero Usage", u)
+	}
+}
+
+type cancelingUsageReader struct {
+	line   []byte
+	reads  int
+	cancel context.CancelFunc
+}
+
+func (r *cancelingUsageReader) Read(p []byte) (int, error) {
+	r.reads++
+	if r.reads == 2 {
+		r.cancel()
+	}
+	return copy(p, r.line), nil
+}
+
+func TestUsageRespectsContextCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &cancelingUsageReader{
+		line:   []byte(`{"type":"assistant","message":{"id":"msg_1","model":"model-a","usage":{"input_tokens":10,"output_tokens":5}}}` + "\n"),
+		cancel: cancel,
+	}
+	if _, err := parseTranscriptUsageReader(ctx, r); !errors.Is(err, context.Canceled) {
+		t.Fatalf("parseTranscriptUsageReader err = %v, want context.Canceled", err)
+	}
+	if r.reads > 3 {
+		t.Errorf("reader was read %d times after cancel, want <= 3", r.reads)
+	}
+
+	h := newHarness("claude")
+	if _, err := h.Usage(ctx, session.Ref{Harness: Name, ID: "sess-123", Dir: t.TempDir()}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Usage with canceled ctx err = %v, want context.Canceled", err)
 	}
 }

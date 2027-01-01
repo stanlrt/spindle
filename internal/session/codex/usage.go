@@ -17,18 +17,41 @@ import (
 
 var _ session.UsageReporter = (*harness)(nil)
 
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c *contextReader) Read(p []byte) (int, error) {
+	if c.ctx != nil {
+		if err := c.ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	return c.r.Read(p)
+}
+
 // Usage reads local Codex job logs for session r to extract model name, token
-// counts, and any direct cost reported by Codex. It fails open with zero
-// Usage, nil when state or logs are absent or contain no usage fields.
+// counts, and any direct cost reported by Codex. It honors ctx cancellation
+// and deadlines during lookup and parsing, and fails open with zero Usage, nil
+// when state or logs are absent or contain no usage fields.
 func (h *harness) Usage(ctx context.Context, r session.Ref) (session.Usage, error) {
-	if ctx != nil && ctx.Err() != nil {
-		return session.Usage{}, nil
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return session.Usage{}, err
+		}
 	}
 	if !validSessionID(r.ID) || r.Dir == "" {
 		return session.Usage{}, nil
 	}
 	stateDir, ok, err := stateDirFor(ctx, r.Dir)
-	if err != nil || !ok {
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return session.Usage{}, err
+		}
+		return session.Usage{}, nil
+	}
+	if !ok {
 		return session.Usage{}, nil
 	}
 	st, err := loadDirState(stateDir)
@@ -60,6 +83,11 @@ func (h *harness) Usage(ctx context.Context, r session.Ref) (session.Usage, erro
 
 	wantStep := resumeStep(r.ID)
 	for _, job := range st.jobsList {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return session.Usage{}, err
+			}
+		}
 		if seen[job.ID] || !sameDir(job.Dir, r.Dir) {
 			continue
 		}
@@ -78,12 +106,20 @@ func (h *harness) Usage(ctx context.Context, r session.Ref) (session.Usage, erro
 	}
 
 	for _, job := range matchedJobs {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return session.Usage{}, err
+			}
+		}
 		logPath, err := jobLogPath(st.jDir, job)
 		if err != nil {
 			continue
 		}
-		u, err := parseCodexLogUsage(logPath)
+		u, err := parseCodexLogUsage(ctx, logPath)
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return session.Usage{}, err
+			}
 			continue
 		}
 		if u.Model != "" {
@@ -143,13 +179,21 @@ type codexUsageEvent struct {
 	TotalCostUSD *float64           `json:"total_cost_usd"`
 }
 
-func parseCodexLogUsage(path string) (session.Usage, error) {
+func parseCodexLogUsage(ctx context.Context, path string) (session.Usage, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return session.Usage{}, err
+		}
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return session.Usage{}, err
 	}
 	defer f.Close()
+	return parseCodexLogUsageReader(ctx, f)
+}
 
+func parseCodexLogUsageReader(ctx context.Context, r io.Reader) (session.Usage, error) {
 	var (
 		model   string
 		inSum   int
@@ -162,8 +206,13 @@ func parseCodexLogUsage(path string) (session.Usage, error) {
 		hasCost bool
 	)
 
-	br := bufio.NewReader(f)
+	br := bufio.NewReader(&contextReader{ctx: ctx, r: r})
 	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return session.Usage{}, err
+			}
+		}
 		chunk, err := br.ReadBytes('\n')
 		if err != nil && !errors.Is(err, io.EOF) {
 			return session.Usage{}, err

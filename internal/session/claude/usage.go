@@ -17,23 +17,49 @@ import (
 
 var _ session.UsageReporter = (*harness)(nil)
 
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c *contextReader) Read(p []byte) (int, error) {
+	if c.ctx != nil {
+		if err := c.ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	return c.r.Read(p)
+}
+
 // Usage reads local Claude Code session transcript JSONL files for token
 // counts, model name, and any harness-reported cost. It never spawns external
-// commands or network calls and fails open with zero Usage, nil when the
-// transcript is absent or contains no usage fields.
+// commands or network calls, honors ctx cancellation/deadlines during lookup
+// and parsing, and fails open with zero Usage, nil when the transcript is
+// absent or contains no usage fields.
 func (h *harness) Usage(ctx context.Context, r session.Ref) (session.Usage, error) {
-	if ctx != nil && ctx.Err() != nil {
-		return session.Usage{}, nil
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return session.Usage{}, err
+		}
 	}
 	if !validTranscriptID(r.ID) {
 		return session.Usage{}, nil
 	}
-	path := findTranscriptPath(r.ID, r.Dir)
+	path, err := findTranscriptPath(ctx, r.ID, r.Dir)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return session.Usage{}, err
+		}
+		return session.Usage{}, nil
+	}
 	if path == "" {
 		return session.Usage{}, nil
 	}
-	u, err := parseTranscriptUsage(path)
+	u, err := parseTranscriptUsage(ctx, path)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return session.Usage{}, err
+		}
 		return session.Usage{}, nil
 	}
 	return u, nil
@@ -68,10 +94,15 @@ func claudeConfigDir() string {
 	return filepath.Join(home, ".claude")
 }
 
-func findTranscriptPath(sessionID, workDir string) string {
+func findTranscriptPath(ctx context.Context, sessionID, workDir string) (string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
 	cfgDir := claudeConfigDir()
 	if cfgDir == "" {
-		return ""
+		return "", nil
 	}
 	projectsDir := filepath.Join(cfgDir, "projects")
 	fileName := sessionID + ".jsonl"
@@ -81,25 +112,35 @@ func findTranscriptPath(sessionID, workDir string) string {
 		slug := encodeProjectDir(workDir)
 		candidate := filepath.Join(projectsDir, slug, fileName)
 		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
-			return candidate
+			return candidate, nil
 		}
 	}
 
 	// Fallback: scan immediate subdirectories of projects/ for <sessionID>.jsonl.
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
 	entries, err := os.ReadDir(projectsDir)
 	if err != nil {
-		return ""
+		return "", nil
 	}
 	for _, ent := range entries {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+		}
 		if !ent.IsDir() {
 			continue
 		}
 		candidate := filepath.Join(projectsDir, ent.Name(), fileName)
 		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
-			return candidate
+			return candidate, nil
 		}
 	}
-	return ""
+	return "", nil
 }
 
 func encodeProjectDir(dir string) string {
@@ -148,13 +189,21 @@ type msgUsage struct {
 	hasTt bool
 }
 
-func parseTranscriptUsage(path string) (session.Usage, error) {
+func parseTranscriptUsage(ctx context.Context, path string) (session.Usage, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return session.Usage{}, err
+		}
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return session.Usage{}, err
 	}
 	defer f.Close()
+	return parseTranscriptUsageReader(ctx, f)
+}
 
+func parseTranscriptUsageReader(ctx context.Context, r io.Reader) (session.Usage, error) {
 	var (
 		model        string
 		byMsgID      = map[string]msgUsage{}
@@ -169,8 +218,13 @@ func parseTranscriptUsage(path string) (session.Usage, error) {
 		totalCost    *float64
 	)
 
-	br := bufio.NewReader(f)
+	br := bufio.NewReader(&contextReader{ctx: ctx, r: r})
 	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return session.Usage{}, err
+			}
+		}
 		chunk, err := br.ReadBytes('\n')
 		if err != nil && !errors.Is(err, io.EOF) {
 			return session.Usage{}, err

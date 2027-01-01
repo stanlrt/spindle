@@ -3,6 +3,7 @@ package agy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -80,5 +81,38 @@ func TestUsageFailsOpenWhenAbsent(t *testing.T) {
 	}
 	if u != (session.Usage{}) {
 		t.Errorf("Usage = %+v, want zero Usage", u)
+	}
+}
+
+type cancelingUsageReader struct {
+	line   []byte
+	reads  int
+	cancel context.CancelFunc
+}
+
+func (r *cancelingUsageReader) Read(p []byte) (int, error) {
+	r.reads++
+	if r.reads == 2 {
+		r.cancel()
+	}
+	return copy(p, r.line), nil
+}
+
+func TestUsageRespectsContextCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &cancelingUsageReader{
+		line:   []byte(`{"event":"message","model":"model-b","usage":{"input_tokens":10,"output_tokens":5}}` + "\n"),
+		cancel: cancel,
+	}
+	if _, err := parseAgyLogUsageReader(ctx, r); !errors.Is(err, context.Canceled) {
+		t.Fatalf("parseAgyLogUsageReader err = %v, want context.Canceled", err)
+	}
+	if r.reads > 3 {
+		t.Errorf("reader was read %d times after cancel, want <= 3", r.reads)
+	}
+
+	h := newHarness("agy")
+	if _, err := h.Usage(ctx, session.Ref{Harness: Name, ID: "conv-1", Dir: t.TempDir()}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Usage with canceled ctx err = %v, want context.Canceled", err)
 	}
 }
