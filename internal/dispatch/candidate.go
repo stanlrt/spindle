@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/stanlrt/spindle/internal/gitx"
 	"github.com/stanlrt/spindle/internal/land"
@@ -156,6 +157,9 @@ func (j *job) tryPublish(ctx context.Context) (lifecycle.Change, error) {
 			return nil, err
 		}
 	}
+	if j.autoLandable(ctx, v, j.record) {
+		return nil, errNoReport
+	}
 	if t.Group != "" {
 		if gp, ok := j.publisher.(land.GroupPublisher); ok {
 			return j.tryPublishGroup(ctx, gp, t, body)
@@ -175,7 +179,28 @@ type groupMember struct {
 	body   string
 }
 
-func (j *job) collectGroupMembers(v *view, group, selfID string, selfRec *lifecycle.Record, selfBody string) ([]groupMember, error) {
+// autoLandable reports whether rec is eligible to land automatically through
+// j.backend, ignoring transient RetryAfter backoff so an auto-landable task is
+// never pulled into a pull request or group PR while waiting for a lane or
+// retrying a push.
+func (j *job) autoLandable(ctx context.Context, v *view, rec lifecycle.Record) bool {
+	if j.backend == nil || rec.State != lifecycle.MergeReady {
+		return false
+	}
+	rec.RetryAfter = time.Time{}
+	probe := &server{
+		Repo:    j.Repo,
+		trunk:   j.trunk,
+		backend: j.backend,
+		view:    v,
+		ctx:     ctx,
+		now:     j.Now(),
+	}
+	allowed, _, _ := probe.isAllowedToLand(rec)
+	return allowed
+}
+
+func (j *job) collectGroupMembers(ctx context.Context, v *view, group, selfID string, selfRec *lifecycle.Record, selfBody string) ([]groupMember, error) {
 	records, err := j.store.Records()
 	if err != nil {
 		return nil, err
@@ -198,6 +223,9 @@ func (j *job) collectGroupMembers(v *view, group, selfID string, selfRec *lifecy
 			continue
 		}
 		if _, withdrawing := rec.Effect(lifecycle.Withdraw); withdrawing {
+			continue
+		}
+		if j.autoLandable(ctx, v, rec) {
 			continue
 		}
 		// Only include siblings already published into this group PR so we
@@ -258,7 +286,14 @@ func (j *job) tryPublishGroup(ctx context.Context, gp land.GroupPublisher, t tas
 	if t.Group != group {
 		return nil, errNoReport
 	}
-	members, err := j.collectGroupMembers(v, group, id, &j.record, body)
+	cur := j.record
+	if latest, rerr := j.store.Record(id); rerr == nil {
+		cur = latest
+	}
+	if cur.State != lifecycle.MergeReady || j.autoLandable(ctx, v, cur) {
+		return nil, errNoReport
+	}
+	members, err := j.collectGroupMembers(ctx, v, group, id, &cur, body)
 	if err != nil {
 		return nil, err
 	}
@@ -402,7 +437,7 @@ func (j *job) takeBackGroup(ctx context.Context, gp land.GroupPublisher, group s
 			// The open PR belongs to newer/other tasks in this group.
 			return nil
 		}
-		remaining, err := j.collectGroupMembers(v, group, id, nil, "")
+		remaining, err := j.collectGroupMembers(ctx, v, group, id, nil, "")
 		if err != nil {
 			return err
 		}

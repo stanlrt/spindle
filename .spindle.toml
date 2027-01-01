@@ -2,7 +2,7 @@
 # Concurrency (max_tasks) and default profile are auto-detected per machine
 # (override via .spindle/local.toml, SPINDLE_MAX_TASKS, or SPINDLE_PROFILE).
 
-merge = "ask"
+merge = "by-type"
 shared = ["go.sum", "docs/spindle/parity.toml"]
 
 [gates]

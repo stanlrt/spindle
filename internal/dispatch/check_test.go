@@ -23,7 +23,7 @@ func (w *world) addGateOnTrunk(name, tomlBody string, plantPatch string) {
 		gate.Dir+"/"+name+"/gate.toml", tomlBody,
 		gate.Dir+"/"+name+"/plants/bad.patch", plantPatch,
 	)
-	w.git("fetch", "-q")
+	w.fetch()
 }
 
 // TestCheckingBlockingGateFails3xTriggersRedesignThenBlocks verifies that
@@ -581,7 +581,7 @@ blocks = "yes"
 -hi
 +bye
 `)
-	w.git("fetch", "-q")
+	w.fetch()
 	w.when("a", "stays in MergeReady with original PR", func(r lifecycle.Record) bool {
 		return r.State == lifecycle.MergeReady && r.Candidate != nil && r.Candidate.Ref == firstPR.URL
 	})

@@ -2,6 +2,7 @@ package dispatch
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -54,13 +55,94 @@ const (
 	evidenceStale
 )
 
+func receiptValidForCapability(rec gate.EvidenceReceipt, capability string) bool {
+	if capability == "browser" {
+		return rec.ValidBrowser()
+	}
+	return rec.Passed() && len(rec.VerificationProblems()) == 0
+}
+
+// diffNonTaskFiles returns the sorted, normalized list of non-task files
+// changed between fromCommit and toCommit (excluding docs/spindle/tasks/**,
+// docs/spindle/closed/**, and docs/spindle/closed.tsv).
+func diffNonTaskFiles(ctx context.Context, gitRepo *gitx.Repo, fromCommit, toCommit string) ([]string, error) {
+	if gitRepo == nil {
+		return nil, errors.New("diffNonTaskFiles: nil git repo")
+	}
+	fromCommit = strings.TrimSpace(fromCommit)
+	toCommit = strings.TrimSpace(toCommit)
+	if fromCommit == "" || toCommit == "" || strings.HasPrefix(fromCommit, "-") || strings.HasPrefix(toCommit, "-") {
+		return nil, fmt.Errorf("diffNonTaskFiles: invalid commits %q..%q", fromCommit, toCommit)
+	}
+	out, err := gitRepo.Run(ctx, []string{"LC_ALL=C"}, "diff", "--name-only", "-z", fromCommit, toCommit, "--")
+	if err != nil {
+		return nil, err
+	}
+	var raw []string
+	for _, p := range strings.Split(string(out), "\x00") {
+		if p == "" {
+			continue
+		}
+		raw = append(raw, p)
+	}
+	return normalizePluginPaths(raw), nil
+}
+
+// trunkDeltaPreservesEvidence reports whether all non-task files changed
+// between acceptedCommit and candCommit are unrelated to both the candidate's
+// own changed files (candBase..candCommit) and any configured plugin requiring
+// capability. It fails closed (returns false) on any git error or missing base.
+func (r *Repo) trunkDeltaPreservesEvidence(
+	ctx context.Context,
+	gitRepo *gitx.Repo,
+	candBase, candCommit, acceptedCommit, capability string,
+	pluginsCfg PluginsConfig,
+) bool {
+	if strings.TrimSpace(candBase) == "" {
+		return false
+	}
+	deltaFiles, err := diffNonTaskFiles(ctx, gitRepo, acceptedCommit, candCommit)
+	if err != nil {
+		return false
+	}
+	if len(deltaFiles) == 0 {
+		return true
+	}
+	candFiles, err := diffNonTaskFiles(ctx, gitRepo, candBase, candCommit)
+	if err != nil {
+		return false
+	}
+	candSet := make(map[string]struct{}, len(candFiles))
+	for _, p := range candFiles {
+		candSet[p] = struct{}{}
+	}
+	for _, p := range deltaFiles {
+		if _, overlaps := candSet[p]; overlaps {
+			return false
+		}
+	}
+	if len(pluginsCfg.Dirs) > 0 {
+		plugins, _ := r.discoverPlugins(r.main, "", pluginsCfg)
+		if len(plugins) > 0 {
+			for _, p := range plugin.Select(plugins, deltaFiles) {
+				if slices.Contains(p.Manifest.Requires, capability) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
 // lookupCandidateEvidence looks up an evidence receipt for candCommit, falling
 // back to acceptedCommit when candCommit and acceptedCommit have the exact same
-// non-task tree hash (e.g., candCommit only adds docs/spindle/closed/<id>.tsv).
-// When acceptedCommit has a receipt but candCommit's non-task tree hash differs
-// (e.g. trunk moved with code changes), it reports evidenceStale with both tree
-// SHAs so the reviewer sees the exact reason instead of a generic MISSING.
-func (r *Repo) lookupCandidateEvidence(ctx context.Context, gitRepo *gitx.Repo, candCommit, acceptedCommit, capability string) (rec gate.EvidenceReceipt, candTree, accTree string, status evidenceLookupStatus) {
+// non-task tree hash (e.g., candCommit only adds docs/spindle/closed/<id>.tsv),
+// or when acceptedCommit has a valid receipt and the non-task delta between
+// acceptedCommit and candCommit touches neither the candidate's own changed
+// files nor any configured plugin requiring capability.
+// Otherwise, when acceptedCommit has a receipt, it reports evidenceStale with
+// both tree SHAs so the reviewer sees the exact reason instead of MISSING.
+func (r *Repo) lookupCandidateEvidence(ctx context.Context, gitRepo *gitx.Repo, candBase, candCommit, acceptedCommit, capability string, pluginsCfg PluginsConfig) (rec gate.EvidenceReceipt, candTree, accTree string, status evidenceLookupStatus) {
 	if rec, treeSHA, ok := r.lookupCommitEvidence(ctx, gitRepo, candCommit, capability); ok {
 		return rec, treeSHA, treeSHA, evidenceFound
 	}
@@ -71,6 +153,10 @@ func (r *Repo) lookupCandidateEvidence(ctx context.Context, gitRepo *gitx.Repo, 
 			candHash, err1 := r.cachedNonTaskTreeHash(ctx, gitRepo, candCommit)
 			accHash, err2 := r.cachedNonTaskTreeHash(ctx, gitRepo, acceptedCommit)
 			if err1 == nil && err2 == nil && candHash != "" && candHash == accHash {
+				return accRec, candTree, aTree, evidenceFound
+			}
+			if receiptValidForCapability(accRec, capability) &&
+				r.trunkDeltaPreservesEvidence(ctx, gitRepo, candBase, candCommit, acceptedCommit, capability, pluginsCfg) {
 				return accRec, candTree, aTree, evidenceFound
 			}
 			return accRec, candTree, aTree, evidenceStale
@@ -155,12 +241,20 @@ func (j *job) formatCandidateEvidence(ctx context.Context, candCommit, acceptedC
 	if len(caps) == 0 {
 		return nil
 	}
+	var candBase string
+	if j.record.Candidate != nil && j.record.Candidate.Commit == candCommit {
+		candBase = j.record.Candidate.Base
+	}
+	var pluginsCfg PluginsConfig
+	if j.view != nil {
+		pluginsCfg = j.view.control.Plugins
+	}
 	var lines []string
 	for _, c := range caps {
 		if c.Tool == "" || c.Name == "" {
 			continue
 		}
-		rec, candTree, accTree, status := j.lookupCandidateEvidence(ctx, j.git(), candCommit, acceptedCommit, c.Name)
+		rec, candTree, accTree, status := j.lookupCandidateEvidence(ctx, j.git(), candBase, candCommit, acceptedCommit, c.Name, pluginsCfg)
 		label := strings.ToUpper(c.Name[:1]) + c.Name[1:]
 		shortCandTree := candTree
 		if len(shortCandTree) > 12 {
@@ -176,16 +270,13 @@ func (j *job) formatCandidateEvidence(ctx context.Context, candCommit, acceptedC
 				lines = append(lines, fmt.Sprintf("%s evidence receipt: MISSING (no spindle gate evidence recorded for tree %s — verify live or reject)", label, shortCandTree))
 			}
 		case evidenceStale:
-			lines = append(lines, fmt.Sprintf("%s evidence receipt: STALE (recorded for earlier tree %s, candidate tree is %s after trunk moved — verify live or reject)", label, shortAccTree, shortCandTree))
+			lines = append(lines, fmt.Sprintf("%s evidence receipt: STALE (recorded for earlier tree %s, candidate tree is %s after trunk moved on related files — verify live or reject; if rejecting, instruct the builder to run `git fetch origin && git merge origin/main` before re-capturing `spindle gate evidence`)", label, shortAccTree, shortCandTree))
 		case evidenceFound:
 			var shotPaths []string
 			for _, s := range rec.Screenshots {
 				shotPaths = append(shotPaths, s.Path)
 			}
-			valid := rec.Passed() && len(rec.VerificationProblems()) == 0
-			if c.Name == "browser" {
-				valid = rec.ValidBrowser()
-			}
+			valid := receiptValidForCapability(rec, c.Name)
 			if valid {
 				shotSummary := fmt.Sprintf("%d", len(rec.Screenshots))
 				if len(shotPaths) > 0 {

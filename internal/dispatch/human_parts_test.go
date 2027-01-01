@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stanlrt/spindle/internal/flock"
 	"github.com/stanlrt/spindle/internal/land"
 	"github.com/stanlrt/spindle/internal/lifecycle"
 	"github.com/stanlrt/spindle/internal/session/fake"
@@ -510,20 +511,22 @@ deliverable = true
 
 	// Verify upkeep recheck task for dep-closed is created on trunk with needs = ["design/p1"].
 	var recheckID string
+	var lastCheckedTip string
 	w.until("upkeep recheck task opened on trunk", func() bool {
 		w.fetch()
+		tip := strings.TrimSpace(w.git("rev-parse", "refs/remotes/origin/main"))
+		if tip == lastCheckedTip {
+			return false
+		}
 		tr, err := w.open().openTrunk(context.Background())
 		if err != nil {
 			return false
 		}
-		tips, err := tr.Tips(context.Background())
+		st, err := tr.Read(context.Background(), tip)
 		if err != nil {
 			return false
 		}
-		st, err := tr.Read(context.Background(), tips.Trunk)
-		if err != nil {
-			return false
-		}
+		lastCheckedTip = tip
 		for _, f := range st.Folders {
 			if strings.HasPrefix(f.ID(), "upkeep-recheck-") {
 				tk, _ := task.Parse(f)
@@ -1075,5 +1078,44 @@ human = "signoff"
 	}
 	if counts[1] != counts[10] || counts[1] > 6 {
 		t.Errorf("git processes on idle pass with human parts: %v, want equal and <= 6", counts)
+	}
+}
+
+func TestRecordUpkeepTriggerReturnsErrorUnderLockContention(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t)
+	repo := w.open()
+	repo.Limits.LockWait = 30 * time.Millisecond
+
+	if err := os.MkdirAll(repo.dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := flock.Lock(filepath.Join(repo.dir, upkeepLockFile), time.Second)
+	if err != nil {
+		t.Fatalf("flock.Lock: %v", err)
+	}
+	trig := upkeepTrigger{
+		Kind:   UpkeepRecheck,
+		Gate:   "dep-closed@design/p1",
+		Commit: "abcdef1",
+		Detail: "reopened under lock contention",
+	}
+	if err := repo.recordUpkeepTrigger(trig); err == nil {
+		unlock()
+		t.Fatal("recordUpkeepTrigger returned nil while upkeep.lock was held; want lock error")
+	}
+	unlock()
+
+	if err := repo.recordUpkeepTrigger(trig); err != nil {
+		t.Fatalf("recordUpkeepTrigger after unlock: %v", err)
+	}
+	u, ok := repo.lockUpkeepChecked()
+	if !ok {
+		t.Fatal("lockUpkeepChecked failed after unlock")
+	}
+	st := repo.loadUpkeepStateLocked()
+	u()
+	if got, exists := st.Pending[trig.triggerKey()]; !exists || got.Commit != trig.Commit {
+		t.Fatalf("upkeep state Pending[%q] = %+v (exists=%v), want commit %q", trig.triggerKey(), got, exists, trig.Commit)
 	}
 }

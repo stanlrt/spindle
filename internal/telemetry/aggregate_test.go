@@ -656,3 +656,52 @@ func TestSummarizeStorePropagatesCorruptLines(t *testing.T) {
 		t.Fatalf("expected corrupt lines note in FormatSummary, got:\n%s", formatted)
 	}
 }
+
+func TestAggregateAndFormatGateFlakes(t *testing.T) {
+	base := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+
+	r0 := validRecord()
+	r0.TaskID = "clean-1"
+	r0.RecordedAt = base
+	r0.Profile = "profile-a"
+	r0.GateFlakes = 0
+
+	// When GateFlakes == 0, FormatSummary must omit flakes= entirely.
+	sumClean := Aggregate([]Record{r0}, nil, Options{})
+	if sumClean.Overall.GateFlakes != 0 || sumClean.Overall.MeanGateFlakes != 0 {
+		t.Fatalf("expected zero flakes, got total=%d mean=%v", sumClean.Overall.GateFlakes, sumClean.Overall.MeanGateFlakes)
+	}
+	if out := FormatSummary(sumClean, 80); strings.Contains(out, "flakes=") {
+		t.Fatalf("FormatSummary should omit flakes= when zero, got:\n%s", out)
+	}
+
+	r1 := validRecord()
+	r1.TaskID = "flake-1"
+	r1.RecordedAt = base.Add(time.Hour)
+	r1.Profile = "profile-a"
+	r1.GateFlakes = 2
+
+	r2 := validRecord()
+	r2.TaskID = "flake-2"
+	r2.RecordedAt = base.Add(2 * time.Hour)
+	r2.Profile = "profile-b"
+	r2.GateFlakes = 1
+
+	sum := Aggregate([]Record{r0, r1, r2}, nil, Options{HalfLifeSlices: 10000})
+	if sum.Overall.GateFlakes != 3 {
+		t.Fatalf("Overall.GateFlakes = %d, want 3", sum.Overall.GateFlakes)
+	}
+	if !almostEqual(sum.Overall.MeanGateFlakes, 1.0, 0.01) {
+		t.Fatalf("Overall.MeanGateFlakes = %v, want ~1.0", sum.Overall.MeanGateFlakes)
+	}
+	if len(sum.ByKey) != 2 {
+		t.Fatalf("ByKey len = %d, want 2", len(sum.ByKey))
+	}
+	if sum.ByKey[0].Stats.GateFlakes != 2 || sum.ByKey[1].Stats.GateFlakes != 1 {
+		t.Fatalf("ByKey GateFlakes = (%d, %d), want (2, 1)", sum.ByKey[0].Stats.GateFlakes, sum.ByKey[1].Stats.GateFlakes)
+	}
+	out := FormatSummary(sum, 80)
+	if !strings.Contains(out, "flakes=3") || !strings.Contains(out, "flakes=2") || !strings.Contains(out, "flakes=1") {
+		t.Fatalf("FormatSummary missing expected flakes=<n> fields:\n%s", out)
+	}
+}
