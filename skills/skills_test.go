@@ -67,10 +67,14 @@ func TestBrainstormingRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"spindle ask", "builder-check", "## Decisions"} {
-		if !strings.Contains(string(b), want) {
+	text := string(b)
+	for _, want := range []string{"[plugins]", "spindle ask", "builder-check", "## Decisions"} {
+		if !strings.Contains(text, want) {
 			t.Errorf("brainstorming skill does not name %q", want)
 		}
+	}
+	if strings.Contains(text, "docs/specs/2026-12-13-spindle-design.md") {
+		t.Errorf("brainstorming skill references repo-internal design spec path")
 	}
 }
 

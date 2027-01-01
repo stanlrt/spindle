@@ -1,9 +1,27 @@
 name = "ux"
 version = "0.2.0"
 api_version = 1
-description = "UX design principles, structured userflows, browser-verified walkthroughs, and accessibility/state review"
+description = "UI/UX brainstorming mockups, UX design principles, structured userflows, browser-verified walkthroughs, and accessibility/state review"
 matches = ["**/*.tsx", "**/*.jsx", "**/*.css", "**/*.scss", "**/*.html", "**/*.vue", "**/*.svelte"]
 requires = ["browser"]
 
 [commands]
 enrich = "bin/enrich"
+
+[[skills]]
+name = "ui-brainstorming"
+path = "skills/ui-brainstorming.md"
+description = "Offer and build standalone interactive HTML/CSS mockups under docs/spindle/.../mocks/ before finalizing UI/UX specs, mirroring the design system and UI states, previewing in the browser capability, and recording approved mock paths"
+when = ["brainstorming"]
+
+[[skills]]
+name = "userflow-spec"
+path = "skills/userflow-spec.md"
+description = "Author structured userflows with recovery branches and negative controls, and walk them in review"
+when = ["brainstorming", "planning", "reviewing"]
+
+[[skills]]
+name = "ux-review"
+path = "skills/ux-review.md"
+description = "Evaluate Gestalt principles, affordances, states, accessibility, and responsive layout"
+when = ["reviewing"]

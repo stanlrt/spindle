@@ -22,6 +22,7 @@ import (
 	"github.com/stanlrt/spindle/internal/dispatch"
 	"github.com/stanlrt/spindle/internal/gitx"
 	"github.com/stanlrt/spindle/internal/nudge"
+	"github.com/stanlrt/spindle/internal/plugin"
 	"github.com/stanlrt/spindle/internal/session"
 	"github.com/stanlrt/spindle/internal/taskstatus"
 	"github.com/stanlrt/spindle/internal/workspace"
@@ -133,7 +134,8 @@ func (c *call) hook() int {
 			}
 			legacyNote := c.maybeDisableLegacyPlugins(r, false)
 			includeSkill := os.Getenv("CLAUDE_PLUGIN_ROOT") == ""
-			text, err = c.outsideTaskSessionStart(r, includeSkill)
+			includePlugins := !hasHookAgentID(payload)
+			text, err = c.outsideTaskSessionStart(r, includeSkill, includePlugins)
 			if err != nil {
 				return c.failHook(err)
 			}
@@ -314,7 +316,7 @@ func (c *call) hookAgy(event string, payload []byte) int {
 				fmt.Fprintln(c.stdout, `{}`)
 				return ok
 			}
-			text, err = c.outsideTaskSessionStart(r, true)
+			text, err = c.outsideTaskSessionStart(r, true, true)
 		}
 		if err != nil {
 			fmt.Fprintf(c.stderr, "spindle: %v\n", err)
@@ -457,7 +459,7 @@ func (c *call) hookCodex(event string, payload []byte) int {
 	case session.HookStart:
 		text, err := r.SessionStart(c.ctx, payload)
 		if errors.Is(err, dispatch.ErrNoTask) {
-			text, err = c.outsideTaskSessionStart(r, true)
+			text, err = c.outsideTaskSessionStart(r, true, !hasHookAgentID(payload))
 		}
 		if err != nil {
 			fmt.Fprintf(c.stderr, "spindle: %v\n", err)
@@ -952,29 +954,92 @@ func extractHookCommand(payload []byte) string {
 	return doc.Command
 }
 
+const maxDisplayPluginMatches = 16
+
+func hasHookAgentID(payload []byte) bool {
+	var doc struct {
+		AgentID      string `json:"agent_id"`
+		AgentIDCamel string `json:"agentId"`
+	}
+	if len(bytes.TrimSpace(payload)) == 0 || json.Unmarshal(payload, &doc) != nil {
+		return false
+	}
+	return strings.TrimSpace(doc.AgentID) != "" || strings.TrimSpace(doc.AgentIDCamel) != ""
+}
+
+func formatActivePlugins(plugins []dispatch.ActivePlugin) string {
+	if len(plugins) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("## Active repository plugins\n\n")
+	b.WriteString("When your task matches a plugin's scope, read its declared brainstorming/planning skill files before finalizing a design or plan:\n")
+	for _, p := range plugins {
+		fmt.Fprintf(&b, "- `%s`: %s", p.Name, strings.TrimSpace(p.Description))
+		if len(p.Matches) > 0 {
+			shown := p.Matches
+			extra := 0
+			if len(shown) > maxDisplayPluginMatches {
+				extra = len(shown) - maxDisplayPluginMatches
+				shown = shown[:maxDisplayPluginMatches]
+			}
+			quoted := make([]string, len(shown))
+			for i, m := range shown {
+				quoted[i] = "`" + m + "`"
+			}
+			b.WriteString(" (matches: " + strings.Join(quoted, ", "))
+			if extra > 0 {
+				fmt.Fprintf(&b, ", +%d more", extra)
+			}
+			b.WriteString(")")
+		}
+		b.WriteByte('\n')
+		for _, sk := range p.Skills {
+			stages := make([]string, len(sk.When))
+			for i, st := range sk.When {
+				stages[i] = string(st)
+			}
+			fmt.Fprintf(&b, "  - `%s` [%s]: `%s` — %s\n", sk.Name, strings.Join(stages, ", "), sk.Path, strings.TrimSpace(sk.Description))
+		}
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
 // outsideTaskSessionStart builds the SessionStart context for a session running
 // outside a task worktree. When includeSkill is true and the repository uses
 // Spindle (either via .spindle.toml or an active board greeting),
-// it prepends the embedded using-spindle skill.
-func (c *call) outsideTaskSessionStart(r *dispatch.Repo, includeSkill bool) (string, error) {
+// it prepends the embedded using-spindle skill. When includePlugins is true and
+// .spindle.toml configures active repository plugins with brainstorming or
+// planning skills, it appends a concise summary of those plugins and skills.
+func (c *call) outsideTaskSessionStart(r *dispatch.Repo, includeSkill, includePlugins bool) (string, error) {
 	greeting, err := c.greeting(r)
 	if err != nil {
 		return "", err
 	}
-	if !includeSkill {
-		return greeting, nil
+	var pluginSummary string
+	if includePlugins && hasSpindleConfig(r) {
+		pluginSummary = formatActivePlugins(r.ActivePluginsForStages(plugin.StageBrainstorming, plugin.StagePlanning))
 	}
-	if greeting == "" && !r.HasControl() {
+	var parts []string
+	if includeSkill && (greeting != "" || r.HasControl() || pluginSummary != "") {
+		if skill := skills.UsingSpindle(); skill != "" {
+			parts = append(parts, skill)
+		}
+	}
+	if pluginSummary != "" {
+		parts = append(parts, pluginSummary)
+	}
+	if greeting != "" {
+		parts = append(parts, greeting)
+	}
+	if len(parts) == 0 {
 		return "", nil
 	}
-	skill := skills.UsingSpindle()
-	if skill == "" {
-		return greeting, nil
+	out := strings.Join(parts, "\n\n")
+	if !strings.HasSuffix(out, "\n") {
+		out += "\n"
 	}
-	if greeting == "" {
-		return skill + "\n", nil
-	}
-	return skill + "\n\n" + greeting, nil
+	return out, nil
 }
 
 // hasSpindleConfig reports whether r's checkout or main checkout has .spindle.toml.

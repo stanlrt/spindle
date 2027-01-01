@@ -402,13 +402,49 @@ func TestFirstPartyPluginsDiscoveryAndEndToEnd(t *testing.T) {
 			}
 		}
 
-		if len(uxSections) < 2 || len(uxQuestions) < 3 || len(uxSkills) != 2 {
+		if len(uxSections) < 3 || len(uxQuestions) < 3 || len(uxSkills) != 2 {
 			t.Fatalf("unexpected ux enrich outputs: sections=%d questions=%d skills=%v", len(uxSections), len(uxQuestions), uxSkills)
 		}
 		for _, want := range []string{"ux-review", "userflow-spec"} {
 			if !slices.Contains(uxSkills, want) {
 				t.Errorf("ux skills %v missing %q", uxSkills, want)
 			}
+		}
+		if slices.Contains(uxSkills, "ui-brainstorming") {
+			t.Errorf("ux enrich skills %v should not emit brainstorming-only skill ui-brainstorming", uxSkills)
+		}
+		// Verify ux manifest declares ui-brainstorming strictly for brainstorming (not building/reviewing).
+		uxManifest := plugins[2].Manifest
+		var uxBrainNames, uxBuildNames, uxRevNames []string
+		for _, sk := range uxManifest.SkillsForStage(plugin.StageBrainstorming) {
+			uxBrainNames = append(uxBrainNames, sk.Name)
+		}
+		for _, sk := range uxManifest.SkillsForStage(plugin.StageBuilding) {
+			uxBuildNames = append(uxBuildNames, sk.Name)
+		}
+		for _, sk := range uxManifest.SkillsForStage(plugin.StageReviewing) {
+			uxRevNames = append(uxRevNames, sk.Name)
+		}
+		if !slices.Contains(uxBrainNames, "ui-brainstorming") || !slices.Contains(uxBrainNames, "userflow-spec") {
+			t.Errorf("ux brainstorming skills = %v, want ui-brainstorming and userflow-spec", uxBrainNames)
+		}
+		if slices.Contains(uxBuildNames, "ui-brainstorming") {
+			t.Errorf("ux building skills = %v, must not contain ui-brainstorming", uxBuildNames)
+		}
+		if slices.Contains(uxRevNames, "ui-brainstorming") || !slices.Contains(uxRevNames, "ux-review") || !slices.Contains(uxRevNames, "userflow-spec") {
+			t.Errorf("ux reviewing skills = %v, want ux-review and userflow-spec without ui-brainstorming", uxRevNames)
+		}
+		hasMockupSection := false
+		for _, sec := range uxSections {
+			if strings.Contains(sec.Heading, "Visual Mockups") && strings.Contains(sec.Body, "docs/spindle/.../mocks/") {
+				hasMockupSection = true
+				if strings.Contains(strings.ToLower(sec.Body), "never edit product code") || strings.Contains(strings.ToLower(sec.Body), "without editing product code") {
+					t.Errorf("ux Visual Mockups spec section should be builder-appropriate, got: %s", sec.Body)
+				}
+			}
+		}
+		if !hasMockupSection {
+			t.Errorf("ux spec sections missing Visual Mockups section: %+v", uxSections)
 		}
 		var uxAllQ strings.Builder
 		for _, q := range uxQuestions {

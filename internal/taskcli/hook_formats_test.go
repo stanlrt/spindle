@@ -1164,3 +1164,325 @@ func TestHookPreToolUseProductCodeGuard(t *testing.T) {
 		}
 	})
 }
+
+func TestHookSessionStartActivePlugins(t *testing.T) {
+	t.Setenv("CLAUDE_PLUGIN_ROOT", "")
+
+	t.Run("non-spindle and spindle without plugins omit active plugins section", func(t *testing.T) {
+		plainRepo := initNudgeRepo(t)
+		spindleRepo := initSpindleRepo(t, false)
+
+		for _, tc := range []struct {
+			name    string
+			dir     string
+			format  string
+			payload string
+		}{
+			{"plain claude", plainRepo, "claude", `{"session_id":"s1","cwd":` + strconvQuote(plainRepo) + `}`},
+			{"plain agy", plainRepo, "agy", `{"conversationId":"c1","hookEventName":"SessionStart","cwd":` + strconvQuote(plainRepo) + `}`},
+			{"plain codex", plainRepo, "codex", `{"session_id":"s1","cwd":` + strconvQuote(plainRepo) + `}`},
+			{"spindle no-plugins claude", spindleRepo, "claude", `{"session_id":"s1","cwd":` + strconvQuote(spindleRepo) + `}`},
+			{"spindle no-plugins agy", spindleRepo, "agy", `{"conversationId":"c1","hookEventName":"SessionStart","cwd":` + strconvQuote(spindleRepo) + `}`},
+			{"spindle no-plugins codex", spindleRepo, "codex", `{"session_id":"s1","cwd":` + strconvQuote(spindleRepo) + `}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				code, out, errs := runHookWithHarnesses(t, tc.payload, "--format", tc.format, "session-start")
+				if code != ok || errs != "" {
+					t.Fatalf("exit=%d out=%q err=%q", code, out, errs)
+				}
+				if strings.Contains(out, "## Active repository plugins") {
+					t.Errorf("unexpected active plugins section:\n%s", out)
+				}
+			})
+		}
+	})
+
+	t.Run("spindle repo with plugins surfaces only brainstorming and planning skills across claude, agy, and codex", func(t *testing.T) {
+		repo := initSpindleRepo(t, false)
+		extRoot := t.TempDir()
+
+		// In-repo plugin root with:
+		//  - beta: declares a brainstorming skill and a reviewing-only skill (only brainstorming should surface)
+		//  - alpha: declares a planning skill (sorted before beta)
+		//  - review-only: declares ONLY reviewing/building skills (must NOT appear at SessionStart)
+		//  - broken: invalid manifest (must be skipped fail-open)
+		writeTestFile(t, filepath.Join(repo, ".cache/spindle-plugins/beta/plugin.toml"), `name = "beta"
+version = "0.1.0"
+api_version = 1
+description = "Beta workflow checks"
+matches = ["**/*.css", "**/*.tsx"]
+
+[[skills]]
+name = "a-brainstorm"
+path = "skills/a-brainstorm.md"
+description = "Interactive mockups before spec lock"
+when = ["brainstorming"]
+
+[[skills]]
+name = "z-review"
+path = "skills/z-review.md"
+description = "End-review checklist only"
+when = ["reviewing"]
+`)
+		writeTestFile(t, filepath.Join(repo, ".cache/spindle-plugins/beta/skills/z-review.md"), "# Z\n")
+		writeTestFile(t, filepath.Join(repo, ".cache/spindle-plugins/beta/skills/a-brainstorm.md"), "# A\n")
+		writeTestFile(t, filepath.Join(repo, ".cache/spindle-plugins/beta/skills/undeclared.md"), "# Undeclared\n")
+
+		writeTestFile(t, filepath.Join(repo, ".cache/spindle-plugins/alpha/plugin.toml"), `name = "alpha"
+version = "0.2.0"
+api_version = 1
+description = "Alpha domain rules"
+matches = ["**/*.go"]
+
+[[skills]]
+name = "guide"
+path = "skills/guide.md"
+description = "Architecture planning guide"
+when = ["brainstorming", "planning"]
+`)
+		writeTestFile(t, filepath.Join(repo, ".cache/spindle-plugins/alpha/skills/guide.md"), "# Guide\n")
+
+		writeTestFile(t, filepath.Join(repo, ".cache/spindle-plugins/review-only/plugin.toml"), `name = "review-only"
+version = "0.1.0"
+api_version = 1
+description = "Review and build checks only"
+matches = ["**/*.tsx"]
+
+[[skills]]
+name = "build-check"
+path = "skills/build-check.md"
+description = "Building only"
+when = ["building"]
+
+[[skills]]
+name = "final-review"
+path = "skills/final-review.md"
+description = "Reviewing only"
+when = ["reviewing"]
+`)
+		writeTestFile(t, filepath.Join(repo, ".cache/spindle-plugins/review-only/skills/build-check.md"), "# Build\n")
+		writeTestFile(t, filepath.Join(repo, ".cache/spindle-plugins/review-only/skills/final-review.md"), "# Review\n")
+
+		// Broken manifest in same root must be skipped without failing SessionStart.
+		writeTestFile(t, filepath.Join(repo, ".cache/spindle-plugins/broken/plugin.toml"), "not valid toml ===\n")
+
+		// External plugin dir outside repoRoot -> falls back to absolute slash paths.
+		writeTestFile(t, filepath.Join(extRoot, "gamma/plugin.toml"), `name = "gamma"
+version = "0.1.0"
+api_version = 1
+description = "External gamma plugin"
+matches = ["**/*.sql"]
+
+[[skills]]
+name = "schema-plan"
+path = "skills/schema.md"
+description = "Plan database migrations safely"
+when = ["planning", "reviewing"]
+`)
+		writeTestFile(t, filepath.Join(extRoot, "gamma/skills/schema.md"), "# Schema\n")
+
+		extRootSlash := filepath.ToSlash(extRoot)
+		ctrl := "[profiles.big]\nharness = \"claude\"\n\n[plugins]\ndirs = [\".cache/spindle-plugins\", \"missing/dir\", " + strconvQuote(extRootSlash) + "]\n"
+		writeTestFile(t, filepath.Join(repo, ".spindle.toml"), ctrl)
+
+		extResolved, err := filepath.EvalSymlinks(filepath.Join(extRoot, "gamma/skills/schema.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantExtSkill := filepath.ToSlash(extResolved)
+
+		assertPluginSummary := func(t *testing.T, text string, expectSkillHeader bool) {
+			t.Helper()
+			if expectSkillHeader {
+				if !strings.HasPrefix(text, "# Using spindle") {
+					t.Errorf("expected # Using spindle prefix, got:\n%s", text)
+				}
+			} else if strings.Contains(text, "# Using spindle") {
+				t.Errorf("did not expect # Using spindle when CLAUDE_PLUGIN_ROOT is set, got:\n%s", text)
+			}
+			for _, want := range []string{
+				"## Active repository plugins",
+				"- `alpha`: Alpha domain rules (matches: `**/*.go`)",
+				"  - `guide` [brainstorming, planning]: `.cache/spindle-plugins/alpha/skills/guide.md` — Architecture planning guide",
+				"- `beta`: Beta workflow checks (matches: `**/*.css`, `**/*.tsx`)",
+				"  - `a-brainstorm` [brainstorming]: `.cache/spindle-plugins/beta/skills/a-brainstorm.md` — Interactive mockups before spec lock",
+				"- `gamma`: External gamma plugin (matches: `**/*.sql`)",
+				"  - `schema-plan` [planning, reviewing]: `" + wantExtSkill + "` — Plan database migrations safely",
+			} {
+				if !strings.Contains(text, want) {
+					t.Errorf("missing %q in:\n%s", want, text)
+				}
+			}
+			// Deterministic ordering: alpha < beta < gamma.
+			iAlpha := strings.Index(text, "- `alpha`:")
+			iBeta := strings.Index(text, "- `beta`:")
+			iGamma := strings.Index(text, "- `gamma`:")
+			if !(iAlpha >= 0 && iAlpha < iBeta && iBeta < iGamma) {
+				t.Errorf("plugins not sorted deterministically (alpha=%d beta=%d gamma=%d):\n%s", iAlpha, iBeta, iGamma, text)
+			}
+			// Reviewing-only, building-only, undeclared, and broken plugins/skills must NOT appear at SessionStart.
+			for _, unwanted := range []string{"z-review", "undeclared.md", "review-only", "build-check", "final-review", "broken"} {
+				if strings.Contains(text, unwanted) {
+					t.Errorf("unexpected entry %q in:\n%s", unwanted, text)
+				}
+			}
+		}
+
+		// 1. Claude top-level without CLAUDE_PLUGIN_ROOT.
+		t.Setenv("CLAUDE_PLUGIN_ROOT", "")
+		code, out, errs := runHookWithHarnesses(t,
+			`{"session_id":"c1","cwd":`+strconvQuote(repo)+`,"hook_event_name":"SessionStart"}`,
+			"--format", "claude", "session-start",
+		)
+		if code != ok || errs != "" {
+			t.Fatalf("claude top-level: exit=%d err=%q", code, errs)
+		}
+		assertPluginSummary(t, out, true)
+
+		// 2. Claude top-level WITH CLAUDE_PLUGIN_ROOT still surfaces active plugins without duplicating using-spindle.
+		t.Setenv("CLAUDE_PLUGIN_ROOT", "/opt/spindle-plugin")
+		code, out, errs = runHookWithHarnesses(t,
+			`{"session_id":"c1","cwd":`+strconvQuote(repo)+`,"hook_event_name":"SessionStart"}`,
+			"--format", "claude", "session-start",
+		)
+		if code != ok || errs != "" {
+			t.Fatalf("claude plugin root: exit=%d err=%q", code, errs)
+		}
+		assertPluginSummary(t, out, false)
+		t.Setenv("CLAUDE_PLUGIN_ROOT", "")
+
+		// 3. Claude subagent (agent_id present) does NOT receive top-level plugin summary.
+		code, out, errs = runHookWithHarnesses(t,
+			`{"session_id":"c1","agent_id":"sub-1","cwd":`+strconvQuote(repo)+`,"hook_event_name":"SessionStart"}`,
+			"--format", "claude", "session-start",
+		)
+		if code != ok || errs != "" {
+			t.Fatalf("claude subagent: exit=%d err=%q", code, errs)
+		}
+		if strings.Contains(out, "## Active repository plugins") {
+			t.Errorf("claude subagent should not get active plugins summary:\n%s", out)
+		}
+
+		// 4. Agy top-level SessionStart receives both using-spindle and active plugins.
+		code, out, errs = runHookWithHarnesses(t,
+			`{"conversationId":"a1","rootConversationId":"a1","cwd":`+strconvQuote(repo)+`,"hookEventName":"SessionStart"}`,
+			"--format", "agy", "session-start",
+		)
+		if code != ok || errs != "" {
+			t.Fatalf("agy top-level: exit=%d out=%q err=%q", code, out, errs)
+		}
+		var inj agyInjectOutput
+		if err := json.Unmarshal([]byte(out), &inj); err != nil || len(inj.InjectSteps) != 1 {
+			t.Fatalf("agy decode %q: err=%v", out, err)
+		}
+		assertPluginSummary(t, inj.InjectSteps[0].SystemMessage.SystemMessage, true)
+
+		// 5. Agy PreInvocation and subagent do NOT emit active plugins.
+		for _, payload := range []string{
+			`{"conversationId":"a1","rootConversationId":"a1","cwd":` + strconvQuote(repo) + `,"hookEventName":"PreInvocation","invocationNum":0}`,
+			`{"conversationId":"sub-1","rootConversationId":"a1","cwd":` + strconvQuote(repo) + `,"hookEventName":"SessionStart"}`,
+			`{"conversationId":"a1","agentId":"worker-1","cwd":` + strconvQuote(repo) + `,"hookEventName":"SessionStart"}`,
+		} {
+			code, out, errs = runHookWithHarnesses(t, payload, "--format", "agy", "session-start")
+			if code != ok || strings.TrimSpace(out) != "{}" || errs != "" {
+				t.Fatalf("agy non-top-level %s: exit=%d out=%q err=%q, want {}", payload, code, out, errs)
+			}
+		}
+
+		// 6. Codex top-level SessionStart receives both using-spindle and active plugins.
+		code, out, errs = runHookWithHarnesses(t,
+			`{"session_id":"x1","cwd":`+strconvQuote(repo)+`,"hook_event_name":"SessionStart"}`,
+			"--format", "codex", "session-start",
+		)
+		if code != ok || errs != "" {
+			t.Fatalf("codex top-level: exit=%d err=%q", code, errs)
+		}
+		assertPluginSummary(t, out, true)
+
+		// 7. Codex subagent (agent_id present) does NOT receive top-level plugin summary.
+		code, out, errs = runHookWithHarnesses(t,
+			`{"session_id":"x1","agent_id":"sub-1","cwd":`+strconvQuote(repo)+`,"hook_event_name":"SessionStart"}`,
+			"--format", "codex", "session-start",
+		)
+		if code != ok || errs != "" {
+			t.Fatalf("codex subagent: exit=%d err=%q", code, errs)
+		}
+		if strings.Contains(out, "## Active repository plugins") {
+			t.Errorf("codex subagent should not get active plugins summary:\n%s", out)
+		}
+	})
+
+	t.Run("inside task worktree does not append top-level plugin summary", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			harnessName string
+			format      string
+			wantCode    int
+			payload     func(dir, sid string) string
+		}{
+			{
+				name:        "claude",
+				harnessName: claude.Name,
+				format:      "claude",
+				wantCode:    inTask,
+				payload: func(dir, sid string) string {
+					return `{"session_id":` + strconvQuote(sid) + `,"cwd":` + strconvQuote(dir) + `,"hook_event_name":"SessionStart"}`
+				},
+			},
+			{
+				name:        "agy",
+				harnessName: agy.Name,
+				format:      "agy",
+				wantCode:    ok,
+				payload: func(dir, sid string) string {
+					return `{"conversationId":` + strconvQuote(sid) + `,"cwd":` + strconvQuote(dir) + `,"hookEventName":"SessionStart"}`
+				},
+			},
+			{
+				name:        "codex",
+				harnessName: codex.Name,
+				format:      "codex",
+				wantCode:    ok,
+				payload: func(dir, sid string) string {
+					return `{"session_id":` + strconvQuote(sid) + `,"cwd":` + strconvQuote(dir) + `,"hook_event_name":"SessionStart"}`
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				const sid = "task-sess-1"
+				dir := initHookTaskRepo(t, tc.harnessName, sid)
+				writeTestFile(t, filepath.Join(dir, ".spindle.toml"), "[plugins]\ndirs = [\"plugins\"]\n")
+				writeTestFile(t, filepath.Join(dir, "plugins/alpha/plugin.toml"), "name = \"alpha\"\nversion = \"0.1.0\"\napi_version = 1\ndescription = \"Alpha\"\nmatches = [\"**/*.go\"]\n\n[[skills]]\nname = \"guide\"\npath = \"skills/guide.md\"\ndescription = \"Brainstorming guide\"\nwhen = [\"brainstorming\"]\n")
+				writeTestFile(t, filepath.Join(dir, "plugins/alpha/skills/guide.md"), "# Guide\n")
+
+				var out, errs bytes.Buffer
+				c := &call{
+					ctx: context.Background(),
+					options: dispatch.Options{
+						Harnesses: map[string]session.Harness{
+							claude.Name: claude.New(),
+							agy.Name:    agy.New(),
+							codex.Name:  codex.New(),
+						},
+						Now:    time.Now,
+						Limits: dispatch.DefaultLimits(),
+					},
+					args:   []string{"--format", tc.format, "session-start"},
+					stdin:  strings.NewReader(tc.payload(dir, sid)),
+					stdout: &out,
+					stderr: &errs,
+				}
+				code := c.hook()
+				if code != tc.wantCode || errs.String() != "" {
+					t.Fatalf("in-task %s: exit=%d (want %d) out=%q err=%q", tc.name, code, tc.wantCode, out.String(), errs.String())
+				}
+				if strings.Contains(out.String(), "## Active repository plugins") {
+					t.Errorf("in-task %s should not include top-level active plugins summary:\n%s", tc.name, out.String())
+				}
+				if !strings.Contains(out.String(), "demo-task") {
+					t.Errorf("in-task %s missing task context:\n%s", tc.name, out.String())
+				}
+			})
+		}
+	})
+}

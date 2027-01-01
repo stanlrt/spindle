@@ -58,6 +58,16 @@ def main():
                     f"{browser_ref} during review (folded into one shared browser session with frontend DOM/layout checks)."
                 ),
             },
+            {
+                "heading": "Visual Mockups & Prototyping",
+                "body": (
+                    "When the spec records approved visual mockups or prototype files (for example under "
+                    "`docs/spindle/.../mocks/`), implement the real components to match their approved layout, "
+                    "hierarchy, design tokens, and explicit UI states (empty, loading, error, and populated), "
+                    f"and verify visual parity in {browser_ref}. If the spec schedules a live component preview "
+                    "route or story, deliver it cleanly without leaving unused prototype scaffolding in production."
+                ),
+            },
         ],
         "review_questions": [
             {
