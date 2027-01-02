@@ -1440,7 +1440,9 @@ function runSpindleSegment(state) {
     timeout: TIMEOUT_MS,
     env: Object.assign({}, process.env, { [GUARD_ENV]: '1' }),
   });
-  if (res.error || res.status !== 0 || !res.stdout) {
+  // Ignore EPIPE on stdin write when the child exited cleanly without reading all input.
+  const okErr = !res.error || res.error.code === 'EPIPE';
+  if (!okErr || res.signal || res.status !== 0 || !res.stdout) {
     return '';
   }
   return res.stdout.trim();
