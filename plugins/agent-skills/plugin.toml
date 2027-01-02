@@ -1,0 +1,20 @@
+name = "agent-skills"
+version = "0.1.0"
+api_version = 1
+description = "Agent-skill authoring and review contracts: progressive disclosure, trigger-only descriptions, word budgets, code-to-skill parity, and negative-control evals"
+matches = ["skills/**", "**/SKILL.md", ".agents/skills/**", ".claude/skills/**"]
+
+[commands]
+enrich = "bin/enrich"
+
+[[skills]]
+name = "skill-authoring"
+path = "skills/skill-authoring.md"
+description = "Author concise, single-source agent skills with trigger-only descriptions, progressive disclosure, tight word budgets, and plain-English Pros/Cons"
+when = ["brainstorming", "building"]
+
+[[skills]]
+name = "skill-review"
+path = "skills/skill-review.md"
+description = "Review agent skills for code-to-skill parity, word/token budgets, negative-control evals, and jargon-free user-facing Pros/Cons"
+when = ["reviewing"]

@@ -1,0 +1,20 @@
+name = "tui-ux"
+version = "0.1.0"
+api_version = 1
+description = "CLI and TUI UX contracts, structured interactive/non-TTY userflows, clig.dev ergonomics, and plain-English prompts with Pros/Cons"
+matches = ["cmd/**", "**/cli/**", "**/tui/**", "**/initcmd/**", "apps/cli/**"]
+
+[commands]
+enrich = "bin/enrich"
+
+[[skills]]
+name = "tui-userflow"
+path = "skills/tui-userflow.md"
+description = "Author structured CLI/TUI userflows with TTY, cancel-writes-nothing, non-TTY/pipe, and exit-2 recovery branches plus negative controls"
+when = ["brainstorming", "planning", "reviewing"]
+
+[[skills]]
+name = "cli-tui-ux"
+path = "skills/cli-tui-ux.md"
+description = "Apply clig.dev CLI/TUI ergonomics, stdout/stderr separation, NO_COLOR/TERM=dumb accessibility, unified previews, and jargon-free Pros/Cons prompts"
+when = ["brainstorming", "building", "reviewing"]

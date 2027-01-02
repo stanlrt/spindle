@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Enrich hook for Spindle's tui-ux plugin."""
+
+import json
+import sys
+
+
+def main():
+    json.load(sys.stdin)
+
+    inputs = ["cmd/**", "**/cli/**", "**/tui/**", "**/initcmd/**", "apps/cli/**"]
+
+    resp = {
+        "spec_sections": [
+            {
+                "heading": "CLI & TUI UX Contract (clig.dev, Accessibility & Plain-English Prompts)",
+                "body": (
+                    "Design every CLI command and interactive TUI flow around clear, predictable ergonomics:\n"
+                    "- **Plain, jargon-free prompts with Pros/Cons:** present user-facing choices in plain English "
+                    "with concise Pros and Cons for each option and a clear recommended default; avoid unexplained "
+                    "internal jargon or implementation acronyms.\n"
+                    "- **Unified preview before mutating files:** show a single clear summary or diff before writing "
+                    "files or changing configuration (and support `--dry-run`); cancelling (`Ctrl-C`, `Esc`, or `No`) "
+                    "must leave the filesystem untouched.\n"
+                    "- **stdout vs stderr separation:** send primary machine-readable or pipeable data exclusively to "
+                    "`stdout`, and send errors, warnings, progress, and interactive prompts to `stderr` without "
+                    "dumping noisy debug logs onto `stderr`.\n"
+                    "- **TTY, NO_COLOR & accessible fallback:** detect TTY independently on `stdout` and `stderr`; "
+                    "respect explicit `--no-color`/`--color` flags first, then non-empty `NO_COLOR`, `FORCE_COLOR`, "
+                    "`TERM=dumb`, and TTY status. Never hang waiting for input when stdin is non-TTY.\n"
+                    "- **Semantic exit codes & actionable errors:** exit `0` on success, `1` on runtime errors, "
+                    "`2` on invalid flags or usage errors, and `130` on `Ctrl-C`/SIGINT. Every error message must "
+                    "state what failed and the exact next command or flag to fix it."
+                ),
+            },
+            {
+                "heading": "Structured CLI/TUI Userflows",
+                "body": (
+                    "Document every user-facing CLI or TUI journey using the structured Userflow contract "
+                    "(`id`, `actor`, `entry_point`, `preconditions`, `steps` with `intent`/`action`/`system_response`/"
+                    "`expected_state`, `error_and_recovery_branches`, and a `negative_control` counterexample proving "
+                    "the test or walkthrough actually catches a broken flow). Cover all four core modes where "
+                    "applicable: (1) interactive TTY happy path, (2) `Ctrl-C`/`Esc`/`No` cancel-writes-nothing "
+                    "recovery, (3) non-TTY / `--yes` / `--json` piped automation mode, and (4) invalid flag/input "
+                    "exit-2 recovery."
+                ),
+            },
+        ],
+        "review_questions": [
+            {
+                "question": (
+                    "Are all CLI/TUI userflows verified across interactive TTY, Ctrl-C/Esc/No cancel-writes-nothing, "
+                    "non-TTY/--yes/--json piped mode, and invalid-input exit-2 recovery, with a negative control "
+                    "confirming the check fails on broken behavior?"
+                ),
+                "inputs": inputs,
+                "source": "tui-ux",
+            },
+            {
+                "question": (
+                    "Do user-facing prompts use plain, jargon-free English with clear Pros/Cons per option, show "
+                    "a unified preview before mutating files, produce actionable error messages, and keep all "
+                    "plugin and CLI/TUI files free of personal paths or private repository names?"
+                ),
+                "inputs": inputs,
+                "source": "tui-ux",
+            },
+            {
+                "question": (
+                    "Does the CLI/TUI strictly separate stdout data from stderr diagnostics/prompts, respect "
+                    "NO_COLOR, TERM=dumb, and independent stream TTY detection, and return consistent semantic "
+                    "exit codes (0 success, 1 runtime error, 2 usage/invalid input)?"
+                ),
+                "inputs": inputs,
+                "source": "tui-ux",
+            },
+        ],
+        "skills": [
+            {
+                "name": "tui-userflow",
+                "path": "skills/tui-userflow.md",
+                "description": (
+                    "Author structured CLI/TUI userflows with TTY, cancel-writes-nothing, non-TTY/pipe, "
+                    "and exit-2 recovery branches plus negative controls"
+                ),
+            },
+            {
+                "name": "cli-tui-ux",
+                "path": "skills/cli-tui-ux.md",
+                "description": (
+                    "Apply clig.dev CLI/TUI ergonomics, stdout/stderr separation, NO_COLOR/TERM=dumb "
+                    "accessibility, unified previews, and jargon-free Pros/Cons prompts"
+                ),
+            },
+        ],
+    }
+    sys.stdout.write(json.dumps(resp) + "\n")
+
+
+if __name__ == "__main__":
+    main()

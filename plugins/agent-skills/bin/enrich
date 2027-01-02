@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Enrich hook for Spindle's agent-skills plugin."""
+
+import json
+import sys
+
+
+def main():
+    json.load(sys.stdin)
+
+    inputs = ["skills/**", "**/SKILL.md", ".agents/skills/**", ".claude/skills/**"]
+
+    resp = {
+        "spec_sections": [
+            {
+                "heading": "Agent-Skill Authoring Contract (Progressive Disclosure & Single Source)",
+                "body": (
+                    "Author agent skills so they trigger reliably without bloating context windows:\n"
+                    "- **Trigger-focused frontmatter:** write `name` in lowercase kebab-case and `description` "
+                    "in concise third-person starting with `Use when ...` listing concrete user intents, file "
+                    "types, or workflow phases so agents neither under-trigger nor over-trigger.\n"
+                    "- **Three-tier progressive disclosure:** keep Level 1 frontmatter tiny (~100 tokens), "
+                    "Level 2 `SKILL.md` body concise and action-oriented (tight word budget, well under 500 "
+                    "lines), and move deep reference tables, templates, or deterministic helper scripts into "
+                    "Level 3 subdirectories (`references/`, `templates/`, `scripts/`) loaded on demand.\n"
+                    "- **Single source of truth:** generate command, flag, schema, and option documentation "
+                    "from code (or link to live CLI `--help`) rather than hand-duplicating Markdown tables "
+                    "that drift silently.\n"
+                    "- **Plain, jargon-free choices with Pros/Cons:** when a skill guides an agent to ask "
+                    "the user to pick an approach or configuration, present options in plain English with "
+                    "concise Pros/Cons and a clear recommended default."
+                ),
+            },
+            {
+                "heading": "Skill Parity & Negative-Control Evals",
+                "body": (
+                    "Treat every skill change as testable software: verify code-to-skill parity (commands, "
+                    "flags, paths, and defaults match the real codebase), enforce word/line budgets, and "
+                    "validate triggers and instructions with both positive controls (prompts that must trigger "
+                    "and succeed) and negative controls (near-miss prompts that must not over-trigger, plus "
+                    "drift checks that fail when a documented flag or command changes)."
+                ),
+            },
+        ],
+        "review_questions": [
+            {
+                "question": (
+                    "Do all documented commands, flags, file paths, and defaults in the skill match the live "
+                    "codebase (ideally generated from a single source of truth), with a parity check or "
+                    "negative control that fails if code and skill drift?"
+                ),
+                "inputs": inputs,
+                "source": "agent-skills",
+            },
+            {
+                "question": (
+                    "Does the skill obey progressive disclosure and tight word/token budgets (concise "
+                    "`Use when ...` trigger-focused frontmatter, lean `SKILL.md` body under 500 lines, and "
+                    "deep references or deterministic scripts offloaded to subdirectories)?"
+                ),
+                "inputs": inputs,
+                "source": "agent-skills",
+            },
+            {
+                "question": (
+                    "Are user-facing choices guided by the skill written in plain, jargon-free English with "
+                    "clear Pros/Cons per option, and are all skill and plugin files free of private repo names, "
+                    "personal paths, or hardcoded model versions?"
+                ),
+                "inputs": inputs,
+                "source": "agent-skills",
+            },
+        ],
+        "skills": [
+            {
+                "name": "skill-authoring",
+                "path": "skills/skill-authoring.md",
+                "description": (
+                    "Author concise, single-source agent skills with trigger-only descriptions, "
+                    "progressive disclosure, tight word budgets, and plain-English Pros/Cons"
+                ),
+            },
+            {
+                "name": "skill-review",
+                "path": "skills/skill-review.md",
+                "description": (
+                    "Review agent skills for code-to-skill parity, word/token budgets, negative-control "
+                    "evals, and jargon-free user-facing Pros/Cons"
+                ),
+            },
+        ],
+    }
+    sys.stdout.write(json.dumps(resp) + "\n")
+
+
+if __name__ == "__main__":
+    main()
