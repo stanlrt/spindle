@@ -60,9 +60,16 @@ func (c *call) add(args []string) int {
 	if err != nil {
 		return c.fail(err)
 	}
+	leakNotice, code, blocked := c.checkLeakLint(r, dirs)
+	if blocked {
+		return code
+	}
 	added, err := r.Add(c.ctx, dispatch.AddRequest{Dirs: dirs, Check: *check, Now: *now, AllowSerial: *allowSerial, AllowOpen: *allowOpen})
 	if err != nil && added.Commit == "" {
 		return c.fail(err, addUsage, statusUsage)
+	}
+	if leakNotice != "" {
+		fmt.Fprintln(c.stderr, leakNotice)
 	}
 	for _, w := range added.Warnings {
 		c.say("warning: %s", w)

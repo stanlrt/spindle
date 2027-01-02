@@ -116,6 +116,21 @@ func DefaultScheduleConfig() ScheduleConfig {
 	}
 }
 
+// LeakLintConfig holds optional draft leak-scanning settings from [leak_lint].
+type LeakLintConfig struct {
+	Enabled  bool   // default true
+	Required bool   // default false
+	Only     string // optional category filter passed as --only <value>
+}
+
+// DefaultLeakLintConfig returns the safe defaults for [leak_lint].
+func DefaultLeakLintConfig() LeakLintConfig {
+	return LeakLintConfig{
+		Enabled:  true,
+		Required: false,
+	}
+}
+
 // Control is the content of .spindle.toml.
 type Control struct {
 	// MaxTasks is the number of tasks that may work at once.
@@ -151,6 +166,8 @@ type Control struct {
 	// Schedule holds optional [schedule] priority, fair-share, aging, and
 	// admission guardrail settings.
 	Schedule ScheduleConfig
+	// LeakLint holds optional [leak_lint] draft leak-scanning settings.
+	LeakLint LeakLintConfig
 	// Capabilities holds optional repository-level capability bindings from
 	// [capabilities], mapping kebab-case capability names to tool/command names.
 	Capabilities map[string]string
@@ -253,6 +270,11 @@ type controlTOML struct {
 		UrgentAuthors    []string `toml:"urgent_authors"`
 		MaxUrgentFiles   *int     `toml:"max_urgent_files"`
 	} `toml:"schedule"`
+	LeakLint struct {
+		Enabled  *bool   `toml:"enabled"`
+		Required *bool   `toml:"required"`
+		Only     *string `toml:"only"`
+	} `toml:"leak_lint"`
 	Capabilities map[string]string `toml:"capabilities"`
 	Prices       map[string]struct {
 		Input  *float64 `toml:"input"`
@@ -446,6 +468,28 @@ func parseControl(data []byte) (Control, error) {
 		schedCfg.MaxUrgentFiles = *f.Schedule.MaxUrgentFiles
 	}
 
+	leakLintCfg := DefaultLeakLintConfig()
+	if f.LeakLint.Enabled != nil {
+		leakLintCfg.Enabled = *f.LeakLint.Enabled
+	}
+	if f.LeakLint.Required != nil {
+		leakLintCfg.Required = *f.LeakLint.Required
+	}
+	if f.LeakLint.Only != nil {
+		val := *f.LeakLint.Only
+		if hasControlChar(val) || strings.ContainsRune(val, '\u2028') || strings.ContainsRune(val, '\u2029') {
+			return bad("leak_lint.only", fmt.Sprintf("%q has a control character", val), `write a plain category name such as "secrets"`)
+		}
+		trimmed := strings.TrimSpace(val)
+		if trimmed != val {
+			return bad("leak_lint.only", fmt.Sprintf("%q starts or ends with whitespace", val), fmt.Sprintf("write %q", trimmed))
+		}
+		if strings.HasPrefix(val, "-") {
+			return bad("leak_lint.only", fmt.Sprintf("%q cannot start with a hyphen", val), `write a leak-lint category such as "secrets"`)
+		}
+		leakLintCfg.Only = val
+	}
+
 	var caps map[string]string
 	if len(f.Capabilities) > 0 {
 		caps = make(map[string]string, len(f.Capabilities))
@@ -517,6 +561,7 @@ func parseControl(data []byte) (Control, error) {
 		Plugins:      plugCfg,
 		Land:         landCfg,
 		Schedule:     schedCfg,
+		LeakLint:     leakLintCfg,
 		Capabilities: caps,
 		Prices:       prices,
 	}

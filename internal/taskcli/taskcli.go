@@ -26,6 +26,7 @@ type CommandOption func(*commandConfig)
 type commandConfig struct {
 	disableLegacyPlugins    func(repoRoot string) ([]string, error)
 	disableAgyLegacyPlugins func() ([]string, error)
+	leakLint                LeakLintRunner
 }
 
 // WithDisableLegacyPlugins wires the repo-local legacy-plugin disabler invoked
@@ -41,6 +42,14 @@ func WithDisableLegacyPlugins(fn func(repoRoot string) ([]string, error)) Comman
 func WithDisableAgyLegacyPlugins(fn func() ([]string, error)) CommandOption {
 	return func(cfg *commandConfig) {
 		cfg.disableAgyLegacyPlugins = fn
+	}
+}
+
+// WithLeakLintRunner overrides leak-lint executable lookup and execution used
+// by `spindle task add`. Intended for deterministic tests.
+func WithLeakLintRunner(r LeakLintRunner) CommandOption {
+	return func(cfg *commandConfig) {
+		cfg.leakLint = r
 	}
 }
 
@@ -62,6 +71,7 @@ func Commands(options func() dispatch.Options, opts ...CommandOption) []cli.Comm
 				stderr:                  stderr,
 				disableLegacyPlugins:    cfg.disableLegacyPlugins,
 				disableAgyLegacyPlugins: cfg.disableAgyLegacyPlugins,
+				leakLint:                cfg.leakLint,
 			})
 		}
 	}
@@ -89,6 +99,7 @@ type call struct {
 	stdout, stderr          io.Writer
 	disableLegacyPlugins    func(repoRoot string) ([]string, error)
 	disableAgyLegacyPlugins func() ([]string, error)
+	leakLint                LeakLintRunner
 }
 
 func (c *call) say(format string, args ...any) { fmt.Fprintf(c.stdout, format+"\n", args...) }
