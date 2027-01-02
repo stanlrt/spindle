@@ -106,9 +106,7 @@ two ways to run — pick whichever fits your flow:
 |---|---|---|
 | **Use case** | Open your agent and ask for a feature — no extra terminals needed. | Keep `spindle serve` running in one terminal tab (or shared server). |
 | **Best for** | Single users building features once in a while. | Software factories and multi-human teams. |
-| **Step 1** | **Brainstorm:** Agent settles requirements (and previews live HTML mockups via `spindle preview` for UI work). | **Continuous queue:** Any number of agent sessions (or teammates) can `spindle task add` tasks at any time. |
-| **Step 2** | **Queue & run:** Agent adds tasks (`spindle task add`) and runs `spindle serve --until-done`. | **Dynamic DAG:** Spindle recalculates dependencies, file collisions, priority, and per-author fair-share live. |
-| **Step 3** | **Finish:** Exits and wakes your agent when everything lands or needs a decision. | **Auto-land:** Dispatches parallel worktrees, verifies gates, runs cross-vendor review, and lands or opens PRs continuously. |
+| **Workflow** | 1. **Brainstorm:** Agent settles requirements (and previews live HTML mockups via `spindle preview` for UI work).<br>2. **Queue & run:** Agent adds tasks (`spindle task add`) and runs `spindle serve --until-done`.<br>3. **Finish:** Exits and wakes your agent when everything lands or needs a decision. | 1. **Continuous queue:** Any number of agent sessions (or teammates) can `spindle task add` tasks at any time.<br>2. **Dynamic DAG:** Spindle recalculates dependencies, file collisions, priority, and per-author fair-share live.<br>3. **Auto-land:** Dispatches parallel worktrees, verifies gates, runs cross-vendor review, and lands or opens PRs continuously. |
 
 In both workflows, progress shows live in your agent's statusline, and **Spindle
 automatically cleans up worktrees, branches, and temp checkouts once merged** so
