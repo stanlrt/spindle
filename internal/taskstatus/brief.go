@@ -181,7 +181,7 @@ func Brief(in BriefInput) string {
 	}
 
 	// 7. Telemetry line.
-	if tele := briefTelemetry(in.Telemetry); tele != "" {
+	if tele := briefTelemetry(in.Telemetry, in.BlendedTelemetry); tele != "" {
 		addLine(tele)
 	}
 
@@ -475,8 +475,16 @@ func retryCount(rec *lifecycle.Record) int {
 	return n
 }
 
-func briefTelemetry(s *telemetry.Summary) string {
+func briefTelemetry(s *telemetry.Summary, bs *telemetry.BlendedSummary) string {
+	if s == nil && bs != nil && bs.Summary.TotalRecords > 0 {
+		sum := bs.Summary
+		s = &sum
+	}
 	if s == nil || (s.TotalRecords == 0 && s.Overall.Samples == 0) {
+		if bs != nil && bs.Overall.HasPrior {
+			return fmt.Sprintf("telemetry: cold-start priors r1=%.0f%% diff=%.0fl",
+				bs.Overall.BlendedReviewR1*100, bs.Overall.BlendedDiffLines)
+		}
 		return ""
 	}
 	parts := []string{
@@ -492,6 +500,9 @@ func briefTelemetry(s *telemetry.Summary) string {
 		slicesCount = s.Overall.Samples
 	}
 	parts = append(parts, fmt.Sprintf("slices=%d", slicesCount))
+	if bs != nil && bs.Overall.HasPrior {
+		parts = append(parts, fmt.Sprintf("blended-r1=%.0f%%", bs.Overall.BlendedReviewR1*100))
+	}
 	return "telemetry: " + strings.Join(parts, " ")
 }
 

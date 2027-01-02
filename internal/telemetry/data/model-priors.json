@@ -1,0 +1,109 @@
+{
+  "schema": 1,
+  "updated_at": "2027-01-01T00:00:00Z",
+  "sources": [
+    "litellm-model-prices",
+    "swe-bench-verified"
+  ],
+  "profiles": {
+    "claude-opus-4-5": {
+      "coding_score": 0.81,
+      "recommended_diff_lines": 500,
+      "review_r1_prior": 0.84,
+      "context_window": 200000,
+      "input_usd_per_mtok": 15.0,
+      "output_usd_per_mtok": 75.0,
+      "prior_weight": 5.0
+    },
+    "claude-sonnet-4-5": {
+      "coding_score": 0.77,
+      "recommended_diff_lines": 400,
+      "review_r1_prior": 0.80,
+      "context_window": 200000,
+      "input_usd_per_mtok": 3.0,
+      "output_usd_per_mtok": 15.0,
+      "prior_weight": 5.0
+    },
+    "claude-haiku-4-5": {
+      "coding_score": 0.62,
+      "recommended_diff_lines": 220,
+      "review_r1_prior": 0.68,
+      "context_window": 200000,
+      "input_usd_per_mtok": 1.0,
+      "output_usd_per_mtok": 5.0,
+      "prior_weight": 5.0
+    },
+    "gpt-5": {
+      "coding_score": 0.79,
+      "recommended_diff_lines": 450,
+      "review_r1_prior": 0.82,
+      "context_window": 400000,
+      "input_usd_per_mtok": 1.25,
+      "output_usd_per_mtok": 10.0,
+      "prior_weight": 5.0
+    },
+    "gpt-5-codex": {
+      "coding_score": 0.80,
+      "recommended_diff_lines": 480,
+      "review_r1_prior": 0.83,
+      "context_window": 400000,
+      "input_usd_per_mtok": 1.25,
+      "output_usd_per_mtok": 10.0,
+      "prior_weight": 5.0
+    },
+    "gpt-5-mini": {
+      "coding_score": 0.67,
+      "recommended_diff_lines": 260,
+      "review_r1_prior": 0.72,
+      "context_window": 400000,
+      "input_usd_per_mtok": 0.25,
+      "output_usd_per_mtok": 2.0,
+      "prior_weight": 5.0
+    },
+    "o3": {
+      "coding_score": 0.76,
+      "recommended_diff_lines": 400,
+      "review_r1_prior": 0.80,
+      "context_window": 200000,
+      "input_usd_per_mtok": 2.0,
+      "output_usd_per_mtok": 8.0,
+      "prior_weight": 5.0
+    },
+    "gemini-2.5-pro": {
+      "coding_score": 0.75,
+      "recommended_diff_lines": 420,
+      "review_r1_prior": 0.78,
+      "context_window": 1048576,
+      "input_usd_per_mtok": 1.25,
+      "output_usd_per_mtok": 10.0,
+      "prior_weight": 5.0
+    },
+    "gemini-2.5-flash": {
+      "coding_score": 0.64,
+      "recommended_diff_lines": 250,
+      "review_r1_prior": 0.70,
+      "context_window": 1048576,
+      "input_usd_per_mtok": 0.30,
+      "output_usd_per_mtok": 2.5,
+      "prior_weight": 5.0
+    },
+    "deepseek-r1": {
+      "coding_score": 0.70,
+      "recommended_diff_lines": 320,
+      "review_r1_prior": 0.74,
+      "context_window": 128000,
+      "input_usd_per_mtok": 0.55,
+      "output_usd_per_mtok": 2.19,
+      "prior_weight": 5.0
+    },
+    "deepseek-v3": {
+      "coding_score": 0.66,
+      "recommended_diff_lines": 280,
+      "review_r1_prior": 0.71,
+      "context_window": 128000,
+      "input_usd_per_mtok": 0.27,
+      "output_usd_per_mtok": 1.10,
+      "prior_weight": 5.0
+    }
+  }
+}

@@ -542,10 +542,14 @@ blocks = "yes"
 		t.Errorf("doneRec identity = (%q, %q, %q), want (big, fake, vendor-a)", doneRec.Profile, doneRec.Harness, doneRec.Vendor)
 	}
 
-	// Verify spindle status renders the rolling behavioral telemetry summary!
+	// Verify spindle status renders the rolling behavioral telemetry summary
+	// alongside Bayesian-blended priors wired through Board().
 	board, err := repo.Board(context.Background())
 	if err != nil {
 		t.Fatalf("Board: %v", err)
+	}
+	if board.BlendedTelemetry == nil || !board.BlendedTelemetry.Overall.HasPrior {
+		t.Fatalf("Board().BlendedTelemetry missing priors: %+v", board.BlendedTelemetry)
 	}
 	overview := taskstatus.Overview(board.Input)
 	for _, want := range []string{
@@ -553,6 +557,7 @@ blocks = "yes"
 		"overall:",
 		"Groups:",
 		"big / fake / vendor-a",
+		"blended:",
 	} {
 		if !strings.Contains(overview, want) {
 			t.Errorf("status Overview missing telemetry %q:\n%s", want, overview)

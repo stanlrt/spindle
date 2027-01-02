@@ -622,11 +622,16 @@ func (b *board) rest(p *page) {
 }
 
 func (b *board) telemetry(p *page) {
-	if b.Telemetry == nil || b.Telemetry.TotalRecords == 0 {
+	var text string
+	switch {
+	case b.BlendedTelemetry != nil && (b.BlendedTelemetry.Summary.TotalRecords > 0 || b.BlendedTelemetry.Overall.HasPrior):
+		text = telemetry.FormatBlendedSummary(*b.BlendedTelemetry, p.width)
+	case b.Telemetry != nil && b.Telemetry.TotalRecords > 0:
+		text = telemetry.FormatSummary(*b.Telemetry, p.width)
+	default:
 		return
 	}
 	p.gap()
-	text := telemetry.FormatSummary(*b.Telemetry, p.width)
 	for line := range strings.Lines(text) {
 		p.exact(0, strings.TrimRight(line, "\n"))
 	}

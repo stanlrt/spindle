@@ -705,3 +705,149 @@ func TestAggregateAndFormatGateFlakes(t *testing.T) {
 		t.Fatalf("FormatSummary missing expected flakes=<n> fields:\n%s", out)
 	}
 }
+
+func TestBlendSummaryColdStartAndConvergence(t *testing.T) {
+	priors, err := ParsePriors([]byte(syntheticPriorsJSON()))
+	if err != nil {
+		t.Fatalf("ParsePriors: %v", err)
+	}
+
+	// Cold start (0 local slices) returns concrete prior defaults directly.
+	emptySum := Aggregate(nil, nil, Options{})
+	cold := BlendSummary(emptySum, priors, "tier-frontier")
+	if !cold.Overall.HasPrior {
+		t.Fatal("expected cold-start Overall.HasPrior = true")
+	}
+	if !almostEqual(cold.Overall.BlendedReviewR1, 0.85, 1e-12) {
+		t.Fatalf("cold BlendedReviewR1 = %v, want 0.85", cold.Overall.BlendedReviewR1)
+	}
+	if !almostEqual(cold.Overall.BlendedDiffLines, 500, 1e-12) {
+		t.Fatalf("cold BlendedDiffLines = %v, want 500", cold.Overall.BlendedDiffLines)
+	}
+	if !almostEqual(cold.Overall.PriorWeightFraction, 1.0, 1e-12) {
+		t.Fatalf("cold PriorWeightFraction = %v, want 1.0", cold.Overall.PriorWeightFraction)
+	}
+	if cold.Overall.ContextWindow != 400000 || !almostEqual(cold.Overall.InputUSDPerMTok, 5.0, 1e-12) || !almostEqual(cold.Overall.OutputUSDPerMTok, 20.0, 1e-12) {
+		t.Fatalf("unexpected cold pricing/context fallback: %+v", cold.Overall)
+	}
+
+	// Unknown or empty defaultProfileKey falls back to MedianPrior().
+	coldMed := BlendSummary(emptySum, priors, "")
+	if !almostEqual(coldMed.Overall.BlendedReviewR1, 0.75, 1e-12) || !almostEqual(coldMed.Overall.BlendedDiffLines, 350, 1e-12) {
+		t.Fatalf("expected median prior fallback, got r1=%v diff=%v", coldMed.Overall.BlendedReviewR1, coldMed.Overall.BlendedDiffLines)
+	}
+
+	// Experienced repo: 25 local slices with 40% R1 pass rate and 150 diff lines.
+	base := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	var records []Record
+	for i := range 25 {
+		r := validRecord()
+		r.TaskID = fmt.Sprintf("exp-%02d", i)
+		r.RecordedAt = base.Add(time.Duration(i) * time.Hour)
+		r.Profile = "tier-frontier"
+		r.DiffAdded = 100
+		r.DiffDeleted = 50
+		r.ReviewFirstPass = boolPtr(i%5 < 2) // 40% pass rate
+		records = append(records, r)
+	}
+
+	expSum := Aggregate(records, nil, Options{})
+	blended := BlendSummary(expSum, priors, "tier-frontier")
+
+	if blended.Overall.LocalSamples != 25 {
+		t.Fatalf("LocalSamples = %d, want 25", blended.Overall.LocalSamples)
+	}
+	if blended.Overall.PriorWeightFraction >= 0.30 {
+		t.Fatalf("expected PriorWeightFraction < 0.30 with 25 slices, got %v", blended.Overall.PriorWeightFraction)
+	}
+	// Local rate (~0.40) must dominate prior (0.85).
+	if blended.Overall.BlendedReviewR1 >= 0.60 {
+		t.Fatalf("expected local evidence to dominate BlendedReviewR1 (< 0.60), got %v", blended.Overall.BlendedReviewR1)
+	}
+	// Local diff lines (150) must dominate prior (500).
+	if blended.Overall.BlendedDiffLines >= 260 {
+		t.Fatalf("expected local evidence to dominate BlendedDiffLines (< 260), got %v", blended.Overall.BlendedDiffLines)
+	}
+	if len(blended.ByProfile) != 1 || blended.ByProfile[0].ProfileKey != "tier-frontier" {
+		t.Fatalf("unexpected ByProfile: %+v", blended.ByProfile)
+	}
+}
+
+func TestBlendSummaryNoReviewsKeepsPriorR1(t *testing.T) {
+	priors, err := ParsePriors([]byte(syntheticPriorsJSON()))
+	if err != nil {
+		t.Fatalf("ParsePriors: %v", err)
+	}
+
+	r := validRecord()
+	r.TaskID = "noreview-1"
+	r.Profile = "tier-small"
+	r.DiffAdded = 400
+	r.DiffDeleted = 100
+	r.ReviewFirstPass = nil
+
+	sum := Aggregate([]Record{r}, nil, Options{})
+	blended := BlendSummary(sum, priors, "tier-small")
+
+	// ReviewR1 stays at prior because 0 slices reported ReviewFirstPass.
+	if !almostEqual(blended.Overall.BlendedReviewR1, 0.65, 1e-12) {
+		t.Fatalf("BlendedReviewR1 = %v, want prior 0.65", blended.Overall.BlendedReviewR1)
+	}
+	// DiffLines blends prior (200, weight 5) with 1 slice of 500 -> (200*5 + 500*1)/6 = 250.
+	if !almostEqual(blended.Overall.BlendedDiffLines, 250.0, 1e-9) {
+		t.Fatalf("BlendedDiffLines = %v, want 250.0", blended.Overall.BlendedDiffLines)
+	}
+}
+
+func TestSummarizeStoreWithPriorsOffline(t *testing.T) {
+	dir := t.TempDir()
+	store := Open(dir)
+
+	// Empty store with missing cache path loads embedded priors offline.
+	bs, err := SummarizeStoreWithPriors(store, Options{}, dir+"/missing-cache.json", "")
+	if err != nil {
+		t.Fatalf("SummarizeStoreWithPriors(cold): %v", err)
+	}
+	if bs.Summary.TotalRecords != 0 || !bs.Overall.HasPrior {
+		t.Fatalf("unexpected cold store blended summary: %+v", bs.Overall)
+	}
+	if bs.Overall.BlendedReviewR1 <= 0 || bs.Overall.BlendedDiffLines <= 0 {
+		t.Fatalf("expected positive cold-start defaults from embedded priors, got %+v", bs.Overall)
+	}
+
+	// Custom cache file + local record.
+	cachePath := dir + "/priors-cache.json"
+	if err := os.WriteFile(cachePath, []byte(syntheticPriorsJSON()), 0o644); err != nil {
+		t.Fatalf("write cache: %v", err)
+	}
+	r := validRecord()
+	r.TaskID = "store-blend-1"
+	r.Profile = "tier-small"
+	r.ReviewFirstPass = boolPtr(true)
+	if err := store.AppendRecord(r); err != nil {
+		t.Fatalf("AppendRecord: %v", err)
+	}
+
+	bs2, err := SummarizeStoreWithPriors(store, Options{}, cachePath, "tier-small")
+	if err != nil {
+		t.Fatalf("SummarizeStoreWithPriors(cached): %v", err)
+	}
+	wantR1 := BlendReviewR1(0.65, 5.0, 1.0, 1.0)
+	if !almostEqual(bs2.Overall.BlendedReviewR1, wantR1, 1e-9) {
+		t.Fatalf("BlendedReviewR1 = %v, want %v", bs2.Overall.BlendedReviewR1, wantR1)
+	}
+
+	// FormatBlendedSummary renders cold-start priors for 0 slices and blended line for non-zero slices.
+	coldText := FormatBlendedSummary(bs, 80)
+	for _, want := range []string{"cold-start priors", "priors:", "r1=", "diff=", "prior=100%"} {
+		if !strings.Contains(coldText, want) {
+			t.Errorf("FormatBlendedSummary(cold) missing %q:\n%s", want, coldText)
+		}
+	}
+	warmText := FormatBlendedSummary(bs2, 80)
+	for _, want := range []string{"Telemetry (1 slices", "blended:", "r1=", "diff=", "prior="} {
+		if !strings.Contains(warmText, want) {
+			t.Errorf("FormatBlendedSummary(warm) missing %q:\n%s", want, warmText)
+		}
+	}
+}

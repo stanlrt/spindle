@@ -1,0 +1,64 @@
+name: update-model-priors
+
+on:
+  schedule:
+    # Bi-weekly refresh on the 1st and 15th of each month at 06:00 UTC.
+    - cron: '0 6 1,15 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: update-model-priors
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Refresh model-priors.json from public sources
+        run: bash scripts/update-model-priors.sh --refresh
+
+      - name: Validate model-priors.json schema and tests
+        run: |
+          set -euo pipefail
+          bash scripts/update-model-priors.sh --validate-only
+          go test -race -count=1 ./internal/telemetry
+
+      - name: Open pull request if model-priors.json changed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet internal/telemetry/data/model-priors.json; then
+            echo "No changes to internal/telemetry/data/model-priors.json."
+            exit 0
+          fi
+
+          branch="chore/update-model-priors"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add internal/telemetry/data/model-priors.json
+          git commit -m "chore(telemetry): refresh model-priors.json from public sources"
+          git push --force-with-lease origin "$branch"
+
+          existing=$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty')
+          if [ -z "$existing" ]; then
+            gh pr create \
+              --base main \
+              --head "$branch" \
+              --title "chore(telemetry): refresh model-priors.json" \
+              --body "Automated bi-weekly refresh of \`internal/telemetry/data/model-priors.json\` from public coding benchmark and pricing/context metadata sources. Schema and unit tests passed."
+          else
+            echo "Updated existing pull request #$existing."
+          fi
