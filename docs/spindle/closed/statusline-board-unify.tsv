@@ -1,0 +1,1 @@
+2027-01-02	statusline-board-unify	done	31a5e1e9132154fec32502881c4542df8043a4b1	127a5779e09a5002d38cf315e007db11fa94f30d	Unify spindle statusline onto dispatch.Repo.Board and update local FSM state on task cancel

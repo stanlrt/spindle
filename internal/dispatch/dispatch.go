@@ -699,6 +699,9 @@ func fillLimits(l Limits) Limits {
 // Store holds the records of the tasks.
 func (r *Repo) Store() *lifecycle.Store { return r.store }
 
+// StoreDir returns the absolute path of the shared local Spindle store directory.
+func (r *Repo) StoreDir() string { return r.dir }
+
 // HasControl reports whether .spindle.toml exists in this checkout.
 func (r *Repo) HasControl() bool {
 	_, err := os.Stat(filepath.Join(r.here, ControlFile))

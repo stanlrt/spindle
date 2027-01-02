@@ -6,12 +6,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/stanlrt/spindle/internal/dispatch"
 	"github.com/stanlrt/spindle/internal/lifecycle"
 	"github.com/stanlrt/spindle/internal/metrics"
 	"github.com/stanlrt/spindle/internal/termwidth"
@@ -64,10 +64,35 @@ func writeOpenTaskDir(t *testing.T, repoDir, taskID string, withSpec bool) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	writeTestFile(t, filepath.Join(dir, "task.toml"), "title = \""+taskID+"\"\n")
+	writeTestFile(t, filepath.Join(dir, "task.toml"), "title = \""+taskID+"\"\ntouches = [\""+taskID+".txt\"]\n\n[[accept]]\nrule = \"works\"\nquestion = \"ok?\"\ndeliverable = true\n")
 	if withSpec {
-		writeTestFile(t, filepath.Join(dir, "spec.md"), "# "+taskID+"\n")
+		writeTestFile(t, filepath.Join(dir, "spec.md"), "# "+taskID+"\n\n## Decisions\n\n- Default.\n")
 	}
+}
+
+func initStatuslineRepo(t *testing.T, control string) string {
+	t.Helper()
+	remote := t.TempDir()
+	testutil.RunGit(t, remote, "init", "-q", "--bare", "-b", "main")
+
+	repo := initNudgeRepo(t)
+	testutil.RunGit(t, repo, "config", "user.name", "Test User")
+	testutil.RunGit(t, repo, "config", "user.email", "test@example.com")
+	testutil.RunGit(t, repo, "config", "commit.gpgsign", "false")
+	testutil.RunGit(t, repo, "remote", "add", "origin", remote)
+	writeTestFile(t, filepath.Join(repo, ".spindle.toml"), control)
+	testutil.RunGit(t, repo, "add", ".spindle.toml")
+	testutil.RunGit(t, repo, "commit", "-q", "-m", "init spindle control")
+	testutil.RunGit(t, repo, "push", "-q", "-u", "origin", "main")
+	testutil.RunGit(t, repo, "remote", "set-head", "origin", "--auto")
+	return repo
+}
+
+func commitAndPushTrunk(t *testing.T, repo, msg string) {
+	t.Helper()
+	testutil.RunGit(t, repo, "add", "-A")
+	testutil.RunGit(t, repo, "commit", "-q", "-m", msg)
+	testutil.RunGit(t, repo, "push", "-q", "origin", "main")
 }
 
 func TestStatuslineSegment(t *testing.T) {
@@ -144,30 +169,22 @@ func TestStatuslineSegment(t *testing.T) {
 		}
 	})
 
-	t.Run("queued local open tasks ignore stubs, stray dirs, symlinks, and deduplicate active records", func(t *testing.T) {
-		repo := initNudgeRepo(t)
-		writeTestFile(t, filepath.Join(repo, ".spindle.toml"), "[profiles.big]\nharness = \"claude\"\n")
+	t.Run("queued trunk open tasks ignore stubs, stray dirs, and deduplicate active records", func(t *testing.T) {
+		repo := initStatuslineRepo(t, "[profiles.big]\nharness = \"claude\"\n")
 		writeOpenTaskDir(t, repo, "task-a", true)
 		writeOpenTaskDir(t, repo, "task-b", true)
-		writeOpenTaskDir(t, repo, "stub-only", false) // no spec.md -> ignored
-		// Stray directory with spec.md but no task.toml -> ignored.
+		writeOpenTaskDir(t, repo, "stub-only", false) // no spec.md -> Stub, ignored
+		// Stray directory with spec.md but no task.toml -> Invalid, ignored.
 		strayDir := filepath.Join(repo, "docs", "spindle", "tasks", "stray-no-toml")
 		if err := os.MkdirAll(strayDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
 		writeTestFile(t, filepath.Join(strayDir, "spec.md"), "# stray\n")
+		commitAndPushTrunk(t, repo, "add open tasks")
 
-		// Symlinked spec.md -> ignored by os.Lstat + IsRegular.
-		if runtime.GOOS != "windows" {
-			symDir := filepath.Join(repo, "docs", "spindle", "tasks", "sym-task")
-			if err := os.MkdirAll(symDir, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			writeTestFile(t, filepath.Join(symDir, "task.toml"), "title = \"sym\"\n")
-			if err := os.Symlink(filepath.Join(repo, "docs", "spindle", "tasks", "task-a", "spec.md"), filepath.Join(symDir, "spec.md")); err != nil {
-				t.Fatal(err)
-			}
-		}
+		// Uncommitted working-tree-only task folder must NOT leak into statusline
+		// because Board reads trunk (origin/main), matching `spindle status`.
+		writeOpenTaskDir(t, repo, "uncommitted-local-only", true)
 
 		got := StatuslineSegment(context.Background(), repo, lookup(map[string]string{"NO_COLOR": "1"}))
 		if got != "⏵⏵ spindle · 2 queued" {
@@ -195,8 +212,7 @@ func TestStatuslineSegment(t *testing.T) {
 	})
 
 	t.Run("active tasks across stages, tiers, colors, and ASCII", func(t *testing.T) {
-		repo := initNudgeRepo(t)
-		writeTestFile(t, filepath.Join(repo, ".spindle.toml"), "[profiles.big]\nharness = \"claude\"\n")
+		repo := initStatuslineRepo(t, "[profiles.big]\nharness = \"claude\"\n")
 		writeTaskRecord(t, repo, "t1", lifecycle.Building)   // 35
 		writeTaskRecord(t, repo, "t2", lifecycle.Checking)   // 65
 		writeTaskRecord(t, repo, "t3", lifecycle.Reviewing)  // 80
@@ -245,8 +261,7 @@ func TestStatuslineSegment(t *testing.T) {
 	})
 
 	t.Run("blocked-only and unreadable records render red needs-you alert", func(t *testing.T) {
-		repo := initNudgeRepo(t)
-		writeTestFile(t, filepath.Join(repo, ".spindle.toml"), "[profiles.big]\nharness = \"claude\"\n")
+		repo := initStatuslineRepo(t, "[profiles.big]\nharness = \"claude\"\n")
 		writeTaskRecord(t, repo, "m1", lifecycle.MergeReady)
 		writeTaskRecordFull(t, repo, lifecycle.Record{
 			Task:      "b1",
@@ -270,10 +285,7 @@ func TestStatuslineSegment(t *testing.T) {
 	})
 
 	t.Run("linked worktree reads shared task store", func(t *testing.T) {
-		repo := initNudgeRepo(t)
-		writeTestFile(t, filepath.Join(repo, ".spindle.toml"), "[profiles.big]\nharness = \"claude\"\n")
-		testutil.RunGit(t, repo, "add", "-A")
-		testutil.RunGit(t, repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init")
+		repo := initStatuslineRepo(t, "[profiles.big]\nharness = \"claude\"\n")
 		wt := filepath.Join(t.TempDir(), "wt")
 		testutil.RunGit(t, repo, "worktree", "add", "-q", "-b", "task-wt", wt)
 		writeTaskRecord(t, repo, "t1", lifecycle.Checking)
@@ -560,13 +572,84 @@ func TestSanitizeTextStripsC0AndC1Controls(t *testing.T) {
 	}
 }
 
-func TestLocalOpenTasksRespectsCanceledContext(t *testing.T) {
-	repo := t.TempDir()
+func TestStatuslineRespectsCanceledContext(t *testing.T) {
+	repo := initStatuslineRepo(t, "[profiles.big]\nharness = \"claude\"\n")
 	writeOpenTaskDir(t, repo, "task-a", true)
+	commitAndPushTrunk(t, repo, "add task-a")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if got := localOpenTasks(ctx, repo); len(got) != 0 {
-		t.Fatalf("cancelled ctx returned %v, want empty", got)
+	if got := StatuslineSegment(ctx, repo, nil); got != "" {
+		t.Fatalf("cancelled ctx returned %q, want empty", got)
+	}
+}
+
+func TestStatuslineStaysLocalWithoutFetchingRemote(t *testing.T) {
+	withFixedStatuslineClock(t, 1000)
+	lookup := func(m map[string]string) func(string) (string, bool) {
+		return func(k string) (string, bool) { v, ok := m[k]; return v, ok }
+	}
+
+	repo := initStatuslineRepo(t, "[profiles.big]\nharness = \"claude\"\n")
+	writeOpenTaskDir(t, repo, "task-a", true)
+	commitAndPushTrunk(t, repo, "add task-a")
+	writeTaskRecord(t, repo, "task-a", lifecycle.Building)
+
+	// Point origin at a nonexistent path: any git fetch attempt would fail,
+	// proving StatuslineSegment reads only the local copy of trunk via Board.
+	testutil.RunGit(t, repo, "remote", "set-url", "origin", filepath.Join(t.TempDir(), "missing-remote.git"))
+
+	got := StatuslineSegment(context.Background(), repo, lookup(map[string]string{"NO_COLOR": "1"}))
+	want := "◐ spindle ▰▰▱▱▱ 35% · ● · → task-a"
+	if got != want {
+		t.Fatalf("offline statusline got %q, want %q", got, want)
+	}
+}
+
+func TestStatuslineClearsImmediatelyOnTaskCancelWithoutServe(t *testing.T) {
+	withFixedStatuslineClock(t, 1000)
+	lookup := func(m map[string]string) func(string) (string, bool) {
+		return func(k string) (string, bool) { v, ok := m[k]; return v, ok }
+	}
+
+	repoDir := initStatuslineRepo(t, "[profiles.big]\nharness = \"claude\"\n")
+	writeOpenTaskDir(t, repoDir, "blocked-task", true)
+	writeOpenTaskDir(t, repoDir, "queued-task", true)
+	commitAndPushTrunk(t, repoDir, "add tasks")
+
+	writeTaskRecordFull(t, repoDir, lifecycle.Record{
+		Task:      "blocked-task",
+		State:     lifecycle.Blocked,
+		BlockedIn: lifecycle.Building,
+		Reason:    "needs clarification",
+	})
+
+	before := StatuslineSegment(context.Background(), repoDir, lookup(map[string]string{"NO_COLOR": "1"}))
+	if before != "◉ spindle needs you: blocked-task — needs clarification" {
+		t.Fatalf("before cancel got %q", before)
+	}
+
+	// Cancel the blocked task without spindle serve running.
+	r, err := dispatch.Open(context.Background(), repoDir, dispatch.Options{Now: statuslineClock})
+	if err != nil {
+		t.Fatalf("dispatch.Open: %v", err)
+	}
+	if _, err := r.Cancel(context.Background(), "blocked-task"); err != nil {
+		t.Fatalf("Cancel(blocked-task): %v", err)
+	}
+
+	// Statusline immediately clears blocked-task and shows the remaining queued task.
+	afterBlocked := StatuslineSegment(context.Background(), repoDir, lookup(map[string]string{"NO_COLOR": "1"}))
+	if afterBlocked != "⏵⏵ spindle · 1 queued" {
+		t.Fatalf("after cancelling blocked-task got %q, want %q", afterBlocked, "⏵⏵ spindle · 1 queued")
+	}
+
+	// Cancel the remaining queued task: statusline immediately returns to ready.
+	if _, err := r.Cancel(context.Background(), "queued-task"); err != nil {
+		t.Fatalf("Cancel(queued-task): %v", err)
+	}
+	afterAll := StatuslineSegment(context.Background(), repoDir, lookup(map[string]string{"NO_COLOR": "1"}))
+	if afterAll != "○ spindle ready" {
+		t.Fatalf("after cancelling all tasks got %q, want %q", afterAll, "○ spindle ready")
 	}
 }
 
@@ -672,8 +755,7 @@ func TestStatuslineCostSegment(t *testing.T) {
 		return func(k string) (string, bool) { v, ok := m[k]; return v, ok }
 	}
 
-	repo := initNudgeRepo(t)
-	writeTestFile(t, filepath.Join(repo, ".spindle.toml"), "[profiles.big]\nharness = \"claude-code\"\n")
+	repo := initStatuslineRepo(t, "[profiles.big]\nharness = \"claude-code\"\n")
 	writeTaskRecord(t, repo, "active-1", lifecycle.Building)
 	writeTaskRecord(t, repo, "done-old", lifecycle.Done)
 
@@ -728,8 +810,7 @@ func TestStatuslineCostSegment(t *testing.T) {
 	}
 
 	// Estimated-only task renders "$X.XX~".
-	repoEst := initNudgeRepo(t)
-	writeTestFile(t, filepath.Join(repoEst, ".spindle.toml"), "[profiles.big]\nharness = \"claude-code\"\n")
+	repoEst := initStatuslineRepo(t, "[profiles.big]\nharness = \"claude-code\"\n")
 	writeTaskRecord(t, repoEst, "est-1", lifecycle.Reviewing)
 	tot := 620_000 // 0.62 * 2.0 = $1.24~
 	if err := metrics.Record(filepath.Join(repoEst, ".git", "spindle"), metrics.Entry{

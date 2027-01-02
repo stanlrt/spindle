@@ -322,8 +322,12 @@ func (r *Repo) Cancel(ctx context.Context, id string) (CancelOutcome, error) {
 	if err != nil {
 		return 0, err
 	}
-	var alreadyOutcome task.Outcome
+	var (
+		alreadyOutcome task.Outcome
+		rawControl     []byte
+	)
 	_, err = t.Commit(ctx, func(s trunk.State) (trunk.Change, error) {
+		rawControl = s.Control
 		if err := lifecycle.Check(rec, lifecycle.Request{Command: lifecycle.CommandCancel}, lifecycle.Situation{NeededBy: neededBy(s, id)}); err != nil {
 			return trunk.Change{}, err
 		}
@@ -348,13 +352,45 @@ func (r *Repo) Cancel(ctx context.Context, id string) (CancelOutcome, error) {
 		c.Message = "chore(spindle): cancel " + id
 		return c, err
 	})
-	if errors.Is(err, errAlreadyClosed) {
+	var (
+		outcome task.Outcome
+		result  CancelOutcome
+	)
+	switch {
+	case errors.Is(err, errAlreadyClosed):
+		outcome = alreadyOutcome
 		if alreadyOutcome == task.Done {
-			return AlreadyDoneOnTrunk, nil
+			result = AlreadyDoneOnTrunk
+		} else {
+			result = CancelledOnTrunk
 		}
-		return CancelledOnTrunk, nil
+	case err != nil:
+		return CancelledOnTrunk, err
+	default:
+		outcome = task.Cancelled
+		result = CancelledOnTrunk
 	}
-	return CancelledOnTrunk, err
+	// Immediately reconcile the local store record so `spindle status` and
+	// `spindle statusline` reflect the cancellation without waiting for
+	// `spindle serve`. Worktree/branch cleanup remains queued as a Cleanup
+	// effect for `spindle serve` so unmerged commits are never discarded.
+	cur, curErr := r.store.Record(id)
+	curUnreadable := errors.As(curErr, new(*lifecycle.UnreadableError))
+	if (curErr == nil && cur.Running()) || curUnreadable {
+		in := lifecycle.Input{Event: lifecycle.EventClosed, Outcome: outcome}
+		if curUnreadable {
+			control, _ := r.readControl(rawControl)
+			in.Branch = trunk.BuilderBranch(id)
+			in.Worktree = r.worktreeOf(control, id)
+		}
+		if _, applyErr := r.store.Apply(id, in); applyErr != nil {
+			var noLine *lifecycle.LogError
+			if !errors.As(applyErr, &noLine) {
+				return result, applyErr
+			}
+		}
+	}
+	return result, nil
 }
 
 func closedOutcome(s trunk.State, id string) task.Outcome {

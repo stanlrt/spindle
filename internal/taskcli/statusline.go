@@ -6,11 +6,9 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,16 +16,14 @@ import (
 	"unicode"
 
 	"github.com/stanlrt/spindle/internal/dispatch"
-	"github.com/stanlrt/spindle/internal/gitx"
 	"github.com/stanlrt/spindle/internal/lifecycle"
 	"github.com/stanlrt/spindle/internal/metrics"
+	"github.com/stanlrt/spindle/internal/task"
 	"github.com/stanlrt/spindle/internal/termwidth"
 )
 
 const (
 	statuslineLocalTimeout  = 500 * time.Millisecond
-	tasksRelDir             = "docs/spindle/tasks"
-	maxLocalOpenTaskEntries = 2000
 	maxStatuslineMetricsCap = 4 << 20 // 4 MiB local read bound for statusline metrics.jsonl
 
 	// defaultAlertWidth caps alert lines when COLUMNS is unset (Width <= 0)
@@ -245,17 +241,11 @@ func joinStatusLine(parts []statusLine, sep statusLine) statusLine {
 }
 
 // StatuslineSegment renders a compact, local-only one-line statusline segment
-// for a task-graph repository (zero network or git-fetch calls). It returns ""
-// when dir is not inside a git repository configured with .spindle.toml.
+// for a task-graph repository using dispatch.Repo.Board (strictly local copy of
+// trunk + local store; zero network or git-fetch calls). It returns "" when dir
+// is not inside a git repository configured with .spindle.toml.
 func StatuslineSegment(ctx context.Context, dir string, lookup func(string) (string, bool)) string {
 	if dir == "" {
-		return ""
-	}
-	repo, err := gitx.Open(dir)
-	if err != nil {
-		return ""
-	}
-	if _, err := os.Stat(filepath.Join(repo.Root, dispatch.ControlFile)); err != nil {
 		return ""
 	}
 	env := statuslineEnvFor(lookup)
@@ -264,82 +254,39 @@ func StatuslineSegment(ctx context.Context, dir string, lookup func(string) (str
 	}
 	localCtx, cancel := context.WithTimeout(ctx, statuslineLocalTimeout)
 	defer cancel()
-	commonDir, err := repo.Git(localCtx, "rev-parse", "--path-format=absolute", "--git-common-dir")
-	if err != nil || commonDir == "" {
+	r, err := dispatch.Open(localCtx, dir, dispatch.Options{Now: statuslineClock})
+	if err != nil {
+		return ""
+	}
+	if !hasSpindleConfig(r) {
+		return ""
+	}
+	board, err := r.Board(localCtx)
+	if err != nil {
 		return renderReadyLine(tierOf(env.Width), statusGlyphSet(env.ASCII), env)
 	}
-	now := statuslineClock()
-	storeDir := filepath.Join(commonDir, "spindle")
-	store := lifecycle.Open(storeDir, lifecycle.DefaultLimits(), statuslineClock)
-	records, recErr := store.Records()
-	unreadable := countUnreadableErrors(recErr)
-	openTasks := localOpenTasks(localCtx, repo.Root)
-	summary := summarizeTaskGraph(records, openTasks, unreadable, now)
+	now := board.Now
+	if now.IsZero() {
+		now = statuslineClock()
+	}
+	summary := summarizeBoard(board, now)
 	if tierOf(env.Width) == tierWide && len(summary.activeTaskIDs) > 0 {
-		summary.costText = localActiveWaveCost(localCtx, storeDir, summary.activeTaskIDs)
+		summary.costText = localActiveWaveCost(localCtx, r.StoreDir(), summary.activeTaskIDs)
 	}
 	return renderTaskGraphStatusline(summary, env)
 }
 
-func isRegularFile(path string) bool {
-	info, err := os.Lstat(path)
-	return err == nil && info.Mode().IsRegular()
-}
-
-// localOpenTasks scans docs/spindle/tasks/ using bounded local filesystem calls
-// only, returning the IDs of task directories that contain regular task.toml
-// and spec.md files (ignoring stubs, symlinks, and stray folders).
-func localOpenTasks(ctx context.Context, repoRoot string) []string {
-	if ctx != nil && ctx.Err() != nil {
-		return nil
-	}
-	tasksDir := filepath.Join(repoRoot, tasksRelDir)
-	f, err := os.Open(tasksDir)
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
-
-	entries, err := f.ReadDir(maxLocalOpenTaskEntries)
-	if err != nil && !errors.Is(err, io.EOF) && len(entries) == 0 {
-		return nil
-	}
-	var ids []string
-	for _, e := range entries {
-		if ctx != nil && ctx.Err() != nil {
-			break
-		}
-		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
-			continue
-		}
-		dir := filepath.Join(tasksDir, e.Name())
-		if !isRegularFile(filepath.Join(dir, "task.toml")) || !isRegularFile(filepath.Join(dir, "spec.md")) {
-			continue
-		}
-		ids = append(ids, e.Name())
-	}
-	return ids
-}
-
-func countUnreadableErrors(err error) int {
-	if err == nil {
-		return 0
-	}
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		n := 0
-		for _, e := range joined.Unwrap() {
-			var u *lifecycle.UnreadableError
-			if errors.As(e, &u) {
-				n++
+func summarizeBoard(board dispatch.Board, now time.Time) taskGraphSummary {
+	var openTaskIDs []string
+	if board.Graph != nil {
+		for _, e := range board.Graph.Views(board.Live) {
+			if e.View == task.Stub || e.View == task.Invalid {
+				continue
 			}
+			openTaskIDs = append(openTaskIDs, e.ID)
 		}
-		return n
 	}
-	var u *lifecycle.UnreadableError
-	if errors.As(err, &u) {
-		return 1
-	}
-	return 0
+	return summarizeTaskGraph(board.Records, openTaskIDs, len(board.Unreadable), now)
 }
 
 type taskGraphSummary struct {

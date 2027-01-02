@@ -36,10 +36,20 @@ func TestStatuslineTaskGraphIntegration(t *testing.T) {
 		t.Fatalf("plain repo: code=%d out=%q", code, out.String())
 	}
 
-	// Add .spindle.toml -> rich idle line ("○ spindle ready\n"), colored by default.
+	// Add .spindle.toml + bare origin remote -> rich idle line ("○ spindle ready\n"), colored by default.
+	remote := t.TempDir()
+	testutil.RunGit(t, remote, "init", "-q", "--bare", "-b", "main")
+	testutil.RunGit(t, plain, "config", "user.name", "Test User")
+	testutil.RunGit(t, plain, "config", "user.email", "test@example.com")
+	testutil.RunGit(t, plain, "config", "commit.gpgsign", "false")
+	testutil.RunGit(t, plain, "remote", "add", "origin", remote)
 	if err := os.WriteFile(filepath.Join(plain, ".spindle.toml"), []byte("[profiles.big]\nharness = \"claude\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	testutil.RunGit(t, plain, "add", ".spindle.toml")
+	testutil.RunGit(t, plain, "commit", "-q", "-m", "init spindle control")
+	testutil.RunGit(t, plain, "push", "-q", "-u", "origin", "main")
+	testutil.RunGit(t, plain, "remote", "set-head", "origin", "--auto")
 	out.Reset()
 	code = statusline.RunWithFallback(context.Background(), nil, strings.NewReader(`{"cwd":"`+plain+`"}`),
 		&out, &bytes.Buffer{}, lookupOf(nil), t.TempDir(), claudecode.SessionDir, taskcli.StatuslineSegment)
