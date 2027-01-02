@@ -68,13 +68,13 @@ jobs:
           stage="$(mktemp -d)"
           skills_stage="$(mktemp -d)"
           trap 'rm -rf "$stage" "$skills_stage"' EXIT
-          for name in ci-design frontend ux; do
+          for name in ci-design frontend ux tui-ux agent-skills; do
             cp -R "plugins/$name" "$stage/$name"
           done
           find "$stage" -name '*.go' -delete
           find "$stage" -type f -exec chmod 0644 {} +
           find "$stage" -path '*/bin/*' -type f -exec chmod 0755 {} +
-          tar -czf dist/spindle-plugins.tar.gz -C "$stage" ci-design frontend ux
+          tar -czf dist/spindle-plugins.tar.gz -C "$stage" ci-design frontend ux tui-ux agent-skills
 
           skill_names=()
           for skill_dir in skills/*/; do

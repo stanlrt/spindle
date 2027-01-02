@@ -65,18 +65,30 @@ func TestFirstPartyPluginsDiscoveryAndEndToEnd(t *testing.T) {
 	if len(problems) > 0 {
 		t.Fatalf("Discover(plugins) problems: %v", problems)
 	}
-	if len(plugins) != 3 {
-		t.Fatalf("got %d first-party plugins, want 3", len(plugins))
+	if len(plugins) != 5 {
+		t.Fatalf("got %d first-party plugins, want 5", len(plugins))
 	}
-	if plugins[0].Manifest.Name != "ci-design" || plugins[1].Manifest.Name != "frontend" || plugins[2].Manifest.Name != "ux" {
-		t.Fatalf("got plugins %q, %q, %q; want ci-design, frontend, ux",
-			plugins[0].Manifest.Name, plugins[1].Manifest.Name, plugins[2].Manifest.Name)
+	var names []string
+	byName := make(map[string]plugin.Plugin, len(plugins))
+	for _, p := range plugins {
+		names = append(names, p.Manifest.Name)
+		byName[p.Manifest.Name] = p
 	}
-	if !slices.Equal(plugins[1].Manifest.Requires, []string{"browser"}) {
-		t.Fatalf("frontend requires = %v, want [browser]", plugins[1].Manifest.Requires)
+	wantNames := []string{"agent-skills", "ci-design", "frontend", "tui-ux", "ux"}
+	if !slices.Equal(names, wantNames) {
+		t.Fatalf("got plugins %v; want %v", names, wantNames)
 	}
-	if !slices.Equal(plugins[2].Manifest.Requires, []string{"browser"}) {
-		t.Fatalf("ux requires = %v, want [browser]", plugins[2].Manifest.Requires)
+	if !slices.Equal(byName["frontend"].Manifest.Requires, []string{"browser"}) {
+		t.Fatalf("frontend requires = %v, want [browser]", byName["frontend"].Manifest.Requires)
+	}
+	if !slices.Equal(byName["ux"].Manifest.Requires, []string{"browser"}) {
+		t.Fatalf("ux requires = %v, want [browser]", byName["ux"].Manifest.Requires)
+	}
+	if len(byName["tui-ux"].Manifest.Requires) != 0 {
+		t.Fatalf("tui-ux requires = %v, want empty", byName["tui-ux"].Manifest.Requires)
+	}
+	if len(byName["agent-skills"].Manifest.Requires) != 0 {
+		t.Fatalf("agent-skills requires = %v, want empty", byName["agent-skills"].Manifest.Requires)
 	}
 
 	runner := plugin.Runner{}
@@ -414,7 +426,7 @@ func TestFirstPartyPluginsDiscoveryAndEndToEnd(t *testing.T) {
 			t.Errorf("ux enrich skills %v should not emit brainstorming-only skill ui-brainstorming", uxSkills)
 		}
 		// Verify ux manifest declares ui-brainstorming strictly for brainstorming (not building/reviewing).
-		uxManifest := plugins[2].Manifest
+		uxManifest := byName["ux"].Manifest
 		var uxBrainNames, uxBuildNames, uxRevNames []string
 		for _, sk := range uxManifest.SkillsForStage(plugin.StageBrainstorming) {
 			uxBrainNames = append(uxBrainNames, sk.Name)
