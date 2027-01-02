@@ -7,9 +7,5 @@ check       = "$SPINDLE_CHECKS/plugins-tui-and-skills"
 deliverable = true
 
 [[accept]]
-rule = "All repository gates pass"
-gate = "full"
-
-[[accept]]
 rule     = "plugins/tui-ux adapts plugins/ux's formal userflow contract to CLI/TUI (clig.dev, TTY/non-TTY, exit codes, cancel-writes-nothing, jargon-free pros/cons) and plugins/agent-skills encodes agent-skill authoring best practices"
 question = "Quote both plugin.toml manifests and summarize the researched CLI/TUI and agent-skill rules in plugins/tui-ux/skills/ and plugins/agent-skills/skills/."

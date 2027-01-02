@@ -19,7 +19,7 @@ Eliminate hand-written boilerplate when creating Spindle tasks, fix the false-po
   - Creates `.spindle/drafts/<id>/` (or `<dir>/<id>/` when `--dir` is provided), refusing to overwrite an existing draft directory unless `--overwrite` is passed.
   - Writes a clean, schema-valid `task.toml` containing `title`, optional `needs`, optional `group`, optional `priority`, `touches`, and `[[accept]]` entries:
     - If `--check` is provided (repeatable, format `name=command` or just `name` for a stub), writes executable (`0755`) `checks/<name>` script (`#!/usr/bin/env bash\nset -euo pipefail\n...`) and adds `[[accept]]` with `check = "$SPINDLE_CHECKS/<name>"` (marking the first check `deliverable = true`).
-    - Always includes `[[accept]]` for `gate = "full"` unless `--no-full-gate` is passed.
+    - Always includes `[[accept]]` for `gate = "affected"` when `[gates].affected` or an `affected` plugin is configured (falling back to `gate = "full"` otherwise, or omitted with `--no-full-gate`). Also ensure `spindle task add` accepts `gate = "affected"` whenever a loaded plugin provides `[commands] affected` (not only when `[gates].affected` is explicitly set in `.spindle.toml`).
     - If `--question` is provided (repeatable, format `rule::question`), adds a `question` acceptance entry.
   - Writes `spec.md` from `--spec`, `--spec-file`, or a clean template with `# <title>` and `## Decisions`.
   - Validates the generated draft with Spindle's task graph parser before printing:
