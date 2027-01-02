@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$HOME/.local/go/bin:$HOME/go/bin:$PATH"
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/spindle-draft-check.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+
+bin="$tmp/spindle"
+go build -o "$bin" ./cmd/spindle
+
+repo="$tmp/repo"
+mkdir -p "$repo"
+git -C "$repo" init -q -b main
+
+# 1. Scaffold a draft via `spindle task draft`
+out="$(cd "$repo" && "$bin" task draft add-export \
+  --title "Add CSV export" \
+  --touches "internal/export/**" \
+  --needs "base-model" \
+  --check "export-smoke=echo ok" \
+  --spec "# Add CSV export\n\n## Decisions\n\n- Keep it simple.")"
+
+test -f "$repo/.spindle/drafts/add-export/task.toml"
+test -f "$repo/.spindle/drafts/add-export/spec.md"
+test -x "$repo/.spindle/drafts/add-export/checks/export-smoke"
+grep -q 'title' "$repo/.spindle/drafts/add-export/task.toml"
+grep -q 'base-model' "$repo/.spindle/drafts/add-export/task.toml"
+grep -q 'export-smoke' "$repo/.spindle/drafts/add-export/task.toml"
+printf '%s\n' "$out" | grep -q 'spindle task add'
+
+# 2. Duplicate without --overwrite must fail non-zero
+if (cd "$repo" && "$bin" task draft add-export --title "Dup" --touches "a.go" >/dev/null 2>&1); then
+  echo "FAIL: duplicate draft without --overwrite succeeded" >&2
+  exit 1
+fi
+
+# 3. Invalid ID must exit 2
+status=0
+(cd "$repo" && "$bin" task draft "BAD_ID!" --title "Bad" --touches "a.go" >/dev/null 2>&1) || status=$?
+if [ "$status" -ne 2 ]; then
+  echo "FAIL: expected exit 2 for invalid id, got $status" >&2
+  exit 1
+fi
+
+echo "task-draft-cli: PASS"

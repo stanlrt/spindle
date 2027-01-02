@@ -1,0 +1,19 @@
+title   = "Add spindle task draft CLI, fix .spindle/drafts hook false positive, and enforce live DAG queuing in hooks"
+touches = ["internal/nudge/**", "internal/taskcli/draft.go", "internal/taskcli/draft_test.go", "internal/taskcli/task.go", "internal/taskcli/hook.go", "internal/taskcli/hook_formats_test.go", "internal/taskcli/taskcli.go", "cmd/spindle/main_test.go", "skills/writing-tasks/SKILL.md", "skills/skills_test.go"]
+
+[[accept]]
+rule        = "spindle task draft scaffolds valid executable task drafts and rejects invalid IDs or flags"
+check       = "$SPINDLE_CHECKS/task-draft-cli"
+deliverable = true
+
+[[accept]]
+rule  = "Orchestrator nudge hook treats .spindle/drafts/** as planning files and stop/prompt hooks enforce live DAG queuing"
+check = "$SPINDLE_CHECKS/dag-hooks-tests"
+
+[[accept]]
+rule = "All repository gates pass"
+gate = "full"
+
+[[accept]]
+rule     = "writing-tasks skill teaches agents to use spindle task draft and queue immediately into the live DAG with needs instead of waiting for a running batch"
+question = "Quote the lines in skills/writing-tasks/SKILL.md covering spindle task draft and immediate live DAG queuing."

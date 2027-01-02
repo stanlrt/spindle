@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$HOME/.local/go/bin:$HOME/go/bin:$PATH"
+
+grep -q 'spindle task draft' skills/writing-tasks/SKILL.md
+grep -rq 'TestSkillsCLICommandsExist' cmd/spindle/ internal/taskcli/
+
+go test -v -count=1 ./internal/nudge -run 'Test.*(Draft|Planning|ProductEdit)'
+go test -v -count=1 ./internal/taskcli -run 'Test.*(Draft|LiveDAG|Unqueued|Stop|UserPrompt|SkillsCLICommandsExist)'
+go test -v -count=1 ./cmd/spindle -run 'TestSkillsCLICommandsExist'
+go test -v -count=1 ./skills/...
