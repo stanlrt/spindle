@@ -34,7 +34,10 @@ go_heavy_clean_test() {
   while IFS= read -r var; do
     [ -n "$var" ] && unset_args+=(-u "$var")
   done < <(compgen -v SPINDLE_RUN_ || true)
-  env "${unset_args[@]}" bash -c '
+  local gate_slots_tmp
+  gate_slots_tmp="$(mktemp -d "${TMPDIR:-/tmp}/spindle-test-gateslots.XXXXXX")"
+  trap 'rm -rf "$gate_slots_tmp"' RETURN
+  env "${unset_args[@]}" SPINDLE_GATE_SLOTS_DIR="$gate_slots_tmp" bash -c '
     if [ "${CI:-}" = "true" ]; then
       exec go "${@:3}"
     fi
