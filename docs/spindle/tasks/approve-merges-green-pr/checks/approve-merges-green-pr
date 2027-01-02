@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$HOME/.local/go/bin:$HOME/go/bin:$PATH"
+
+grep -rq 'ApproveMergesGreenPR\|GreenApprovalPR\|ReuseApprovalPR' internal/dispatch/
+grep -rq 'MergeExisting\|GreenPR\|ApprovalPR' internal/land/
+
+go test -v -count=1 ./internal/land -run 'Test.*(MergeExisting|GreenPR|ApprovalPR|FastPath)'
+go test -v -count=1 ./internal/dispatch -run 'Test.*(ApproveMergesGreenPR|GreenApprovalPR|ReuseApprovalPR)'

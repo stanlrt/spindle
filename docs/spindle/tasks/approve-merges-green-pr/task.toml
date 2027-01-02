@@ -1,0 +1,15 @@
+title   = "Squash-merge existing green approval PR on spindle task approve instead of closing and re-running full gates"
+touches = ["internal/dispatch/candidate.go", "internal/dispatch/review_land_test.go", "internal/land/github.go", "internal/land/github_test.go"]
+
+[[accept]]
+rule        = "When an approved task has an open spindle-ready PR on the exact approved commit with green checks and current trunk, Spindle squash-merges that PR directly without closing it or re-running full local gates"
+check       = "$SPINDLE_CHECKS/approve-merges-green-pr"
+deliverable = true
+
+[[accept]]
+rule = "All repository gates pass"
+gate = "full"
+
+[[accept]]
+rule     = "Stale PRs (trunk moved or checks not green) still fall back safely to rebase and full gate verification"
+question = "Quote the freshness/green-CI guard in internal/dispatch/candidate.go and internal/land/github.go."
