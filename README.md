@@ -82,8 +82,17 @@ and won **3/3 pairs on every metric**:
 Requires Git 2.41+. Sets up skills, hooks, and the live statusline automatically for Claude Code, `agy`, and Codex):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/stanlrt/spindle/main/install.sh | bash
+curl -fsSL [https://raw.githubusercontent.com/stanlrt/spindle/main/install.sh](https://raw.githubusercontent.com/stanlrt/spindle/main/install.sh) | bash
 ```
+
+<details>
+<summary>Windows (PowerShell)</summary>
+
+```powershell
+irm [https://raw.githubusercontent.com/stanlrt/spindle/main/install.ps1](https://raw.githubusercontent.com/stanlrt/spindle/main/install.ps1) | iex
+```
+
+</details>
 
 ### 2. Enable in your repo
 
