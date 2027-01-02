@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$HOME/.local/go/bin:$HOME/go/bin:$PATH"
+
+grep -q 'spindle init --questions --json' skills/setup-spindle/SKILL.md
+grep -iq 'pros' skills/setup-spindle/SKILL.md
+grep -iq 'cons' skills/setup-spindle/SKILL.md
+
+grep -iq 'jargon-free\|plain' skills/brainstorming/SKILL.md
+grep -iq 'pros' skills/brainstorming/SKILL.md
+grep -iq 'cons' skills/brainstorming/SKILL.md
+
+grep -q 'spindle serve --until-done' skills/using-spindle/SKILL.md
+
+go test -v -count=1 ./skills/...

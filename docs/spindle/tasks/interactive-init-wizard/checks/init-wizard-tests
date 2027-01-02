@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$HOME/.local/go/bin:$HOME/go/bin:$PATH"
+
+# Verify charm.land/huh/v2 is wired into go.mod and internal/initcmd
+grep -q 'charm.land/huh/v2' go.mod
+grep -rq 'charm.land/huh/v2' internal/initcmd/
+
+# Run all initcmd tests (including wizard, accessible mode, cancel-writes-nothing, and RenderControlTOML)
+go test -v -count=1 ./internal/initcmd -run 'Test.*(Wizard|Question|Cancel|Reconfigure|RenderControl|Flags)'

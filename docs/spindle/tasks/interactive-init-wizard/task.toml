@@ -1,0 +1,20 @@
+title   = "Add interactive huh v2 setup wizard and single-source onboarding questions to spindle init"
+group   = "onboarding-ux"
+touches = ["go.mod", "go.sum", "internal/initcmd/**", "cmd/spindle/cmd_init.go", "cmd/spindle/main_test.go"]
+
+[[accept]]
+rule        = "spindle init --questions --json outputs repo-aware jargon-free onboarding questions with pros and cons and accepts matching non-interactive flags"
+check       = "$SPINDLE_CHECKS/init-questions-and-flags"
+deliverable = true
+
+[[accept]]
+rule  = "Interactive wizard uses charm.land/huh/v2, previews changes before writing anything, and cancels cleanly without modifying files"
+check = "$SPINDLE_CHECKS/init-wizard-tests"
+
+[[accept]]
+rule = "All repository gates pass"
+gate = "full"
+
+[[accept]]
+rule     = "Every onboarding option in BuildQuestions uses plain, jargon-free English with clear pros and cons, and solo mode next steps never tell laptop users to leave spindle serve running"
+question = "Quote the solo vs team option labels/pros/cons and the solo-mode Next steps output from internal/initcmd."

@@ -1,0 +1,16 @@
+title   = "Share single-source onboarding questions and jargon-free pros/cons guidance in agent skills"
+group   = "onboarding-ux"
+touches = ["skills/**"]
+
+[[accept]]
+rule        = "setup-spindle delegates onboarding questions to spindle init --questions --json, brainstorming requires jargon-free pros/cons, using-spindle clarifies solo on-demand batch runs, and all skill tests pass"
+check       = "$SPINDLE_CHECKS/skills-jargon-free"
+deliverable = true
+
+[[accept]]
+rule = "All repository gates pass"
+gate = "full"
+
+[[accept]]
+rule     = "The updated skills stay jargon-free, explain solo on-demand vs team runner clearly, and avoid duplicating the question list"
+question = "Quote the lines from skills/setup-spindle/SKILL.md, skills/brainstorming/SKILL.md, and skills/using-spindle/SKILL.md that enforce single-source onboarding questions, plain-language pros/cons, and solo on-demand execution."

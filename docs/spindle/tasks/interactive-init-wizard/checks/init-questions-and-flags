@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$HOME/.local/go/bin:$HOME/go/bin:$PATH"
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/spindle-init-check.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+
+bin="$tmp/spindle"
+go build -o "$bin" ./cmd/spindle
+
+# 1. Create a fresh GitHub-linked repo with go.mod + go.sum
+repo="$tmp/repo"
+mkdir -p "$repo"
+git -C "$repo" init -q -b main
+git -C "$repo" remote add origin "https://github.com/example/demo.git"
+printf 'module example.com/demo\n\ngo 1.27\n' > "$repo/go.mod"
+: > "$repo/go.sum"
+
+# 2. Verify `spindle init --questions --json` outputs valid JSON with pros/cons & zero file writes
+qjson="$(cd "$repo" && "$bin" init --questions --json)"
+if [ -e "$repo/.spindle.toml" ]; then
+  echo "FAIL: --questions created .spindle.toml" >&2
+  exit 1
+fi
+
+python3 - "$qjson" <<'PY'
+import json, sys
+doc = json.loads(sys.argv[1])
+qs = {q["id"]: q for q in doc["questions"]}
+for req in ("mode", "merge", "watch_ci", "visibility", "full_gate", "cross_vendor", "share_telemetry"):
+    assert req in qs, f"missing question {req!r}; got {list(qs)}"
+for qid in ("mode", "merge", "watch_ci", "visibility", "cross_vendor", "share_telemetry"):
+    opts = qs[qid].get("options") or []
+    assert len(opts) >= 2, f"question {qid} needs >=2 options"
+    for opt in opts:
+        assert opt.get("label"), f"{qid}.{opt} missing label"
+        assert opt.get("pros"), f"{qid}.{opt['value']} missing pros"
+        assert opt.get("cons"), f"{qid}.{opt['value']} missing cons"
+mode_vals = [o["value"] for o in qs["mode"]["options"]]
+assert "solo" in mode_vals and "team" in mode_vals, f"unexpected mode options: {mode_vals}"
+assert qs["mode"]["default"] == "solo", f"mode default should be solo, got {qs['mode']['default']!r}"
+PY
+
+# 3. Apply non-interactively with explicit solo flags and verify generated .spindle.toml & Next steps
+out="$(cd "$repo" && "$bin" init --yes --no-user --mode solo --merge ask --visibility private --watch-ci=true --cross-vendor off --share-telemetry=true --full-gate "go test ./...")"
+grep -q 'merge = "ask"' "$repo/.spindle.toml"
+grep -q 'watch_pr_ci = true' "$repo/.spindle.toml"
+grep -q 'watch_main_ci = true' "$repo/.spindle.toml"
+grep -q 'only = "secrets"' "$repo/.spindle.toml"
+grep -q 'cross_vendor = "off"' "$repo/.spindle.toml"
+grep -q 'share = true' "$repo/.spindle.toml"
+
+# Solo mode next steps must NOT tell laptop users to leave `spindle serve` running
+if printf '%s\n' "$out" | grep -q 'spindle serve'; then
+  echo "FAIL: solo-mode next steps should not tell user to run spindle serve:" >&2
+  printf '%s\n' "$out" >&2
+  exit 1
+fi
+
+# 4. Reconfigure to team mode + public visibility and verify [schedule] and updated output
+team_out="$(cd "$repo" && "$bin" init --yes --no-user --reconfigure --mode team --merge auto --visibility public --watch-ci=false --share-telemetry=false)"
+grep -q 'merge = "auto"' "$repo/.spindle.toml"
+grep -q '\[schedule\]' "$repo/.spindle.toml"
+grep -q 'share = false' "$repo/.spindle.toml"
+if grep -q 'only = "secrets"' "$repo/.spindle.toml"; then
+  echo "FAIL: public visibility kept only = secrets" >&2
+  exit 1
+fi
+printf '%s\n' "$team_out" | grep -q 'spindle serve'
+
+# 5. Invalid flag enum must exit 2
+status=0
+(cd "$repo" && "$bin" init --yes --no-user --mode invalid >/dev/null 2>&1) || status=$?
+if [ "$status" -ne 2 ]; then
+  echo "FAIL: expected exit 2 for invalid --mode, got $status" >&2
+  exit 1
+fi
+
+echo "init-questions-and-flags: PASS"
