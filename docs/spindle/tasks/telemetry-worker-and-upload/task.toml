@@ -1,0 +1,15 @@
+title   = "Add Cloudflare Worker telemetry collector, fail-open opt-in uploader, and priors feed blending"
+touches = ["infra/telemetry-worker/**", "internal/telemetry/upload.go", "internal/telemetry/upload_test.go", "cmd/spindle/cmd_telemetry.go", "internal/dispatch/control.go", "internal/dispatch/control_test.go", "scripts/update-model-priors.sh"]
+
+[[accept]]
+rule        = "Cloudflare Worker validates SharePayload strictly, strips headers, stores anonymized submissions to R2, and Go opt-in uploader sends fail-open POST only when share=true and endpoint is set"
+check       = "$SPINDLE_CHECKS/telemetry-worker-and-upload"
+deliverable = true
+
+[[accept]]
+rule = "All repository gates pass"
+gate = "full"
+
+[[accept]]
+rule     = "No network call ever occurs when [telemetry] share = false or endpoint is empty, and Worker rejects unknown fields or payloads over 16 KiB"
+question = "Quote the opt-in guard in internal/telemetry/upload.go and the schema/size validation in infra/telemetry-worker/src/index.ts."

@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$HOME/.local/go/bin:$HOME/go/bin:$PATH"
+
+test -f infra/telemetry-worker/wrangler.toml
+test -f infra/telemetry-worker/src/index.ts
+grep -q 'TELEMETRY_BUCKET' infra/telemetry-worker/wrangler.toml
+grep -q 'SPINDLE_TELEMETRY_AGGREGATES_URL' scripts/update-model-priors.sh
+
+go test -v -count=1 ./internal/telemetry -run 'Test.*(Upload|Share)'
+go test -v -count=1 ./internal/dispatch -run 'Test.*Telemetry'
+go test -v -count=1 ./cmd/spindle -run 'Test.*Telemetry'
+
+if command -v bun >/dev/null 2>&1; then
+  bun test infra/telemetry-worker/
+fi
