@@ -20,6 +20,7 @@ func TestParseControl(t *testing.T) {
 		Plugins:  DefaultPluginsConfig(),
 		Land:     DefaultLandConfig(),
 		Schedule: DefaultScheduleConfig(),
+		LeakLint: DefaultLeakLintConfig(),
 	}
 	if got, err := parseControl(nil); err != nil || !reflect.DeepEqual(got, standard) {
 		t.Errorf("without a file: %+v, %v", got, err)
@@ -54,6 +55,7 @@ lease      = "60m"
 		Plugins:  DefaultPluginsConfig(),
 		Land:     DefaultLandConfig(),
 		Schedule: DefaultScheduleConfig(),
+		LeakLint: DefaultLeakLintConfig(),
 	}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("another profile: %+v, %v", got, err)
@@ -266,6 +268,31 @@ max_urgent_files = 0
 	if schedZero.Schedule.MaxHighPerAuthor != 0 || schedZero.Schedule.AgingWindow != 0 || schedZero.Schedule.MaxUrgentFiles != 0 || !schedZero.Schedule.FairShare {
 		t.Errorf("schedule zero disable = %+v", schedZero.Schedule)
 	}
+	// Optional [leak_lint] draft leak scanning configuration.
+	llCfg, err := parseControl([]byte(`
+[leak_lint]
+enabled = false
+required = true
+only = "secrets"
+`))
+	if err != nil {
+		t.Fatalf("leak_lint control failed: %v", err)
+	}
+	wantLL := LeakLintConfig{
+		Enabled:  false,
+		Required: true,
+		Only:     "secrets",
+	}
+	if !reflect.DeepEqual(llCfg.LeakLint, wantLL) {
+		t.Errorf("leak_lint = %+v, want %+v", llCfg.LeakLint, wantLL)
+	}
+	llEmptyOnly, err := parseControl([]byte("[leak_lint]\nonly = \"\"\n"))
+	if err != nil {
+		t.Fatalf("leak_lint empty only failed: %v", err)
+	}
+	if !llEmptyOnly.LeakLint.Enabled || llEmptyOnly.LeakLint.Required || llEmptyOnly.LeakLint.Only != "" {
+		t.Errorf("leak_lint empty only = %+v, want defaults", llEmptyOnly.LeakLint)
+	}
 	for text, want := range map[string]string{
 		"max_tasks = 0":                                                  "max_tasks: 0 lets no task start; write 1 or more",
 		"max_task = 1":                                                   "max_task: is not a known key; remove it, or update spindle",
@@ -297,6 +324,14 @@ max_urgent_files = 0
 		"[schedule]\nurgent_authors = [\"a\\nb\"]":                       "schedule.urgent_authors: ",
 		"[schedule]\nmax_urgent_files = -1":                              "schedule.max_urgent_files: -1 cannot be negative",
 		"[schedule]\nunknown = true":                                     "schedule.unknown: is not a known key",
+		"[leak_lint]\nunknown = true":                                    "leak_lint.unknown: is not a known key",
+		"[leak_lint]\nenabled = \"yes\"":                                 "syntax: ",
+		"[leak_lint]\nrequired = 1":                                      "syntax: ",
+		"[leak_lint]\nonly = 42":                                         "syntax: ",
+		"[leak_lint]\nonly = \" secrets \"":                              `leak_lint.only: " secrets " starts or ends with whitespace`,
+		"[leak_lint]\nonly = \"   \"":                                    `leak_lint.only: "   " starts or ends with whitespace`,
+		"[leak_lint]\nonly = \"secrets\\n\"":                             "leak_lint.only: ",
+		"[leak_lint]\nonly = \"-secrets\"":                               `leak_lint.only: "-secrets" cannot start with a hyphen`,
 		"[capabilities]\nBrowser = \"tool\"":                             `capabilities.Browser: "Browser" is not kebab-case`,
 		"[capabilities]\nbad_cap = \"tool\"":                             `capabilities.bad_cap: "bad_cap" is not kebab-case`,
 		"[capabilities]\nbrowser = \"\"":                                 "capabilities.browser: cannot be empty",

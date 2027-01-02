@@ -1,0 +1,1 @@
+2027-01-02	leak-lint-default	done	b7cc6a5e6cdf4438a8b633a5da5f370c4aafe170	51920b66008d67d5a2a868c91a68ff4ae7bd1fbe	Run leak-lint on task drafts by default in spindle task add and add leak-lint CI workflow

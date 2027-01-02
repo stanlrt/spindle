@@ -1,0 +1,43 @@
+name: leak-lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: leak-lint-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  leak-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan repository (positive control)
+        uses: stanlrt/leak-lint@v1
+      - name: Verify negative control (planted secret fails scan)
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d "${RUNNER_TEMP:-/tmp}/leak-lint-neg.XXXXXX")"
+          trap 'rm -rf "$tmp"' EXIT
+          # Synthesize a dummy AWS-shaped access token at runtime so no literal
+          # secret is committed to the repository.
+          printf 'fixture=%s%s%s\n' 'AKIA' '7X2K3M4P' '5Q6R2T3V' > "$tmp/planted.txt"
+          status=0
+          output="$(leak-lint scan "$tmp" 2>&1)" || status=$?
+          if [ "$status" -ne 1 ]; then
+            echo "::error::expected leak-lint negative control to exit 1 (findings), got exit $status"
+            printf '%s\n' "$output"
+            exit 1
+          fi
+          if ! printf '%s\n' "$output" | grep -q 'secret (aws-access-token)'; then
+            echo "::error::expected leak-lint negative control to report secret (aws-access-token)"
+            printf '%s\n' "$output"
+            exit 1
+          fi
+          echo "Negative control verified: leak-lint exited 1 with secret (aws-access-token)."
