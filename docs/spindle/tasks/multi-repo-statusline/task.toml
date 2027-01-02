@@ -1,0 +1,16 @@
+title   = "Add configurable global multi-repo statusline (1 repo per line with ellipsized repo name)"
+needs   = ["interactive-init-wizard"]
+touches = ["internal/statusline/**", "internal/taskcli/statusline.go", "internal/taskcli/statusline_test.go", "internal/taskcli/task.go", "internal/dispatch/**", "internal/harness/codex/statusline.go", "internal/initcmd/**"]
+
+[[accept]]
+rule        = "Machine config ~/.config/spindle/config.toml supports [statusline] scope = repo|global and global mode renders 1 active repo per line with ellipsized repo name (collapsing cleanly with --single-line)"
+check       = "$SPINDLE_CHECKS/multi-repo-statusline"
+deliverable = true
+
+[[accept]]
+rule = "All repository gates pass"
+gate = "full"
+
+[[accept]]
+rule     = "spindle init offers the machine-level statusline scope choice (repo vs global) with plain, jargon-free pros and cons"
+question = "Quote the statusline_scope question title, options, pros, and cons from internal/initcmd/questions.go."

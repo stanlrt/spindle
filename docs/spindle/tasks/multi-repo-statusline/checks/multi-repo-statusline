@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$HOME/.local/go/bin:$HOME/go/bin:$PATH"
+
+# Verify machine config scope helpers, registry, and --single-line flag exist and tests pass
+grep -rq 'StatuslineScope' internal/statusline/
+grep -rq 'SetStatuslineScope' internal/statusline/
+grep -rq 'single-line' internal/statusline/ internal/harness/codex/statusline.go
+grep -rq 'statusline_scope' internal/initcmd/
+
+go test -v -count=1 ./internal/statusline ./internal/taskcli -run 'Test.*(Scope|Global|MultiRepo|Registry|SingleLine|Statusline)'
+go test -v -count=1 ./internal/initcmd -run 'Test.*(Question|Scope|Wizard)'
