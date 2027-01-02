@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+grep -q 'Statusline legend' README.md
+grep -q '```ansi' README.md
+grep -q '●' README.md
+grep -q '■' README.md
+grep -q '◆' README.md
+grep -q '◉' README.md

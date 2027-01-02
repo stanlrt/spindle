@@ -1,0 +1,11 @@
+title   = "Add colored statusline glyph legend to README"
+touches = ["README.md"]
+
+[[accept]]
+rule        = "README.md includes a compact colored statusline glyph legend covering building, checking, reviewing, landing, blocked, queued, and idle states"
+check       = "$SPINDLE_CHECKS/readme-legend"
+deliverable = true
+
+[[accept]]
+rule = "All repository gates pass"
+gate = "full"
