@@ -19,6 +19,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Scan repository (positive control)
         uses: stanlrt/leak-lint@v1
+        with:
+          config: .leak-lint.toml
       - name: Verify negative control (planted secret fails scan)
         shell: bash
         run: |
