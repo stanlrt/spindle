@@ -1,11 +1,14 @@
 package dispatch
 
 import (
+	"context"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/stanlrt/spindle/internal/land"
 	"github.com/stanlrt/spindle/internal/mergepolicy"
 	"github.com/stanlrt/spindle/internal/nudge"
 )
@@ -200,7 +203,7 @@ fast_tier_threshold = "90s"
 	if plugCfg.Plugins.FastTierThreshold != 90*time.Second {
 		t.Errorf("plugins.fast_tier_threshold = %v, want 90s", plugCfg.Plugins.FastTierThreshold)
 	}
-	// Optional [land] batch_size configuration.
+	// Optional [land] batch_size and remote CI watching configuration.
 	for _, tc := range []struct {
 		text string
 		want int
@@ -217,6 +220,25 @@ fast_tier_threshold = "90s"
 		if lc.Land.BatchSize != tc.want {
 			t.Errorf("parseControl(%q).Land.BatchSize = %d, want %d", tc.text, lc.Land.BatchSize, tc.want)
 		}
+		if lc.Land.WatchPRCI || lc.Land.WatchMainCI {
+			t.Errorf("parseControl(%q).Land watch flags = (%v, %v), want (false, false)", tc.text, lc.Land.WatchPRCI, lc.Land.WatchMainCI)
+		}
+		if lc.Land.CITimeout != DefaultCITimeout {
+			t.Errorf("parseControl(%q).Land.CITimeout = %v, want %v", tc.text, lc.Land.CITimeout, DefaultCITimeout)
+		}
+	}
+	landCI, err := parseControl([]byte(`
+[land]
+batch_size = 2
+watch_pr_ci = true
+watch_main_ci = true
+ci_timeout = "20m"
+`))
+	if err != nil {
+		t.Fatalf("land CI watch control failed: %v", err)
+	}
+	if landCI.Land.BatchSize != 2 || !landCI.Land.WatchPRCI || !landCI.Land.WatchMainCI || landCI.Land.CITimeout != 20*time.Minute {
+		t.Errorf("land CI watch = %+v, want batch_size=2 watch_pr_ci=true watch_main_ci=true ci_timeout=20m", landCI.Land)
 	}
 	// Optional [capabilities] bindings.
 	capCfg, err := parseControl([]byte(`
@@ -314,6 +336,10 @@ only = "secrets"
 		"[plugins]\nunknown = true":                                      "plugins.unknown: is not a known key",
 		"[land]\nbatch_size = 0":                                         "land.batch_size: 0 must be at least 1",
 		"[land]\nbatch_size = -1":                                        "land.batch_size: -1 must be at least 1",
+		"[land]\nci_timeout = \"0s\"":                                    `land.ci_timeout: "0s" is not a time above zero`,
+		"[land]\nci_timeout = \"-5m\"":                                   `land.ci_timeout: "-5m" is not a time above zero`,
+		"[land]\nci_timeout = \"soon\"":                                  `land.ci_timeout: "soon" is not a time above zero`,
+		"[land]\nci_timeout = \"5m\\n\"":                                 "land.ci_timeout: ",
 		"[land]\nunknown = true":                                         "land.unknown: is not a known key",
 		"[schedule]\nmax_high_per_author = -1":                           "schedule.max_high_per_author: -1 cannot be negative",
 		"[schedule]\naging_window = \"-5m\"":                             `schedule.aging_window: "-5m" is not a non-negative duration`,
@@ -488,4 +514,157 @@ func TestParseControlTelemetry(t *testing.T) {
 	if _, err := ParseControl([]byte("[telemetry]\nendpoint = \"https://example.invalid\"\n")); err == nil || !strings.Contains(err.Error(), "is not a known key") {
 		t.Errorf("unknown [telemetry] key -> %v, want unknown key error", err)
 	}
+}
+
+type fakeCheckPublisher struct {
+	prChecks     func(context.Context, string) (land.CheckResult, error)
+	commitChecks func(context.Context, string) (land.CheckResult, error)
+}
+
+func (fakeCheckPublisher) Publish(context.Context, land.Candidate) (string, error) { return "", nil }
+func (fakeCheckPublisher) Lookup(context.Context) (map[string]land.Published, error) {
+	return nil, nil
+}
+func (fakeCheckPublisher) Withdraw(context.Context, string) error { return nil }
+func (f fakeCheckPublisher) PRChecks(ctx context.Context, prRef string) (land.CheckResult, error) {
+	return f.prChecks(ctx, prRef)
+}
+func (f fakeCheckPublisher) CommitChecks(ctx context.Context, sha string) (land.CheckResult, error) {
+	return f.commitChecks(ctx, sha)
+}
+
+func TestJobWatchPRAndMainCI(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	repo := &Repo{Options: Options{Now: time.Now, probe: func(string) {}}}
+
+	t.Run("disabled flags skip watcher", func(t *testing.T) {
+		called := false
+		j := &job{
+			Repo: repo,
+			publisher: fakeCheckPublisher{
+				prChecks: func(context.Context, string) (land.CheckResult, error) {
+					called = true
+					return land.CheckResult{State: land.CheckFailed}, nil
+				},
+				commitChecks: func(context.Context, string) (land.CheckResult, error) {
+					called = true
+					return land.CheckResult{State: land.CheckFailed}, nil
+				},
+			},
+		}
+		v := &view{control: Control{Land: DefaultLandConfig()}}
+		if err := j.watchPRCI(ctx, v, "https://github.com/o/r/pull/1"); err != nil {
+			t.Fatalf("watchPRCI disabled: %v", err)
+		}
+		if err := j.watchMainCI(ctx, v, "abc123def456"); err != nil {
+			t.Fatalf("watchMainCI disabled: %v", err)
+		}
+		if called {
+			t.Error("watcher was called when watch_pr_ci and watch_main_ci were false")
+		}
+	})
+
+	t.Run("watchPRCI failure surfaces check name and URL", func(t *testing.T) {
+		j := &job{
+			Repo: repo,
+			publisher: fakeCheckPublisher{
+				prChecks: func(context.Context, string) (land.CheckResult, error) {
+					return land.CheckResult{
+						State: land.CheckFailed,
+						Total: 1,
+						Failed: []land.FailedCheck{{
+							Name:       "go-test",
+							Conclusion: "failure",
+							URL:        "https://github.com/o/r/actions/runs/77",
+						}},
+					}, nil
+				},
+			},
+		}
+		v := &view{control: Control{Land: LandConfig{WatchPRCI: true, CITimeout: 100 * time.Millisecond}}}
+		err := j.watchPRCI(ctx, v, "https://github.com/o/r/pull/7")
+		var ciErr *ciWatchError
+		if !errors.As(err, &ciErr) {
+			t.Fatalf("watchPRCI err = %v, want *ciWatchError", err)
+		}
+		for _, want := range []string{"go-test", "failure", "https://github.com/o/r/actions/runs/77", "pull/7"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("watchPRCI err = %q, want substring %q", err.Error(), want)
+			}
+		}
+	})
+
+	t.Run("watchPRCI timeout does not hang", func(t *testing.T) {
+		j := &job{
+			Repo: repo,
+			publisher: fakeCheckPublisher{
+				prChecks: func(context.Context, string) (land.CheckResult, error) {
+					return land.CheckResult{State: land.CheckPending, Total: 1}, nil
+				},
+			},
+		}
+		v := &view{control: Control{Land: LandConfig{WatchPRCI: true, CITimeout: 30 * time.Millisecond}}}
+		err := j.watchPRCI(ctx, v, "https://github.com/o/r/pull/8")
+		var ciErr *ciWatchError
+		if !errors.As(err, &ciErr) || !strings.Contains(err.Error(), "timed out") {
+			t.Fatalf("watchPRCI timeout err = %v, want *ciWatchError mentioning timed out", err)
+		}
+	})
+
+	t.Run("watchMainCI passed, failed, and timed out", func(t *testing.T) {
+		v := &view{control: Control{Land: LandConfig{WatchMainCI: true, CITimeout: 30 * time.Millisecond}}}
+
+		passJob := &job{
+			Repo: repo,
+			publisher: fakeCheckPublisher{
+				commitChecks: func(context.Context, string) (land.CheckResult, error) {
+					return land.CheckResult{State: land.CheckPassed, Total: 2}, nil
+				},
+			},
+		}
+		if err := passJob.watchMainCI(ctx, v, "0123456789abcdef"); err != nil {
+			t.Fatalf("watchMainCI passed: %v", err)
+		}
+
+		failJob := &job{
+			Repo: repo,
+			publisher: fakeCheckPublisher{
+				commitChecks: func(context.Context, string) (land.CheckResult, error) {
+					return land.CheckResult{
+						State: land.CheckFailed,
+						Total: 1,
+						Failed: []land.FailedCheck{{
+							Name:       "main-build",
+							Conclusion: "timed_out",
+							URL:        "https://github.com/o/r/runs/88",
+						}},
+					}, nil
+				},
+			},
+		}
+		err := failJob.watchMainCI(ctx, v, "0123456789abcdef")
+		var ciErr *ciWatchError
+		if !errors.As(err, &ciErr) {
+			t.Fatalf("watchMainCI fail err = %v, want *ciWatchError", err)
+		}
+		for _, want := range []string{"0123456789ab", "main-build", "timed_out", "https://github.com/o/r/runs/88"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("watchMainCI fail err = %q, want substring %q", err.Error(), want)
+			}
+		}
+
+		timeoutJob := &job{
+			Repo: repo,
+			publisher: fakeCheckPublisher{
+				commitChecks: func(context.Context, string) (land.CheckResult, error) {
+					return land.CheckResult{State: land.CheckPending, Total: 1}, nil
+				},
+			},
+		}
+		err = timeoutJob.watchMainCI(ctx, v, "0123456789abcdef")
+		if !errors.As(err, &ciErr) || !strings.Contains(err.Error(), "timed out") {
+			t.Fatalf("watchMainCI timeout err = %v, want *ciWatchError mentioning timed out", err)
+		}
+	})
 }
