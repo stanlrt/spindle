@@ -5,7 +5,7 @@ Codex without burning tokens on an LLM coordinator. Code handles worktrees, task
 dependencies, deterministic gates, cross-vendor reviews, and landing — models
 only brainstorm, implement, and review.
 
-## Why: Instantly cut down token usage
+## Why: Instantly cut down token usage, and speed up development
 
 Across 3 alternating paired runs of an 8-task feature DAG against an LLM
 multi-agent lead, Spindle matched **100% correctness (38/38 held-out checks)**
