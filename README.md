@@ -123,6 +123,25 @@ In both workflows, progress shows live in your agent's statusline, and **Spindle
 automatically cleans up worktrees, branches, and temp checkouts once merged** so
 your disk never slowly fills up.
 
+<details>
+<summary>Statusline legend</summary>
+
+```ansi
+[36m◐[0m   active spinner
+[32m●[0m   building (agent implementing)
+[33m■[0m   checking (running tests & gates)
+[34m◆[0m   reviewing (independent reviewer)
+[1;32m✓[0m   merge-ready / landing
+[31m◉[0m   needs you (blocked on human input)
+[2m⏵⏵[0m  [33mqueued[0m (waiting for a worker slot)
+[90m○[0m   idle / ready
+[36m▰[0m[90m▱[0m  weighted progress of the current active batch
+```
+
+ASCII fallback (`SPINDLE_ASCII=1`): `*` building, `%` checking, `#` reviewing, `+` landing, `!` blocked, `=` queued, `o` idle.
+
+</details>
+
 ## More
 
 ### Everyday commands
