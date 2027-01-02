@@ -53,8 +53,15 @@ func gateSlotsForHost(numCPU int, totalRAMBytes uint64, hasRAM bool) int {
 	return slots
 }
 
-// gateSlotsDir returns <hostDir>/gateslots, creating it when missing.
+// gateSlotsDir returns <hostDir>/gateslots (or SPINDLE_GATE_SLOTS_DIR when set
+// to an absolute path, for isolated test runs), creating it when missing.
 func gateSlotsDir() (string, error) {
+	if override := strings.TrimSpace(os.Getenv("SPINDLE_GATE_SLOTS_DIR")); override != "" && filepath.IsAbs(override) {
+		if err := os.MkdirAll(override, 0o700); err != nil {
+			return "", fmt.Errorf("jobs: gate slot: create %s: %w", override, err)
+		}
+		return override, nil
+	}
 	host, err := hostDir()
 	if err != nil {
 		return "", fmt.Errorf("jobs: gate slot: host directory: %w", err)

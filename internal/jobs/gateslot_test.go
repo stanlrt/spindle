@@ -127,3 +127,25 @@ func TestGateSlotInvalidName(t *testing.T) {
 		t.Fatal("expected invalid gate slot name to fail")
 	}
 }
+
+func TestGateSlotEnvOverrideIsolatesLocks(t *testing.T) {
+	withTestGateSlotEnv(t)
+
+	ctx := context.Background()
+	outerRelease, err := AcquireGateSlot(ctx, "full", 1)
+	if err != nil {
+		t.Fatalf("outer AcquireGateSlot: %v", err)
+	}
+	defer outerRelease()
+
+	// Isolating SPINDLE_GATE_SLOTS_DIR prevents inner test suites from
+	// deadlocking against an outer full.slot-0.lock held by spindle serve.
+	t.Setenv("SPINDLE_GATE_SLOTS_DIR", t.TempDir())
+	innerCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	innerRelease, err := AcquireGateSlot(innerCtx, "full", 1)
+	if err != nil {
+		t.Fatalf("inner AcquireGateSlot with SPINDLE_GATE_SLOTS_DIR: %v", err)
+	}
+	innerRelease()
+}
