@@ -77,17 +77,15 @@ and won **3/3 pairs on every metric**:
 
 ## How: Quick start
 
-Requires Git 2.41+.
+### 1. Install
 
-**1. Install once** (sets up skills, hooks, and the live statusline automatically for Claude Code, `agy`, and Codex):
+Requires Git 2.41+. Sets up skills, hooks, and the live statusline automatically for Claude Code, `agy`, and Codex):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/stanlrt/spindle/main/install.sh | bash
 ```
 
-*(Or build from source with Go: `go install github.com/stanlrt/spindle/cmd/spindle@latest && spindle install`.)*
-
-**2. Enable in a repository:**
+### 2. Enable in your repo
 
 ```sh
 spindle init
@@ -97,7 +95,7 @@ Or simply open your coding agent in the repo and tell it:
 
 > Set up Spindle in this repository.
 
-**3. Build features normally:**
+### 3. Build features normally
 
 Just open Claude Code, `agy`, or Codex and ask for a feature. Spindle supports
 two ways to run — pick whichever fits your flow:
@@ -113,6 +111,7 @@ automatically cleans up worktrees, branches, and temp checkouts once merged** so
 your disk never slowly fills up.
 
 ## More
+
 ### Everyday commands
 
 | Command | What it does |
