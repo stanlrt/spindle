@@ -5,7 +5,7 @@ Codex without burning tokens on an LLM coordinator. Code handles worktrees, task
 dependencies, deterministic gates, cross-vendor reviews, and landing — models
 only brainstorm, implement, and review.
 
-## Benchmarks
+## Why: Instantly cut down token usage
 
 Across 3 alternating paired runs of an 8-task feature DAG against an LLM
 multi-agent lead, Spindle matched **100% correctness (38/38 held-out checks)**
@@ -75,7 +75,7 @@ and won **3/3 pairs on every metric**:
 
 </details>
 
-## Quick start
+## How: Quick start
 
 Requires Git 2.41+.
 
@@ -111,7 +111,8 @@ In both workflows, progress shows live in your agent's statusline, and **Spindle
 automatically cleans up worktrees, branches, and temp checkouts once merged** so
 your disk never slowly fills up.
 
-## Everyday commands
+## More
+### Everyday commands
 
 | Command | What it does |
 |---|---|
@@ -121,7 +122,7 @@ your disk never slowly fills up.
 | `spindle preview <dir>` | Serve and verify interactive HTML mockups locally or over a remote tunnel |
 | `spindle doctor [--fix <name>]` | Check your install, hooks, harnesses, and statusline |
 
-## And more
+### And more
 
 - **Machine-aware auto-sizing & headroom guards:** Auto-derives concurrency (`max_tasks`) from host CPU/RAM, detects installed harnesses (Claude Code, `agy`, Codex), and checks disk headroom before creating worktrees.
 - **Model-agnostic cross-vendor & sharded reviews:** Pairs builders with a reviewer from a different vendor (`prefer` / `require`, optional dual-vendor), shards large diffs automatically, and offloads huge diffs to `.spindle/review-diff.patch`.
