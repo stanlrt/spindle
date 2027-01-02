@@ -5,6 +5,15 @@
 merge = "by-type"
 shared = ["go.sum", "docs/spindle/parity.toml"]
 
+[types.login]
+paths = []
+
+[types.migrations]
+paths = []
+
+[types.payments]
+paths = []
+
 [gates]
 # Edited tier runs gofmt, go vet, and exhaustive over directories from SPINDLE_CHANGED.
 edited = "bash -c '[ -n \"${SPINDLE_CHANGED:-}\" ] || exit 0; dirs=(); while IFS= read -r d; do [ -n \"$d\" ] && dirs+=(\"$d\"); done < <(printf \"%s\\n\" \"$SPINDLE_CHANGED\" | while IFS= read -r p; do [ -n \"$p\" ] && dirname -- \"$p\"; done | sort -u); [ ${#dirs[@]} -gt 0 ] || exit 0; bash scripts/scoped-check.sh \"${dirs[@]}\"'"
@@ -17,7 +26,7 @@ cross_vendor = "prefer"
 shard_lines = 3000
 
 [plugins]
-dirs = ["plugins"]
+dirs = ["plugins/ci-design"]
 
 [profiles.claude]
 harness = "claude-code"

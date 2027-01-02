@@ -1,0 +1,1 @@
+2027-01-02	single-plugin-dir	done	931a39c90e1e9cb51993a6eb30e5393772ad884e	5bce68e6354092c561d489455aaba7a7195a51ff	Allow single plugin directory in plugin.Discover and silence empty merge-policy path warnings
