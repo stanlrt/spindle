@@ -20,10 +20,17 @@ import (
 
 // publish builds the candidate from the accepted claim and shows it to people.
 func (j *job) publish(ctx context.Context) []lifecycle.Change {
-	limited, cancel := j.within(ctx, j.Limits.ServerRun)
+	timeout := j.Limits.ServerRun
+	if j.view != nil && j.view.control.Land.WatchPRCI {
+		timeout += j.ciTimeout(j.view)
+	}
+	limited, cancel := j.within(ctx, timeout)
 	defer cancel()
 	c, err := j.tryPublish(limited)
-	var conflict *trunk.ConflictError
+	var (
+		conflict *trunk.ConflictError
+		ciErr    *ciWatchError
+	)
 	switch {
 	case err == nil:
 	case errors.Is(err, errNoReport):
@@ -31,6 +38,8 @@ func (j *job) publish(ctx context.Context) []lifecycle.Change {
 	case errors.As(err, &conflict):
 		text := "Trunk has moved, and your work conflicts with it. " + mergeCommand(j.trunk, trunk.Merge{ConflictFiles: conflict.Files})
 		c = lifecycle.Input{Event: lifecycle.EventConflict, Run: j.effect.Run, Text: text}
+	case errors.As(err, &ciErr):
+		c = lifecycle.Input{Event: lifecycle.EventPublishFail, Run: j.effect.Run, Text: ciErr.Error(), NoAnswer: false}
 	default:
 		c = j.publishFailed(limited, err)
 	}
@@ -170,7 +179,15 @@ func (j *job) tryPublish(ctx context.Context) (lifecycle.Change, error) {
 		ref, err = j.publisher.Publish(ctx, land.Candidate{ID: id, Commit: j.record.Candidate.Commit, Title: t.Title, Body: body})
 		return err
 	})
-	return lifecycle.Published{Run: j.effect.Run, Ref: ref}, err
+	if err != nil {
+		return lifecycle.Published{Run: j.effect.Run, Ref: ref}, err
+	}
+	if v.control.Land.WatchPRCI && ref != "" {
+		if ciErr := j.watchPRCI(ctx, v, ref); ciErr != nil {
+			return nil, ciErr
+		}
+	}
+	return lifecycle.Published{Run: j.effect.Run, Ref: ref}, nil
 }
 
 type groupMember struct {
@@ -321,6 +338,11 @@ func (j *job) tryPublishGroup(ctx context.Context, gp land.GroupPublisher, t tas
 			if err != nil {
 				return nil, err
 			}
+			if v.control.Land.WatchPRCI && ref != "" {
+				if ciErr := j.watchPRCI(ctx, v, ref); ciErr != nil {
+					return nil, ciErr
+				}
+			}
 			if _, ok := j.apply(lifecycle.Published{Run: j.effect.Run, Ref: ref}); ok {
 				j.published = true
 			}
@@ -339,6 +361,11 @@ func (j *job) tryPublishGroup(ctx context.Context, gp land.GroupPublisher, t tas
 	})
 	if err != nil {
 		return nil, err
+	}
+	if v.control.Land.WatchPRCI && ref != "" {
+		if ciErr := j.watchPRCI(ctx, v, ref); ciErr != nil {
+			return nil, ciErr
+		}
 	}
 	if _, ok := j.apply(lifecycle.Published{Run: j.effect.Run, Ref: ref, Group: group}); ok {
 		j.published = true
@@ -574,6 +601,16 @@ func (j *job) cleanUp(ctx context.Context) []lifecycle.Change {
 		return again(err)
 	default:
 		j.recordBuilderMetrics(ctx, dir)
+		if j.record.State == lifecycle.Done && j.view != nil && j.view.control.Land.WatchMainCI && j.view.Commit != "" {
+			if ciErr := j.watchMainCI(ctx, j.view, j.view.Commit); ciErr != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+				j.Log(fmt.Sprintf("task %s: %v", j.record.Task, ciErr))
+				keep("%v", ciErr)
+				return []lifecycle.Change{lifecycle.CleanedUp{Run: j.effect.Run, Kept: strings.Join(kept, "; ")}}
+			}
+		}
 		why, err := j.removeWork(ctx, dir)
 		if err != nil {
 			return again(err)
@@ -583,6 +620,129 @@ func (j *job) cleanUp(ctx context.Context) []lifecycle.Change {
 		}
 	}
 	return []lifecycle.Change{lifecycle.CleanedUp{Run: j.effect.Run, Kept: strings.Join(kept, "; ")}}
+}
+
+// ciWatchError distinguishes remote CI failures and timeouts from transient
+// server errors so publish surfaces actionable failure details immediately
+// without retrying indefinitely.
+type ciWatchError struct {
+	msg string
+	err error
+}
+
+func (e *ciWatchError) Error() string { return e.msg }
+func (e *ciWatchError) Unwrap() error { return e.err }
+
+func (j *job) ciTimeout(v *view) time.Duration {
+	if v != nil && v.control.Land.CITimeout > 0 {
+		return v.control.Land.CITimeout
+	}
+	return DefaultCITimeout
+}
+
+func (j *job) ciPollInterval(timeout time.Duration) time.Duration {
+	interval := land.DefaultPollInterval
+	if timeout > 0 && timeout/4 < interval {
+		interval = max(timeout/4, 5*time.Millisecond)
+	}
+	return interval
+}
+
+func (j *job) checkWatcher(ctx context.Context) (land.CheckWatcher, error) {
+	if cw, ok := j.publisher.(land.CheckWatcher); ok {
+		return cw, nil
+	}
+	if pr, ok := j.publisher.(land.PullRequests); ok {
+		if cw, ok := pr.Server.(land.CheckWatcher); ok {
+			return cw, nil
+		}
+	}
+	if cw, ok := j.backend.(land.CheckWatcher); ok {
+		return cw, nil
+	}
+	if j.trunk != nil {
+		g, err := land.NewGitHub(ctx, j.trunk)
+		if err != nil {
+			return nil, err
+		}
+		return g, nil
+	}
+	return nil, errors.New("no remote CI check watcher available")
+}
+
+// watchPRCI polls remote CI checks for prRef when [land].watch_pr_ci is true.
+func (j *job) watchPRCI(ctx context.Context, v *view, prRef string) error {
+	if v == nil || !v.control.Land.WatchPRCI || strings.TrimSpace(prRef) == "" {
+		return nil
+	}
+	watcher, err := j.checkWatcher(ctx)
+	if err != nil {
+		return &ciWatchError{msg: fmt.Sprintf("remote PR CI check for %s: %v", prRef, err), err: err}
+	}
+	timeout := j.ciTimeout(v)
+	ciCtx, cancel := j.within(ctx, timeout)
+	defer cancel()
+	var (
+		res  land.CheckResult
+		werr error
+	)
+	_ = j.outside("watch PR CI", func() error {
+		res, werr = land.WatchChecks(ciCtx, j.ciPollInterval(timeout), func(c context.Context) (land.CheckResult, error) {
+			return watcher.PRChecks(c, prRef)
+		})
+		return werr
+	})
+	if werr != nil {
+		if ctx.Err() != nil {
+			return werr
+		}
+		if late(ciCtx) || errors.Is(werr, context.DeadlineExceeded) {
+			return &ciWatchError{msg: fmt.Sprintf("remote PR CI timed out after %s for %s", timeout, prRef), err: werr}
+		}
+		return &ciWatchError{msg: fmt.Sprintf("remote PR CI check for %s: %v", prRef, werr), err: werr}
+	}
+	if res.State == land.CheckFailed {
+		return &ciWatchError{msg: fmt.Sprintf("remote PR CI failed for %s: %s", prRef, land.FormatFailures(res.Failed))}
+	}
+	return nil
+}
+
+// watchMainCI polls remote CI checks for commitSHA on main when
+// [land].watch_main_ci is true, bounded by [land].ci_timeout.
+func (j *job) watchMainCI(ctx context.Context, v *view, commitSHA string) error {
+	if v == nil || !v.control.Land.WatchMainCI || strings.TrimSpace(commitSHA) == "" {
+		return nil
+	}
+	watcher, err := j.checkWatcher(ctx)
+	if err != nil {
+		return &ciWatchError{msg: fmt.Sprintf("post-merge main CI check on %.12s: %v", commitSHA, err), err: err}
+	}
+	timeout := j.ciTimeout(v)
+	ciCtx, cancel := j.within(ctx, timeout)
+	defer cancel()
+	var (
+		res  land.CheckResult
+		werr error
+	)
+	_ = j.outside("watch main CI", func() error {
+		res, werr = land.WatchChecks(ciCtx, j.ciPollInterval(timeout), func(c context.Context) (land.CheckResult, error) {
+			return watcher.CommitChecks(c, commitSHA)
+		})
+		return werr
+	})
+	if werr != nil {
+		if ctx.Err() != nil {
+			return werr
+		}
+		if late(ciCtx) || errors.Is(werr, context.DeadlineExceeded) {
+			return &ciWatchError{msg: fmt.Sprintf("post-merge main CI timed out after %s on %.12s", timeout, commitSHA), err: werr}
+		}
+		return &ciWatchError{msg: fmt.Sprintf("post-merge main CI check on %.12s: %v", commitSHA, werr), err: werr}
+	}
+	if res.State == land.CheckFailed {
+		return &ciWatchError{msg: fmt.Sprintf("post-merge main CI failed on %.12s: %s", commitSHA, land.FormatFailures(res.Failed))}
+	}
+	return nil
 }
 
 // removingSuffix marks a verified worktree that was atomically renamed aside

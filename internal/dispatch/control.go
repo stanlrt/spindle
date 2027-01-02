@@ -81,18 +81,34 @@ func DefaultPluginsConfig() PluginsConfig {
 	}
 }
 
+// DefaultCITimeout is the default maximum duration to wait for remote CI checks
+// when [land].watch_pr_ci or [land].watch_main_ci is enabled.
+const DefaultCITimeout = 15 * time.Minute
+
 // LandConfig holds optional landing settings from [land].
 type LandConfig struct {
 	// BatchSize is the maximum number of disjoint MergeReady tasks combined into
 	// a single verified batch commit. Defaults to land.DefaultBatchSize (4);
 	// 1 disables multi-task batching and lands one task at a time.
 	BatchSize int
+	// WatchPRCI polls remote GitHub Actions CI checks on published pull requests
+	// before considering them ready/mergeable. Defaults to false.
+	WatchPRCI bool
+	// WatchMainCI polls remote GitHub Actions CI checks on the landed commit SHA
+	// on main before finalizing worktree cleanup. Defaults to false.
+	WatchMainCI bool
+	// CITimeout bounds how long Spindle waits for remote CI checks before timing
+	// out. Defaults to DefaultCITimeout (15m); must be > 0 when set.
+	CITimeout time.Duration
 }
 
 // DefaultLandConfig returns the defaults for [land].
 func DefaultLandConfig() LandConfig {
 	return LandConfig{
-		BatchSize: land.DefaultBatchSize,
+		BatchSize:   land.DefaultBatchSize,
+		WatchPRCI:   false,
+		WatchMainCI: false,
+		CITimeout:   DefaultCITimeout,
 	}
 }
 
@@ -276,7 +292,10 @@ type controlTOML struct {
 		FastTierThreshold *string  `toml:"fast_tier_threshold"`
 	} `toml:"plugins"`
 	Land struct {
-		BatchSize *int `toml:"batch_size"`
+		BatchSize   *int    `toml:"batch_size"`
+		WatchPRCI   *bool   `toml:"watch_pr_ci"`
+		WatchMainCI *bool   `toml:"watch_main_ci"`
+		CITimeout   *string `toml:"ci_timeout"`
 	} `toml:"land"`
 	Schedule struct {
 		MaxHighPerAuthor *int     `toml:"max_high_per_author"`
@@ -442,6 +461,23 @@ func parseControl(data []byte) (Control, error) {
 			return bad("land.batch_size", fmt.Sprintf("%d must be at least 1", *f.Land.BatchSize), "write 1 to land one task at a time or a larger batch width such as 4")
 		}
 		landCfg.BatchSize = *f.Land.BatchSize
+	}
+	if f.Land.WatchPRCI != nil {
+		landCfg.WatchPRCI = *f.Land.WatchPRCI
+	}
+	if f.Land.WatchMainCI != nil {
+		landCfg.WatchMainCI = *f.Land.WatchMainCI
+	}
+	if f.Land.CITimeout != nil {
+		rawTimeout := *f.Land.CITimeout
+		if hasControlChar(rawTimeout) {
+			return bad("land.ci_timeout", fmt.Sprintf("%q has a control character", rawTimeout), `write a positive duration like "15m"`)
+		}
+		d, err := time.ParseDuration(rawTimeout)
+		if err != nil || d <= 0 {
+			return bad("land.ci_timeout", fmt.Sprintf("%q is not a time above zero", rawTimeout), `write it like "15m"`)
+		}
+		landCfg.CITimeout = d
 	}
 
 	schedCfg := DefaultScheduleConfig()

@@ -220,3 +220,132 @@ func TestGitHubErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestGitHubPRChecks(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("passed", func(t *testing.T) {
+		const rows = `[{"name":"build","state":"SUCCESS","bucket":"pass","link":"https://github.com/o/r/runs/1"},` +
+			`{"name":"docs","state":"SKIPPED","bucket":"skipping","link":"https://github.com/o/r/runs/2"}]`
+		g, args, _ := fakeGH(t, "echo '"+rows+"'")
+		got, err := g.PRChecks(ctx, "https://github.com/o/r/pull/42")
+		if err != nil {
+			t.Fatalf("PRChecks: %v", err)
+		}
+		if got.State != CheckPassed || got.Total != 2 || len(got.Failed) != 0 {
+			t.Errorf("got = %+v, want CheckPassed (total=2)", got)
+		}
+		wantArgs := "pr\nchecks\n--repo\ngithub.com/o/r\nhttps://github.com/o/r/pull/42\n--json\nname,state,bucket,link\n"
+		if args() != wantArgs {
+			t.Errorf("args = %q, want %q", args(), wantArgs)
+		}
+	})
+
+	t.Run("pending with exit code 8", func(t *testing.T) {
+		const rows = `[{"name":"build","state":"SUCCESS","bucket":"pass","link":"https://github.com/o/r/runs/1"},` +
+			`{"name":"test","state":"IN_PROGRESS","bucket":"pending","link":"https://github.com/o/r/runs/2"}]`
+		g, _, _ := fakeGH(t, "echo '"+rows+"'; exit 8")
+		got, err := g.PRChecks(ctx, "42")
+		if err != nil {
+			t.Fatalf("PRChecks pending: %v", err)
+		}
+		if got.State != CheckPending || got.NoChecks || got.Total != 2 {
+			t.Errorf("got = %+v, want CheckPending (NoChecks=false, total=2)", got)
+		}
+	})
+
+	t.Run("failed with exit code 1", func(t *testing.T) {
+		const rows = `[{"name":"build","state":"SUCCESS","bucket":"pass","link":"https://github.com/o/r/runs/1"},` +
+			`{"name":"unit","state":"FAILURE","bucket":"fail","link":"https://github.com/o/r/runs/2"},` +
+			`{"name":"lint","state":"CANCELLED","bucket":"cancel","link":"https://github.com/o/r/runs/3"}]`
+		g, _, _ := fakeGH(t, "echo '"+rows+"'; exit 1")
+		got, err := g.PRChecks(ctx, "42")
+		if err != nil {
+			t.Fatalf("PRChecks failed: %v", err)
+		}
+		if got.State != CheckFailed || len(got.Failed) != 2 {
+			t.Fatalf("got = %+v, want CheckFailed with 2 failures", got)
+		}
+		if got.Failed[0] != (FailedCheck{Name: "unit", Conclusion: "failure", URL: "https://github.com/o/r/runs/2"}) {
+			t.Errorf("Failed[0] = %+v", got.Failed[0])
+		}
+		if got.Failed[1] != (FailedCheck{Name: "lint", Conclusion: "cancelled", URL: "https://github.com/o/r/runs/3"}) {
+			t.Errorf("Failed[1] = %+v", got.Failed[1])
+		}
+	})
+
+	t.Run("no checks reported", func(t *testing.T) {
+		g, _, _ := fakeGH(t, "echo \"no checks reported on the 'spindle-ready/a' branch\" >&2; exit 1")
+		got, err := g.PRChecks(ctx, "42")
+		if err != nil {
+			t.Fatalf("PRChecks no checks: %v", err)
+		}
+		if got.State != CheckPending || !got.NoChecks {
+			t.Errorf("got = %+v, want CheckPending with NoChecks=true", got)
+		}
+	})
+}
+
+func TestGitHubCommitChecks(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("passed", func(t *testing.T) {
+		const resp = `{"total_count":2,"check_runs":[` +
+			`{"name":"ci","status":"completed","conclusion":"success","html_url":"https://github.com/o/r/runs/10"},` +
+			`{"name":"optional","status":"completed","conclusion":"neutral","html_url":"https://github.com/o/r/runs/11"}]}`
+		g, args, _ := fakeGH(t, "echo '"+resp+"'")
+		got, err := g.CommitChecks(ctx, "deadbeef")
+		if err != nil {
+			t.Fatalf("CommitChecks: %v", err)
+		}
+		if got.State != CheckPassed || got.Total != 2 {
+			t.Errorf("got = %+v, want CheckPassed (total=2)", got)
+		}
+		wantArgs := "api\nrepos/o/r/commits/deadbeef/check-runs\n--hostname\ngithub.com\n"
+		if args() != wantArgs {
+			t.Errorf("args = %q, want %q", args(), wantArgs)
+		}
+	})
+
+	t.Run("pending", func(t *testing.T) {
+		const resp = `{"total_count":2,"check_runs":[` +
+			`{"name":"ci","status":"completed","conclusion":"success","html_url":"https://github.com/o/r/runs/10"},` +
+			`{"name":"deploy","status":"in_progress","conclusion":null,"html_url":"https://github.com/o/r/runs/11"}]}`
+		g, _, _ := fakeGH(t, "echo '"+resp+"'")
+		got, err := g.CommitChecks(ctx, "deadbeef")
+		if err != nil {
+			t.Fatalf("CommitChecks pending: %v", err)
+		}
+		if got.State != CheckPending || got.NoChecks || got.Total != 2 {
+			t.Errorf("got = %+v, want CheckPending (NoChecks=false, total=2)", got)
+		}
+	})
+
+	t.Run("failed", func(t *testing.T) {
+		const resp = `{"total_count":1,"check_runs":[` +
+			`{"name":"main-ci","status":"completed","conclusion":"failure","html_url":"https://github.com/o/r/runs/99"}]}`
+		g, _, _ := fakeGH(t, "echo '"+resp+"'")
+		got, err := g.CommitChecks(ctx, "deadbeef")
+		if err != nil {
+			t.Fatalf("CommitChecks failed: %v", err)
+		}
+		if got.State != CheckFailed || len(got.Failed) != 1 {
+			t.Fatalf("got = %+v, want CheckFailed with 1 failure", got)
+		}
+		if got.Failed[0] != (FailedCheck{Name: "main-ci", Conclusion: "failure", URL: "https://github.com/o/r/runs/99"}) {
+			t.Errorf("Failed[0] = %+v", got.Failed[0])
+		}
+	})
+
+	t.Run("empty check runs", func(t *testing.T) {
+		const resp = `{"total_count":0,"check_runs":[]}`
+		g, _, _ := fakeGH(t, "echo '"+resp+"'")
+		got, err := g.CommitChecks(ctx, "deadbeef")
+		if err != nil {
+			t.Fatalf("CommitChecks empty: %v", err)
+		}
+		if got.State != CheckPending || !got.NoChecks {
+			t.Errorf("got = %+v, want CheckPending with NoChecks=true", got)
+		}
+	})
+}
