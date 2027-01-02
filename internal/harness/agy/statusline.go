@@ -808,7 +808,9 @@ const res = spawnSync(spindleBin, args, {
   env: childEnv,
 });
 
-if (!res.error && !res.signal && res.status === 0) {
+// Ignore EPIPE on stdin write when the child exited cleanly without reading all input.
+const okErr = !res.error || res.error.code === 'EPIPE';
+if (okErr && !res.signal && res.status === 0) {
   if (res.stdout && res.stdout.length > 0) {
     process.stdout.write(res.stdout);
   }
@@ -818,7 +820,7 @@ if (!res.error && !res.signal && res.status === 0) {
 // Exit code 1 with empty stderr indicates spindle statusline ran cleanly (and
 // already executed --wrap-command) but both segments were empty; do not run
 // the wrapped command a second time.
-if (!res.error && !res.signal && res.status === 1 && (!res.stderr || res.stderr.length === 0)) {
+if (okErr && !res.signal && res.status === 1 && (!res.stderr || res.stderr.length === 0)) {
   process.exit(0);
 }
 
