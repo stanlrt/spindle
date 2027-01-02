@@ -1,5 +1,6 @@
-title   = "Add spindle task draft CLI, fix .spindle/drafts hook false positive, and enforce live DAG queuing in hooks"
-touches = ["internal/nudge/**", "internal/taskcli/draft.go", "internal/taskcli/draft_test.go", "internal/taskcli/task.go", "internal/taskcli/hook.go", "internal/taskcli/hook_formats_test.go", "internal/taskcli/taskcli.go", "cmd/spindle/main_test.go", "skills/writing-tasks/SKILL.md", "skills/skills_test.go"]
+title   = "Add spindle task draft CLI, fix .spindle/drafts hook, enforce live DAG hooks, and generate skills from Go code"
+needs   = ["interactive-init-wizard", "jargon-free-skills"]
+touches = ["internal/nudge/**", "internal/taskcli/draft.go", "internal/taskcli/draft_test.go", "internal/taskcli/task.go", "internal/taskcli/hook.go", "internal/taskcli/hook_formats_test.go", "internal/taskcli/taskcli.go", "skills/**"]
 
 [[accept]]
 rule        = "spindle task draft scaffolds valid executable task drafts and rejects invalid IDs or flags"
@@ -7,7 +8,7 @@ check       = "$SPINDLE_CHECKS/task-draft-cli"
 deliverable = true
 
 [[accept]]
-rule  = "Orchestrator nudge hook treats .spindle/drafts/** as planning files and stop/prompt hooks enforce live DAG queuing"
+rule  = "Orchestrator nudge hook treats .spindle/drafts/** as planning files, stop/prompt hooks enforce live DAG queuing, and skills are generated directly from Go code via go generate ./skills"
 check = "$SPINDLE_CHECKS/dag-hooks-tests"
 
 [[accept]]
@@ -15,5 +16,5 @@ rule = "All repository gates pass"
 gate = "full"
 
 [[accept]]
-rule     = "writing-tasks skill teaches agents to use spindle task draft and queue immediately into the live DAG with needs instead of waiting for a running batch"
-question = "Quote the lines in skills/writing-tasks/SKILL.md covering spindle task draft and immediate live DAG queuing."
+rule     = "Skill generator derives onboarding options and task CLI commands directly from Go code (no duplicated prose) and writing-tasks teaches immediate live DAG queuing"
+question = "Quote the code-generation entry point in skills/ and the generated lines in skills/setup-spindle/SKILL.md and skills/writing-tasks/SKILL.md."
