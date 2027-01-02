@@ -1,9 +1,11 @@
 # spindle
 
 Spindle runs your agents across all harnesses, without burning tokens on an LLM coordinator. It handles worktrees, task
-dependencies (DAG), deterministic gates, adapting performance to your machine, cross-vendor reviews, and landing. 
+dependencies (DAG), deterministic gates, cross-vendor reviews, and landing. 
 
 Models handle only what they do best: brainstorm, implementation, and review.
+
+Spindle auto-adapts to your machine's performance, and the strength of the models you use.
 
 ## Why: Instantly cut down token usage, and speed up development
 
