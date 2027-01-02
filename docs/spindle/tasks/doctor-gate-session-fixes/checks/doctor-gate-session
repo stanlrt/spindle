@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$HOME/.local/go/bin:$HOME/go/bin:$PATH"
+
+grep -rq 'waiting for host gate slot' cmd/spindle/cmd_gate.go
+
+go test -v -count=1 ./cmd/spindle -run 'TestGate.*(Slot|Waiting|Empty|NoMatching)'
+go test -v -count=1 ./internal/taskcli -run 'TestSessionCheck'
+go test -v -count=1 ./internal/doctor -run 'Test.*(MissingMeans|Optional|Inactive|Profile|Doctor)'
+go test -v -count=1 ./internal/harness/claudecode -run 'Test.*Trust'

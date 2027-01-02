@@ -1,0 +1,15 @@
+title   = "Fix gate-slot wait visibility, session check post-init output, doctor profile resilience, and inactive-harness exit code"
+touches = ["cmd/spindle/cmd_gate.go", "cmd/spindle/cmd_gate_test.go", "internal/taskcli/session.go", "internal/taskcli/session_test.go", "internal/doctor/doctor.go", "internal/doctor/doctor_test.go", "internal/doctor/taskgraph.go", "internal/doctor/taskgraph_test.go", "internal/harness/claudecode/doctor.go", "internal/harness/claudecode/doctor_test.go"]
+
+[[accept]]
+rule        = "spindle gate run prints a waiting notice when blocked on a host gate slot and explains empty edited matches; spindle session check reports when newly installed hooks need a session restart; spindle doctor preserves profiles on [types.*] warnings and exits 0 when only optional/inactive harnesses warn"
+check       = "$SPINDLE_CHECKS/doctor-gate-session"
+deliverable = true
+
+[[accept]]
+rule = "All repository gates pass"
+gate = "full"
+
+[[accept]]
+rule     = "All five onboarding dogfooding pain points are cleanly addressed with regression tests"
+question = "List the exact regression tests added across cmd/spindle, internal/taskcli, and internal/doctor for each of the four code fixes."
