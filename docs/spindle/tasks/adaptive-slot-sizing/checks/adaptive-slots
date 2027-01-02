@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$HOME/.local/go/bin:$HOME/go/bin:$PATH"
+
+grep -rq 'RecordGateMemory' internal/jobs/gateslot.go
+grep -rq 'GateSlotsForName' internal/jobs/gateslot.go
+grep -rq 'peakRSSBytes' internal/gate/
+
+go test -v -count=1 ./internal/dispatch -run 'Test.*(AutoMaxTasks|Machine)'
+go test -v -count=1 ./internal/jobs -run 'Test.*(GateSlot|GateMemory|Adaptive)'
+go test -v -count=1 ./internal/gate -run 'Test.*Rusage|Test.*PeakRSS'

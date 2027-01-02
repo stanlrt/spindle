@@ -1,0 +1,15 @@
+title   = "Decouple agent slot sizing from heavy-gate RAM and learn observed gate peak RSS for adaptive slot admission"
+touches = ["internal/dispatch/machine.go", "internal/dispatch/machine_test.go", "internal/jobs/gateslot.go", "internal/jobs/gateslot_test.go", "internal/gate/run.go", "internal/gate/rusage_*.go", "internal/gate/rusage_test.go"]
+
+[[accept]]
+rule        = "4-vCPU 7.6 GiB hosts default to 2 agent slots and gateslot adapts slot concurrency from observed peak RSS without language-specific rules"
+check       = "$SPINDLE_CHECKS/adaptive-slots"
+deliverable = true
+
+[[accept]]
+rule = "All repository gates pass"
+gate = "full"
+
+[[accept]]
+rule     = "Resource adaptation stays 100% language-agnostic (zero hardcoded language or compiler names in slot sizing)"
+question = "Confirm internal/dispatch/machine.go and internal/jobs/gateslot.go size slots purely from host CPU/RAM and observed peak RSS with no language-specific branches."
