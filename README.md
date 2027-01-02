@@ -1,9 +1,9 @@
 # spindle
 
-Spindle runs parallel coding agents across Claude Code, Antigravity (`agy`), and
-Codex without burning tokens on an LLM coordinator. Code handles worktrees, task
-dependencies, deterministic gates, cross-vendor reviews, and landing — models
-only brainstorm, implement, and review.
+Spindle runs your agents across all harnesses, without burning tokens on an LLM coordinator. It handles worktrees, task
+dependencies (DAG), deterministic gates, adapting performance to your machine, cross-vendor reviews, and landing. 
+
+Models handle only what they do best: brainstorm, implementation, and review.
 
 ## Why: Instantly cut down token usage, and speed up development
 
