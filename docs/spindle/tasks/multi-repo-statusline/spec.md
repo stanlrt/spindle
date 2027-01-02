@@ -23,7 +23,10 @@ Allow users who run Spindle across multiple repositories on one machine to confi
   - Collect the current repo (if inside a Spindle repo) plus all registered active repos from `statusline.ListRegisteredRepos()` (deduplicated by canonical path; skipping repos that no longer exist or have 0 open tasks unless it is the current idle Spindle repo).
   - Put the current repo first (if active/present), then remaining active repos sorted by name (blocked repos first, then running/queued).
   - For each repo line, replace the literal `"spindle"` label with the **ellipsized repo name** (e.g., max 14 display columns, truncating with `…` or `...` in ASCII mode) so the user immediately sees which repo each bar belongs to (e.g. `⠋ my-app ████░ 80% | ...`).
-  - **Active task display (applies in both `"repo"` and `"global"` scopes):**
+  - **Active task display & bounded vs continuous serve mode (applies in both `"repo"` and `"global"` scopes):**
+    - Record whether the active `spindle serve` process is continuous (`spindle serve` without `--until-done`) vs bounded (`--until-done`) in the local serve state/lock metadata so `spindle statusline` can read it with zero extra git calls.
+    - **Bounded batch (`--until-done` or no continuous daemon):** keep the progress bar + `%`.
+    - **Continuous runner (`spindle serve` without `--until-done`):** omit the progress bar and `%` completely (since a continuously refilling DAG has no fixed denominator) and show the active tasks plus `+N queued` when queued tasks exist (e.g., `◐ repo · ■ task-a · ● task-b · +5 queued`; compact: `◐ repo · ●●■ · +5`).
     - Drop the misleading `→ ` prefix and redundant `(building)` / `(checking)` / `(reviewing)` phase words when rendering named active tasks.
     - When terminal width allows, put each active task's **colored status glyph directly to the left of its task name** (e.g., `■ interactive-init-wizard · ● jargon-free-skills · ● readme-statusline-legend`), listing as many active tasks as fit in the available width (falling back to `+N` for any remaining active tasks that don't fit).
     - In compact/narrow layouts (when task names don't fit), drop task names completely and render only the compact colored glyph cluster (e.g., `●●■`).
