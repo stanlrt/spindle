@@ -23,6 +23,10 @@ Allow users who run Spindle across multiple repositories on one machine to confi
   - Collect the current repo (if inside a Spindle repo) plus all registered active repos from `statusline.ListRegisteredRepos()` (deduplicated by canonical path; skipping repos that no longer exist or have 0 open tasks unless it is the current idle Spindle repo).
   - Put the current repo first (if active/present), then remaining active repos sorted by name (blocked repos first, then running/queued).
   - For each repo line, replace the literal `"spindle"` label with the **ellipsized repo name** (e.g., max 14 display columns, truncating with `…` or `...` in ASCII mode) so the user immediately sees which repo each bar belongs to (e.g. `⠋ my-app ████░ 80% | ...`).
+  - **Active task display (applies in both `"repo"` and `"global"` scopes):**
+    - Drop the misleading `→ ` prefix and redundant `(building)` / `(checking)` / `(reviewing)` phase words when rendering named active tasks.
+    - When terminal width allows, put each active task's **colored status glyph directly to the left of its task name** (e.g., `■ interactive-init-wizard · ● jargon-free-skills · ● readme-statusline-legend`), listing as many active tasks as fit in the available width (falling back to `+N` for any remaining active tasks that don't fit).
+    - In compact/narrow layouts (when task names don't fit), drop task names completely and render only the compact colored glyph cluster (e.g., `●●■`).
   - In multi-line mode (default for Claude Code / `agy`): emit **one line per repo** (plus any blocked alert line), capped sensibly (e.g. up to 5 repos; if more, append a compact `+N more repos` suffix on the last line).
   - In `--single-line` mode (Codex MCP provider): join active repos on one compact line separated by ` · ` (ellipsized to width).
   - If NO repo is active and cwd is not a Spindle repo, print nothing (`""`).
