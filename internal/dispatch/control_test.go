@@ -444,3 +444,48 @@ output = 2.5
 		}
 	}
 }
+
+func TestParseControlTelemetry(t *testing.T) {
+	t.Parallel()
+
+	// Omitting [telemetry] defaults Share to false.
+	def, err := ParseControl(nil)
+	if err != nil {
+		t.Fatalf("ParseControl(nil): %v", err)
+	}
+	if def.Telemetry.Share {
+		t.Errorf("default Telemetry.Share = true, want false")
+	}
+
+	// Empty [telemetry] table also defaults Share to false.
+	emptyTable, err := ParseControl([]byte("[telemetry]\n"))
+	if err != nil {
+		t.Fatalf("ParseControl([telemetry]): %v", err)
+	}
+	if emptyTable.Telemetry.Share {
+		t.Errorf("empty [telemetry] Share = true, want false")
+	}
+
+	// Explicit share = false.
+	off, err := ParseControl([]byte("[telemetry]\nshare = false\n"))
+	if err != nil {
+		t.Fatalf("ParseControl(share=false): %v", err)
+	}
+	if off.Telemetry.Share {
+		t.Errorf("explicit share=false parsed as true")
+	}
+
+	// Explicit share = true.
+	on, err := ParseControl([]byte("[telemetry]\nshare = true\n"))
+	if err != nil {
+		t.Fatalf("ParseControl(share=true): %v", err)
+	}
+	if !on.Telemetry.Share {
+		t.Errorf("explicit share=true parsed as false")
+	}
+
+	// Unknown key under [telemetry] is rejected.
+	if _, err := ParseControl([]byte("[telemetry]\nendpoint = \"https://example.invalid\"\n")); err == nil || !strings.Contains(err.Error(), "is not a known key") {
+		t.Errorf("unknown [telemetry] key -> %v, want unknown key error", err)
+	}
+}

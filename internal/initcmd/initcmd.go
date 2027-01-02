@@ -25,9 +25,10 @@ import (
 
 // Options controls `spindle init` flags.
 type Options struct {
-	DryRun bool
-	NoUser bool
-	Yes    bool
+	DryRun         bool
+	NoUser         bool
+	Yes            bool
+	ShareTelemetry bool
 }
 
 // UserSetupFunc runs user-level harness setup (Claude/agy/Codex status lines
@@ -85,6 +86,7 @@ func InitCommand(userSetup UserSetupFunc) cli.Command {
 			fs.BoolVar(&o.DryRun, "dry-run", false, "print planned changes without modifying files")
 			fs.BoolVar(&o.NoUser, "no-user", false, "skip user-level harness statusline and plugin setup")
 			fs.BoolVar(&o.Yes, "yes", false, "apply user-level setup changes without prompting")
+			fs.BoolVar(&o.ShareTelemetry, "share-telemetry", false, "opt in to sharing anonymized aggregate telemetry ([telemetry] share = true)")
 			if err := fs.Parse(args); err != nil {
 				return 2
 			}
@@ -140,7 +142,7 @@ func Run(ctx context.Context, env Env, opts Options) (*Result, error) {
 	if _, err := os.Stat(tomlPath); errors.Is(err, fs.ErrNotExist) {
 		writes = append(writes, pendingWrite{
 			rel:  ".spindle.toml",
-			data: []byte(RenderControlTOML(stack)),
+			data: []byte(RenderControlTOMLWithOptions(stack, opts)),
 			perm: 0o644,
 			note: "create .spindle.toml",
 		})
@@ -318,8 +320,15 @@ func DetectStack(repoRoot string) StackInfo {
 }
 
 // RenderControlTOML generates a clean, model-agnostic .spindle.toml without
-// hardcoded max_tasks, default profile, or model names.
+// hardcoded max_tasks, default profile, or model names, with telemetry sharing
+// disabled by default.
 func RenderControlTOML(stack StackInfo) string {
+	return RenderControlTOMLWithOptions(stack, Options{})
+}
+
+// RenderControlTOMLWithOptions generates .spindle.toml honoring init Options
+// such as ShareTelemetry.
+func RenderControlTOMLWithOptions(stack StackInfo, opts Options) string {
 	var b strings.Builder
 	b.WriteString("# Spindle task-graph control plane settings for this repository.\n")
 	b.WriteString("# Concurrency (max_tasks) and default profile are auto-detected per machine\n")
@@ -344,6 +353,14 @@ func RenderControlTOML(stack StackInfo) string {
 	b.WriteString("\n[review]\n")
 	b.WriteString("cross_vendor = \"prefer\"\n")
 	b.WriteString("shard_lines = 3000\n")
+	b.WriteString("\n[telemetry]\n")
+	if opts.ShareTelemetry {
+		b.WriteString("# Opt-in anonymized aggregate telemetry (never includes repo names, task IDs, paths, or diffs).\n")
+		b.WriteString("share = true\n")
+	} else {
+		b.WriteString("# Opt-in anonymized aggregate telemetry (off by default; never includes repo names, task IDs, paths, or diffs).\n")
+		b.WriteString("share = false\n")
+	}
 	b.WriteString("\n[profiles.claude]\n")
 	b.WriteString("harness = \"claude-code\"\n")
 	b.WriteString("executor = \"big\"\n")

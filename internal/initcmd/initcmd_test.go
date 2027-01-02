@@ -409,3 +409,51 @@ func TestInitEdgeCasesMalformedJSONOutsideGitAndCommandFlags(t *testing.T) {
 		t.Fatalf("--yes: code=%d calledUser=%v stderr=%q", code, calledUser, errb.String())
 	}
 }
+
+func TestInitShareTelemetryFlag(t *testing.T) {
+	// 1. Default init writes [telemetry] share = false with opt-in comment.
+	repoDefault := initEmptyGitRepo(t)
+	if _, err := Run(context.Background(), Env{Dir: repoDefault}, Options{NoUser: true}); err != nil {
+		t.Fatal(err)
+	}
+	rawDefault, err := os.ReadFile(filepath.Join(repoDefault, ".spindle.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawDefault), "[telemetry]") || !strings.Contains(string(rawDefault), "share = false") {
+		t.Fatalf("default .spindle.toml missing [telemetry] share = false:\n%s", rawDefault)
+	}
+	if !strings.Contains(strings.ToLower(string(rawDefault)), "opt-in") || !strings.Contains(strings.ToLower(string(rawDefault)), "anonymized") {
+		t.Fatalf("default .spindle.toml missing opt-in anonymized comment:\n%s", rawDefault)
+	}
+	ctrlDefault, err := dispatch.ParseControl(rawDefault)
+	if err != nil {
+		t.Fatalf("ParseControl(default): %v", err)
+	}
+	if ctrlDefault.Telemetry.Share {
+		t.Fatalf("default init parsed Telemetry.Share = true, want false")
+	}
+
+	// 2. CLI --share-telemetry writes [telemetry] share = true.
+	repoOptIn := initEmptyGitRepo(t)
+	t.Chdir(repoOptIn)
+	cmd := InitCommand(nil)
+	var out, errb bytes.Buffer
+	if code := cmd.Run(context.Background(), []string{"--no-user", "--share-telemetry"}, &out, &errb); code != 0 {
+		t.Fatalf("init --share-telemetry: code=%d stderr=%q", code, errb.String())
+	}
+	rawOptIn, err := os.ReadFile(filepath.Join(repoOptIn, ".spindle.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawOptIn), "[telemetry]") || !strings.Contains(string(rawOptIn), "share = true") {
+		t.Fatalf("--share-telemetry .spindle.toml missing [telemetry] share = true:\n%s", rawOptIn)
+	}
+	ctrlOptIn, err := dispatch.ParseControl(rawOptIn)
+	if err != nil {
+		t.Fatalf("ParseControl(opt-in): %v", err)
+	}
+	if !ctrlOptIn.Telemetry.Share {
+		t.Fatalf("--share-telemetry init parsed Telemetry.Share = false, want true")
+	}
+}

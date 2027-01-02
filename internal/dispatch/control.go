@@ -131,6 +131,19 @@ func DefaultLeakLintConfig() LeakLintConfig {
 	}
 }
 
+// TelemetryConfig holds optional anonymized telemetry sharing settings from
+// [telemetry]. Sharing is strictly opt-in and defaults to false.
+type TelemetryConfig struct {
+	Share bool // default false
+}
+
+// DefaultTelemetryConfig returns the privacy-first defaults for [telemetry].
+func DefaultTelemetryConfig() TelemetryConfig {
+	return TelemetryConfig{
+		Share: false,
+	}
+}
+
 // Control is the content of .spindle.toml.
 type Control struct {
 	// MaxTasks is the number of tasks that may work at once.
@@ -168,6 +181,8 @@ type Control struct {
 	Schedule ScheduleConfig
 	// LeakLint holds optional [leak_lint] draft leak-scanning settings.
 	LeakLint LeakLintConfig
+	// Telemetry holds optional [telemetry] opt-in sharing settings.
+	Telemetry TelemetryConfig
 	// Capabilities holds optional repository-level capability bindings from
 	// [capabilities], mapping kebab-case capability names to tool/command names.
 	Capabilities map[string]string
@@ -275,6 +290,9 @@ type controlTOML struct {
 		Required *bool   `toml:"required"`
 		Only     *string `toml:"only"`
 	} `toml:"leak_lint"`
+	Telemetry struct {
+		Share *bool `toml:"share"`
+	} `toml:"telemetry"`
 	Capabilities map[string]string `toml:"capabilities"`
 	Prices       map[string]struct {
 		Input  *float64 `toml:"input"`
@@ -490,6 +508,11 @@ func parseControl(data []byte) (Control, error) {
 		leakLintCfg.Only = val
 	}
 
+	telemetryCfg := DefaultTelemetryConfig()
+	if f.Telemetry.Share != nil {
+		telemetryCfg.Share = *f.Telemetry.Share
+	}
+
 	var caps map[string]string
 	if len(f.Capabilities) > 0 {
 		caps = make(map[string]string, len(f.Capabilities))
@@ -562,6 +585,7 @@ func parseControl(data []byte) (Control, error) {
 		Land:         landCfg,
 		Schedule:     schedCfg,
 		LeakLint:     leakLintCfg,
+		Telemetry:    telemetryCfg,
 		Capabilities: caps,
 		Prices:       prices,
 	}
