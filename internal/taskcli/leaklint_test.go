@@ -252,3 +252,32 @@ func TestLeakLintScansEachDraftDirectorySeparately(t *testing.T) {
 		t.Errorf("leak-lint calls = %v, want %v", calls, want)
 	}
 }
+
+func TestLeakLintPassesRepoConfigWhenPresent(t *testing.T) {
+	repo, draft := setupLeakLintRepo(t, "max_tasks = 2\n")
+	cfgPath := filepath.Join(repo, ".leak-lint.toml")
+	writeTestFile(t, cfgPath, "[allow]\nemail_domains = [\"example.com\"]\n")
+	t.Chdir(repo)
+
+	var gotArgs []string
+	runner := LeakLintRunner{
+		LookPath: func(string) (string, error) { return "/usr/local/bin/leak-lint", nil },
+		Run: func(_ context.Context, _, _ string, args []string) ([]byte, error) {
+			gotArgs = append([]string(nil), args...)
+			return nil, nil
+		},
+	}
+
+	code, stdout, stderr := runHereWithOpts(t, []CommandOption{WithLeakLintRunner(runner)}, "task", "add", "--check", draft)
+	if code != ok {
+		t.Fatalf("with .leak-lint.toml: exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	wantCfg, _ := filepath.EvalSymlinks(cfgPath)
+	if len(gotArgs) != 4 || gotArgs[0] != "scan" || gotArgs[1] != "--config" || gotArgs[3] != draft {
+		t.Fatalf("args = %v, want [scan --config %s %s]", gotArgs, wantCfg, draft)
+	}
+	gotCfg, _ := filepath.EvalSymlinks(gotArgs[2])
+	if gotCfg != wantCfg {
+		t.Errorf("config arg = %q, want %q", gotArgs[2], cfgPath)
+	}
+}

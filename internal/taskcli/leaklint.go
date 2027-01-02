@@ -132,6 +132,13 @@ func runLeakLintOnDrafts(ctx context.Context, repoRoot string, cfg dispatch.Leak
 	}
 
 	baseArgs := []string{"scan"}
+	for _, name := range []string{".leak-lint.toml", "leak-lint.toml"} {
+		cfgPath := filepath.Join(repoRoot, name)
+		if info, err := os.Stat(cfgPath); err == nil && !info.IsDir() {
+			baseArgs = append(baseArgs, "--config", cfgPath)
+			break
+		}
+	}
 	if cfg.Only != "" {
 		baseArgs = append(baseArgs, "--only", cfg.Only)
 	}

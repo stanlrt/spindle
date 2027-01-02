@@ -1,0 +1,34 @@
+# Allowlists for synthetic test fixtures, RFC 2606 example domains, RFC 1122/1918
+# loopback/private test addresses, and approved test fixture binaries.
+# Real secrets, personal emails, private URLs, and unapproved binaries remain blocked.
+
+ignore = [
+  "**/*_test.go",
+  "docs/bench/2026-12-pilot-results.csv",
+  "docs/spindle/2026-12-14-feat-statechart/plan.md",
+  "internal/review/package.go",
+  "internal/session/sessiontest/sessiontest.go",
+]
+
+[allow]
+email_domains = [
+  "example.com",
+  "example.invalid",
+  "example.org",
+  "x.invalid",
+  "acme-secret.example",
+]
+emails = [
+  "user@1.service",
+  "git@github.com",
+  "git@ssh.github.com",
+  "git@gitlab.com",
+  "someone@www.github.com",
+]
+ipv4 = [
+  "127.0.0.0/8",
+  "10.0.0.0/8",
+]
+
+[binaries]
+"internal/gate/testdata/samples/board/board/drawing.bin" = "2cc9d90191cd9a8527e667bfaa8098cfd098fb7264e06130be57ef64d573c190"

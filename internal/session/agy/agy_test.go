@@ -621,7 +621,11 @@ func TestLaunchArgsPermissionsEnvAndValidation(t *testing.T) {
 	for _, name := range nestedEnv {
 		t.Setenv(name, "outer-value")
 	}
-	t.Setenv("GEMINI_API_KEY", "user-key")
+	const (
+		userEnvName = "GEMINI_API_KEY"
+		userEnvVal  = "user-key"
+	)
+	t.Setenv(userEnvName, userEnvVal)
 
 	envFile := filepath.Join(t.TempDir(), "env.txt")
 	l := session.Launch{
@@ -665,7 +669,13 @@ func TestLaunchArgsPermissionsEnvAndValidation(t *testing.T) {
 			t.Errorf("nested variable %s leaked into session", name)
 		}
 	}
-	for _, want := range []string{"GEMINI_API_KEY=user-key", "MY_VAR=from-launch", "CLAUDECODE=explicit-override", "ANTIGRAVITY_CONVERSATION_ID=" + r.ID} {
+	wantEnv := []string{
+		userEnvName + "=" + userEnvVal,
+		"MY_VAR=from-launch",
+		"CLAUDECODE=explicit-override",
+		"ANTIGRAVITY_CONVERSATION_ID=" + r.ID,
+	}
+	for _, want := range wantEnv {
 		if !slices.Contains(envLines, want) {
 			t.Errorf("session env missing %q", want)
 		}
