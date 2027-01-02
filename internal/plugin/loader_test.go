@@ -350,3 +350,147 @@ when = ["brainstorming"]
 		}
 	})
 }
+
+func TestDiscoverSinglePluginDir(t *testing.T) {
+	t.Run("direct single plugin directory loads without scanning subdirs", func(t *testing.T) {
+		parent := t.TempDir()
+		singleDir := writeTempPlugin(t, parent, "solo", `
+name = "solo"
+version = "0.1.0"
+api_version = 1
+description = "Solo plugin"
+matches = ["**/*.go"]
+
+[commands]
+enrich = "bin/enrich"
+`, map[string]string{"bin/enrich": "#!/bin/sh\necho '{}'\n"})
+
+		// Add a stray subdir (like skills/) and even a nested plugin subdir
+		// to verify Discover does not scan subdirectories of a single plugin dir.
+		if err := os.MkdirAll(filepath.Join(singleDir, "skills"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeTempPlugin(t, singleDir, "nested", `
+name = "nested"
+version = "0.1.0"
+api_version = 1
+description = "Nested plugin should be ignored"
+matches = ["**"]
+`, nil)
+
+		plugins, problems, err := Discover(singleDir)
+		if err != nil {
+			t.Fatalf("Discover(singleDir) error: %v", err)
+		}
+		if len(problems) > 0 {
+			t.Fatalf("Discover(singleDir) unexpected problems: %v", problems)
+		}
+		if len(plugins) != 1 || plugins[0].Manifest.Name != "solo" {
+			t.Fatalf("got plugins %+v, want [solo]", plugins)
+		}
+	})
+
+	t.Run("mixed parent dir, single plugin dir, and missing root sorted by name", func(t *testing.T) {
+		parentDir := t.TempDir()
+		writeTempPlugin(t, parentDir, "zeta", `
+name = "zeta"
+version = "0.1.0"
+api_version = 1
+description = "Zeta plugin"
+matches = ["**/*.go"]
+`, nil)
+		writeTempPlugin(t, parentDir, "beta", `
+name = "beta"
+version = "0.1.0"
+api_version = 1
+description = "Beta plugin"
+matches = ["**/*.md"]
+`, nil)
+
+		singleParent := t.TempDir()
+		singleDir := writeTempPlugin(t, singleParent, "alpha", `
+name = "alpha"
+version = "0.1.0"
+api_version = 1
+description = "Alpha plugin"
+matches = ["**/*.toml"]
+`, nil)
+
+		missingRoot := filepath.Join(t.TempDir(), "does-not-exist")
+		plugins, problems, err := Discover(parentDir, missingRoot, singleDir)
+		if err != nil {
+			t.Fatalf("Discover error: %v", err)
+		}
+		if len(problems) > 0 {
+			t.Fatalf("unexpected problems: %v", problems)
+		}
+		if len(plugins) != 3 {
+			t.Fatalf("got %d plugins, want 3", len(plugins))
+		}
+		got := []string{plugins[0].Manifest.Name, plugins[1].Manifest.Name, plugins[2].Manifest.Name}
+		want := []string{"alpha", "beta", "zeta"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("got order %v, want %v", got, want)
+		}
+	})
+
+	t.Run("duplicate plugin across parent dir and direct single plugin dir", func(t *testing.T) {
+		manifest := `
+name = "dup"
+version = "0.1.0"
+api_version = 1
+description = "Duplicate"
+matches = ["**"]
+`
+		parentDir := t.TempDir()
+		writeTempPlugin(t, parentDir, "dup", manifest, nil)
+
+		singleParent := t.TempDir()
+		singleDir := writeTempPlugin(t, singleParent, "dup", manifest, nil)
+
+		plugins, problems, err := Discover(parentDir, singleDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(plugins) != 1 || plugins[0].Manifest.Name != "dup" {
+			t.Fatalf("got %d plugins, want 1", len(plugins))
+		}
+		if !slices.ContainsFunc(problems, func(p Problem) bool {
+			return strings.Contains(p.Error(), "duplicate plugin")
+		}) {
+			t.Fatalf("expected duplicate plugin problem, got %v", problems)
+		}
+	})
+
+	t.Run("symlink containment enforced on direct single plugin dir", func(t *testing.T) {
+		outside := filepath.Join(t.TempDir(), "plugin.toml")
+		manifest := `
+name = "escaped"
+version = "0.1.0"
+api_version = 1
+description = "Escaped manifest"
+matches = ["**"]
+`
+		if err := os.WriteFile(outside, []byte(manifest), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		singleDir := filepath.Join(t.TempDir(), "escaped")
+		if err := os.MkdirAll(singleDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(singleDir, ManifestFile)); err != nil {
+			t.Fatal(err)
+		}
+
+		plugins, problems, err := Discover(singleDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(plugins) != 0 {
+			t.Fatalf("expected 0 loaded plugins, got %+v", plugins)
+		}
+		if len(problems) == 0 || !strings.Contains(joinProblems(problems), "outside the plugin folder") {
+			t.Fatalf("expected symlink containment refusal, got %v", problems)
+		}
+	})
+}

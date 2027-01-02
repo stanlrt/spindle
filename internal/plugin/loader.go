@@ -133,10 +133,11 @@ func Load(dir string) (Plugin, []Problem, error) {
 	}, nil, nil
 }
 
-// Discover scans one or more plugin root directories and loads every plugin
-// subdirectory. Missing roots are skipped cleanly. Stray non-hidden
-// subdirectories without plugin.toml and duplicate plugin names are reported
-// as problems. Returned plugins are sorted by Manifest.Name.
+// Discover scans one or more plugin root directories. Each existing root may
+// be either a direct single plugin directory containing plugin.toml or a parent
+// directory of plugin subdirectories. Missing roots are skipped cleanly. Stray
+// non-hidden subdirectories without plugin.toml and duplicate plugin names are
+// reported as problems. Returned plugins are sorted by Manifest.Name.
 func Discover(roots ...string) ([]Plugin, []Problem, error) {
 	var (
 		plugins  []Plugin
@@ -144,8 +145,34 @@ func Discover(roots ...string) ([]Plugin, []Problem, error) {
 	)
 	seen := map[string]string{}
 
+	loadOne := func(dir string) error {
+		p, pProblems, err := Load(dir)
+		if err != nil {
+			return err
+		}
+		if len(pProblems) > 0 {
+			problems = append(problems, pProblems...)
+			return nil
+		}
+		if prev, dup := seen[p.Manifest.Name]; dup {
+			c := &tomlread.File{Name: filepath.Join(dir, ManifestFile)}
+			c.Refuse("name", fmt.Sprintf("duplicate plugin %q (already loaded from %s)", p.Manifest.Name, prev), "keep only one plugin with this name")
+			problems = append(problems, c.Problems...)
+			return nil
+		}
+		seen[p.Manifest.Name] = p.Dir
+		plugins = append(plugins, p)
+		return nil
+	}
+
 	for _, root := range roots {
 		if strings.TrimSpace(root) == "" {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(root, ManifestFile)); err == nil {
+			if err := loadOne(root); err != nil {
+				return nil, nil, err
+			}
 			continue
 		}
 		entries, err := os.ReadDir(root)
@@ -174,22 +201,9 @@ func Discover(roots ...string) ([]Plugin, []Problem, error) {
 			if !info.IsDir() {
 				continue
 			}
-			p, pProblems, err := Load(full)
-			if err != nil {
+			if err := loadOne(full); err != nil {
 				return nil, nil, err
 			}
-			if len(pProblems) > 0 {
-				problems = append(problems, pProblems...)
-				continue
-			}
-			if prev, dup := seen[p.Manifest.Name]; dup {
-				c := &tomlread.File{Name: filepath.Join(full, ManifestFile)}
-				c.Refuse("name", fmt.Sprintf("duplicate plugin %q (already loaded from %s)", p.Manifest.Name, prev), "keep only one plugin with this name")
-				problems = append(problems, c.Problems...)
-				continue
-			}
-			seen[p.Manifest.Name] = p.Dir
-			plugins = append(plugins, p)
 		}
 	}
 
