@@ -1,0 +1,16 @@
+title   = "Add live RAM and CPU load-based task admission instead of static hardcoded max_tasks cap"
+needs   = ["adaptive-slot-sizing"]
+touches = ["internal/dispatch/machine.go", "internal/dispatch/machine_test.go", "internal/dispatch/admission.go", "internal/dispatch/admission_test.go", "internal/dispatch/board.go"]
+
+[[accept]]
+rule        = "Spindle dynamically admits or throttles new tasks based on live available RAM and CPU loadavg while preserving explicit max_tasks overrides and always allowing at least 1 running task"
+check       = "$SPINDLE_CHECKS/live-load-admission"
+deliverable = true
+
+[[accept]]
+rule = "All repository gates pass"
+gate = "full"
+
+[[accept]]
+rule     = "Live pressure probes are OS-abstracted, fail-open on unsupported platforms, and 100% language-agnostic"
+question = "Quote the live RAM/CPU admission check and OS fallback behavior in internal/dispatch/machine.go."

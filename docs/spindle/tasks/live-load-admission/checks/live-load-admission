@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$HOME/.local/go/bin:$HOME/go/bin:$PATH"
+
+grep -rq 'CanAdmitTask' internal/dispatch/machine.go
+grep -rq 'MemAvailable' internal/dispatch/machine.go
+
+go test -v -count=1 ./internal/dispatch -run 'Test.*(CanAdmit|LiveLoad|Admission|AutoMaxTasks|Machine)'
