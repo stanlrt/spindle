@@ -1,0 +1,16 @@
+title   = "Add opt-in [schedule] overlap = optimistic mode for parallel same-file edits with rebase conflict resolution"
+needs   = ["interactive-init-wizard"]
+touches = ["internal/dispatch/control.go", "internal/dispatch/control_test.go", "internal/dispatch/board.go", "internal/dispatch/commands.go", "internal/dispatch/candidate.go", "internal/dispatch/priority_schedule_test.go", "internal/task/view.go", "internal/task/view_test.go", "internal/initcmd/questions.go", "internal/initcmd/initcmd.go", "internal/initcmd/initcmd_test.go"]
+
+[[accept]]
+rule        = "[schedule] overlap = optimistic schedules overlapping tasks in parallel (still honoring needs), rebases cleanly on non-conflicting edits, and routes real line conflicts through builder conflict resolution"
+check       = "$SPINDLE_CHECKS/optimistic-overlap"
+deliverable = true
+
+[[accept]]
+rule = "All repository gates pass"
+gate = "full"
+
+[[accept]]
+rule     = "Control config documents strict vs optimistic overlap clearly and team onboarding exposes the choice with plain-English pros and cons"
+question = "Quote the overlap option/pros/cons from internal/initcmd/questions.go and the validation logic in internal/dispatch/control.go."

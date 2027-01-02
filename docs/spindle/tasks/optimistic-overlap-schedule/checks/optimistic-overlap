@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$HOME/.local/go/bin:$HOME/go/bin:$PATH"
+
+grep -rq 'optimistic' internal/dispatch/control.go
+grep -rq 'overlap' internal/initcmd/questions.go
+
+go test -v -count=1 ./internal/task -run 'Test.*Overlap'
+go test -v -count=1 ./internal/dispatch -run 'Test.*(Optimistic|Overlap|ScheduleControl)'
+go test -v -count=1 ./internal/initcmd -run 'Test.*(Overlap|Question|RenderControl)'
