@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$HOME/.local/go/bin:$HOME/go/bin:$PATH"
+
+test -f plugins/tui-ux/plugin.toml
+test -x plugins/tui-ux/bin/enrich
+test -f plugins/tui-ux/skills/tui-userflow.md
+test -f plugins/tui-ux/skills/cli-tui-ux.md
+
+test -f plugins/agent-skills/plugin.toml
+test -x plugins/agent-skills/bin/enrich
+test -f plugins/agent-skills/skills/skill-authoring.md
+test -f plugins/agent-skills/skills/skill-review.md
+
+grep -q 'name = "tui-ux"' plugins/tui-ux/plugin.toml
+grep -q 'apps/cli/\*\*' plugins/tui-ux/plugin.toml
+grep -q 'name = "agent-skills"' plugins/agent-skills/plugin.toml
+grep -q 'tui-ux' .github/workflows/release.yml
+grep -q 'agent-skills' .github/workflows/release.yml
+grep -q 'plugins/tui-ux' .spindle.toml
+grep -q 'plugins/agent-skills' .spindle.toml
+
+go test -v -count=1 ./internal/plugin/... ./plugins/tui-ux/... ./plugins/agent-skills/...
