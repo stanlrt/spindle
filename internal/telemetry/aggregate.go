@@ -198,6 +198,121 @@ type Summary struct {
 	Advisories      []Advisory
 }
 
+// BlendedEstimate holds Bayesian-blended behavioral expectations combining a
+// cold-start ModelPrior with local rolling telemetry Stats. At 0 local slices,
+// values equal the prior; as local EffectiveSamples grows, local empirical
+// evidence dominates.
+type BlendedEstimate struct {
+	ProfileKey            string
+	Prior                 ModelPrior
+	HasPrior              bool
+	LocalSamples          int
+	LocalEffectiveSamples float64
+
+	// BlendedReviewR1 is the Bayesian-blended first-pass review acceptance rate.
+	BlendedReviewR1 float64
+	// BlendedDiffLines is the Bayesian-blended target slice size (diff lines).
+	BlendedDiffLines float64
+	// PriorWeightFraction is priorWeight / (priorWeight + localEffectiveSamples),
+	// ranging from 1.0 at cold start toward 0.0 as local history accumulates.
+	PriorWeightFraction float64
+
+	// ContextWindow and token pricing fallbacks carried from the prior.
+	ContextWindow    int
+	InputUSDPerMTok  float64
+	OutputUSDPerMTok float64
+}
+
+// BlendedSummary pairs a rolling telemetry Summary with Bayesian-blended
+// cold-start/empirical estimates derived from Priors.
+type BlendedSummary struct {
+	Summary   Summary
+	Priors    Priors
+	Overall   BlendedEstimate
+	ByProfile []BlendedEstimate
+}
+
+// BlendStats combines a ModelPrior with local rolling Stats using Bayesian
+// weighting. When hasPrior is false, it reports local empirical values directly.
+func BlendStats(profileKey string, prior ModelPrior, hasPrior bool, st Stats) BlendedEstimate {
+	localEff := sanitizeWeight(st.EffectiveSamples)
+	if st.Samples <= 0 {
+		localEff = 0
+	}
+	est := BlendedEstimate{
+		ProfileKey:            profileKey,
+		Prior:                 prior,
+		HasPrior:              hasPrior,
+		LocalSamples:          st.Samples,
+		LocalEffectiveSamples: localEff,
+	}
+	if !hasPrior {
+		if st.ReviewFirstPassRate != nil {
+			est.BlendedReviewR1 = *st.ReviewFirstPassRate
+		}
+		est.BlendedDiffLines = st.MedianDiffLines
+		return est
+	}
+
+	pw := sanitizeWeight(prior.PriorWeight)
+	if pw+localEff > 0 {
+		est.PriorWeightFraction = pw / (pw + localEff)
+	}
+
+	if st.ReviewFirstPassRate != nil && st.ReviewSamples > 0 && st.Samples > 0 {
+		reviewEff := localEff * float64(st.ReviewSamples) / float64(st.Samples)
+		est.BlendedReviewR1 = BlendReviewR1(prior.ReviewR1Prior, pw, *st.ReviewFirstPassRate, reviewEff)
+	} else {
+		est.BlendedReviewR1 = prior.ReviewR1Prior
+	}
+
+	if st.Samples > 0 && localEff > 0 {
+		est.BlendedDiffLines = BlendMetric(float64(prior.RecommendedDiffLines), pw, st.MedianDiffLines, localEff)
+	} else {
+		est.BlendedDiffLines = float64(prior.RecommendedDiffLines)
+	}
+
+	est.ContextWindow = prior.ContextWindow
+	est.InputUSDPerMTok = prior.InputUSDPerMTok
+	est.OutputUSDPerMTok = prior.OutputUSDPerMTok
+	return est
+}
+
+// BlendSummary combines a rolling telemetry Summary with cold-start Priors so
+// repositories with 0 local slices receive concrete defaults (slice-size
+// budget, expected first-pass review rate, context/pricing fallback) while
+// experienced repositories smoothly converge to their own empirical metrics.
+// defaultProfileKey selects an opaque profile entry in priors for Overall;
+// when empty or absent, priors.MedianPrior() is used as a model-agnostic fallback.
+func BlendSummary(sum Summary, priors Priors, defaultProfileKey string) BlendedSummary {
+	var overallPrior ModelPrior
+	var hasOverallPrior bool
+	if defaultProfileKey != "" {
+		overallPrior, hasOverallPrior = priors.Lookup(defaultProfileKey)
+	}
+	if !hasOverallPrior {
+		overallPrior, hasOverallPrior = priors.MedianPrior()
+	}
+
+	bs := BlendedSummary{
+		Summary: sum,
+		Priors:  priors,
+		Overall: BlendStats(defaultProfileKey, overallPrior, hasOverallPrior, sum.Overall),
+	}
+
+	if len(sum.ByProfile) > 0 {
+		bs.ByProfile = make([]BlendedEstimate, 0, len(sum.ByProfile))
+		for _, rp := range sum.ByProfile {
+			if mp, ok := priors.Lookup(rp.Name); ok {
+				bs.ByProfile = append(bs.ByProfile, BlendStats(rp.Name, mp, true, rp.Stats))
+			} else {
+				bs.ByProfile = append(bs.ByProfile, BlendStats(rp.Name, overallPrior, hasOverallPrior, rp.Stats))
+			}
+		}
+	}
+	return bs
+}
+
 // SummarizeStore reads all valid events from s and computes their rolling Summary.
 func SummarizeStore(s *Store, opts Options) (Summary, error) {
 	res, err := s.ReadAll()
@@ -207,6 +322,21 @@ func SummarizeStore(s *Store, opts Options) (Summary, error) {
 	sum := Aggregate(res.Records, res.Escapes, opts)
 	sum.CorruptLines = res.CorruptLines
 	return sum, nil
+}
+
+// SummarizeStoreWithPriors reads local telemetry from s, loads cached or
+// embedded priors offline via LoadPriors(cachePath), and returns the
+// Bayesian-blended summary.
+func SummarizeStoreWithPriors(s *Store, opts Options, cachePath, defaultProfileKey string) (BlendedSummary, error) {
+	sum, err := SummarizeStore(s, opts)
+	if err != nil {
+		return BlendedSummary{}, err
+	}
+	priors, err := LoadPriors(cachePath)
+	if err != nil {
+		return BlendedSummary{}, err
+	}
+	return BlendSummary(sum, priors, defaultProfileKey), nil
 }
 
 // Aggregate computes exponentially-decayed rolling behavioral statistics across
@@ -861,6 +991,59 @@ func FormatSummary(s Summary, width int) string {
 		}
 	}
 
+	return b.String()
+}
+
+// FormatBlendedSummary renders rolling telemetry together with Bayesian-blended
+// cold-start/empirical expectations. When TotalRecords == 0 and a prior is
+// available, it renders the cold-start prior defaults (expected first-pass
+// review rate, target diff size, context/pricing fallback). When local records
+// exist, it appends a concise blended summary line to FormatSummary.
+func FormatBlendedSummary(bs BlendedSummary, width int) string {
+	if width <= 0 {
+		width = defaultFormatWidth
+	}
+	width = max(width, minFormatWidth)
+
+	if !bs.Overall.HasPrior {
+		return FormatSummary(bs.Summary, width)
+	}
+
+	var b strings.Builder
+	writeLine := func(indent int, text string) {
+		prefix := strings.Repeat(" ", indent)
+		room := max(width-indent, 1)
+		body := clipWidth(text, room)
+		b.WriteString(strings.TrimRight(prefix+body, " "))
+		b.WriteByte('\n')
+	}
+
+	est := bs.Overall
+	if bs.Summary.TotalRecords == 0 {
+		header := "Telemetry (0 local slices; cold-start priors)"
+		if bs.Summary.CorruptLines > 0 {
+			header += fmt.Sprintf(" [%d corrupt skipped]", bs.Summary.CorruptLines)
+		}
+		writeLine(0, header)
+		parts := []string{
+			fmt.Sprintf("r1=%.0f%%", est.BlendedReviewR1*100),
+			fmt.Sprintf("diff=%.0fl", est.BlendedDiffLines),
+			fmt.Sprintf("ctx=%d", est.ContextWindow),
+			fmt.Sprintf("in=$%.2f/M", est.InputUSDPerMTok),
+			fmt.Sprintf("out=$%.2f/M", est.OutputUSDPerMTok),
+			fmt.Sprintf("prior=%.0f%%", est.PriorWeightFraction*100),
+		}
+		writeWrappedParts(writeLine, 2, 2, "priors: ", parts, width)
+		return b.String()
+	}
+
+	b.WriteString(FormatSummary(bs.Summary, width))
+	parts := []string{
+		fmt.Sprintf("r1=%.0f%%", est.BlendedReviewR1*100),
+		fmt.Sprintf("diff=%.0fl", est.BlendedDiffLines),
+		fmt.Sprintf("prior=%.0f%%", est.PriorWeightFraction*100),
+	}
+	writeWrappedParts(writeLine, 2, 2, "blended: ", parts, width)
 	return b.String()
 }
 

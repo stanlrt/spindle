@@ -1133,3 +1133,30 @@ func TestPriorityAndAgedDisplayAndOrder(t *testing.T) {
 		t.Errorf("Detail(a-normal) should omit priority field for normal non-aged task:\n%s", detNorm)
 	}
 }
+
+func TestBlendedTelemetryColdStartAndWarm(t *testing.T) {
+	priors, err := telemetry.LoadEmbeddedPriors()
+	if err != nil {
+		t.Fatalf("LoadEmbeddedPriors: %v", err)
+	}
+	cold := telemetry.BlendSummary(telemetry.Aggregate(nil, nil, telemetry.Options{}), priors, "")
+
+	in := Input{
+		Now:              now,
+		Serving:          true,
+		Width:            80,
+		BlendedTelemetry: &cold,
+	}
+	ov := Overview(in)
+	for _, want := range []string{"cold-start priors", "priors:", "r1=", "diff=", "prior=100%"} {
+		if !strings.Contains(ov, want) {
+			t.Errorf("Overview(cold) missing %q:\n%s", want, ov)
+		}
+	}
+	checkLines(t, ov, 80)
+
+	br := Brief(BriefInput{Input: in, Width: 100})
+	if !strings.Contains(br, "telemetry: cold-start priors") {
+		t.Errorf("Brief(cold) missing cold-start priors line:\n%s", br)
+	}
+}

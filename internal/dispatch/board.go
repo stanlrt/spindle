@@ -226,8 +226,13 @@ func (r *Repo) readBoard(ctx context.Context) (b Board, err error) {
 	if _, err := r.attemptHere(); !errors.Is(err, ErrNoTask) {
 		b.By = lifecycle.Builder
 	}
-	if sum, terr := telemetry.SummarizeStore(telemetry.Open(r.dir), telemetry.Options{}); terr == nil && sum.TotalRecords > 0 {
-		b.Telemetry = &sum
+	cachePath := filepath.Join(r.dir, "model-priors.json")
+	if bs, terr := telemetry.SummarizeStoreWithPriors(telemetry.Open(r.dir), telemetry.Options{}, cachePath, ""); terr == nil {
+		b.BlendedTelemetry = &bs
+		if bs.Summary.TotalRecords > 0 {
+			sum := bs.Summary
+			b.Telemetry = &sum
+		}
 	}
 	return b, nil
 }

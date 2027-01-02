@@ -59,8 +59,12 @@ type Input struct {
 	// AutoLand reports whether a landing backend is active.
 	AutoLand bool
 	// Telemetry holds the rolling behavioral telemetry summary when records
-	// exist. Nil or zero records omits the telemetry section completely.
+	// exist. Nil or zero records omits the telemetry section completely unless
+	// BlendedTelemetry provides cold-start priors.
 	Telemetry *telemetry.Summary
+	// BlendedTelemetry holds the Bayesian-blended summary combining
+	// model-priors.json with local telemetry.jsonl.
+	BlendedTelemetry *telemetry.BlendedSummary
 	// By says who asks. The valid commands depend on it. Empty is the user.
 	By lifecycle.Role
 }
