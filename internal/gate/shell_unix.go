@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/stanlrt/spindle/internal/gitx"
+	"github.com/stanlrt/spindle/internal/jobs"
 )
 
 const (
@@ -54,6 +55,8 @@ func (Shell) Run(ctx context.Context, c Command) (exit Exit, err error) {
 	if err := cmd.Start(); err != nil {
 		return Exit{}, fmt.Errorf("start the shell: %w", err)
 	}
+	cleanupBudget, _ := jobs.ApplyBudget(cmd, jobs.BudgetFromEnv(cmd.Env))
+	defer cleanupBudget()
 	s := session{leader: cmd.Process.Pid, mark: mark}
 	// What the command left behind could change the checkout of the next one.
 	defer func() {

@@ -2,13 +2,17 @@ package dispatch
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stanlrt/spindle/internal/gate"
+	"github.com/stanlrt/spindle/internal/jobs"
 	"github.com/stanlrt/spindle/internal/lifecycle"
 	"github.com/stanlrt/spindle/internal/session/fake"
 	"github.com/stanlrt/spindle/internal/testutil"
@@ -616,5 +620,296 @@ blocks = "yes"
 	}
 	if statusOut := strings.TrimSpace(w.git("status", "--porcelain")); statusOut != "" {
 		t.Errorf("GateRun dirtied working tree:\n%s", statusOut)
+	}
+}
+
+type recordingGateRunner struct {
+	run func(ctx context.Context, c gate.Command) (gate.Exit, error)
+}
+
+func (r recordingGateRunner) Run(ctx context.Context, c gate.Command) (gate.Exit, error) {
+	return r.run(ctx, c)
+}
+
+// TestFullTierQueuesBehindHeavyGateSlotWithoutBurningTimeout verifies that
+// full-tier gates acquire the Spindle-owned heavy-gate slot BEFORE starting
+// the per-gate execution timer/timeout, and receive SPINDLE_TASK_PRIORITY and
+// SPINDLE_WORKERS.
+func TestFullTierQueuesBehindHeavyGateSlotWithoutBurningTimeout(t *testing.T) {
+	origAcquire := acquireHeavyGateSlot
+	t.Cleanup(func() { acquireHeavyGateSlot = origAcquire })
+
+	slotEntered := make(chan struct{})
+	slotReleaseWait := make(chan struct{})
+	var slotName string
+	slotReleased := false
+
+	acquireHeavyGateSlot = func(ctx context.Context, name string, maxSlots int) (func(), error) {
+		slotName = name
+		close(slotEntered)
+		select {
+		case <-slotReleaseWait:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return func() { slotReleased = true }, nil
+	}
+
+	var (
+		gotCmd  gate.Command
+		ranWhen time.Time
+	)
+	runner := withGateBudget(recordingGateRunner{
+		run: func(ctx context.Context, c gate.Command) (gate.Exit, error) {
+			ranWhen = time.Now()
+			gotCmd = c
+			return gate.Exit{Code: 0}, nil
+		},
+	}, jobs.Budget{Priority: jobs.PriorityHigh, Workers: 3})
+
+	logPath := filepath.Join(t.TempDir(), "tier-full.log")
+	checkout := gate.Checkout{Dir: t.TempDir(), Commit: "deadbeef"}
+
+	done := make(chan struct{})
+	var (
+		res gate.Result
+		err error
+	)
+	go func() {
+		defer close(done)
+		res, err = runTierGateCmd(context.Background(), runner, checkout, gate.TierFull, "echo ok", nil, logPath)
+	}()
+
+	<-slotEntered
+	// Hold the slot for 120ms; r.Run must not start while queued and res.Took
+	// must not include this queue wait time.
+	waitStart := time.Now()
+	time.Sleep(120 * time.Millisecond)
+	if !ranWhen.IsZero() {
+		t.Fatal("gate runner started before heavy-gate slot was acquired")
+	}
+	releaseTime := time.Now()
+	close(slotReleaseWait)
+	<-done
+
+	if err != nil {
+		t.Fatalf("runTierGateCmd: %v", err)
+	}
+	if slotName != "full" {
+		t.Errorf("slotName = %q, want full", slotName)
+	}
+	if !slotReleased {
+		t.Error("heavy-gate slot was not released after full-tier gate finished")
+	}
+	if ranWhen.Before(releaseTime) {
+		t.Errorf("gate ran at %v before slot release at %v", ranWhen, releaseTime)
+	}
+	if queueWait := releaseTime.Sub(waitStart); res.Took >= queueWait {
+		t.Errorf("res.Took (%v) appears to include queue wait (%v); execution timer must start after slot acquisition", res.Took, queueWait)
+	}
+	if gotCmd.Limit != 30*time.Minute {
+		t.Errorf("gotCmd.Limit = %v, want 30m", gotCmd.Limit)
+	}
+	if !slices.Contains(gotCmd.Env, jobs.EnvTaskPriority+"=high") {
+		t.Errorf("missing %s=high in %v", jobs.EnvTaskPriority, gotCmd.Env)
+	}
+	if !slices.Contains(gotCmd.Env, jobs.EnvWorkers+"=3") {
+		t.Errorf("missing %s=3 in %v", jobs.EnvWorkers, gotCmd.Env)
+	}
+}
+
+// TestFastTierBypassesHeavyGateSlot verifies that fast edited and affected
+// tiers do not queue behind the heavy full-tier gate slot.
+func TestFastTierBypassesHeavyGateSlot(t *testing.T) {
+	origAcquire := acquireHeavyGateSlot
+	t.Cleanup(func() { acquireHeavyGateSlot = origAcquire })
+
+	acquireHeavyGateSlot = func(ctx context.Context, name string, maxSlots int) (func(), error) {
+		t.Fatalf("fast tier unexpectedly acquired heavy-gate slot %q", name)
+		return func() {}, nil
+	}
+
+	runner := withGateBudget(recordingGateRunner{
+		run: func(ctx context.Context, c gate.Command) (gate.Exit, error) {
+			if !slices.Contains(c.Env, jobs.EnvTaskPriority+"=normal") {
+				t.Errorf("missing %s=normal in %v", jobs.EnvTaskPriority, c.Env)
+			}
+			wantWorkers := jobs.EnvWorkers + "=" + strconv.Itoa(jobs.DefaultWorkers())
+			if !slices.Contains(c.Env, wantWorkers) {
+				t.Errorf("missing %s in %v", wantWorkers, c.Env)
+			}
+			return gate.Exit{Code: 0}, nil
+		},
+	}, jobs.DefaultBudget(jobs.PriorityNormal))
+
+	checkout := gate.Checkout{Dir: t.TempDir(), Commit: "deadbeef"}
+	for _, tier := range []gate.Tier{gate.TierEdited, gate.TierAffected} {
+		logPath := filepath.Join(t.TempDir(), "tier-"+string(tier)+".log")
+		res, err := runTierGateCmd(context.Background(), runner, checkout, tier, "echo fast", []string{"a.go"}, logPath)
+		if err != nil || res.Outcome != gate.Passed {
+			t.Fatalf("tier %s: res=%+v err=%v", tier, res, err)
+		}
+	}
+}
+
+// verifyFullTierGateContract checks the three observable invariants for a
+// full-tier gate invocation:
+//  1. Heavy-gate slot "full" is acquired before runner execution and released after.
+//  2. Execution duration (res.Took) excludes queue wait time.
+//  3. Task priority and machine-sized workers reach the subprocess environment.
+func verifyFullTierGateContract(
+	t *testing.T,
+	taskBudget jobs.Budget,
+	invoke func(ctx context.Context, r gate.Runner, c gate.Checkout, logPath string) (gate.Result, error),
+) error {
+	t.Helper()
+	origAcquire := acquireHeavyGateSlot
+	defer func() { acquireHeavyGateSlot = origAcquire }()
+
+	slotAcquired := false
+	slotReleased := false
+	slotEntered := make(chan struct{})
+	slotReleaseWait := make(chan struct{})
+	acquireHeavyGateSlot = func(ctx context.Context, name string, maxSlots int) (func(), error) {
+		if name != "full" {
+			return nil, fmt.Errorf("unexpected slot name %q", name)
+		}
+		slotAcquired = true
+		close(slotEntered)
+		select {
+		case <-slotReleaseWait:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return func() { slotReleased = true }, nil
+	}
+
+	var (
+		gotCmd  gate.Command
+		ranWhen time.Time
+	)
+	runner := withGateBudget(recordingGateRunner{
+		run: func(ctx context.Context, c gate.Command) (gate.Exit, error) {
+			ranWhen = time.Now()
+			gotCmd = c
+			return gate.Exit{Code: 0}, nil
+		},
+	}, taskBudget)
+
+	checkout := gate.Checkout{Dir: t.TempDir(), Commit: "deadbeef"}
+	logPath := filepath.Join(t.TempDir(), "tier-full.log")
+
+	const queueHold = 100 * time.Millisecond
+	done := make(chan struct{})
+	var (
+		res gate.Result
+		err error
+	)
+	go func() {
+		defer close(done)
+		res, err = invoke(context.Background(), runner, checkout, logPath)
+	}()
+
+	var waitStart, releaseTime time.Time
+	select {
+	case <-slotEntered:
+		waitStart = time.Now()
+		time.Sleep(queueHold)
+		if !ranWhen.IsZero() {
+			close(slotReleaseWait)
+			<-done
+			return fmt.Errorf("gate runner started before heavy-gate slot was acquired")
+		}
+		releaseTime = time.Now()
+		close(slotReleaseWait)
+		<-done
+	case <-done:
+		return fmt.Errorf("heavy-gate slot was not acquired before gate execution")
+	}
+
+	if err != nil {
+		return fmt.Errorf("invoke returned error: %w", err)
+	}
+	if !slotAcquired || !slotReleased {
+		return fmt.Errorf("slot lifecycle broken: acquired=%v released=%v", slotAcquired, slotReleased)
+	}
+	if ranWhen.Before(releaseTime) {
+		return fmt.Errorf("gate ran before slot release")
+	}
+	if queueWait := releaseTime.Sub(waitStart); res.Took >= queueWait {
+		return fmt.Errorf("res.Took (%v) includes queue wait (%v)", res.Took, queueWait)
+	}
+	wantPrio := jobs.EnvTaskPriority + "=" + string(taskBudget.Priority)
+	if !slices.Contains(gotCmd.Env, wantPrio) {
+		return fmt.Errorf("missing %s in %v", wantPrio, gotCmd.Env)
+	}
+	wantWorkers := jobs.EnvWorkers + "=" + strconv.Itoa(taskBudget.Workers)
+	if !slices.Contains(gotCmd.Env, wantWorkers) {
+		return fmt.Errorf("missing %s in %v", wantWorkers, gotCmd.Env)
+	}
+	return nil
+}
+
+// TestFullTierGateContractPositiveAndPlantedNegativeControls verifies both the
+// positive control (real runTierGateCmd with an urgent task when parent env has
+// SPINDLE_TASK_PRIORITY=normal) and preserved planted negative controls
+// proving the contract fails when slot queueing, priority propagation, or
+// post-slot timing is broken.
+func TestFullTierGateContractPositiveAndPlantedNegativeControls(t *testing.T) {
+	t.Setenv(jobs.EnvTaskPriority, string(jobs.PriorityNormal))
+	urgentBudget := jobs.Budget{Priority: jobs.PriorityUrgent, Workers: 3}
+
+	// Positive control: real dispatch wiring must pass.
+	if err := verifyFullTierGateContract(t, urgentBudget, func(ctx context.Context, r gate.Runner, c gate.Checkout, logPath string) (gate.Result, error) {
+		return runTierGateCmd(ctx, r, c, gate.TierFull, "echo ok", nil, logPath)
+	}); err != nil {
+		t.Fatalf("positive control failed: %v", err)
+	}
+
+	// Planted negative control 1: slot acquisition omitted.
+	errNoSlot := verifyFullTierGateContract(t, urgentBudget, func(ctx context.Context, r gate.Runner, c gate.Checkout, logPath string) (gate.Result, error) {
+		exit, err := r.Run(ctx, gate.Command{Line: "echo ok", Dir: c.Dir, Limit: 30 * time.Minute, Log: logPath})
+		return gate.Result{Outcome: gate.Passed, Exit: exit}, err
+	})
+	if errNoSlot == nil || !strings.Contains(errNoSlot.Error(), "heavy-gate slot was not acquired") {
+		t.Fatalf("planted negative control (missing slot) = %v, want slot-not-acquired failure", errNoSlot)
+	}
+
+	// Planted negative control 2: task priority overwritten with parent env normal.
+	errBadPrio := verifyFullTierGateContract(t, urgentBudget, func(ctx context.Context, r gate.Runner, c gate.Checkout, logPath string) (gate.Result, error) {
+		release, err := acquireHeavyGateSlot(ctx, "full", 0)
+		if err != nil {
+			return gate.Result{}, err
+		}
+		defer release()
+		start := time.Now()
+		// Bypass budgetGateRunner and hardcode normal priority.
+		inner := r.(budgetGateRunner).inner
+		exit, err := inner.Run(ctx, gate.Command{
+			Line:  "echo ok",
+			Dir:   c.Dir,
+			Env:   jobs.ApplyEnv(nil, jobs.Budget{Priority: jobs.PriorityNormal, Workers: 3}),
+			Limit: 30 * time.Minute,
+			Log:   logPath,
+		})
+		return gate.Result{Outcome: gate.Passed, Exit: exit, Took: time.Since(start)}, err
+	})
+	if errBadPrio == nil || !strings.Contains(errBadPrio.Error(), "missing "+jobs.EnvTaskPriority+"=urgent") {
+		t.Fatalf("planted negative control (overwritten priority) = %v, want priority-mismatch failure", errBadPrio)
+	}
+
+	// Planted negative control 3: execution timer started before slot acquisition.
+	errBurnedTimer := verifyFullTierGateContract(t, urgentBudget, func(ctx context.Context, r gate.Runner, c gate.Checkout, logPath string) (gate.Result, error) {
+		start := time.Now() // planted defect: timer started before slot wait
+		release, err := acquireHeavyGateSlot(ctx, "full", 0)
+		if err != nil {
+			return gate.Result{}, err
+		}
+		defer release()
+		exit, err := r.Run(ctx, gate.Command{Line: "echo ok", Dir: c.Dir, Limit: 30 * time.Minute, Log: logPath})
+		return gate.Result{Outcome: gate.Passed, Exit: exit, Took: time.Since(start)}, err
+	})
+	if errBurnedTimer == nil || !strings.Contains(errBurnedTimer.Error(), "includes queue wait") {
+		t.Fatalf("planted negative control (timer before slot) = %v, want queue-wait failure", errBurnedTimer)
 	}
 }

@@ -12,12 +12,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/stanlrt/spindle/internal/atomicfile"
 	"github.com/stanlrt/spindle/internal/executor"
 	"github.com/stanlrt/spindle/internal/gitx"
+	"github.com/stanlrt/spindle/internal/jobs"
 	"github.com/stanlrt/spindle/internal/land"
 	"github.com/stanlrt/spindle/internal/lifecycle"
 	"github.com/stanlrt/spindle/internal/session"
@@ -177,6 +179,14 @@ func (j *job) tryLaunch(ctx context.Context) (lifecycle.Change, error) {
 		if err != nil {
 			return nil, refusedError{err.Error()}
 		}
+		// Export SPINDLE_TASK_PRIORITY and machine-sized SPINDLE_WORKERS into
+		// the session subprocess environment.
+		budget := jobs.DefaultBudget(jobs.NormalizePriority(string(t.Priority)))
+		if l.Env == nil {
+			l.Env = map[string]string{}
+		}
+		l.Env[jobs.EnvTaskPriority] = string(budget.Priority)
+		l.Env[jobs.EnvWorkers] = strconv.Itoa(budget.Workers)
 		if j.record.Resume == (lifecycle.Session{}) {
 			if guidance := j.pluginBuilderGuidance(ctx, t, a.Base, head); guidance != "" {
 				l.Prompt = strings.TrimRight(l.Prompt, "\n") + "\n\n" + guidance + "\n"

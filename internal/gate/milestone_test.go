@@ -112,3 +112,85 @@ func TestCheckRelPathRejectsTraversal(t *testing.T) {
 		t.Errorf("checkRelPath valid = %q, %v", got, err)
 	}
 }
+
+type stubMilestoneRunner struct {
+	run func(ctx context.Context, c Command) (Exit, error)
+}
+
+func (s stubMilestoneRunner) Run(ctx context.Context, c Command) (Exit, error) {
+	return s.run(ctx, c)
+}
+
+func TestMilestoneFullTierAcquiresHeavyGateSlotBeforeExecutionTimer(t *testing.T) {
+	origAcquire := acquireMilestoneHeavyGateSlot
+	t.Cleanup(func() { acquireMilestoneHeavyGateSlot = origAcquire })
+
+	slotEntered := make(chan struct{})
+	slotReleaseWait := make(chan struct{})
+	var slotName string
+	slotReleased := false
+
+	acquireMilestoneHeavyGateSlot = func(ctx context.Context, name string, maxSlots int) (func(), error) {
+		slotName = name
+		close(slotEntered)
+		select {
+		case <-slotReleaseWait:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return func() { slotReleased = true }, nil
+	}
+
+	var ranWhen time.Time
+	runner := stubMilestoneRunner{
+		run: func(ctx context.Context, c Command) (Exit, error) {
+			ranWhen = time.Now()
+			return Exit{Code: 0}, nil
+		},
+	}
+
+	checkout := Checkout{Dir: t.TempDir(), Commit: "deadbeef"}
+	logPath := filepath.Join(t.TempDir(), "milestone-full.log")
+
+	done := make(chan struct{})
+	var (
+		res Result
+		err error
+	)
+	go func() {
+		defer close(done)
+		res, err = runMilestoneTier(context.Background(), runner, checkout, TierFull, "echo full", nil, logPath)
+	}()
+
+	<-slotEntered
+	waitStart := time.Now()
+	time.Sleep(100 * time.Millisecond)
+	if !ranWhen.IsZero() {
+		t.Fatal("full-tier milestone started before heavy-gate slot was acquired")
+	}
+	releaseTime := time.Now()
+	close(slotReleaseWait)
+	<-done
+
+	if err != nil {
+		t.Fatalf("runMilestoneTier(full): %v", err)
+	}
+	if slotName != "full" || !slotReleased {
+		t.Fatalf("slotName=%q released=%v, want full/true", slotName, slotReleased)
+	}
+	if queueWait := releaseTime.Sub(waitStart); res.Took >= queueWait {
+		t.Fatalf("res.Took (%v) includes queue wait (%v)", res.Took, queueWait)
+	}
+
+	// Fast edited/affected milestone tiers must bypass the heavy-gate slot.
+	acquireMilestoneHeavyGateSlot = func(ctx context.Context, name string, maxSlots int) (func(), error) {
+		t.Fatalf("fast milestone tier unexpectedly acquired heavy-gate slot %q", name)
+		return func() {}, nil
+	}
+	for _, tier := range []Tier{TierEdited, TierAffected} {
+		res, err := runMilestoneTier(context.Background(), runner, checkout, tier, "echo fast", []string{"a.go"}, filepath.Join(t.TempDir(), string(tier)+".log"))
+		if err != nil || res.Outcome != Passed {
+			t.Fatalf("runMilestoneTier(%s) = %+v, %v", tier, res, err)
+		}
+	}
+}
