@@ -96,6 +96,8 @@ irm [https://raw.githubusercontent.com/stanlrt/spindle/main/install.ps1](https:/
 
 ### 2. Enable in your repo
 
+`cd` into the repo root and run:
+
 ```sh
 spindle init
 ```
