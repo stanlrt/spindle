@@ -28,7 +28,7 @@ Create two new built-in Spindle plugins — `plugins/tui-ux/` (CLI & TUI UX cont
   - No external capability requirements.
   - `[commands]`: `enrich = "bin/enrich"` (executable `0755`, valid JSON output).
 - `skills/skill-authoring.md` (`when = ["brainstorming", "building"]`):
-  - Single source of truth (generate command/flag/option docs from code rather than hand-duplicating Markdown), trigger-only front-matter descriptions (`Use when ...`), tight word budgets, progressive disclosure, jargon-free user choices with Pros/Cons, and Spindle plugin containment (all `[[skills]]` and `[commands]` paths must stay inside the plugin directory — no `..` or escaping symlinks).
+  - Single source of truth (generate command/flag/option docs from code rather than hand-duplicating Markdown), trigger-only front-matter descriptions (`Use when ...`), tight word budgets, progressive disclosure, and jargon-free user choices with Pros/Cons.
 - `skills/skill-review.md` (`when = ["reviewing"]`):
   - Check code-to-skill parity, word/token budget compliance, negative-control tests/evals, and plain-English Pros/Cons on user-facing decisions.
 
